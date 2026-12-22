@@ -31,18 +31,32 @@ func (s *SQLStore) logsRangeIndexHint(rangeIndex string, filter *model.LogFilter
 }
 
 // 输出速度口径（统计页、渠道页、令牌页共用）：只算有输出的成功请求，速度 = 输出总量 / 生成总耗时。
-// 流式请求的生成耗时扣除首字，扣除后不足 1 秒时用总耗时；speedGenerationSeconds 是同一口径的增量版本。
+// 仅对首字较快（≤ speedFirstByteCapSeconds）、无推理 Token 的流式请求扣除首字，扣除后不足 1 秒时用总耗时；
+// 含推理 Token、非流式、或首字过慢时用总耗时。首字慢往往意味着首个可见事件之前存在隐藏推理
+// （Claude extended thinking 不单独上报 reasoning_tokens），扣除首字会把这些 Token 摊到过短的时间上导致高估。
+// speedGenerationSeconds 是同一口径的增量版本。
+const speedFirstByteCapSecondsSQL = `3` ///< 首字耗时上限（秒）；超过则视为首字前存在隐藏生成，不扣首字
+
 const (
 	speedSampleCondSQL   = `status_code >= 200 AND status_code < 300 AND output_tokens > 0 AND duration > 0`
 	speedOutputTokensSQL = `SUM(CASE WHEN ` + speedSampleCondSQL + ` THEN output_tokens ELSE 0 END)`
 	speedDurationSQL     = `SUM(CASE WHEN ` + speedSampleCondSQL + ` THEN
-				CASE WHEN is_streaming = 1 AND first_byte_time > 0 AND first_byte_time < duration AND duration - first_byte_time >= 1
+				CASE WHEN reasoning_tokens = 0 AND is_streaming = 1 AND first_byte_time > 0 AND first_byte_time <= ` + speedFirstByteCapSecondsSQL + ` AND first_byte_time < duration AND duration - first_byte_time >= 1
 					THEN duration - first_byte_time ELSE duration END
 				ELSE 0 END)`
 )
 
-func speedGenerationSeconds(duration float64, isStreaming bool, firstByteTime float64) float64 {
-	if isStreaming && firstByteTime > 0 && firstByteTime < duration && duration-firstByteTime >= 1 {
+/**
+ * @brief 计算单条请求计入输出速度的生成耗时
+ * @param duration 请求总耗时（秒）
+ * @param isStreaming 是否流式请求
+ * @param firstByteTime 首个客户端可见事件耗时（秒），非流式为 0
+ * @param reasoningTokens 输出中的推理 Token 数
+ * @return 生成耗时（秒）；含推理 Token、非流式、首字超过 3 秒或扣除首字后不足 1 秒时返回总耗时
+ * @details 首字超过 3 秒往往意味着首字前存在隐藏推理（Claude extended thinking 不单独上报 reasoning_tokens），此时按总耗时计以免高估。
+ */
+func speedGenerationSeconds(duration float64, isStreaming bool, firstByteTime float64, reasoningTokens int64) float64 {
+	if reasoningTokens == 0 && isStreaming && firstByteTime > 0 && firstByteTime <= 3 && firstByteTime < duration && duration-firstByteTime >= 1 {
 		return duration - firstByteTime
 	}
 	return duration
@@ -183,6 +197,7 @@ func (s *SQLStore) executeStatsQuery(ctx context.Context, startTime, endTime tim
 // 消除 N+1：渠道过滤/名称解析用一次批量查询完成
 // [FIX] 2025-12: 排除499（客户端取消）避免污染成功率和调用次数统计
 func (s *SQLStore) GetStats(ctx context.Context, startTime, endTime time.Time, filter *model.LogFilter, isToday bool) ([]model.StatsEntry, error) {
+	s = s.analytics
 	// 分钟桶 RPM 与主统计扫描同一批日志但互不依赖，大范围时两者都是秒级，并行查询。
 	rpmCtx, cancelRPM := context.WithCancel(ctx)
 	rpmDone := make(chan struct{})
@@ -679,6 +694,7 @@ func buildEntryScope(entryIndexes map[statsRequestKey]int, postgres bool) (strin
 // GetStatsLite 轻量版统计查询，跳过RPM计算和渠道名称填充
 // 适用于 /public/summary 等只需要基础聚合数据的场景
 func (s *SQLStore) GetStatsLite(ctx context.Context, startTime, endTime time.Time, filter *model.LogFilter) ([]model.StatsEntry, error) {
+	s = s.analytics
 	stats, _, err := s.executeStatsQuery(ctx, startTime, endTime, filter, false)
 	return stats, err
 }
@@ -687,6 +703,7 @@ func (s *SQLStore) GetStatsLite(ctx context.Context, startTime, endTime time.Tim
 // 首页摘要的各维度汇总都由这一次扫描派生。先在 logs 上聚合再关联 channels：
 // 直接 JOIN 时 MySQL 会从 channels 出发按 channel_id 逐渠道回扫全部历史。
 func (s *SQLStore) GetUsageBreakdown(ctx context.Context, startTime, endTime time.Time, filter *model.LogFilter) ([]model.UsageBreakdownRow, error) {
+	s = s.analytics
 	aggregateQuery := `
 		SELECT
 			COALESCE(client_protocol, '') AS client_protocol,
@@ -765,6 +782,7 @@ func (s *SQLStore) GetUsageBreakdown(ctx context.Context, startTime, endTime tim
 // isToday参数控制是否计算最近一分钟数据（仅本日有意义）
 // [FIX] 2025-12: 排除499（客户端取消）避免污染RPM统计
 func (s *SQLStore) GetRPMStats(ctx context.Context, startTime, endTime time.Time, filter *model.LogFilter, isToday bool) (*model.RPMStats, error) {
+	s = s.analytics
 	stats := &model.RPMStats{}
 
 	startBucket := startTime.UnixMilli() / minuteMs
@@ -1049,10 +1067,15 @@ func (rpm statsRPM) fill(stats []model.StatsEntry, startTime, endTime time.Time,
 	}
 }
 
-// GetChannelSuccessRates 获取健康度排序使用的各渠道成功率和样本量。
-// 注意：这不是统计页/健康时间线口径；统计页会把 429 计入 error 并额外暴露 rate_limited。
-// 返回 map[channelID]ChannelHealthStats
+/**
+ * @brief 获取用于健康度排序的各渠道成功率和样本量。
+ * @param ctx 查询上下文；取消时停止查询。
+ * @param since 健康度计算的最早时间，按分钟分桶。
+ * @return 以渠道 ID 为键的健康度统计，跳过没有合格样本的渠道。
+ * @return 查询或读取结果失败时返回错误，成功时为 nil。
+ */
 func (s *SQLStore) GetChannelSuccessRates(ctx context.Context, since time.Time) (map[int64]model.ChannelHealthStats, error) {
+	s = s.analytics
 	sinceBucket := since.UnixMilli() / minuteMs
 	untilBucket := time.Now().UnixMilli() / minuteMs
 
@@ -1069,13 +1092,13 @@ func (s *SQLStore) GetChannelSuccessRates(ctx context.Context, since time.Time) 
 	//   注：596(1308配额超限)不纳入统计，因为它不反映渠道质量
 	//   598: 上游首字节超时（渠道级，自定义状态码）
 	//   599: 流式响应不完整（渠道级，自定义状态码）
-	//   注：408已改为客户端错误，不计入健康度
+	//   408: 上游请求超时（入站读取超时发生在选渠道前）
 	//   注：429(限流)不纳入统计——多为单Key限流，故障切换层会重试其他Key并成功；
 	//       真正的渠道级429(IP/账户/全局限流)会触发渠道级冷却，冷却过滤优先级高于健康度排序，
 	//       已被冷却机制排除，故无需在健康度统计中重复降权。计入分母只会让个别坏Key拉低好渠道成功率。
 	eligible := `
 				(status_code >= 200 AND status_code < 300)
-				OR status_code IN (401, 402, 403, 405, 500, 502, 503, 504, 520, 521, 524, 597, 598, 599)
+				OR status_code IN (401, 402, 403, 405, 408, 500, 502, 503, 504, 520, 521, 524, 597, 598, 599)
 			`
 
 	// 使用 minute_bucket 索引优化查询
@@ -1124,6 +1147,7 @@ func (s *SQLStore) GetChannelSuccessRates(ctx context.Context, since time.Time) 
 // GetTodayChannelCosts 获取今日各渠道倍率后成本（effective）
 // 语义：与 CostCache 保持一致——累加 cost * cost_multiplier，用于每日限额检查
 func (s *SQLStore) GetTodayChannelCosts(ctx context.Context, todayStart time.Time) (map[int64]float64, error) {
+	s = s.analytics
 	todayStartMs := todayStart.UnixMilli()
 
 	query := `

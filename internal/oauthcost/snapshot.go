@@ -61,9 +61,6 @@ type Snapshot struct {
 // (limit_name, kind)，同一时长可以对应多个互不相干的窗口（Antigravity 的
 // gemini/3p 周额度、Anthropic 的三个 7 天窗口），只按时长归并必然错位。
 func (s *SnapshotSummary) Samples() []Sample {
-	if s == nil {
-		return nil
-	}
 	samples := make([]Sample, 0, len(s.Windows)+2)
 	for _, window := range s.Windows {
 		key := Key(window.LimitName, window.Kind)
@@ -125,8 +122,13 @@ func percentOf(used, limit *float64) *float64 {
 	return &value
 }
 
-// WindowFamily 把 provider 的窗口标识映射到模型族：只覆盖部分模型的
-// 窗口不能累加其他模型的消耗。
+/**
+ * @brief 把提供商的额度窗口标识映射到对应模型族。
+ * @param provider 提供商标识。
+ * @param limitName 上游额度组名称。
+ * @param kind 上游额度桶标识。
+ * @return 窗口覆盖的模型族；未划分模型族的窗口覆盖全部模型。
+ */
 func WindowFamily(provider, limitName, kind string) string {
 	limitName = strings.ToLower(strings.TrimSpace(limitName))
 	kind = strings.ToLower(strings.TrimSpace(kind))
@@ -134,6 +136,8 @@ func WindowFamily(provider, limitName, kind string) string {
 	case ProviderAntigravity:
 		// Antigravity 的 bucketId 带族前缀（gemini-* / 3p-*）。
 		switch {
+		case kind == "gemini-argon-wtu-weekly":
+			return FamilyGeminiArgon
 		case strings.HasPrefix(kind, "gemini"):
 			return FamilyGemini
 		case strings.HasPrefix(kind, "3p"):
@@ -147,13 +151,8 @@ func WindowFamily(provider, limitName, kind string) string {
 			return FamilyFable
 		}
 	case ProviderCodex:
-		// codex-spark 是独立额度窗口，只覆盖 Spark 模型；主 codex 窗口不包含 Spark。
-		// gpt-reserve 也是独立保留额度，不对应任何请求模型。
 		if limitName == "gpt-reserve" {
 			return FamilyCodexReserve
-		}
-		if strings.Contains(limitName, "spark") {
-			return FamilySpark
 		}
 		return FamilyCodex
 	}

@@ -3,6 +3,7 @@ package antigravityauth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,12 +12,13 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"sort"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/goccy/go-yaml"
+	"ccLoad/internal/util"
 )
 
 // Production Antigravity OAuth endpoints and public client configuration.
@@ -28,31 +30,23 @@ const (
 	DefaultClientID         = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
 	DefaultClientSecret     = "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"
 	DefaultRedirectURI      = "http://localhost:51121/oauth-callback"
-	DefaultManifestURL      = "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml"
 	defaultRequestTimeout   = 30 * time.Second
 	maxResponseBytes        = 1 << 20
-	maxManifestBytes        = 4096
+	maxOAuthTokenTTL        = 24 * time.Hour
 	apiVersion              = "v1internal"
-	antigravityHubPlatform  = "os_type=darwin; arch=arm64"
-	// fallbackHubVersion is reported until the Hub manifest is fetched. Cloud
-	// Code rejects newer models for clients below 2.23.0.
-	fallbackHubVersion = "2.24.0"
 )
 
-// Changelists belong to specific Hub releases; keep the fallback release listed.
-// Unknown releases report their manifest version without claiming another CL.
-var hubChangelists = map[string]string{
-	"2.23.0": "998057262",
-	"2.24.0": "1000335682",
-}
-
-// DefaultUserAgent is the Hub User-Agent used before the manifest is fetched.
-var DefaultUserAgent = hubUserAgent(fallbackHubVersion)
+/**
+ * @brief Hub User-Agent sent on Cloud Code requests.
+ * @details The version and changelist must come from the same Hub release; update them together.
+ */
+const UserAgent = "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
 
 var defaultScopes = []string{
 	"https://www.googleapis.com/auth/cloud-platform",
 	"https://www.googleapis.com/auth/userinfo.email",
 	"https://www.googleapis.com/auth/userinfo.profile",
+	AICodeScope,
 	"https://www.googleapis.com/auth/cclog",
 	"https://www.googleapis.com/auth/experimentsandconfigs",
 }
@@ -69,16 +63,59 @@ var (
 // failure interface: a metadata 401 must never classify as a revoked refresh token.
 type MetadataError struct {
 	HTTPStatus int
-	Code       string
 	body       string
+	retryAfter time.Time
 }
 
+/**
+ * @brief Returns a client-safe description of a metadata failure.
+ * @return HTTP status without the upstream response body.
+ */
 func (e *MetadataError) Error() string {
-	return fmt.Sprintf("Antigravity metadata upstream returned HTTP %d: %s", e.HTTPStatus, e.body)
+	if IsModelCapacityExhausted(e.HTTPStatus, []byte(e.body)) {
+		return fmt.Sprintf("Antigravity metadata upstream returned HTTP %d: MODEL_CAPACITY_EXHAUSTED", e.HTTPStatus)
+	}
+	return fmt.Sprintf("Antigravity metadata upstream returned HTTP %d", e.HTTPStatus)
+}
+
+/**
+ * @brief Identifies a model capacity failure from structured Cloud Code ErrorInfo.
+ * @param status Upstream HTTP status or mapped RPC status.
+ * @param body Original error envelope.
+ * @return True for a 503 or 429 with the matching RPC status and model capacity reason.
+ */
+func IsModelCapacityExhausted(status int, body []byte) bool {
+	var expected string
+	switch status {
+	case http.StatusServiceUnavailable:
+		expected = "UNAVAILABLE"
+	case http.StatusTooManyRequests:
+		expected = "RESOURCE_EXHAUSTED"
+	default:
+		return false
+	}
+	for failure := range RPCErrorObjects(body) {
+		if failure.Get("status").Str != expected {
+			continue
+		}
+		for _, detail := range failure.Get("details").Array() {
+			if detail.Get("@type").Str == "type.googleapis.com/google.rpc.ErrorInfo" &&
+				detail.Get("reason").Str == "MODEL_CAPACITY_EXHAUSTED" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // UpstreamResponseBody preserves the original response for internal diagnostics.
 func (e *MetadataError) UpstreamResponseBody() string { return e.body }
+
+/**
+ * @brief 返回项目或订阅元数据端点给出的恢复时间。
+ * @return Retry-After 截止时间；缺失或无法解析时为零。
+ */
+func (e *MetadataError) RetryAfter() time.Time { return e.retryAfter }
 
 // Is identifies access-token rejection without classifying permissions as authentication.
 func (e *MetadataError) Is(target error) bool {
@@ -88,11 +125,15 @@ func (e *MetadataError) Is(target error) bool {
 // AccessTokenRejected reports a metadata authentication failure, excluding 403.
 func AccessTokenRejected(err error) bool { return errors.Is(err, errAccessTokenRejected) }
 
+/**
+ * @brief 渠道发现列表排除的上游模型 ID，不影响手动配置的模型转发。
+ */
 var unavailableModelIDs = map[string]struct{}{
 	"chat_20706":                  {},
 	"chat_23310":                  {},
 	"gemini-2.5-flash-thinking":   {},
 	"gemini-2.5-pro":              {},
+	"gemini-4-hydrogen-sonar":     {},
 	"tab_flash_lite_preview":      {},
 	"tab_jump_flash_lite_preview": {},
 }
@@ -107,19 +148,14 @@ type Service struct {
 	ClientID            string
 	ClientSecret        string
 	RedirectURI         string
-	UserAgent           string
-	ManifestURL         string
 	Sleep               func(context.Context, time.Duration) error
 	OnboardPollAttempts int
-}
-
-type updaterManifest struct {
-	Version string `yaml:"version"`
 }
 
 type tokenEndpointError struct {
 	statusCode   int
 	responseBody string
+	retryAfter   time.Time
 }
 
 func (e *tokenEndpointError) Error() string {
@@ -145,6 +181,12 @@ func (e *tokenEndpointError) StatusCode() int {
 	return e.statusCode
 }
 
+/**
+ * @brief 返回令牌端点给出的恢复时间。
+ * @return Retry-After 截止时间；缺失或无法解析时为零。
+ */
+func (e *tokenEndpointError) RetryAfter() time.Time { return e.retryAfter }
+
 // NewService returns the production Antigravity OAuth service.
 func NewService(client *http.Client) *Service {
 	if client == nil {
@@ -154,98 +196,8 @@ func NewService(client *http.Client) *Service {
 		Client: client, AuthorizationURL: DefaultAuthorizationURL, TokenURL: DefaultTokenURL,
 		UserInfoURL: DefaultUserInfoURL, DailyAPIBaseURL: DefaultDailyAPIBaseURL,
 		ClientID: DefaultClientID, ClientSecret: DefaultClientSecret, RedirectURI: DefaultRedirectURI,
-		UserAgent: DefaultUserAgent, ManifestURL: DefaultManifestURL, Sleep: sleepContext, OnboardPollAttempts: 5,
+		Sleep: sleepContext, OnboardPollAttempts: 5,
 	}
-}
-
-// RefreshUserAgent loads the current Antigravity Hub version. Call it during
-// startup, before the service is used concurrently. A failed refresh leaves the
-// existing User-Agent unchanged so the production fallback remains usable.
-func (s *Service) RefreshUserAgent(ctx context.Context) error {
-	if s == nil || s.Client == nil {
-		return errors.New("antigravity manifest client is unavailable")
-	}
-	manifestURL := strings.TrimSpace(s.ManifestURL)
-	if manifestURL == "" {
-		return errors.New("antigravity manifest URL is empty")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
-	if err != nil {
-		return fmt.Errorf("build Antigravity manifest request: %w", err)
-	}
-	req.Header.Set("User-Agent", "electron-builder")
-	req.Header.Set("Cache-Control", "no-cache")
-
-	resp, err := s.Client.Do(req)
-	if err != nil {
-		return fmt.Errorf("fetch Antigravity manifest: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("antigravity manifest returned HTTP %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes))
-	if err != nil {
-		return fmt.Errorf("read Antigravity manifest: %w", err)
-	}
-	var manifest updaterManifest
-	if err := yaml.Unmarshal(raw, &manifest); err != nil {
-		return fmt.Errorf("decode Antigravity manifest: %w", err)
-	}
-	version := strings.TrimSpace(manifest.Version)
-	if !validVersion(version) {
-		return fmt.Errorf("antigravity manifest returned invalid version %q", version)
-	}
-	s.UserAgent = hubUserAgent(version)
-	return nil
-}
-
-func hubUserAgent(version string) string {
-	metadata := "aidev_client; " + antigravityHubPlatform
-	if changelist := hubChangelists[version]; changelist != "" {
-		metadata += "; cl=" + changelist
-	}
-	return fmt.Sprintf("antigravity/hub/%s (%s)", version, metadata)
-}
-
-// RequestUserAgent returns the discovered User-Agent or the production fallback.
-func (s *Service) RequestUserAgent() string {
-	if s == nil || strings.TrimSpace(s.UserAgent) == "" {
-		return DefaultUserAgent
-	}
-	return strings.TrimSpace(s.UserAgent)
-}
-
-// hubVersion reports the client version carried by the request User-Agent, as
-// onboarding metadata must agree with it.
-func (s *Service) hubVersion() string {
-	rest, ok := strings.CutPrefix(s.RequestUserAgent(), "antigravity/hub/")
-	if !ok {
-		return fallbackHubVersion
-	}
-	version, _, _ := strings.Cut(rest, " ")
-	if !validVersion(version) {
-		return fallbackHubVersion
-	}
-	return version
-}
-
-func validVersion(version string) bool {
-	parts := strings.Split(version, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, ch := range part {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // GenerateState returns an unguessable OAuth state value.
@@ -257,8 +209,14 @@ func GenerateState() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(random), nil
 }
 
-// AuthorizationLink builds the Google installed-app authorization URL.
-func (s *Service) AuthorizationLink(state string) (string, error) {
+/**
+ * @brief Build the Google installed-app authorization URL.
+ * @param state OAuth callback binding.
+ * @param verifier Per-session S256 PKCE verifier, or empty for the legacy built-in client.
+ * @return Authorization URL, or an empty string on failure.
+ * @return Invalid OAuth client configuration or state.
+ */
+func (s *Service) AuthorizationLink(state, verifier string) (string, error) {
 	if err := s.validate(); err != nil {
 		return "", err
 	}
@@ -278,23 +236,39 @@ func (s *Service) AuthorizationLink(state string) (string, error) {
 	query.Set("response_type", "code")
 	query.Set("scope", strings.Join(defaultScopes, " "))
 	query.Set("state", state)
+	if verifier != "" {
+		challenge := sha256.Sum256([]byte(verifier))
+		query.Set("code_challenge", base64.RawURLEncoding.EncodeToString(challenge[:]))
+		query.Set("code_challenge_method", "S256")
+	}
 	parsed.RawQuery = query.Encode()
 	return parsed.String(), nil
 }
 
-// ExchangeCode exchanges a code and resolves the email and Cloud Code project.
-func (s *Service) ExchangeCode(ctx context.Context, code string) (*Credential, error) {
+/**
+ * @brief Exchange a Google authorization code and obtain the account and Cloud Code project.
+ * @param ctx Caller cancellation and deadline.
+ * @param code Authorization code returned to the configured callback.
+ * @param verifier PKCE verifier bound to the authorization session, or empty for legacy.
+ * @return Broad Google credential, nil on failure.
+ * @return Code exchange or metadata discovery error.
+ */
+func (s *Service) ExchangeCode(ctx context.Context, code, verifier string) (*Credential, error) {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return nil, errors.New("authorization code is required")
 	}
-	credential, err := s.requestToken(ctx, url.Values{
+	values := url.Values{
 		"code":          {code},
 		"client_id":     {s.ClientID},
 		"client_secret": {s.ClientSecret},
 		"redirect_uri":  {s.RedirectURI},
 		"grant_type":    {"authorization_code"},
-	})
+	}
+	if verifier != "" {
+		values.Set("code_verifier", verifier)
+	}
+	credential, err := s.requestToken(ctx, values)
 	if err != nil {
 		return nil, err
 	}
@@ -408,23 +382,21 @@ func (s *Service) completeCredentialMetadata(ctx context.Context, credential *Cr
 // subscription metadata, matching the Hub client.
 func (s *Service) loadCodeAssist(ctx context.Context, accessToken string) ([]byte, error) {
 	request := map[string]any{"metadata": map[string]string{"ideType": "ANTIGRAVITY"}}
-	body, err := s.doJSON(ctx, http.MethodPost, strings.TrimRight(s.DailyAPIBaseURL, "/")+"/"+apiVersion+":loadCodeAssist", accessToken, request, false)
+	body, err := s.doJSON(ctx, http.MethodPost, s.cloudCodeBaseURL()+"/"+apiVersion+":loadCodeAssist", accessToken, request)
 	if err != nil {
 		return nil, fmt.Errorf("load Antigravity Code Assist: %w", err)
 	}
 	return body, nil
 }
 
-// FetchPaidTier returns the current paid subscription tier from the daily
-// loadCodeAssist endpoint. A missing paidTier means the account has no paid tier.
-func (s *Service) FetchPaidTier(ctx context.Context, accessToken string) (*PaidTier, error) {
-	tier, _, err := s.FetchSubscription(ctx, accessToken)
-	return tier, err
-}
-
-// FetchSubscription uses loadCodeAssist's paidTier.availableCredits contract.
-// Both JSON numbers and protobuf decimal strings are accepted; absent or invalid
-// amounts remain unknown and cannot authorize spending credits.
+/**
+ * @brief Fetches the paid tier and Google One AI credit snapshot from loadCodeAssist.
+ * @param ctx Request context.
+ * @param accessToken Antigravity access token.
+ * @return Paid tier, or nil when the account has no tier metadata.
+ * @return Credit snapshot with unknown amounts when no valid Google One AI entry exists.
+ * @return Error when loadCodeAssist fails or returns an invalid response.
+ */
 func (s *Service) FetchSubscription(ctx context.Context, accessToken string) (*PaidTier, *Credits, error) {
 	sampledAt := time.Now().UTC()
 	body, err := s.loadCodeAssist(ctx, accessToken)
@@ -434,6 +406,14 @@ func (s *Service) FetchSubscription(ctx context.Context, accessToken string) (*P
 	return parseSubscription(body, sampledAt)
 }
 
+/**
+ * @brief Decodes subscription metadata and the first valid Google One AI credit entry.
+ * @param body JSON returned by loadCodeAssist.
+ * @param sampledAt Time at which the sample was requested.
+ * @return Paid tier, or nil when it is absent.
+ * @return Credit snapshot, with a zero minimum when the source leaves it unset.
+ * @return Error when the subscription response cannot be decoded.
+ */
 func parseSubscription(body []byte, sampledAt time.Time) (*PaidTier, *Credits, error) {
 	var response struct {
 		PaidTier *PaidTier `json:"paidTier"`
@@ -458,8 +438,13 @@ func parseSubscription(body []byte, sampledAt time.Time) (*PaidTier, *Credits, e
 		if !strings.EqualFold(entry.Type, "GOOGLE_ONE_AI") {
 			continue
 		}
-		credits.Balance = parseCreditAmount(entry.Balance)
-		credits.Minimum = parseCreditAmount(entry.Minimum)
+		balance := parseCreditAmount(entry.Balance, nil)
+		minimum := parseCreditAmount(entry.Minimum, new(float64))
+		if balance == nil || minimum == nil {
+			continue
+		}
+		credits.Balance = balance
+		credits.Minimum = minimum
 		break
 	}
 	if response.PaidTier == nil {
@@ -473,12 +458,25 @@ func parseSubscription(body []byte, sampledAt time.Time) (*PaidTier, *Credits, e
 	return response.PaidTier, credits, nil
 }
 
-func parseCreditAmount(raw json.RawMessage) *float64 {
+/**
+ * @brief Reads a finite non-negative credit amount from a protobuf JSON field.
+ * @param raw JSON number, decimal string, null, or an omitted field.
+ * @param defaultAmount Value to use when the field is omitted, null, or blank.
+ * @return Parsed amount or the default for an unset field, or nil for an invalid value.
+ */
+func parseCreditAmount(raw json.RawMessage, defaultAmount *float64) *float64 {
 	text := strings.TrimSpace(string(raw))
+	if text == "null" {
+		return defaultAmount
+	}
 	if strings.HasPrefix(text, "\"") {
 		if err := json.Unmarshal(raw, &text); err != nil {
 			return nil
 		}
+		text = strings.TrimSpace(text)
+	}
+	if text == "" {
+		return defaultAmount
 	}
 	value, err := strconv.ParseFloat(text, 64)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
@@ -489,7 +487,7 @@ func parseCreditAmount(raw json.RawMessage) *float64 {
 
 // FetchUserInfo returns the Google account email.
 func (s *Service) FetchUserInfo(ctx context.Context, accessToken string) (string, error) {
-	body, err := s.doJSON(ctx, http.MethodGet, s.UserInfoURL, accessToken, nil, false)
+	body, err := s.doJSON(ctx, http.MethodGet, s.UserInfoURL, accessToken, nil)
 	if err != nil {
 		return "", fmt.Errorf("fetch Antigravity user info: %w", err)
 	}
@@ -526,16 +524,29 @@ func (s *Service) projectIDFromCodeAssist(ctx context.Context, accessToken strin
 	return s.onboardUser(ctx, accessToken, defaultTierID(response))
 }
 
-// FetchAvailableModels returns the model identifiers exposed to one
-// Antigravity project by the Cloud Code internal API.
+/**
+ * @brief 从当前账号的 Antigravity 端点获取用于渠道配置的模型列表。
+ * @param ctx 请求上下文。
+ * @param baseURL 配置的上游地址。
+ * @param credential 当前账号凭证。
+ * @return 按名称排序的模型 ID，同组思考档优先保留 high。
+ * @return 凭证、地址或模型目录不可用时返回错误，成功时为 nil。
+ */
 func (s *Service) FetchAvailableModels(ctx context.Context, baseURL string, credential *Credential) ([]string, error) {
-	if s == nil || s.Client == nil {
-		return nil, errors.New("models: Antigravity service is unavailable")
+	if host, err := aicodeEndpoint(baseURL); err != nil {
+		return nil, err
+	} else if host != "" {
+		catalog, _, err := s.FetchAICodeCatalog(ctx, baseURL, credential)
+		if err != nil {
+			return nil, err
+		}
+		return filterDiscoveredModels(catalog.availableModelIDs())
 	}
+
 	if credential == nil || strings.TrimSpace(credential.AccessToken) == "" {
 		return nil, errors.New("models: Antigravity credential is missing access_token")
 	}
-	projectID := strings.TrimSpace(credential.ProjectID)
+	projectID := normalizeProjectID(credential.ProjectID)
 	if projectID == "" {
 		return nil, errors.New("models: Antigravity credential is missing project_id")
 	}
@@ -546,7 +557,7 @@ func (s *Service) FetchAvailableModels(ctx context.Context, baseURL string, cred
 
 	body, err := s.doJSON(ctx, http.MethodPost, baseURL+"/"+apiVersion+":fetchAvailableModels", credential.AccessToken, map[string]string{
 		"project": projectID,
-	}, false)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("fetch Antigravity models: %w", err)
 	}
@@ -562,103 +573,280 @@ func (s *Service) FetchAvailableModels(ctx context.Context, baseURL string, cred
 		if name == "" {
 			continue
 		}
-		if _, unavailable := unavailableModelIDs[name]; unavailable {
-			continue
-		}
 		models = append(models, name)
 	}
+	slices.Sort(models)
+	return filterDiscoveredModels(models)
+}
+
+/**
+ * @brief 排除黑名单和重复思考档，普通 high 优先于同一模型的 tiered-high。
+ * @param models 当前账号新生成的可选模型列表，原地筛选，不修改推理使用的上游目录。
+ * @return 保留原始大小写和顺序的模型列表。
+ * @return 过滤后没有可选模型时返回错误，成功时为 nil。
+ */
+func filterDiscoveredModels(models []string) ([]string, error) {
+	hasHigh := make(map[string]bool)
+	for _, id := range models {
+		if family, ok := strings.CutSuffix(strings.ToLower(id), "-high"); ok {
+			hasHigh[family] = true
+		}
+	}
+	models = slices.DeleteFunc(models, func(id string) bool {
+		id = strings.ToLower(id)
+		if _, blocked := unavailableModelIDs[id]; blocked {
+			return true
+		}
+		if family, tiered := strings.CutSuffix(id, "-tiered-high"); tiered {
+			return hasHigh[family]
+		}
+		sep := strings.LastIndexByte(id, '-')
+		if sep <= 0 || !hasHigh[id[:sep]] {
+			return false
+		}
+		switch id[sep+1:] {
+		case "minimal", "low", "medium", "xhigh", "max":
+			return true
+		}
+		return false
+	})
 	if len(models) == 0 {
 		return nil, errors.New("models: Antigravity returned an empty model list")
 	}
-	sort.Strings(models)
 	return models, nil
 }
 
+/**
+ * @brief Starts onboarding once and polls the named operation on the same Cloud Code origin.
+ * @param ctx Caller cancellation and deadline.
+ * @param accessToken Broad Google account bearer.
+ * @param tierID Tier reported by loadCodeAssist.
+ * @return Project assigned by a completed operation, or an empty string on failure.
+ * @return Upstream, polling timeout, or invalid operation response error.
+ */
 func (s *Service) onboardUser(ctx context.Context, accessToken, tierID string) (string, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
+	request := map[string]any{
+		"tierId":   tierID,
+		"metadata": map[string]string{"ideType": "ANTIGRAVITY"},
+	}
+	base := s.cloudCodeBaseURL() + "/" + apiVersion
+	body, err := s.doJSON(ctx, http.MethodPost, base+":onboardUser", accessToken, request)
+	if err != nil {
+		return "", fmt.Errorf("onboard Antigravity user: %w", err)
+	}
 	attempts := s.OnboardPollAttempts
 	if attempts <= 0 {
 		attempts = 5
 	}
-	request := map[string]any{
-		"tier_id": tierID,
-		"metadata": map[string]string{
-			"ide_type": "ANTIGRAVITY", "ide_version": s.hubVersion(), "ide_name": "antigravity",
-		},
-	}
-	endpoint := strings.TrimRight(s.DailyAPIBaseURL, "/") + "/" + apiVersion + ":onboardUser"
-	for attempt := 0; attempt < attempts; attempt++ {
-		body, err := s.doJSON(ctx, http.MethodPost, endpoint, accessToken, request, true)
-		if err != nil {
-			return "", fmt.Errorf("onboard Antigravity user: %w", err)
+	var pollURL string
+	for attempt := 0; ; attempt++ {
+		var response struct {
+			Done     bool           `json:"done"`
+			Name     string         `json:"name"`
+			Response map[string]any `json:"response"`
 		}
-		var response map[string]any
 		if err := json.Unmarshal(body, &response); err != nil {
 			return "", fmt.Errorf("decode Antigravity onboarding: %w", err)
 		}
-		if done, _ := response["done"].(bool); done {
-			if nested, ok := response["response"].(map[string]any); ok {
-				if projectID := extractProjectID(nested); projectID != "" {
-					return projectID, nil
-				}
+		if response.Done {
+			if projectID := extractProjectID(response.Response); projectID != "" {
+				return projectID, nil
 			}
 			return "", errors.New("onboarding: Antigravity response is missing project_id")
 		}
-		if attempt+1 < attempts {
-			if err := s.Sleep(ctx, 2*time.Second); err != nil {
-				return "", err
+		if attempt == attempts {
+			return "", errors.New("onboarding: Antigravity did not complete")
+		}
+		if attempt == 0 {
+			name := strings.TrimPrefix(strings.TrimSpace(response.Name), "/")
+			name = strings.TrimPrefix(name, apiVersion+"/")
+			if len(name) > 512 || !onboardOperationName.MatchString(name) {
+				return "", errors.New("onboarding: Antigravity response has invalid operation name")
 			}
+			for segment := range strings.SplitSeq(name, "/") {
+				if segment == "." || segment == ".." {
+					return "", errors.New("onboarding: Antigravity response has invalid operation name")
+				}
+			}
+			pollURL = base + "/" + name
+		}
+		if err := s.Sleep(ctx, 2*time.Second); err != nil {
+			return "", err
+		}
+		body, err = s.doJSON(ctx, http.MethodGet, pollURL, accessToken, nil)
+		if err != nil {
+			return "", fmt.Errorf("poll Antigravity onboarding: %w", err)
 		}
 	}
-	return "", errors.New("onboarding: Antigravity did not complete")
 }
 
+/**
+ * @brief Operation names are relative identifiers and may contain nested path segments.
+ */
+var onboardOperationName = regexp.MustCompile(`^[A-Za-z0-9_.:~-]+(?:/[A-Za-z0-9_.:~-]+)*$`)
+
+/**
+ * @brief 标记需要协商标准 OAuth 传输协议的 token 请求。
+ */
+type tokenRequestContextKey struct{}
+
+/**
+ * @brief 区分 OAuth token 交换和使用 Cloud Code 传输的其他请求。
+ * @param req 由 HTTP 客户端交给传输层的请求。
+ * @return 由 Antigravity 服务发起的 token 端点请求返回 true。
+ */
+func IsTokenRequest(req *http.Request) bool {
+	return req.Context().Value(tokenRequestContextKey{}) == true
+}
+
+/**
+ * @brief 向 OAuth token 端点提交授权或刷新表单。
+ * @param ctx 调用方的取消和截止时间。
+ * @param values 已构造的 OAuth 表单。
+ * @return 令牌凭证，失败时为 nil。
+ * @return 配置、网络或上游响应无效时返回错误，端点拒绝返回 tokenEndpointError。
+ * @note User-Agent 由标准 HTTP 传输按协商结果生成。
+ */
 func (s *Service) requestToken(ctx context.Context, values url.Values) (*Credential, error) {
-	if err := s.validate(); err != nil {
+	requestedAt := time.Now().UTC()
+	body, err := s.postToken(ctx, values, maxResponseBytes)
+	if err != nil {
 		return nil, err
 	}
-	requestCtx, cancel := requestContext(ctx)
-	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, s.TokenURL, strings.NewReader(values.Encode()))
-	if err != nil {
-		return nil, fmt.Errorf("build Antigravity token request: %w", err)
+	var token *struct {
+		AccessToken  string          `json:"access_token"`
+		RefreshToken string          `json:"refresh_token"`
+		ExpiresIn    int64           `json:"expires_in"`
+		Scope        string          `json:"scope"`
+		Error        json.RawMessage `json:"error"`
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Go-http-client/2.0")
-	resp, err := s.Client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("token: Antigravity request failed: %w", err)
+	if err := json.Unmarshal(body, &token); err != nil || token == nil || len(token.Error) > 0 && string(token.Error) != "null" {
+		return nil, errors.New("token: Antigravity returned an invalid response")
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		return nil, fmt.Errorf("read Antigravity token response: %w", err)
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &tokenEndpointError{statusCode: resp.StatusCode, responseBody: string(body)}
-	}
-	var token struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-	}
-	if err := json.Unmarshal(body, &token); err != nil {
-		return nil, fmt.Errorf("decode Antigravity token response: %w", err)
-	}
-	if strings.TrimSpace(token.AccessToken) == "" {
+	token.AccessToken = strings.TrimSpace(token.AccessToken)
+	if token.AccessToken == "" {
 		return nil, errors.New("token: Antigravity response is missing access_token")
 	}
 	if token.ExpiresIn <= 0 {
 		return nil, errors.New("token: Antigravity response has invalid expires_in")
 	}
-	now := time.Now().UTC()
+	token.ExpiresIn = min(token.ExpiresIn, int64(maxOAuthTokenTTL/time.Second))
+	expiresAt := requestedAt.Add(time.Duration(token.ExpiresIn) * time.Second)
+	if !expiresAt.After(time.Now()) {
+		return nil, errors.New("token: Antigravity access token expired during exchange")
+	}
 	return &Credential{
 		Type: ChannelType, AccessToken: token.AccessToken, RefreshToken: token.RefreshToken,
-		ExpiresIn: token.ExpiresIn, Timestamp: now.UnixMilli(),
-		Expired: now.Add(time.Duration(token.ExpiresIn) * time.Second).Format(time.RFC3339),
+		ExpiresIn: token.ExpiresIn, Timestamp: requestedAt.UnixMilli(),
+		Expired: expiresAt.Format(time.RFC3339), Scope: strings.TrimSpace(token.Scope),
 	}, nil
 }
 
-func (s *Service) doJSON(ctx context.Context, method, endpoint, accessToken string, payload any, onboard bool) ([]byte, error) {
+/**
+ * @brief 通过同一渠道的 OAuth 传输向 Google 提交表单，不跟随重定向。
+ * @param ctx 请求上下文。
+ * @param values OAuth grant 表单。
+ * @param maxBytes 响应正文的最大字节数。
+ * @return 成功交换的 JSON 正文；失败时为 nil。
+ * @return 配置、传输、响应大小或上游 HTTP 状态错误。
+ */
+func (s *Service) postToken(ctx context.Context, values url.Values, maxBytes int64) ([]byte, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	requestCtx, cancel := requestContext(ctx)
+	defer cancel()
+	requestCtx = context.WithValue(requestCtx, tokenRequestContextKey{}, true)
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, s.TokenURL, strings.NewReader(values.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("build Antigravity token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	client := *s.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("token: Antigravity request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read Antigravity token response: %w", err)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		retryAfter := antigravityRetryAfter(resp.Header, time.Now())
+		if int64(len(body)) > maxBytes {
+			body = body[:maxBytes]
+		}
+		return nil, &tokenEndpointError{statusCode: resp.StatusCode, responseBody: string(body), retryAfter: retryAfter}
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, errors.New("token: Antigravity response exceeded size limit")
+	}
+	return body, nil
+}
+
+/**
+ * @brief 优先采用 OAuth 与控制面提供的毫秒重试提示。
+ * @param headers 上游响应头。
+ * @param now 相对延迟的起始时间。
+ * @return 最早恢复时间，提示缺失或无效返回零值。
+ */
+func antigravityRetryAfter(headers http.Header, now time.Time) time.Time {
+	raw := strings.TrimSpace(headers.Get("Retry-After-Ms"))
+	if millis, err := strconv.ParseInt(raw, 10, 64); err == nil && millis >= 0 && millis <= math.MaxInt64/int64(time.Millisecond) {
+		return now.Add(time.Duration(millis) * time.Millisecond)
+	}
+	until, _ := util.ParseRetryAfterHint(headers, now)
+	return until
+}
+
+/**
+ * @brief Recognizes explicit terminal rejection of an Antigravity Google refresh grant.
+ * @param status Actual token endpoint HTTP status.
+ * @param body Token endpoint response.
+ * @return True when Google identifies expired or revoked credentials or an invalid OAuth client.
+ */
+func IsTerminalOAuthGrantError(status int, body string) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return false
+	}
+	var failure struct {
+		Code        string `json:"error"`
+		Subtype     string `json:"error_subtype"`
+		Description string `json:"error_description"`
+	}
+	if json.Unmarshal([]byte(body), &failure) != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(failure.Code)) {
+	case "invalid_client", "unauthorized_client", "invalid_rapt", "token_revoked", "refresh_token_revoked", "refresh_token_expired":
+		return true
+	case "invalid_grant":
+		if strings.EqualFold(strings.TrimSpace(failure.Subtype), "invalid_rapt") {
+			return true
+		}
+		switch strings.TrimSuffix(strings.ToLower(strings.TrimSpace(failure.Description)), ".") {
+		case "token has been expired or revoked", "refresh token expired", "refresh token revoked", "refresh token has been revoked":
+			return true
+		}
+	}
+	return false
+}
+
+/**
+ * @brief Sends bearer-authenticated Google metadata requests without redirects.
+ * @param ctx Caller cancellation and deadline.
+ * @param method HTTP method.
+ * @param endpoint Metadata endpoint.
+ * @param accessToken Account bearer.
+ * @param payload Request JSON, or nil for no body.
+ * @return Response body on success, nil on failure.
+ * @return Configuration, transport, body size, HTTP or in-band Google RPC error.
+ */
+func (s *Service) doJSON(ctx context.Context, method, endpoint, accessToken string, payload any) ([]byte, error) {
 	requestCtx, cancel := requestContext(ctx)
 	defer cancel()
 	var body io.Reader
@@ -677,38 +865,87 @@ func (s *Service) doJSON(ctx context.Context, method, endpoint, accessToken stri
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	userAgent := s.RequestUserAgent()
-	if onboard {
-		req.Header.Set("Accept", "*/*")
-		userAgent += " google-api-nodejs-client/10.3.0"
-		req.Header.Set("X-Goog-Api-Client", "gl-node/22.21.1")
-	}
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := s.Client.Do(req)
+	req.Header.Set("User-Agent", UserAgent)
+	client := *s.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		var payload struct {
-			Error struct {
-				Status string `json:"status"`
-			} `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &payload)
-		return nil, &MetadataError{HTTPStatus: resp.StatusCode, Code: payload.Error.Status, body: string(raw)}
+	if len(raw) > maxResponseBytes {
+		return nil, errors.New("antigravity metadata response exceeded size limit")
+	}
+	if failure := metadataRPCFailure(resp.StatusCode, resp.Header, raw); failure != nil {
+		return nil, failure
 	}
 	return raw, nil
 }
 
-func (s *Service) validate() error {
-	if s == nil || s.Client == nil {
-		return errors.New("oauth: Antigravity service is unavailable")
+/**
+ * @brief 保留 Antigravity 元数据的真实 HTTP 失败和内嵌的 RPC 失败。
+ * @param status 元数据响应的实际 HTTP 状态。
+ * @param headers 原始 HTTP 响应头。
+ * @param raw 元数据响应正文。
+ * @return 带原始错误详情的失败，成功时为空。
+ */
+func metadataRPCFailure(status int, headers http.Header, raw []byte) *MetadataError {
+	for failure := range RPCErrorObjects(raw) {
+		if status >= http.StatusOK && status < http.StatusMultipleChoices {
+			rpcCode, _ := strconv.Atoi(failure.Get("code").Raw)
+			status = googleRPCErrorStatus(rpcCode, failure.Get("status").Str)
+		}
+		break
 	}
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		return nil
+	}
+	return &MetadataError{HTTPStatus: status, body: string(raw), retryAfter: antigravityRetryAfter(headers, time.Now())}
+}
+
+/**
+ * @brief Maps a Google RPC error in an HTTP success response to its HTTP equivalent.
+ * @param code Numeric HTTP or gRPC status.
+ * @param status Canonical gRPC status name.
+ * @return HTTP equivalent, or HTTP 502 for an unrecognized error.
+ */
+func googleRPCErrorStatus(code int, status string) int {
+	if code >= 400 && code <= 599 {
+		return code
+	}
+	for i, mapped := range [...]struct {
+		name string
+		http int
+	}{
+		{"CANCELLED", 499},
+		{"UNKNOWN", http.StatusInternalServerError},
+		{"INVALID_ARGUMENT", http.StatusBadRequest},
+		{"DEADLINE_EXCEEDED", http.StatusGatewayTimeout},
+		{"NOT_FOUND", http.StatusNotFound},
+		{"ALREADY_EXISTS", http.StatusConflict},
+		{"PERMISSION_DENIED", http.StatusForbidden},
+		{"RESOURCE_EXHAUSTED", http.StatusTooManyRequests},
+		{"FAILED_PRECONDITION", http.StatusBadRequest},
+		{"ABORTED", http.StatusConflict},
+		{"OUT_OF_RANGE", http.StatusBadRequest},
+		{"UNIMPLEMENTED", http.StatusNotImplemented},
+		{"INTERNAL", http.StatusInternalServerError},
+		{"UNAVAILABLE", http.StatusServiceUnavailable},
+		{"DATA_LOSS", http.StatusInternalServerError},
+		{"UNAUTHENTICATED", http.StatusUnauthorized},
+	} {
+		if code == i+1 || code == 0 && status == mapped.name {
+			return mapped.http
+		}
+	}
+	return http.StatusBadGateway
+}
+
+func (s *Service) validate() error {
 	if strings.TrimSpace(s.AuthorizationURL) == "" || strings.TrimSpace(s.TokenURL) == "" ||
 		strings.TrimSpace(s.UserInfoURL) == "" || strings.TrimSpace(s.DailyAPIBaseURL) == "" ||
 		strings.TrimSpace(s.ClientID) == "" || strings.TrimSpace(s.ClientSecret) == "" ||
@@ -722,9 +959,6 @@ func (s *Service) validate() error {
 }
 
 func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	return context.WithTimeout(ctx, defaultRequestTimeout)
 }
 
@@ -739,16 +973,22 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+/**
+ * @brief Select the first valid companion project from a Cloud Code response.
+ * @param data Decoded loadCodeAssist or completed onboarding response.
+ * @return Bare project ID, or empty when the response has no usable project.
+ */
 func extractProjectID(data map[string]any) string {
 	for _, key := range []string{"cloudaicompanionProject", "projectId", "project"} {
 		switch value := data[key].(type) {
 		case string:
-			if value = strings.TrimSpace(value); value != "" {
-				return value
+			if id := normalizeProjectID(value); id != "" {
+				return id
 			}
 		case map[string]any:
-			if id, _ := value["id"].(string); strings.TrimSpace(id) != "" {
-				return strings.TrimSpace(id)
+			rawID, _ := value["id"].(string)
+			if id := normalizeProjectID(rawID); id != "" {
+				return id
 			}
 		}
 	}

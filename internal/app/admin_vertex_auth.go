@@ -215,7 +215,7 @@ func (s *Server) commitVertexCredential(ctx context.Context, credential *vertexa
 		s.InvalidateChannelListCache()
 		return cfg, false, nil
 	}
-	cfg := newVertexOAuthChannel(uniqueZedChannelName(configs, vertexChannelBaseName(credential)), payload, credential)
+	cfg := newVertexOAuthChannel(uniqueChannelName(configs, vertexChannelBaseName(credential)), payload, credential)
 	cfg.ProxyURL = proxyURL
 	if err := s.validateVertexCredential(ctx, cfg, credential); err != nil {
 		return nil, false, err
@@ -255,10 +255,6 @@ func (s *Server) HandleImportVertexCredential(c *gin.Context) {
 	proxyURL, err := normalizeChannelProxyURL(c.Query("proxy_url"))
 	if err != nil {
 		RespondError(c, http.StatusBadRequest, err)
-		return
-	}
-	if s.store == nil {
-		RespondErrorMsg(c, http.StatusServiceUnavailable, "vertex credential import is unavailable")
 		return
 	}
 	cfg, created, err := s.commitVertexCredential(c.Request.Context(), credential, proxyURL)

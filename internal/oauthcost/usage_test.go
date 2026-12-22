@@ -32,7 +32,7 @@ func TestFixedQuotaWindowAdvancesToCurrentPeriod(t *testing.T) {
 	reset := time.Date(2026, time.September, 1, 0, 0, 1, 0, time.UTC)
 	usage := &Usage{Windows: []*Window{{
 		Key: "test|one_second", WindowSeconds: 1, StartedAt: reset.Add(-time.Second).Unix(), ResetAt: reset.Unix(),
-		CountFromAt: reset.Add(-time.Second).Unix(), SampledUpstreamUsedPercent: float64Pointer(80), Rollback: &Rollback{},
+		CountFromAt: reset.Add(-time.Second).Unix(), SampledUpstreamUsedPercent: new(80.0), Rollback: &Rollback{},
 	}}}
 	for _, tc := range []struct {
 		name string
@@ -105,14 +105,14 @@ func TestManualResetCutoffSurvivesQuotaRefresh(t *testing.T) {
 	usage := &Usage{Windows: []*Window{{
 		Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60,
 		StartedAt: periodStart.Unix(), ResetAt: periodStart.Add(7 * 24 * time.Hour).Unix(),
-		SampledUpstreamUsedPercent: float64Pointer(80),
+		SampledUpstreamUsedPercent: new(80.0),
 	}}}
 	logs := []testLog{{at: periodStart.Add(time.Hour), model: "gpt-5.6-sol", cost: 10_000_000}, {at: manualReset, model: "gpt-5.6-sol", cost: 250_000}}
 	usage = Reset(usage, manualReset)
 	upstreamReset := manualReset.Add(7 * 24 * time.Hour)
 	usage = Reconcile(usage, []Sample{{
 		Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60,
-		ResetAt: upstreamReset, UsedPercent: float64Pointer(80), SampledAt: manualReset.Add(-time.Second),
+		ResetAt: upstreamReset, UsedPercent: new(80.0), SampledAt: manualReset.Add(-time.Second),
 	}}, manualReset.Add(time.Second))
 	if w := usage.Windows[0]; w.CountFromAt != manualReset.Unix() || costAt(usage, w.Key, manualReset.Add(time.Second), logs...) != 250_000 ||
 		w.SampledUpstreamUsedPercent != nil || w.SampledUpstreamAtUnixNano != manualReset.UnixNano() {
@@ -120,7 +120,7 @@ func TestManualResetCutoffSurvivesQuotaRefresh(t *testing.T) {
 	}
 	usage = Reconcile(usage, []Sample{{
 		Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60,
-		ResetAt: upstreamReset, UsedPercent: float64Pointer(5), SampledAt: manualReset.Add(2 * time.Second),
+		ResetAt: upstreamReset, UsedPercent: new(5.0), SampledAt: manualReset.Add(2 * time.Second),
 	}}, manualReset.Add(2*time.Second))
 	w := usage.Windows[0]
 	if w.CountFromAt != manualReset.Unix() || costAt(usage, w.Key, manualReset.Add(2*time.Second), logs...) != 250_000 {
@@ -145,7 +145,7 @@ func TestMonthlyQuotaBoundaryCorrectionUpdatesCalendarAnchor(t *testing.T) {
 			t.Parallel()
 			at := tc.oldReset.Add(-time.Hour)
 			logs := []testLog{{at: at, model: "gpt-5.6-luna", cost: 100}}
-			sample := Sample{Key: "test|monthly", WindowSeconds: 30 * 24 * 60 * 60, ResetAt: tc.oldReset, UsedPercent: float64Pointer(40), SampledAt: at}
+			sample := Sample{Key: "test|monthly", WindowSeconds: 30 * 24 * 60 * 60, ResetAt: tc.oldReset, UsedPercent: new(40.0), SampledAt: at}
 			usage := Reconcile(nil, []Sample{sample}, at)
 			sample.ResetAt, sample.SampledAt = tc.newReset, at.Add(time.Minute)
 			usage = Reconcile(usage, []Sample{sample}, sample.SampledAt)
@@ -165,10 +165,6 @@ func TestMonthlyQuotaBoundaryCorrectionUpdatesCalendarAnchor(t *testing.T) {
 	}
 }
 
-func float64Pointer(value float64) *float64 {
-	return &value
-}
-
 func TestCodexWeeklyCostSurvivesWindowRoleChanges(t *testing.T) {
 	t.Parallel()
 	for _, partial := range []bool{false, true} {
@@ -179,8 +175,8 @@ func TestCodexWeeklyCostSurvivesWindowRoleChanges(t *testing.T) {
 			}
 			resetAt := time.Date(2026, time.September, 5, 6, 0, 0, 0, time.UTC)
 			initial := []Sample{
-				{Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 18000, ResetAt: resetAt.Add(time.Hour), UsedPercent: float64Pointer(80)},
-				{Key: "codex|secondary", Family: FamilyCodex, WindowSeconds: 604800, ResetAt: resetAt.Add(2 * 24 * time.Hour), UsedPercent: float64Pointer(100)},
+				{Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 18000, ResetAt: resetAt.Add(time.Hour), UsedPercent: new(80.0)},
+				{Key: "codex|secondary", Family: FamilyCodex, WindowSeconds: 604800, ResetAt: resetAt.Add(2 * 24 * time.Hour), UsedPercent: new(100.0)},
 			}
 			usage := Reconcile(nil, initial, resetAt.Add(-time.Minute))
 			usage = Reset(usage, resetAt)
@@ -192,7 +188,7 @@ func TestCodexWeeklyCostSurvivesWindowRoleChanges(t *testing.T) {
 			observedAt := resetAt.Add(33 * time.Minute)
 			weekly := Sample{
 				Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 604800,
-				ResetAt: observedAt.Add(7 * 24 * time.Hour), UsedPercent: float64Pointer(5), SampledAt: observedAt,
+				ResetAt: observedAt.Add(7 * 24 * time.Hour), UsedPercent: new(5.0), SampledAt: observedAt,
 			}
 			usage = reconcileUsage(usage, []Sample{weekly}, observedAt)
 			if len(usage.Windows) != 1 || usage.Windows[0].Key != "codex|primary" ||
@@ -218,7 +214,7 @@ func TestCodexWeeklyCostSurvivesWindowRoleChanges(t *testing.T) {
 			returnedAt := observedAt.Add(3 * time.Minute)
 			weekly.Key, weekly.SampledAt = "codex|secondary", returnedAt
 			usage = reconcileUsage(usage, []Sample{
-				{Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 18000, ResetAt: returnedAt.Add(5 * time.Hour), UsedPercent: float64Pointer(0), SampledAt: returnedAt},
+				{Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 18000, ResetAt: returnedAt.Add(5 * time.Hour), UsedPercent: new(0.0), SampledAt: returnedAt},
 				weekly,
 			}, returnedAt)
 			if len(usage.Windows) != 2 || costAt(usage, "codex|primary", returnedAt, logs...) != 0 ||
@@ -249,8 +245,8 @@ func TestCodexWeeklyRoleChangeStillResetsNewPeriods(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			usage := Reconcile(nil, []Sample{
-				{Key: "codex|primary", WindowSeconds: 18000, ResetAt: now.Add(4 * time.Hour), UsedPercent: float64Pointer(80)},
-				{Key: "codex|secondary", WindowSeconds: 604800, ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: float64Pointer(60)},
+				{Key: "codex|primary", WindowSeconds: 18000, ResetAt: now.Add(4 * time.Hour), UsedPercent: new(80.0)},
+				{Key: "codex|secondary", WindowSeconds: 604800, ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: new(60.0)},
 			}, now)
 			logs := []testLog{{at: now, model: "gpt-5.6-sol", cost: 900_000}}
 			usage = Reconcile(usage, []Sample{{
@@ -268,11 +264,11 @@ func TestCodexExplicitWeeklyWindowsStayIndependent(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, time.September, 5, 6, 0, 0, 0, time.UTC)
 	secondary := Sample{Key: "codex|secondary", Family: FamilyCodex, WindowSeconds: 604800,
-		ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: float64Pointer(50), SampledAt: now}
+		ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: new(50.0), SampledAt: now}
 	usage := Reconcile(nil, []Sample{secondary}, now)
 	logs := []testLog{{at: now, model: "gpt-5.6-sol", cost: 900_000}}
 	primary := secondary
-	primary.Key, primary.UsedPercent = "codex|primary", float64Pointer(5)
+	primary.Key, primary.UsedPercent = "codex|primary", new(5.0)
 	primary.SampledAt, secondary.SampledAt = now.Add(time.Minute), now.Add(time.Minute)
 	usage = Reconcile(usage, []Sample{primary, secondary}, now.Add(time.Minute))
 	// 两个显式周窗口保持独立生命周期；相同区间和模型族会查询到同一条历史日志。
@@ -388,14 +384,14 @@ func TestReconcileKeepsOmittedWindowsSampledAfterSnapshot(t *testing.T) {
 	base := time.Date(2026, time.September, 5, 0, 0, 0, 0, time.UTC)
 	quotaAt, passiveAt, completedAt := base.Add(time.Minute), base.Add(2*time.Minute), base.Add(3*time.Minute)
 	main := Sample{Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 604800,
-		ResetAt: base.Add(24 * time.Hour), UsedPercent: float64Pointer(20), SampledAt: base}
+		ResetAt: base.Add(24 * time.Hour), UsedPercent: new(20.0), SampledAt: base}
 	retired := Sample{Key: "old|weekly", WindowSeconds: 604800,
-		ResetAt: base.Add(24 * time.Hour), UsedPercent: float64Pointer(20), SampledAt: base}
+		ResetAt: base.Add(24 * time.Hour), UsedPercent: new(20.0), SampledAt: base}
 	usage := Reconcile(nil, []Sample{main, retired}, base)
-	spark := Sample{Key: "codex-spark|primary", Family: FamilySpark, WindowSeconds: 18000,
-		ResetAt: base.Add(time.Hour), UsedPercent: float64Pointer(30), SampledAt: passiveAt}
-	usage = ReconcilePartial(usage, []Sample{spark}, passiveAt)
-	logs := []testLog{{at: passiveAt, model: "gpt-5.3-codex-spark", cost: 2_000_000}}
+	reserve := Sample{Key: "gpt-reserve|primary", Family: FamilyCodexReserve, WindowSeconds: 18000,
+		ResetAt: base.Add(time.Hour), UsedPercent: new(30.0), SampledAt: passiveAt}
+	usage = ReconcilePartial(usage, []Sample{reserve}, passiveAt)
+	logs := []testLog{{at: passiveAt, model: "gpt-reserve", cost: 2_000_000}}
 	main.SampledAt = quotaAt
 	untimed := Sample{Key: "untimed|weekly", WindowSeconds: 604800, ResetAt: main.ResetAt}
 	invalid := Sample{Key: "invalid|weekly", Family: "unknown", WindowSeconds: 604800,
@@ -404,14 +400,14 @@ func TestReconcileKeepsOmittedWindowsSampledAfterSnapshot(t *testing.T) {
 	if Find(got, retired.Key) != nil || Find(got, main.Key) == nil || Find(got, untimed.Key) == nil {
 		t.Fatalf("complete snapshot did not reconcile older windows: %+v", got)
 	}
-	if w := Find(got, spark.Key); w == nil || costAt(got, spark.Key, completedAt, logs...) != 2_000_000 ||
-		w.SampledUpstreamAtUnixNano != passiveAt.UnixNano() || w.ResetAt != spark.ResetAt.Unix() {
-		t.Fatalf("older complete snapshot deleted newer Spark cost: %+v", w)
+	if w := Find(got, reserve.Key); w == nil || costAt(got, reserve.Key, completedAt, logs...) != 2_000_000 ||
+		w.SampledUpstreamAtUnixNano != passiveAt.UnixNano() || w.ResetAt != reserve.ResetAt.Unix() {
+		t.Fatalf("older complete snapshot deleted newer Reserve cost: %+v", w)
 	}
 	main.SampledAt = completedAt
 	got = Reconcile(got, []Sample{main}, completedAt)
-	if Find(got, spark.Key) != nil {
-		t.Fatal("a subsequent fresh complete snapshot must retire the omitted Spark window")
+	if Find(got, reserve.Key) != nil {
+		t.Fatal("a subsequent fresh complete snapshot must retire the omitted Reserve window")
 	}
 }
 
@@ -419,60 +415,64 @@ func TestReconcilePartialKeepsOmittedQuotaFamilies(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, time.August, 30, 21, 0, 0, 0, time.UTC)
 	mainUsed := 20.0
-	sparkUsed := 40.0
+	reserveUsed := 40.0
 	usage := Reconcile(nil, []Sample{
 		{Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 7 * 24 * 60 * 60,
 			ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: &mainUsed, SampledAt: now},
-		{Key: "gpt-5.3-codex-spark|primary", Family: FamilySpark, WindowSeconds: 5 * 60 * 60,
-			ResetAt: now.Add(4 * time.Hour), UsedPercent: &sparkUsed, SampledAt: now},
+		{Key: "gpt-reserve|primary", Family: FamilyCodexReserve, WindowSeconds: 5 * 60 * 60,
+			ResetAt: now.Add(4 * time.Hour), UsedPercent: &reserveUsed, SampledAt: now},
 	}, now)
-	logs := []testLog{{at: now, model: "gpt-5.4", cost: 500_000}, {at: now, model: "gpt-5.3-codex-spark", cost: 300_000}}
+	logs := []testLog{{at: now, model: "gpt-5.4", cost: 500_000}, {at: now, model: "gpt-reserve", cost: 300_000}}
 
-	sparkUsed = 41
+	reserveUsed = 41
 	usage = ReconcilePartial(usage, []Sample{{
-		Key: "gpt-5.3-codex-spark|primary", Family: FamilySpark, WindowSeconds: 5 * 60 * 60,
-		ResetAt: now.Add(4 * time.Hour), UsedPercent: &sparkUsed, SampledAt: now.Add(time.Minute),
+		Key: "gpt-reserve|primary", Family: FamilyCodexReserve, WindowSeconds: 5 * 60 * 60,
+		ResetAt: now.Add(4 * time.Hour), UsedPercent: &reserveUsed, SampledAt: now.Add(time.Minute),
 	}}, now.Add(time.Minute))
 	main := Find(usage, "codex|primary")
-	spark := Find(usage, "gpt-5.3-codex-spark|primary")
+	reserve := Find(usage, "gpt-reserve|primary")
 	if main == nil || costAt(usage, main.Key, now.Add(time.Minute), logs...) != 500_000 || main.SampledUpstreamUsedPercent == nil ||
 		*main.SampledUpstreamUsedPercent != mainUsed {
-		t.Fatalf("partial Spark sample retired main Codex window: %#v", main)
+		t.Fatalf("partial Reserve sample retired main Codex window: %#v", main)
 	}
-	if spark == nil || costAt(usage, spark.Key, now.Add(time.Minute), logs...) != 300_000 || spark.SampledUpstreamUsedPercent == nil ||
-		*spark.SampledUpstreamUsedPercent != sparkUsed {
-		t.Fatalf("partial Spark sample did not update Spark window: %#v", spark)
+	if reserve == nil || costAt(usage, reserve.Key, now.Add(time.Minute), logs...) != 300_000 || reserve.SampledUpstreamUsedPercent == nil ||
+		*reserve.SampledUpstreamUsedPercent != reserveUsed {
+		t.Fatalf("partial sample did not update reserve window: %#v", reserve)
 	}
 }
 
-func TestReconcilePartialRollbackResetsOnlySampledSparkWindow(t *testing.T) {
+/**
+ * @brief Reserve 用量回退只重置本次采样的窗口。
+ * @param t 测试上下文。
+ */
+func TestReconcilePartialRollbackResetsOnlySampledReserveWindow(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, time.August, 30, 21, 0, 0, 0, time.UTC)
 	mainUsed := 73.0
-	sparkUsed := 80.0
+	reserveUsed := 80.0
 	usage := Reconcile(nil, []Sample{
 		{Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 7 * 24 * 60 * 60,
 			ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: &mainUsed, SampledAt: now},
-		{Key: "gpt-5.3-codex-spark|primary", Family: FamilySpark, WindowSeconds: 5 * 60 * 60,
-			ResetAt: now.Add(4 * time.Hour), UsedPercent: &sparkUsed, SampledAt: now},
+		{Key: "gpt-reserve|primary", Family: FamilyCodexReserve, WindowSeconds: 5 * 60 * 60,
+			ResetAt: now.Add(4 * time.Hour), UsedPercent: &reserveUsed, SampledAt: now},
 	}, now)
-	logs := []testLog{{at: now, model: "gpt-5.4", cost: 700_000}, {at: now, model: "gpt-5.3-codex-spark", cost: 900_000}}
+	logs := []testLog{{at: now, model: "gpt-5.4", cost: 700_000}, {at: now, model: "gpt-reserve", cost: 900_000}}
 
 	sampledAt := now.Add(time.Hour)
-	sparkUsed = 5
+	reserveUsed = 5
 	usage = ReconcilePartial(usage, []Sample{{
-		Key: "gpt-5.3-codex-spark|primary", Family: FamilySpark, WindowSeconds: 5 * 60 * 60,
-		ResetAt: sampledAt.Add(3 * time.Hour), UsedPercent: &sparkUsed, SampledAt: sampledAt,
+		Key: "gpt-reserve|primary", Family: FamilyCodexReserve, WindowSeconds: 5 * 60 * 60,
+		ResetAt: sampledAt.Add(3 * time.Hour), UsedPercent: &reserveUsed, SampledAt: sampledAt,
 	}}, sampledAt.Add(time.Minute))
 	main := Find(usage, "codex|primary")
-	spark := Find(usage, "gpt-5.3-codex-spark|primary")
+	reserve := Find(usage, "gpt-reserve|primary")
 	if main == nil || costAt(usage, main.Key, sampledAt.Add(time.Minute), logs...) != 700_000 || main.SampledUpstreamUsedPercent == nil ||
 		*main.SampledUpstreamUsedPercent != mainUsed {
-		t.Fatalf("Spark rollback reset main Codex window: %#v", main)
+		t.Fatalf("Reserve rollback reset main Codex window: %#v", main)
 	}
-	if spark == nil || costAt(usage, spark.Key, sampledAt.Add(time.Minute), logs...) != 0 || spark.CountFromAt != sampledAt.Unix() ||
-		spark.SampledUpstreamUsedPercent == nil || *spark.SampledUpstreamUsedPercent != sparkUsed {
-		t.Fatalf("Spark rollback did not reset only Spark window: %#v", spark)
+	if reserve == nil || costAt(usage, reserve.Key, sampledAt.Add(time.Minute), logs...) != 0 || reserve.CountFromAt != sampledAt.Unix() ||
+		reserve.SampledUpstreamUsedPercent == nil || *reserve.SampledUpstreamUsedPercent != reserveUsed {
+		t.Fatalf("reserve window did not reset after usage rollback: %#v", reserve)
 	}
 }
 
@@ -495,8 +495,7 @@ func TestFamilyMatches(t *testing.T) {
 		{FamilySonnet, "claude-opus-5", false},
 		{FamilyFable, "claude-fable-5", true},
 		{FamilyFable, "claude-sonnet-4", false},
-		{FamilySpark, "gpt-5.3-codex-spark", true},
-		{FamilySpark, "gpt-5.4", false},
+		{FamilyCodexReserve, "gpt-reserve", true},
 		{FamilyCodexReserve, "gpt-5.4", false},
 	}
 	for _, tc := range tests {
@@ -506,19 +505,20 @@ func TestFamilyMatches(t *testing.T) {
 	}
 }
 
-func TestCodexWindowFamiliesSeparateSpark(t *testing.T) {
+/**
+ * @brief Codex 主额度和 Reserve 按实际请求模型分别计费。
+ * @param t 测试上下文。
+ */
+func TestCodexWindowFamiliesSeparateReserve(t *testing.T) {
 	t.Parallel()
 	if got := WindowFamily(ProviderCodex, "codex", "secondary"); got != FamilyCodex {
 		t.Fatalf("Codex main window family = %q, want %q", got, FamilyCodex)
 	}
-	if got := WindowFamily(ProviderCodex, "codex-spark", "secondary"); got != FamilySpark {
-		t.Fatalf("Codex Spark window family = %q, want %q", got, FamilySpark)
-	}
 	if got := WindowFamily(ProviderCodex, "gpt-reserve", "primary"); got != FamilyCodexReserve {
 		t.Fatalf("Codex reserve window family = %q, want %q", got, FamilyCodexReserve)
 	}
-	if FamilyMatches(FamilyCodex, "gpt-5.3-codex-spark") {
-		t.Fatal("Codex main family must not match Spark")
+	if FamilyMatches(FamilyCodex, "gpt-reserve") {
+		t.Fatal("Codex main family must not match Reserve")
 	}
 	if !FamilyMatches(FamilyCodex, "gpt-5.4") {
 		t.Fatal("Codex main family must match regular Codex models")
@@ -613,10 +613,10 @@ func TestReconcileKeepsCountersWhenSamplesCarryNoBoundary(t *testing.T) {
 	logs := []testLog{{at: now, model: "gpt-5.4", cost: 500_000}}
 	newerAt := now.Add(time.Minute)
 	usage = ReconcilePartial(usage, []Sample{{
-		Key: "codex-spark|primary", Family: FamilySpark, WindowSeconds: 18000,
-		ResetAt: now.Add(time.Hour), SampledAt: newerAt, UsedPercent: float64Pointer(20),
+		Key: "gpt-reserve|primary", Family: FamilyCodexReserve, WindowSeconds: 18000,
+		ResetAt: now.Add(time.Hour), SampledAt: newerAt, UsedPercent: new(20.0),
 	}}, newerAt)
-	logs = append(logs, testLog{at: newerAt, model: "gpt-5.3-codex-spark", cost: 300_000})
+	logs = append(logs, testLog{at: newerAt, model: "gpt-reserve", cost: 300_000})
 	// 采样失败/边界缺失不是「窗口消失」，已累计的成本必须留下。
 	for _, samples := range [][]Sample{
 		nil,
@@ -630,39 +630,24 @@ func TestReconcileKeepsCountersWhenSamplesCarryNoBoundary(t *testing.T) {
 		if main := Find(kept, "codex|secondary"); main == nil || costAt(kept, main.Key, newerAt, logs...) != 500_000 {
 			t.Fatalf("boundary-less samples dropped older Codex counter: %+v", main)
 		}
-		if spark := Find(kept, "codex-spark|primary"); spark == nil || costAt(kept, spark.Key, newerAt, logs...) != 300_000 {
-			t.Fatalf("boundary-less samples dropped newer Spark counter: %+v", spark)
+		if reserve := Find(kept, "gpt-reserve|primary"); reserve == nil || costAt(kept, reserve.Key, newerAt, logs...) != 300_000 {
+			t.Fatalf("boundary-less samples dropped newer Reserve counter: %+v", reserve)
 		}
 	}
 }
 
-func TestSparkWindowOnlyAccumulatesSparkModels(t *testing.T) {
-	t.Parallel()
-	now := time.Date(2026, time.August, 17, 12, 0, 0, 0, time.UTC)
-	usage := Reconcile(nil, []Sample{
-		{Key: "codex|primary", WindowSeconds: 18000, ResetAt: now.Add(3 * time.Hour)},
-		{Key: "codex-spark|primary", Family: FamilySpark, WindowSeconds: 18000, ResetAt: now.Add(2 * time.Hour)},
-	}, now)
-	logs := []testLog{{at: now, model: "gpt-5.4", cost: 400_000}, {at: now, model: "gpt-5.3-codex-spark", cost: 100_000}}
-	// Codex 主窗口不再吞掉单独计量的 Spark 消耗；Spark 窗口单独累计。
-	if got := costAt(usage, "codex|primary", now, logs...); got != 400_000 {
-		t.Fatalf("primary window = %d, want 400000", got)
-	}
-	if got := costAt(usage, "codex-spark|primary", now, logs...); got != 100_000 {
-		t.Fatalf("spark window = %d, want 100000", got)
-	}
-}
-
-func TestLegacyCodexMainWindowExcludesSpark(t *testing.T) {
+/**
+ * @brief 旧版主窗口只提供 key 时仍排除 Reserve 成本。
+ * @param t 测试上下文。
+ */
+func TestLegacyCodexMainWindowExcludesReserve(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, time.August, 17, 12, 0, 0, 0, time.UTC)
 	usage := &Usage{Windows: []*Window{{
-		// 旧版本把 Codex 主窗口保存为 FamilyAll；key-aware matching 必须
-		// 在下一次配额刷新前也阻止 Spark 污染这个窗口。
 		Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60,
 		StartedAt: now.Add(-time.Hour).Unix(), ResetAt: now.Add(6 * 24 * time.Hour).Unix(),
 	}}}
-	logs := []testLog{{at: now, model: "gpt-5.3-codex-spark", cost: 100_000}, {at: now, model: "gpt-5.4", cost: 200_000}}
+	logs := []testLog{{at: now, model: "gpt-reserve", cost: 100_000}, {at: now, model: "gpt-5.4", cost: 200_000}}
 	if got := costAt(usage, "codex|secondary", now, logs...); got != 200_000 {
 		t.Fatalf("legacy Codex window cost = %d, want 200000", got)
 	}
@@ -768,18 +753,18 @@ func TestReconcileIgnoresStaleSiblingWhenAnotherWindowRollsBack(t *testing.T) {
 	weeklyResetAt := now.Add(6 * 24 * time.Hour)
 	usage := Reconcile(nil, []Sample{
 		{Key: "codex|primary", WindowSeconds: 5 * 60 * 60, ResetAt: fiveHourResetAt,
-			UsedPercent: float64Pointer(80)},
+			UsedPercent: new(80.0)},
 		{Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60, ResetAt: weeklyResetAt,
-			UsedPercent: float64Pointer(73)},
+			UsedPercent: new(73.0)},
 	}, now)
 	logs := []testLog{{at: now, model: "gpt-5.6-sol", cost: 1_000_000}}
 
 	rolledAt := now.Add(time.Hour)
 	usage = Reconcile(usage, []Sample{
 		{Key: "codex|primary", WindowSeconds: 5 * 60 * 60, ResetAt: fiveHourResetAt,
-			UsedPercent: float64Pointer(80), SampledAt: now.Add(-time.Minute)},
+			UsedPercent: new(80.0), SampledAt: now.Add(-time.Minute)},
 		{Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60, ResetAt: rolledAt.Add(7 * 24 * time.Hour),
-			UsedPercent: float64Pointer(5), SampledAt: rolledAt},
+			UsedPercent: new(5.0), SampledAt: rolledAt},
 	}, rolledAt.Add(time.Minute))
 	fiveHour := Find(usage, "codex|primary")
 	weekly := Find(usage, "codex|secondary")
@@ -800,9 +785,9 @@ func TestReconcileIgnoresStaleSiblingWhenAnotherWindowRollsBack(t *testing.T) {
 
 	usage = Reconcile(usage, []Sample{
 		{Key: "codex|primary", WindowSeconds: 5 * 60 * 60, ResetAt: rolledAt.Add(5 * time.Hour),
-			UsedPercent: float64Pointer(5), SampledAt: rolledAt.Add(2 * time.Minute)},
+			UsedPercent: new(5.0), SampledAt: rolledAt.Add(2 * time.Minute)},
 		{Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60, ResetAt: rolledAt.Add(7 * 24 * time.Hour),
-			UsedPercent: float64Pointer(6), SampledAt: rolledAt.Add(2 * time.Minute)},
+			UsedPercent: new(6.0), SampledAt: rolledAt.Add(2 * time.Minute)},
 	}, rolledAt.Add(2*time.Minute))
 	fiveHour = Find(usage, "codex|primary")
 	if fiveHour == nil || costAt(usage, fiveHour.Key, rolledAt.Add(2*time.Minute), logs...) != 0 ||
@@ -856,7 +841,7 @@ func TestReconcileCorrectsResetBoundaryBeforeRollingCost(t *testing.T) {
 						reconcileUsage = ReconcilePartial
 					}
 					seedAt := time.Unix(tc.oldReset-600, 0)
-					original := Sample{Key: tc.key, Family: FamilyCodex, WindowSeconds: tc.seconds, ResetAt: time.Unix(tc.oldReset, 0), UsedPercent: float64Pointer(40), SampledAt: seedAt}
+					original := Sample{Key: tc.key, Family: FamilyCodex, WindowSeconds: tc.seconds, ResetAt: time.Unix(tc.oldReset, 0), UsedPercent: new(40.0), SampledAt: seedAt}
 					usage := Reconcile(nil, []Sample{original}, seedAt)
 					logs := []testLog{{at: seedAt, model: "gpt-5.6-luna", cost: 1_000_000}}
 					if tc.name == "weekly" {
@@ -871,7 +856,7 @@ func TestReconcileCorrectsResetBoundaryBeforeRollingCost(t *testing.T) {
 						at = time.Unix(tc.oldReset+1, 0)
 					}
 					sample := original
-					sample.ResetAt, sample.SampledAt, sample.UsedPercent = time.Unix(tc.newReset, 0), at, float64Pointer(41)
+					sample.ResetAt, sample.SampledAt, sample.UsedPercent = time.Unix(tc.newReset, 0), at, new(41.0)
 					usage = reconcileUsage(usage, []Sample{sample}, at)
 					w := Find(usage, tc.key)
 					if w.ResetAt != tc.newReset || w.StartedAt != startedAt || w.CountFromAt != countFromAt || costAt(usage, tc.key, at, logs...) != 1_000_000 {
@@ -907,14 +892,14 @@ func TestReconcilePartialKeepsCostWhenFiveHourResetJitters(t *testing.T) {
 	resetAt := now.Add(time.Hour)
 	usage := Reconcile(nil, []Sample{{
 		Key: "codex|primary", WindowSeconds: 5 * 60 * 60, ResetAt: resetAt,
-		UsedPercent: float64Pointer(10), SampledAt: now,
+		UsedPercent: new(10.0), SampledAt: now,
 	}}, now)
 	logs := []testLog{{at: now, model: "gpt-5.6-sol", cost: 1_000_000}}
 
 	sampledAt := now.Add(time.Minute)
 	usage = ReconcilePartial(usage, []Sample{{
 		Key: "codex|primary", WindowSeconds: 5 * 60 * 60, ResetAt: resetAt.Add(3 * time.Minute),
-		UsedPercent: float64Pointer(11), SampledAt: sampledAt,
+		UsedPercent: new(11.0), SampledAt: sampledAt,
 	}}, sampledAt)
 	window := Find(usage, "codex|primary")
 	if window == nil || costAt(usage, window.Key, sampledAt, logs...) != 1_000_000 ||
@@ -935,7 +920,6 @@ func TestReconcileRollbackOnlyResetsSampledWindow(t *testing.T) {
 		{name: "complete", reconcile: Reconcile},
 		{name: "partial", reconcile: ReconcilePartial},
 	} {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			now := time.Date(2026, time.August, 24, 2, 29, 7, 0, time.UTC)
@@ -943,18 +927,18 @@ func TestReconcileRollbackOnlyResetsSampledWindow(t *testing.T) {
 			weeklyResetAt := now.Add(6 * 24 * time.Hour)
 			usage := Reconcile(nil, []Sample{
 				{Key: "codex|primary", WindowSeconds: 5 * 60 * 60, ResetAt: primaryResetAt,
-					UsedPercent: float64Pointer(80), SampledAt: now},
+					UsedPercent: new(80.0), SampledAt: now},
 				{Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60, ResetAt: weeklyResetAt,
-					UsedPercent: float64Pointer(30), SampledAt: now},
+					UsedPercent: new(30.0), SampledAt: now},
 			}, now)
 			logs := []testLog{{at: now, model: "gpt-5.6-sol", cost: 1_000_000}}
 
 			sampledAt := now.Add(time.Minute)
 			usage = test.reconcile(usage, []Sample{
 				{Key: "codex|primary", WindowSeconds: 5 * 60 * 60, ResetAt: sampledAt.Add(5 * time.Hour),
-					UsedPercent: float64Pointer(5), SampledAt: sampledAt},
+					UsedPercent: new(5.0), SampledAt: sampledAt},
 				{Key: "codex|secondary", WindowSeconds: 7 * 24 * 60 * 60, ResetAt: weeklyResetAt,
-					UsedPercent: float64Pointer(31), SampledAt: sampledAt},
+					UsedPercent: new(31.0), SampledAt: sampledAt},
 			}, sampledAt)
 			primary := Find(usage, "codex|primary")
 			weekly := Find(usage, "codex|secondary")
@@ -974,14 +958,14 @@ func TestReconcileIgnoresOlderUpstreamUsageSample(t *testing.T) {
 	resetAt := now.Add(6 * 24 * time.Hour)
 	usage := Reconcile(nil, []Sample{{
 		Key: "codex|primary", WindowSeconds: 604800, ResetAt: resetAt,
-		UsedPercent: float64Pointer(60),
+		UsedPercent: new(60.0),
 	}}, now)
 	logs := []testLog{{at: now, model: "gpt-5.6-sol", cost: 1_000_000}}
 
 	for _, seconds := range []int64{604800, 18000} {
 		next := Reconcile(usage, []Sample{{
 			Key: "codex|primary", WindowSeconds: seconds, ResetAt: resetAt.Add(-4 * 24 * time.Hour),
-			UsedPercent: float64Pointer(20), SampledAt: now.Add(-time.Second),
+			UsedPercent: new(20.0), SampledAt: now.Add(-time.Second),
 		}}, now.Add(time.Minute))
 		window := Find(next, "codex|primary")
 		if costAt(next, window.Key, now.Add(time.Minute), logs...) != 1_000_000 || window.WindowSeconds != 604800 ||
@@ -1029,14 +1013,14 @@ func TestReconcileIgnoresSmallUpstreamUsageRollback(t *testing.T) {
 	resetAt := now.Add(6 * 24 * time.Hour)
 	usage := Reconcile(nil, []Sample{{
 		Key: "gemini models|gemini-weekly", Family: FamilyGemini, WindowSeconds: 604800,
-		ResetAt: resetAt, UsedPercent: float64Pointer(80.5585),
+		ResetAt: resetAt, UsedPercent: new(80.5585),
 	}}, now)
 	logs := []testLog{{at: now, model: "gemini-3.6-flash-high", cost: 72_417_000}}
 
 	sampledAt := now.Add(time.Minute)
 	usage = Reconcile(usage, []Sample{{
 		Key: "gemini models|gemini-weekly", Family: FamilyGemini, WindowSeconds: 604800,
-		ResetAt: resetAt.Add(7 * time.Second), UsedPercent: float64Pointer(80.5575), SampledAt: sampledAt,
+		ResetAt: resetAt.Add(7 * time.Second), UsedPercent: new(80.5575), SampledAt: sampledAt,
 	}}, sampledAt.Add(time.Minute))
 	window := Find(usage, "gemini models|gemini-weekly")
 	if costAt(usage, window.Key, sampledAt.Add(time.Minute), logs...) != 72_417_000 || window.CountFromAt != 0 {
@@ -1062,18 +1046,18 @@ func TestReconcileIgnoresSmallUsageDropAcrossWindows(t *testing.T) {
 	weeklyResetAt := now.Add(6 * 24 * time.Hour)
 	usage := Reconcile(nil, []Sample{
 		{Key: "gemini models|gemini-5h", Family: FamilyGemini, WindowSeconds: 18000,
-			ResetAt: fiveHourResetAt, UsedPercent: float64Pointer(40.0)},
+			ResetAt: fiveHourResetAt, UsedPercent: new(40.0)},
 		{Key: "gemini models|gemini-weekly", Family: FamilyGemini, WindowSeconds: 604800,
-			ResetAt: weeklyResetAt, UsedPercent: float64Pointer(80.5585)},
+			ResetAt: weeklyResetAt, UsedPercent: new(80.5585)},
 	}, now)
 	logs := []testLog{{at: now, model: "gemini-3.6-flash-high", cost: 1_000_000}}
 
 	sampledAt := now.Add(time.Hour)
 	usage = Reconcile(usage, []Sample{
 		{Key: "gemini models|gemini-5h", Family: FamilyGemini, WindowSeconds: 18000,
-			ResetAt: fiveHourResetAt, UsedPercent: float64Pointer(39.999), SampledAt: sampledAt},
+			ResetAt: fiveHourResetAt, UsedPercent: new(39.999), SampledAt: sampledAt},
 		{Key: "gemini models|gemini-weekly", Family: FamilyGemini, WindowSeconds: 604800,
-			ResetAt: weeklyResetAt.Add(24 * time.Hour), UsedPercent: float64Pointer(80.5575), SampledAt: sampledAt},
+			ResetAt: weeklyResetAt.Add(24 * time.Hour), UsedPercent: new(80.5575), SampledAt: sampledAt},
 	}, sampledAt.Add(time.Minute))
 	for key, wantUsed := range map[string]float64{
 		"gemini models|gemini-5h":     39.999,
@@ -1089,6 +1073,10 @@ func TestReconcileIgnoresSmallUsageDropAcrossWindows(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证用量下降恰好 0.2 个百分点时保留累计，超过时截断。
+ * @param t 测试上下文。
+ */
 func TestReconcileUsageDropAtEpsilonBoundary(t *testing.T) {
 	t.Parallel()
 	logs := []testLog{{at: time.Date(2026, time.August, 24, 2, 29, 7, 0, time.UTC), model: "gpt-5.6-sol", cost: 1_000_000}}
@@ -1097,7 +1085,7 @@ func TestReconcileUsageDropAtEpsilonBoundary(t *testing.T) {
 		resetAt := now.Add(6 * 24 * time.Hour)
 		usage := Reconcile(nil, []Sample{{
 			Key: "codex|primary", Family: FamilyAll, WindowSeconds: 604800,
-			ResetAt: resetAt, UsedPercent: float64Pointer(80),
+			ResetAt: resetAt, UsedPercent: new(80.0),
 		}}, now)
 		return usage
 	}
@@ -1106,23 +1094,23 @@ func TestReconcileUsageDropAtEpsilonBoundary(t *testing.T) {
 		usage = Reconcile(usage, []Sample{{
 			Key: "codex|primary", Family: FamilyAll, WindowSeconds: 604800,
 			ResetAt:     time.Date(2026, time.August, 30, 2, 29, 7, 0, time.UTC),
-			UsedPercent: float64Pointer(usedPercent), SampledAt: sampledAt,
+			UsedPercent: new(usedPercent), SampledAt: sampledAt,
 		}}, sampledAt)
 		return usage, sampledAt
 	}
 
-	// 降幅恰好等于容差（80→79）：开区间语义，仍视为噪声，不切断成本。
-	usage, sampledAt := reconcile(seed(), 79)
+	// 降幅恰好等于容差（80→79.8）：开区间语义，仍视为噪声，不切断成本。
+	usage, sampledAt := reconcile(seed(), 79.8)
 	window := Find(usage, "codex|primary")
 	if costAt(usage, window.Key, sampledAt, logs...) != 1_000_000 || window.CountFromAt != 0 {
 		t.Fatalf("drop at epsilon bound cleared cost: %#v", window)
 	}
-	if window.SampledUpstreamUsedPercent == nil || *window.SampledUpstreamUsedPercent != 79 {
+	if window.SampledUpstreamUsedPercent == nil || *window.SampledUpstreamUsedPercent != 79.8 {
 		t.Fatalf("drop at epsilon bound did not refresh baseline: %#v", window)
 	}
 
-	// 降幅刚过容差（80→78.9）：判定为上游重置，从采样点重新累计。
-	usage, sampledAt = reconcile(seed(), 78.9)
+	// 降幅刚过容差（80→79.79）：判定为上游重置，从采样点重新累计。
+	usage, sampledAt = reconcile(seed(), 79.79)
 	window = Find(usage, "codex|primary")
 	if costAt(usage, window.Key, sampledAt, logs...) != 0 || window.CountFromAt != sampledAt.Unix() {
 		t.Fatalf("drop beyond epsilon did not reset window: %#v", window)
@@ -1139,7 +1127,7 @@ func TestEpochFloorsCountingStartForEveryWindowGeneration(t *testing.T) {
 	weeklyResetAt := epochAt.Add(3 * 24 * time.Hour)
 	weekly := Sample{
 		Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 7 * 24 * 60 * 60,
-		ResetAt: weeklyResetAt, UsedPercent: float64Pointer(10), SampledAt: epochAt.Add(time.Minute),
+		ResetAt: weeklyResetAt, UsedPercent: new(10.0), SampledAt: epochAt.Add(time.Minute),
 	}
 
 	// 纪元之前开始的周期：新建窗口只从纪元起计数。
@@ -1159,7 +1147,7 @@ func TestEpochFloorsCountingStartForEveryWindowGeneration(t *testing.T) {
 	// 时长变化重建的窗口同样从纪元起计数。
 	fiveHour := Sample{
 		Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 5 * 60 * 60,
-		ResetAt: epochAt.Add(2 * time.Hour), UsedPercent: float64Pointer(1), SampledAt: epochAt.Add(2 * time.Minute),
+		ResetAt: epochAt.Add(2 * time.Hour), UsedPercent: new(1.0), SampledAt: epochAt.Add(2 * time.Minute),
 	}
 	usage = Reconcile(usage, []Sample{fiveHour}, epochAt.Add(2*time.Minute))
 	window = Find(usage, "codex|primary")
@@ -1196,7 +1184,7 @@ func TestResetStartsQuotaEpoch(t *testing.T) {
 	}
 	weekly := Sample{
 		Key: "codex|primary", Family: FamilyCodex, WindowSeconds: 7 * 24 * 60 * 60,
-		ResetAt: resetAt.Add(2 * 24 * time.Hour), UsedPercent: float64Pointer(3), SampledAt: resetAt.Add(-time.Hour),
+		ResetAt: resetAt.Add(2 * 24 * time.Hour), UsedPercent: new(3.0), SampledAt: resetAt.Add(-time.Hour),
 	}
 	usage := Reconcile(bare, []Sample{weekly}, resetAt.Add(-time.Hour))
 	window := Find(usage, "codex|primary")
@@ -1239,5 +1227,53 @@ func TestQuotaEpochPreservesEventOrderWithinOneSecond(t *testing.T) {
 	}
 	if err := Validate(&Usage{EpochAt: at.Unix(), EpochAtUnixNano: at.Add(time.Second).UnixNano()}); err == nil {
 		t.Fatal("accepted inconsistent epoch clocks")
+	}
+}
+
+/**
+ * @brief Argon 新快照和旧 Gemini 族窗口均仅累计 Argon 模型，读取不改写旧边界。
+ * @param t 测试上下文。
+ */
+func TestAntigravityArgonWindowCosts(t *testing.T) {
+	t.Parallel()
+	const key = "gemini 4 argon|gemini-argon-wtu-weekly"
+	now := time.Date(2026, time.November, 11, 9, 0, 0, 0, time.UTC)
+	resetAt := now.Add(6 * 24 * time.Hour)
+	summary := &SnapshotSummary{Provider: ProviderAntigravity, Windows: []SnapshotWindow{{
+		LimitName: "Gemini 4 Argon", Kind: "gemini-argon-wtu-weekly", UsedPercent: new(0.0),
+		LimitWindowSeconds: 604800, ResetAt: resetAt.Unix(),
+	}}}
+	legacy := &Usage{Windows: []*Window{{
+		Key: key, Family: FamilyGemini, WindowSeconds: 604800,
+		StartedAt: now.Add(-24 * time.Hour).Unix(), ResetAt: resetAt.Unix(),
+	}}}
+	for name, usage := range map[string]*Usage{
+		"new snapshot":            Reconcile(nil, summary.Samples(), now),
+		"persisted gemini family": legacy,
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := []testLog{
+				{at: now.Add(-time.Minute), model: "gemini-3.5-flash-lite", cost: 65_640_711},
+				{at: now.Add(-time.Minute), model: "gemini-3.8-flash-high", cost: 4_137},
+				{at: now.Add(-time.Minute), model: "claude-opus-5-5", cost: 3_803_381},
+			}
+			if got := costAt(usage, key, now, logs...); got != 0 {
+				t.Fatalf("unused Argon cost=%d, want 0", got)
+			}
+			logs = append(logs,
+				testLog{at: now, model: "gemini-4-argon", cost: 1_000_000},
+				testLog{at: now, model: "gemini-4-argon-cyber-permissive", cost: 2_000_000},
+				testLog{at: now, model: "gemini-4-argon2", cost: 4_000_000},
+			)
+			if got := costAt(usage, key, now, logs...); got != 3_000_000 {
+				t.Fatalf("Argon cost=%d, want 3000000", got)
+			}
+			if err := Validate(usage); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if legacy.Windows[0].Family != FamilyGemini || legacy.Windows[0].StartedAt != now.Add(-24*time.Hour).Unix() {
+		t.Fatal("reading costs changed persisted family or counting boundary")
 	}
 }

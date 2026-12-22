@@ -14,18 +14,21 @@ import (
 	"strings"
 	"time"
 
+	"ccLoad/internal/accioauth"
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/cursorauth"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/oauthcost"
+	"ccLoad/internal/qoderauth"
+	"ccLoad/internal/storage"
 	"ccLoad/internal/util"
 	"ccLoad/internal/vertexauth"
 	"ccLoad/internal/xaiauth"
 	"ccLoad/internal/zaiauth"
-	"ccLoad/internal/zedauth"
 
 	"github.com/bytedance/sonic"
 	"github.com/gin-gonic/gin"
@@ -92,7 +95,14 @@ type channelCooldownSnapshot struct {
 	models   map[int64]map[string]time.Time
 }
 
-func (s *Server) loadChannelCooldownSnapshot(ctx context.Context) channelCooldownSnapshot {
+/**
+ * @brief 加载渠道列表与筛选使用的冷却快照。
+ * @param ctx 数据查询上下文。
+ * @param cfgs 本次请求的渠道配置及私有凭证快照。
+ * @param now 本次筛选和展示使用的当前时刻。
+ * @return 包含 Antigravity 标准额度投影的管理端快照。
+ */
+func (s *Server) loadChannelCooldownSnapshot(ctx context.Context, cfgs []*model.Config, now time.Time) channelCooldownSnapshot {
 	snapshot := channelCooldownSnapshot{}
 	var err error
 
@@ -111,7 +121,39 @@ func (s *Server) loadChannelCooldownSnapshot(ctx context.Context) channelCooldow
 		log.Printf("[WARN] 批量查询模型冷却状态失败: %v", err)
 		snapshot.models = make(map[int64]map[string]time.Time)
 	}
+	for _, cfg := range cfgs {
+		if cooldowns := mergeAntigravityStandardQuota(snapshot.models[cfg.ID], cfg, now); len(cooldowns) > 0 {
+			snapshot.models[cfg.ID] = cooldowns
+		}
+	}
 	return snapshot
+}
+
+/**
+ * @brief 将 Antigravity 标准额度恢复时间投影为管理端的模型冷却。
+ * @param cooldowns 该请求持有的通用冷却映射，允许为 nil。
+ * @param cfg 读取标准额度的渠道配置。
+ * @param now 已到期的标准额度截止时间不会投影。
+ * @return 每个实际上游模型的最晚截止时间。
+ * @note 有较晚的额度截止时间时修改入参映射，仅用于管理端。
+ */
+func mergeAntigravityStandardQuota(cooldowns map[string]time.Time, cfg *model.Config, now time.Time) map[string]time.Time {
+	if !cfg.UsesAntigravityOAuth() {
+		return cooldowns
+	}
+	credential, err := antigravityauth.ParseCredential([]byte(cfg.OAuthCredential))
+	if err != nil {
+		return cooldowns
+	}
+	for name, until := range credential.StandardQuota {
+		if until.After(now) && until.After(cooldowns[name]) {
+			if cooldowns == nil {
+				cooldowns = make(map[string]time.Time)
+			}
+			cooldowns[name] = until
+		}
+	}
+	return cooldowns
 }
 
 func (snapshot channelCooldownSnapshot) hasActiveCooldown(channelID int64, now time.Time) bool {
@@ -131,6 +173,11 @@ func (snapshot channelCooldownSnapshot) hasActiveCooldown(channelID int64, now t
 	return false
 }
 
+/**
+ * @brief 返回过滤和分页后的渠道列表及持久化 Codex 恢复提示
+ * @param c 管理接口上下文
+ * @note 查询失败时返回 HTTP 错误，不省略无法确认的恢复状态。
+ */
 func (s *Server) handleListChannels(c *gin.Context) {
 	listSort, err := parseChannelListSort(c)
 	if err != nil {
@@ -146,7 +193,7 @@ func (s *Server) handleListChannels(c *gin.Context) {
 	now := time.Now()
 
 	// 三类冷却必须使用同一份快照，否则筛选结果和列表状态会互相矛盾。
-	cooldowns := s.loadChannelCooldownSnapshot(c.Request.Context())
+	cooldowns := s.loadChannelCooldownSnapshot(c.Request.Context(), cfgs, now)
 
 	// 应用所有列表过滤（type / channel_name|search / status / model|model_like）
 	// 注意：筛选下拉的全集走独立接口 /admin/channels/filter-options，
@@ -163,7 +210,7 @@ func (s *Server) handleListChannels(c *gin.Context) {
 	}
 
 	// 健康度模式检查
-	healthEnabled := s.healthCache != nil && s.healthCache.Config().Enabled
+	healthEnabled := s.healthCache.Config().Enabled
 
 	// 排序在分页前完成；健康度开启时优先级键使用 effective_priority。
 	priorityMap, successRateMap := s.computeChannelPriorities(cfgs, healthEnabled)
@@ -198,7 +245,13 @@ func (s *Server) handleListChannels(c *gin.Context) {
 	out := make([]ChannelWithCooldown, 0, len(cfgs))
 	for i, cfg := range cfgs {
 		channel := ectx.enrichChannel(cfg, metadata[i])
+		channel.CodexRequiresReauthorization, err = s.codexCredentials.requiresReauthorization(c.Request.Context(), cfg)
+		if err != nil {
+			RespondError(c, http.StatusInternalServerError, err)
+			return
+		}
 		channel.ManagementAccount = s.managementAccountView(cfg)
+		channel.Reachability = s.channelReachability(cfg)
 		out = append(out, channel)
 	}
 
@@ -450,11 +503,8 @@ func (ectx *channelEnrichmentContext) enrichChannel(cfg *model.Config, metadata 
 	oc.CodeBuddyEnterprise = metadata.codeBuddyEnterprise
 	oc.CodeBuddyInternational = metadata.codeBuddyInternational
 
-	// 渠道级别冷却：使用批量查询结果（性能提升：N -> 1 次查询）
-	if until, cooled := ectx.channelCooldownsMap[cfg.ID]; cooled && until.After(ectx.now) {
-		oc.CooldownUntil = &until
-		oc.CooldownRemainingMS = int64(until.Sub(ectx.now) / time.Millisecond)
-	}
+	modelCooldowns := ectx.modelCooldownsMap[cfg.ID]
+	oc.applyChannelCooldown(ectx.channelCooldownsMap[cfg.ID], modelCooldowns, ectx.now)
 
 	// 健康度模式：使用预计算的有效优先级和成功率
 	if ectx.healthEnabled {
@@ -491,9 +541,25 @@ func (ectx *channelEnrichmentContext) enrichChannel(cfg *model.Config, metadata 
 		keyCooldowns = append(keyCooldowns, keyInfo)
 	}
 	oc.KeyCooldowns = keyCooldowns
-	oc.ModelCooldowns = activeModelCooldownInfos(ectx.modelCooldownsMap[cfg.ID], ectx.now)
+	oc.ModelCooldowns = activeModelCooldownInfos(modelCooldowns, ectx.now)
 	applyProtocolProbeRetrySummary(&oc, ectx.protocolProbeRetries[cfg.ID], ectx.now)
 	return oc
+}
+
+/**
+ * @brief 展示渠道实际受限的最晚时间，包含 Accio 已确认的账号额度窗口。
+ * @param until 普通渠道冷却的截止时间。
+ * @param modelCooldowns 已读取的渠道模型冷却及账号额度窗口。
+ * @param now 列表或详情的展示时间。
+ */
+func (channel *ChannelWithCooldown) applyChannelCooldown(until time.Time, modelCooldowns map[string]time.Time, now time.Time) {
+	if quotaUntil := accioQuotaWindowUntil(channel.Config, modelCooldowns); quotaUntil.After(until) {
+		until = quotaUntil
+	}
+	if until.After(now) {
+		channel.CooldownUntil = &until
+		channel.CooldownRemainingMS = until.Sub(now).Milliseconds()
+	}
 }
 
 func applyProtocolProbeRetrySummary(channel *ChannelWithCooldown, summary protocolProbeRetrySummary, now time.Time) {
@@ -506,11 +572,16 @@ func applyProtocolProbeRetrySummary(channel *ChannelWithCooldown, summary protoc
 	channel.ProtocolProbeRetryRemainingMS = max(1, retryAt.Sub(now).Milliseconds())
 }
 
+/**
+ * @brief 承载可向渠道列表和详情公开的 OAuth 状态投影。
+ * @details 凭证解析和展示数据分离，签到日期不依赖额度刷新是否成功。
+ */
 type channelOAuthMetadata struct {
 	planType                string
 	subscriptionActiveUntil *time.Time
 	anthropicPlanType       string
 	oauthUsage              *oauthUsageSummary
+	loomyLastCheckinDay     string ///< 最近确认的 Loomy 签到日，YYYY-MM-DD；与额度快照独立。
 	antigravityPaidTier     string
 	xaiEmail                string
 	xaiSubscriptionTier     string
@@ -521,7 +592,12 @@ type channelOAuthMetadata struct {
 	quotaUsage              *oauthcost.Usage
 }
 
-// channelView 投影列表与详情共有的 OAuth 字段；CodeBuddy 标志仅由列表添加。
+/**
+ * @brief 将公开的 OAuth 元数据投影为列表与详情共有的渠道视图。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @return 返回包含原渠道配置引用和公开元数据的视图。
+ * @note CodeBuddy 的列表专属标志仍由列表流程补充。
+ */
 func (metadata channelOAuthMetadata) channelView(cfg *model.Config) ChannelWithCooldown {
 	return ChannelWithCooldown{
 		Config:                       cfg,
@@ -529,6 +605,7 @@ func (metadata channelOAuthMetadata) channelView(cfg *model.Config) ChannelWithC
 		CodexSubscriptionActiveUntil: metadata.subscriptionActiveUntil,
 		AnthropicPlanType:            metadata.anthropicPlanType,
 		OAuthUsage:                   metadata.oauthUsage,
+		LoomyLastCheckinDay:          metadata.loomyLastCheckinDay,
 		AntigravityPaidTier:          metadata.antigravityPaidTier,
 		XAIEmail:                     metadata.xaiEmail,
 		XAISubscriptionTier:          metadata.xaiSubscriptionTier,
@@ -544,6 +621,12 @@ func fillChannelRedirectModels(cfg *model.Config) {
 	}
 }
 
+/**
+ * @brief 从私有凭证提取可公开的账号、订阅、额度和签到状态。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @return 返回安全元数据；配置为空、凭证缺失或解析失败时返回零值。
+ * @note 不返回访问令牌或会话；Loomy 签到日期独立于额度快照。
+ */
 func channelOAuthMetadataFromCredential(cfg *model.Config) channelOAuthMetadata {
 	if cfg == nil || cfg.OAuthCredential == "" {
 		return channelOAuthMetadata{}
@@ -611,6 +694,31 @@ func channelOAuthMetadataFromCredential(cfg *model.Config) channelOAuthMetadata 
 		usage, _, _ := persistedOAuthUsage(credential.OAuthUsage, zaiauth.ChannelType)
 		return channelOAuthMetadata{oauthUsage: usage}
 	}
+	if cfg.UsesLoomySession() {
+		credential, err := loomyauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return channelOAuthMetadata{}
+		}
+		usage, _, _ := persistedOAuthUsage(credential.OAuthUsage, loomyauth.ChannelType)
+		// 签到独立于额度快照；余额请求失败也要向列表和详情返回已确认日期。
+		return channelOAuthMetadata{oauthUsage: usage, loomyLastCheckinDay: credential.LastCheckinDay}
+	}
+	if cfg.UsesAccioOAuth() {
+		credential, err := accioauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return channelOAuthMetadata{}
+		}
+		usage, _, _ := persistedOAuthUsage([]byte(credential.OAuthUsage), accioauth.ChannelType)
+		return channelOAuthMetadata{oauthUsage: usage}
+	}
+	if cfg.UsesQoderOAuth() {
+		credential, err := qoderauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return channelOAuthMetadata{}
+		}
+		usage, _, _ := persistedOAuthUsage([]byte(credential.OAuthUsage), qoderauth.ChannelType)
+		return channelOAuthMetadata{oauthUsage: usage}
+	}
 	if cfg.UsesCodeBuddyOAuth() {
 		credential, err := codebuddyauth.ParseCredential([]byte(cfg.OAuthCredential))
 		if err != nil {
@@ -629,14 +737,6 @@ func channelOAuthMetadataFromCredential(cfg *model.Config) channelOAuthMetadata 
 			return channelOAuthMetadata{}
 		}
 		usage, _, _ := persistedOAuthUsage(credential.OAuthUsage, cursorauth.ChannelType)
-		return channelOAuthMetadata{oauthUsage: usage}
-	}
-	if cfg.UsesZedOAuth() {
-		credential, err := zedauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if err != nil {
-			return channelOAuthMetadata{}
-		}
-		usage, _, _ := persistedOAuthUsage(credential.OAuthUsage, zedauth.ChannelType)
 		return channelOAuthMetadata{oauthUsage: usage}
 	}
 	if !cfg.UsesCodexOAuth() {
@@ -667,10 +767,16 @@ func channelOAuthMetadataFromCredential(cfg *model.Config) channelOAuthMetadata 
 	return metadata
 }
 
+/**
+ * @brief 返回管理接口展示的实际上游模型冷却。
+ * @param cooldowns 渠道的模型冷却和内部额度窗口。
+ * @param now 判断冷却是否仍有效的时间。
+ * @return 按模型名称排序的有效冷却。
+ */
 func activeModelCooldownInfos(cooldowns map[string]time.Time, now time.Time) []ModelCooldownInfo {
 	infos := make([]ModelCooldownInfo, 0, len(cooldowns))
 	for modelName, until := range cooldowns {
-		if !until.After(now) {
+		if modelName == model.AccioQuotaWindowModel || !until.After(now) {
 			continue
 		}
 		u := until
@@ -697,16 +803,17 @@ func (s *Server) HandleChannelsFilterOptions(c *gin.Context) {
 	}
 
 	status := strings.TrimSpace(c.Query("status"))
+	now := time.Now()
 	var cooldowns channelCooldownSnapshot
 	if status == "cooldown" {
-		cooldowns = s.loadChannelCooldownSnapshot(c.Request.Context())
+		cooldowns = s.loadChannelCooldownSnapshot(c.Request.Context(), cfgs, now)
 	}
 	cfgs = filterChannelOptionConfigs(
 		cfgs,
 		strings.TrimSpace(c.Query("protocol")),
 		status,
 		cooldowns,
-		time.Now(),
+		now,
 	)
 	RespondJSON(c, http.StatusOK, buildChannelFilterOptions(cfgs))
 }
@@ -798,6 +905,7 @@ func (s *Server) handleCreateChannel(c *gin.Context) {
 			Disabled:        entry.ModelScopeEmpty,
 			CostMultiplier:  apiKeyCostMultiplier(entry),
 			Priority:        apiKeyPriority(entry),
+			Weight:          submittedWeight(entry.Weight),
 			CreatedAt:       model.JSONTime{Time: now},
 			UpdatedAt:       model.JSONTime{Time: now},
 		})
@@ -847,7 +955,12 @@ func (s *Server) handleGetChannel(c *gin.Context, id int64) {
 		RespondError(c, http.StatusNotFound, fmt.Errorf("channel not found"))
 		return
 	}
-	detail, _, err := s.buildChannelDetail(c.Request.Context(), id, cfg)
+	keys, err := s.getAPIKeys(c.Request.Context(), id)
+	if err != nil {
+		RespondError(c, http.StatusInternalServerError, err)
+		return
+	}
+	detail, err := s.buildChannelDetail(c.Request.Context(), cfg, keys)
 	if err != nil {
 		RespondError(c, http.StatusInternalServerError, err)
 		return
@@ -856,20 +969,21 @@ func (s *Server) handleGetChannel(c *gin.Context, id int64) {
 	RespondJSON(c, http.StatusOK, detail)
 }
 
-func (s *Server) buildChannelDetail(ctx context.Context, id int64, cfg *model.Config) (ChannelWithCooldown, []*model.APIKey, error) {
+/**
+ * @brief 构建渠道详情及持久化 Codex 刷新恢复提示
+ * @param ctx 数据查询上下文
+ * @param cfg 当前渠道配置；会补齐显示用重定向模型
+ * @param apiKeys 与配置一起读取的 Key 列表
+ * @return 供管理端展示的渠道详情
+ * @return 查询失败时返回错误
+ */
+func (s *Server) buildChannelDetail(ctx context.Context, cfg *model.Config, apiKeys []*model.APIKey) (ChannelWithCooldown, error) {
 	// 填充空的重定向模型为请求模型（方便前端编辑时显示）
 	fillChannelRedirectModels(cfg)
 
-	apiKeys, err := s.getAPIKeys(ctx, id)
-	if err != nil {
-		return ChannelWithCooldown{}, nil, err
-	}
-	if apiKeys == nil {
-		apiKeys = make([]*model.APIKey, 0)
-	}
 	allModelCooldowns, err := s.getAllModelCooldowns(ctx)
 	if err != nil {
-		log.Printf("[WARN] 查询渠道模型冷却状态失败 (channel=%d): %v", id, err)
+		log.Printf("[WARN] 查询渠道模型冷却状态失败 (channel=%d): %v", cfg.ID, err)
 		allModelCooldowns = make(map[int64]map[string]time.Time)
 	}
 
@@ -877,11 +991,19 @@ func (s *Server) buildChannelDetail(ctx context.Context, id int64, cfg *model.Co
 	metadata := []channelOAuthMetadata{channelOAuthMetadataFromCredential(cfg)}
 	s.attachChannelQuotaCosts(ctx, []*model.Config{cfg}, metadata, now)
 	detail := metadata[0].channelView(cfg)
+	detail.CodexRequiresReauthorization, err = s.codexCredentials.requiresReauthorization(ctx, cfg)
+	if err != nil {
+		return ChannelWithCooldown{}, err
+	}
 	detail.ManagementAccount = s.managementAccountView(cfg)
 	detail.KeyStrategy = channelKeyStrategy(apiKeys)
-	detail.ModelCooldowns = activeModelCooldownInfos(allModelCooldowns[id], now)
-	applyProtocolProbeRetrySummary(&detail, s.protocolCapabilities.unsupportedRetrySummaries(now)[id], now)
-	return detail, apiKeys, nil
+	modelCooldowns := mergeAntigravityStandardQuota(allModelCooldowns[cfg.ID], cfg, now)
+	if cfg.UsesAccioOAuth() {
+		detail.applyChannelCooldown(time.Unix(cfg.CooldownUntil, 0), modelCooldowns, now)
+	}
+	detail.ModelCooldowns = activeModelCooldownInfos(modelCooldowns, now)
+	applyProtocolProbeRetrySummary(&detail, s.protocolCapabilities.unsupportedRetrySummaries(now)[cfg.ID], now)
+	return detail, nil
 }
 
 // handleGetChannelKeys 获取渠道的所有 API Keys
@@ -929,9 +1051,32 @@ func channelKeysForAdmin(cfg *model.Config, storedKeys []*model.APIKey) ([]*mode
 	}}, nil
 }
 
-// oauthSyntheticKeyFields 解析 OAuth 渠道凭证，返回合成 Key 行所需的原始凭证值与备注。
+/**
+ * @brief 为凭证渠道的合成 Key 行取得认证材料与提供商备注。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @return 依次返回原始认证值、备注和错误；解析失败返回错误，不支持的类型返回两个空字符串和 nil。
+ * @note 认证值仅用于内部处理；向外展示前必须按权限掩码。
+ */
 func oauthSyntheticKeyFields(cfg *model.Config) (accessToken, note string, err error) {
 	switch {
+	case cfg.UsesLoomySession():
+		credential, err := loomyauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return "", "", err
+		}
+		return credential.Session, "Loomy session", nil
+	case cfg.UsesAccioOAuth():
+		credential, err := accioauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return "", "", err
+		}
+		return credential.AccessToken, "Accio OAuth AT", nil
+	case cfg.UsesQoderOAuth():
+		credential, err := qoderauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return "", "", err
+		}
+		return credential.AccessToken, "Qoder OAuth AT", nil
 	case cfg.UsesCodeBuddyOAuth():
 		credential, err := codebuddyauth.ParseCredential([]byte(cfg.OAuthCredential))
 		if err != nil {
@@ -967,6 +1112,9 @@ func oauthSyntheticKeyFields(cfg *model.Config) (accessToken, note string, err e
 		if err != nil {
 			return "", "", err
 		}
+		if credential.APIKey == "" {
+			return credential.JWTToken, "ZCode 登录", nil
+		}
 		return credential.APIKey, "Z.ai Coding Plan Key", nil
 	case cfg.UsesCursorOAuth():
 		credential, err := cursorauth.ParseCredential([]byte(cfg.OAuthCredential))
@@ -974,12 +1122,6 @@ func oauthSyntheticKeyFields(cfg *model.Config) (accessToken, note string, err e
 			return "", "", err
 		}
 		return credential.AccessToken, "Cursor session", nil
-	case cfg.UsesZedOAuth():
-		credential, err := zedauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if err != nil {
-			return "", "", err
-		}
-		return credential.AccessToken, "Zed LLM JWT", nil
 	case cfg.UsesVertexOAuth():
 		credential, err := vertexauth.ParseCredential([]byte(cfg.OAuthCredential))
 		if err != nil {
@@ -1060,11 +1202,6 @@ func (s *Server) handleURLToggle(c *gin.Context, disable bool) {
 	urls := cfg.GetURLs()
 	if !slices.Contains(urls, req.URL) {
 		RespondErrorMsg(c, http.StatusBadRequest, "url not found in channel")
-		return
-	}
-
-	if s.urlSelector == nil {
-		RespondErrorMsg(c, http.StatusServiceUnavailable, "url selector not available")
 		return
 	}
 
@@ -1169,17 +1306,10 @@ func (s *Server) handleAPIKeyToggle(c *gin.Context, disable bool) {
 	RespondJSON(c, http.StatusOK, gin.H{"ok": true})
 }
 
-func (s *Server) handleUpdateChannelModelDisabled(c *gin.Context, id int64, modelName string, disabled bool) {
+func (s *Server) handleUpdateChannelModelDisabled(c *gin.Context, cfg *model.Config, version, modelName string, disabled bool) {
 	modelName = strings.TrimSpace(modelName)
 	if modelName == "" {
 		RespondErrorMsg(c, http.StatusBadRequest, "model cannot be empty")
-		return
-	}
-
-	ctx := c.Request.Context()
-	cfg, err := s.store.GetConfig(ctx, id)
-	if err != nil {
-		RespondErrorMsg(c, http.StatusNotFound, "channel not found")
 		return
 	}
 
@@ -1204,18 +1334,66 @@ func (s *Server) handleUpdateChannelModelDisabled(c *gin.Context, id int64, mode
 		return
 	}
 
-	upd, err := s.store.UpdateConfig(ctx, id, cfg)
+	upd, err := s.store.UpdateChannelIfEditVersion(c.Request.Context(), cfg.ID, cfg, nil, false, version, nil)
 	if err != nil {
-		RespondError(c, http.StatusInternalServerError, err)
+		respondChannelEditError(c, err)
 		return
 	}
 
-	s.InvalidateAPIKeysCache(id)
+	s.InvalidateAPIKeysCache(cfg.ID)
 	s.InvalidateChannelListCache()
 	RespondJSON(c, http.StatusOK, upd)
 }
 
+/**
+ * @brief 判断客户端的强 ETag 或通配符是否匹配本次读取的编辑配置。
+ * @param headers 请求头；未携带 If-Match 的客户端可直接编辑。
+ * @param version 当前编辑快照的不透明摘要。
+ * @return 满足前提条件时为 true。
+ */
+func matchesChannelEditVersion(headers http.Header, version string) bool {
+	values := headers.Values("If-Match")
+	if len(values) == 0 {
+		return true
+	}
+	current := `"` + version + `"`
+	for _, line := range values {
+		for tag := range strings.SplitSeq(line, ",") {
+			if tag = strings.TrimSpace(tag); tag == current || tag == "*" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+/**
+ * @brief 将渠道编辑冲突映射为条件请求或普通请求对应的 HTTP 响应。
+ * @param c 当前 HTTP 请求。
+ * @param err 读取或提交编辑快照时的错误。
+ */
+func respondChannelEditError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, model.ErrChannelNotFound):
+		RespondErrorMsg(c, http.StatusNotFound, "channel not found")
+	case errors.Is(err, storage.ErrChannelEditConflict):
+		status := http.StatusConflict
+		if len(c.Request.Header.Values("If-Match")) != 0 {
+			status = http.StatusPreconditionFailed
+		}
+		RespondErrorMsg(c, status, "channel configuration changed; reopen the editor")
+	default:
+		RespondError(c, http.StatusInternalServerError, err)
+	}
+}
+
 // 更新渠道
+/**
+ * @brief 更新渠道开关、单个模型状态或完整编辑表单。
+ * @param c 管理请求、编辑版本和响应上下文。
+ * @param id 目标渠道 ID。
+ * @note 完整编辑省略连通性检测字段时保留原值，并通过编辑版本检查并发修改。
+ */
 func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 	// 解析请求为通用map以支持部分更新
 	var rawReq map[string]any
@@ -1224,22 +1402,34 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 		return
 	}
 
+	existing, oldKeys, version, err := s.store.GetChannelEditSnapshot(c.Request.Context(), id)
+	if err != nil {
+		respondChannelEditError(c, err)
+		return
+	}
+	if !matchesChannelEditVersion(c.Request.Header, version) {
+		RespondErrorMsg(c, http.StatusPreconditionFailed, "channel configuration changed; reopen the editor")
+		return
+	}
+
 	// 检查是否为简单的enabled字段更新
 	if len(rawReq) == 1 {
 		if enabled, ok := rawReq["enabled"].(bool); ok {
-			upd, err := s.store.UpdateChannelEnabled(c.Request.Context(), id, enabled)
+			var upd *model.Config
+			if len(c.Request.Header.Values("If-Match")) == 0 {
+				upd, err = s.store.UpdateChannelEnabled(c.Request.Context(), id, enabled)
+			} else {
+				existing.Enabled = enabled
+				upd, err = s.store.UpdateChannelIfEditVersion(c.Request.Context(), id, existing, nil, false, version, nil)
+			}
 			if err != nil {
-				if strings.Contains(err.Error(), "not found") {
-					RespondError(c, http.StatusNotFound, fmt.Errorf("channel not found"))
-				} else {
-					RespondError(c, http.StatusInternalServerError, err)
-				}
+				respondChannelEditError(c, err)
 				return
 			}
 			if enabled {
 				s.clearAllChannelCooldowns(c.Request.Context(), id)
 			}
-			if upd.UsesXAIOAuth() && s.xaiCredentials != nil {
+			if upd.UsesXAIOAuth() {
 				s.xaiCredentials.invalidate(id)
 			}
 			// enabled 状态变更影响渠道选择，必须立即失效缓存
@@ -1253,15 +1443,9 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 		modelName, hasModel := rawReq["model"].(string)
 		disabled, hasDisabled := rawReq["disabled"].(bool)
 		if hasModel && hasDisabled {
-			s.handleUpdateChannelModelDisabled(c, id, modelName, disabled)
+			s.handleUpdateChannelModelDisabled(c, existing, version, modelName, disabled)
 			return
 		}
-	}
-
-	existing, err := s.store.GetConfig(c.Request.Context(), id)
-	if err != nil {
-		RespondError(c, http.StatusNotFound, fmt.Errorf("channel not found"))
-		return
 	}
 
 	// 处理完整更新：重新序列化为ChannelRequest
@@ -1303,6 +1487,7 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 			return
 		}
 	}
+	req.APIKeys = req.normalizeAPIKeys()
 	if existing.UsesOAuth() {
 		if req.AuthType != existing.GetAuthType() {
 			RespondErrorMsg(c, http.StatusConflict, "OAuth channel auth_type is read-only")
@@ -1313,12 +1498,11 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 		// 只校验形状不校验具体值：后台自动刷新会在编辑器打开期间轮换 AT，
 		// 比对当前掩码值会把正常保存误判成改写凭证（保存报 409）。
 		// 掩码不可逆，任何掩码形状的值都无法还原成可用凭证。
-		submittedKeys := req.normalizeAPIKeys()
-		if len(submittedKeys) > 1 {
+		if len(req.APIKeys) > 1 {
 			RespondErrorMsg(c, http.StatusConflict, "OAuth channel accepts at most one synthetic API key row")
 			return
 		}
-		if len(submittedKeys) == 1 && !util.IsMaskedAPIKey(submittedKeys[0].APIKey) {
+		if len(req.APIKeys) == 1 && !util.IsMaskedAPIKey(req.APIKeys[0].APIKey) {
 			RespondErrorMsg(c, http.StatusConflict, "OAuth channel API keys are read-only")
 			return
 		}
@@ -1335,21 +1519,21 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 			}
 		}
 	}
-	var oldKeys []*model.APIKey
+	if req.Weight == nil {
+		weight := existing.Weight
+		req.Weight = &weight
+	}
+	if req.ReachabilityEnabled == nil {
+		req.ReachabilityEnabled = &existing.ReachabilityEnabled
+	}
+	if req.ReachabilityIntervalMinutes == nil {
+		req.ReachabilityIntervalMinutes = &existing.ReachabilityIntervalMinutes
+	}
 	if !existing.UsesOAuth() {
-		oldKeys, err = s.getAPIKeys(c.Request.Context(), id)
-		if err != nil {
-			RespondError(c, http.StatusInternalServerError, err)
-			return
-		}
-		submittedKeys := req.normalizeAPIKeys()
-		preserveOmittedAPIKeyMetadata(submittedKeys, oldKeys)
-		req.APIKeys = submittedKeys
-		req.APIKey = strings.Join(apiKeyStrings(submittedKeys), ",")
+		preserveOmittedAPIKeyMetadata(req.APIKeys, oldKeys)
 	}
 	// Normalize submitted scopes before validation so a stale editor cannot
 	// resurrect models that were removed from the channel in the meantime.
-	req.APIKeys = req.normalizeAPIKeys()
 	normalizeAPIKeyScopesForModels(req.APIKeys, req.Models)
 	req.APIKey = strings.Join(apiKeyStrings(req.APIKeys), ",")
 
@@ -1362,6 +1546,7 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 		RespondErrorMsg(c, http.StatusConflict, "OpenCode channels cannot use management_account")
 		return
 	}
+	var mergeManagement func(string) (string, error)
 	managementChanged := false
 	if req.managementAccountSet {
 		// Sub2API login creates a real upstream session. Run it only after every
@@ -1383,11 +1568,13 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 			return
 		}
 		managementChanged = nextManagement != existing.OAuthCredential
-		req.ManagementAccount = resolvedManagement
+		mergeManagement = func(current string) (string, error) {
+			_, raw, err := mergeChannelManagementSettings(current, resolvedManagement)
+			return raw, err
+		}
 	}
 
-	newKeys := req.normalizeAPIKeys()
-	normalizeAPIKeyScopesForModels(newKeys, req.Models)
+	newKeys := req.APIKeys
 	keyStrategy := strings.TrimSpace(req.KeyStrategy)
 	if keyStrategy == "" {
 		keyStrategy = channelKeyStrategy(oldKeys)
@@ -1404,88 +1591,52 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 		}
 	}
 
-	notesByIndex := make(map[int]string)
-	scopesByIndex := make(map[int]model.APIKeyModelScope)
-	multipliersByIndex := make(map[int]float64)
-	prioritiesByIndex := make(map[int]int)
+	routingChanged, otherKeyMetadataChanged := false, false
 	if !keyChanged {
 		for i, oldKey := range oldKeys {
-			if newKeys[i].Priority != nil && *newKeys[i].Priority != oldKey.Priority {
-				prioritiesByIndex[oldKey.KeyIndex] = *newKeys[i].Priority
+			if newKeys[i].CostMultiplier == nil {
+				newKeys[i].CostMultiplier = &oldKey.CostMultiplier
 			}
-			if oldKey.Note != newKeys[i].Note {
-				notesByIndex[oldKey.KeyIndex] = newKeys[i].Note
-			}
-			if newKeys[i].CostMultiplier != nil && *newKeys[i].CostMultiplier != oldKey.CostMultiplier {
-				multipliersByIndex[oldKey.KeyIndex] = *newKeys[i].CostMultiplier
-			}
-			if !slices.Equal(oldKey.AllowedModels, newKeys[i].AllowedModels) ||
-				!slices.Equal(oldKey.DetectedModels, newKeys[i].DetectedModels) || oldKey.ModelScopeEmpty != newKeys[i].ModelScopeEmpty || oldKey.ModelScopeAuto != newKeys[i].ModelScopeAuto {
-				scopesByIndex[oldKey.KeyIndex] = model.APIKeyModelScope{
-					AllowedModels:   append([]string(nil), newKeys[i].AllowedModels...),
-					DetectedModels:  append([]string(nil), newKeys[i].DetectedModels...),
-					ModelScopeAuto:  newKeys[i].ModelScopeAuto,
-					ModelScopeEmpty: newKeys[i].ModelScopeEmpty,
-					// Only preserve a manually disabled key. A key disabled because
-					// its previous scope became empty is re-enabled by an explicit
-					// scope edit.
-					Disabled: (oldKey.Disabled && !oldKey.ModelScopeEmpty) || newKeys[i].ModelScopeEmpty,
-				}
-			}
+			key := newKeys[i]
+			routingChanged = routingChanged || apiKeyPriority(key) != oldKey.Priority ||
+				submittedWeight(key.Weight) != oldKey.Weight
+			otherKeyMetadataChanged = otherKeyMetadataChanged || oldKey.Note != key.Note ||
+				apiKeyCostMultiplier(key) != oldKey.CostMultiplier ||
+				!slices.Equal(oldKey.AllowedModels, key.AllowedModels) ||
+				!slices.Equal(oldKey.DetectedModels, key.DetectedModels) ||
+				oldKey.ModelScopeEmpty != key.ModelScopeEmpty || oldKey.ModelScopeAuto != key.ModelScopeAuto
 		}
 	}
-	noteChanged := len(notesByIndex) > 0
-	modelsChanged := len(scopesByIndex) > 0
-	multiplierChanged := len(multipliersByIndex) > 0
-
-	// [INFO] 修复 (2025-10-11): 检测策略变化
-	strategyChanged := false
-	if !keyChanged && len(oldKeys) > 0 && len(newKeys) > 0 {
-		// Key内容未变化时，检查策略是否变化
-		oldStrategy := oldKeys[0].KeyStrategy
-		if oldStrategy == "" {
-			oldStrategy = model.KeyStrategySequential
-		}
-		strategyChanged = oldStrategy != keyStrategy
-	}
+	strategyChanged := len(oldKeys) > 0 && keyStrategy != channelKeyStrategy(oldKeys)
 
 	// OAuth 渠道倍率经合成 Key 行回传；未提交时保留现值，避免 UpdateConfig 无条件覆盖成 0。
 	if existing.UsesOAuth() {
-		submitted := req.normalizeAPIKeys()
-		if len(submitted) == 0 || submitted[0].CostMultiplier == nil {
+		if len(req.APIKeys) == 0 || req.APIKeys[0].CostMultiplier == nil {
 			multiplier := existing.CostMultiplier
-			if len(submitted) == 0 {
+			if len(req.APIKeys) == 0 {
 				req.APIKeys = []ChannelAPIKeyRequest{{CostMultiplier: &multiplier}}
 			} else {
-				submitted[0].CostMultiplier = &multiplier
-				req.APIKeys = submitted
+				req.APIKeys[0].CostMultiplier = &multiplier
 			}
 		}
 	}
 
 	var apiKeys []*model.APIKey
-	if keyChanged {
-		existingByValue := make(map[string][]*model.APIKey, len(oldKeys))
-		for _, oldKey := range oldKeys {
-			if oldKey != nil {
-				existingByValue[oldKey.APIKey] = append(existingByValue[oldKey.APIKey], oldKey)
-			}
-		}
-		nextOccurrence := make(map[string]int, len(existingByValue))
+	if keyChanged || routingChanged || otherKeyMetadataChanged || strategyChanged {
+		// 同值 Key 的运行状态由存储在事务内合并。
 
 		// 批量创建新的API Keys（优化：单次事务插入替代循环单条插入）
 		now := time.Now()
 		apiKeys = make([]*model.APIKey, 0, len(newKeys))
 		for i, key := range newKeys {
-			var wasDisabled bool
-			occurrence := nextOccurrence[key.APIKey]
-			if matches := existingByValue[key.APIKey]; occurrence < len(matches) {
-				wasDisabled = matches[occurrence].Disabled && !matches[occurrence].ModelScopeEmpty
-				nextOccurrence[key.APIKey] = occurrence + 1
+
+			index := i
+			if !keyChanged {
+				index = oldKeys[i].KeyIndex
 			}
 			apiKeys = append(apiKeys, &model.APIKey{
 				ChannelID:       id,
-				KeyIndex:        i,
+				KeyIndex:        index,
 				APIKey:          key.APIKey,
 				Note:            key.Note,
 				AllowedModels:   append([]string(nil), key.AllowedModels...),
@@ -1493,79 +1644,39 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 				ModelScopeAuto:  key.ModelScopeAuto,
 				ModelScopeEmpty: key.ModelScopeEmpty,
 				KeyStrategy:     keyStrategy,
-				Disabled:        wasDisabled || key.ModelScopeEmpty,
+				Disabled:        key.ModelScopeEmpty,
 				CostMultiplier:  apiKeyCostMultiplier(key),
 				Priority:        apiKeyPriority(key),
+				Weight:          submittedWeight(key.Weight),
 				CreatedAt:       model.JSONTime{Time: now},
 				UpdatedAt:       model.JSONTime{Time: now},
 			})
 		}
 	}
-	var upd *model.Config
-	if keyChanged {
-		upd, err = s.store.UpdateConfigWithAPIKeys(c.Request.Context(), id, req.ToConfig(), apiKeys)
-	} else {
-		upd, err = s.store.UpdateConfig(c.Request.Context(), id, req.ToConfig())
-	}
+	upd, err := s.store.UpdateChannelIfEditVersion(c.Request.Context(), id, req.ToConfig(), apiKeys, keyChanged, version, mergeManagement)
 	if err != nil {
-		RespondError(c, http.StatusInternalServerError, err)
+		respondChannelEditError(c, err)
 		return
 	}
-	// Later metadata/account writes may fail after the channel has committed.
-	defer s.InvalidateChannelListCache()
-	defer s.InvalidateAPIKeysCache(id)
-	if existing.UsesXAIOAuth() && s.xaiCredentials != nil {
+	s.InvalidateChannelListCache()
+	s.InvalidateAPIKeysCache(id)
+	if existing.UsesXAIOAuth() {
 		s.xaiCredentials.invalidate(id)
 	}
-	if !existing.UsesOAuth() && !keyChanged {
-		// Key内容未变化：策略和备注都是独立元数据，不能重建 Key 导致禁用状态丢失。
-		if strategyChanged {
-			if err := s.store.UpdateAPIKeysStrategy(c.Request.Context(), id, keyStrategy); err != nil {
-				log.Printf("[WARN] 批量更新API Key策略失败 (channel=%d): %v", id, err)
-			}
-		}
-		if noteChanged {
-			if err := s.store.UpdateAPIKeyNotes(c.Request.Context(), id, notesByIndex); err != nil {
-				log.Printf("[WARN] 批量更新API Key备注失败 (channel=%d): %v", id, err)
-			}
-		}
-		if len(prioritiesByIndex) > 0 {
-			if err := s.store.UpdateAPIKeyPriorities(c.Request.Context(), id, prioritiesByIndex); err != nil {
-				RespondError(c, http.StatusInternalServerError, fmt.Errorf("update API key priorities: %w", err))
-				return
-			}
-		}
-		if multiplierChanged {
-			if err := s.store.UpdateAPIKeyCostMultipliers(c.Request.Context(), id, multipliersByIndex); err != nil {
-				RespondError(c, http.StatusInternalServerError, fmt.Errorf("update API key cost multipliers: %w", err))
-				return
-			}
-		}
-		if modelsChanged {
-			if err := s.store.UpdateAPIKeyModelScopes(c.Request.Context(), id, scopesByIndex); err != nil {
-				RespondError(c, http.StatusInternalServerError, fmt.Errorf("update API key model scopes: %w", err))
-				return
-			}
-		}
-	}
-	if req.managementAccountSet {
-		if _, err := s.channelManagement.SaveSettings(c.Request.Context(), upd, req.ManagementAccount); err != nil {
-			respondChannelManagementError(c, err)
-			return
-		}
-	}
 
-	// 仅调整优先级不代表凭据已经恢复，保留禁用和冷却状态。
+	// 仅调整优先级或权重不代表凭据已经恢复，保留禁用和冷却状态。
 	before, after := existing.Clone(), upd.Clone()
+	routingChanged = routingChanged || before.Weight != after.Weight
 	after.UpdatedAt = before.UpdatedAt
+	after.Weight = before.Weight
 	if !existing.UsesOAuth() {
 		// API Key 渠道的旧渠道倍率会被 ToConfig 归一为 1，实际计费只读取 Key 倍率。
 		after.CostMultiplier = before.CostMultiplier
 	}
-	priorityOnly := len(prioritiesByIndex) > 0 && !keyChanged && !strategyChanged &&
-		!noteChanged && !modelsChanged && !multiplierChanged && !managementChanged &&
+	routingOnly := routingChanged && !keyChanged && !strategyChanged &&
+		!otherKeyMetadataChanged && !managementChanged &&
 		reflect.DeepEqual(before, after)
-	if !priorityOnly {
+	if !routingOnly {
 		s.clearAllChannelCooldowns(c.Request.Context(), id)
 	}
 	if keyChanged || protocolCapabilityConfigChanged(existing, upd) {
@@ -1574,9 +1685,7 @@ func (s *Server) handleUpdateChannel(c *gin.Context, id int64) {
 	}
 
 	// URL 更新后立即清理失效的 URL 状态（内存+数据库同步）
-	if s.urlSelector != nil {
-		s.urlSelector.PruneChannel(id, upd.GetURLs())
-	}
+	s.urlSelector.PruneChannel(id, upd.GetURLs())
 	// 同步清理数据库中已移除URL的禁用状态记录
 	s.cleanupOrphanedURLStates(c.Request.Context(), id, upd.GetURLs())
 
@@ -1609,6 +1718,10 @@ func preserveOmittedAPIKeyMetadata(submitted []ChannelAPIKeyRequest, existing []
 			if submitted[i].Priority == nil {
 				priority := oldKey.Priority
 				submitted[i].Priority = &priority
+			}
+			if submitted[i].Weight == nil {
+				weight := oldKey.Weight
+				submitted[i].Weight = &weight
 			}
 			if !submitted[i].detectedModelsSet {
 				submitted[i].DetectedModels = append([]string(nil), oldKey.DetectedModels...)
@@ -1653,12 +1766,8 @@ func normalizeAPIKeyScopesForModels(keys []ChannelAPIKeyRequest, entries []model
 
 // resetAllChannelCooldowns 清除渠道、Key、模型和 URL 冷却，并立即失效相关缓存。
 func (s *Server) resetAllChannelCooldowns(ctx context.Context, channelID int64) error {
-	if s.cooldownManager == nil {
-		s.invalidateChannelRelatedCache(channelID)
-		return fmt.Errorf("cooldown manager is not initialized")
-	}
 	err := s.cooldownManager.ClearAllCooldowns(ctx, channelID)
-	if err == nil && s.urlSelector != nil {
+	if err == nil {
 		s.urlSelector.ClearCooldowns(channelID)
 	}
 	s.invalidateChannelRelatedCache(channelID)
@@ -1667,10 +1776,6 @@ func (s *Server) resetAllChannelCooldowns(ctx context.Context, channelID int64) 
 
 // clearAllChannelCooldowns 用于配置更新后的尽力清理；失败不回滚已提交的配置。
 func (s *Server) clearAllChannelCooldowns(ctx context.Context, channelID int64) {
-	if s.cooldownManager == nil {
-		s.invalidateChannelRelatedCache(channelID)
-		return
-	}
 	if err := s.resetAllChannelCooldowns(ctx, channelID); err != nil {
 		log.Printf("[WARN] 清除渠道全部冷却状态失败 (channel=%d): %v", channelID, err)
 	}
@@ -1702,9 +1807,6 @@ func (s *Server) handleDeleteChannel(c *gin.Context, id int64) {
 
 // cleanupOrphanedURLStates 清理数据库中已移除URL的禁用状态记录，失败仅警告不影响主流程
 func (s *Server) cleanupOrphanedURLStates(ctx context.Context, channelID int64, keepURLs []string) {
-	if s.store == nil {
-		return
-	}
 
 	if err := s.store.CleanupOrphanedURLStates(ctx, channelID, keepURLs); err != nil {
 		log.Printf("[WARN] 清理孤立URL状态失败 (channel=%d, urls=%d): %v", channelID, len(keepURLs), err)
@@ -2125,6 +2227,7 @@ func (s *Server) HandleBatchPatchChannels(c *gin.Context) {
 	var req struct {
 		ChannelIDs            []int64            `json:"channel_ids"`
 		Priority              *int               `json:"priority"`
+		Weight                *int               `json:"weight"`
 		CostMultiplier        *float64           `json:"cost_multiplier"`
 		DailyCostLimit        *float64           `json:"daily_cost_limit"`
 		RPMLimit              *int               `json:"rpm_limit"`
@@ -2147,6 +2250,7 @@ func (s *Server) HandleBatchPatchChannels(c *gin.Context) {
 
 	patch, err := (model.BatchConfigPatch{
 		Priority:              req.Priority,
+		Weight:                req.Weight,
 		CostMultiplier:        req.CostMultiplier,
 		DailyCostLimit:        req.DailyCostLimit,
 		RPMLimit:              req.RPMLimit,
@@ -2275,9 +2379,6 @@ func normalizeBatchChannelIDs(rawIDs []int64) []int64 {
 }
 
 func (s *Server) reloadAuthTokensAfterChannelDeletion() error {
-	if s.authService == nil {
-		return nil
-	}
 	if err := s.authService.ReloadAuthTokens(); err != nil {
 		return fmt.Errorf("reload API tokens after channel deletion: %w", err)
 	}
@@ -2335,34 +2436,23 @@ func (s *Server) disableChannelIfOAuthSnapshotMatches(
 	return true, nil
 }
 
+/**
+ * @brief 清理已删除渠道的运行态，释放凭证、套餐与调度缓存。
+ * @param cfg 已从存储删除的渠道快照。
+ */
 func (s *Server) removeDeletedChannelRuntimeState(cfg *model.Config) {
 	id := cfg.ID
 	s.protocolCapabilities.clearChannels(id)
-	if s.keySelector != nil {
-		s.keySelector.RemoveChannelCounter(id)
-	}
-	if s.urlSelector != nil {
-		s.urlSelector.RemoveChannel(id)
-	}
-	if s.channelRPMLimiter != nil {
-		s.channelRPMLimiter.Remove(id)
-	}
-	if s.codexCredentials != nil {
-		s.codexCredentials.invalidate(id)
-	}
-	if s.antigravityCredentials != nil {
-		s.antigravityCredentials.invalidate(id)
-	}
-	if cfg.UsesXAIOAuth() && s.xaiCredentials != nil {
+	s.keySelector.RemoveChannelCounter(id)
+	s.urlSelector.RemoveChannel(id)
+	s.channelRPMLimiter.Remove(id)
+	s.codexCredentials.invalidate(id)
+	s.antigravityCredentials.invalidate(id)
+	if cfg.UsesXAIOAuth() {
 		s.xaiCredentials.invalidate(id)
 	}
-	if s.anthropicCredentials != nil {
-		s.anthropicCredentials.invalidate(id)
-	}
-	if s.zedCredentials != nil {
-		s.zedCredentials.invalidate(id)
-	}
-	if s.vertexCredentials != nil {
-		s.vertexCredentials.invalidate(id)
-	}
+	s.anthropicCredentials.invalidate(id)
+	s.zaiCredentials.invalidate(id)
+	s.invalidateZAIPlans(id)
+	s.vertexCredentials.invalidate(id)
 }

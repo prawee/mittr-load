@@ -7,16 +7,20 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tidwall/gjson"
 
 	"ccLoad/internal/protocol"
 	"ccLoad/internal/protocol/builtin"
+	"ccLoad/internal/util"
 )
 
 func TestXAIResponsesReasoningStreamContract(t *testing.T) {
@@ -52,7 +56,7 @@ data: {"type":"response.completed","sequence_number":5,"response":{"id":"resp_xa
 	var translated bytes.Buffer
 	counts := make(map[string]int)
 	var nextSequence int64
-	for _, frame := range strings.Split(string(normalized), "\n\n") {
+	for frame := range strings.SplitSeq(string(normalized), "\n\n") {
 		if frame == "" {
 			continue
 		}
@@ -181,7 +185,7 @@ data: {"type":"response.completed","response":{"id":"resp_xai","status":"complet
 			}
 			var events []string
 			var payloads []gjson.Result
-			for _, frame := range strings.Split(gotStream, "\n\n") {
+			for frame := range strings.SplitSeq(gotStream, "\n\n") {
 				if frame == "" {
 					continue
 				}
@@ -452,10 +456,7 @@ func (w *streamStatsResponseWriter) WriteHeader(status int) {
 func (w *streamStatsResponseWriter) Write(p []byte) (int, error) {
 	w.writeCalls++
 	if w.writeErr != nil {
-		n := w.writeBytes
-		if n > len(p) {
-			n = len(p)
-		}
+		n := min(w.writeBytes, len(p))
 		return n, w.writeErr
 	}
 	return w.body.Write(p)
@@ -597,6 +598,101 @@ func TestDeferredResponseWriterTracksCommittedOutput(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证上游沉默、仅有元数据、以及正文后的注释均不会阻断 Responses 保活。
+ * @param t 测试上下文。
+ */
+func TestResponsesHTTPIdleKeepalive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, upstream := io.Pipe()
+		defer func() { _ = upstream.Close() }()
+		req := &requestContext{
+			ctx: t.Context(), startTime: time.Now(), isStreaming: true,
+			transformPlan: protocol.TransformPlan{
+				ClientProtocol: protocol.Codex, UpstreamProtocol: protocol.Codex,
+				RequestFamily: protocol.RequestFamilyResponses,
+			},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK, Body: reader,
+			Header: http.Header{"Content-Type": {"text/event-stream"}},
+		}
+		w := httptest.NewRecorder()
+		stats := &streamReadStats{}
+		attachFirstByteDetector(req, resp, stats, nil)
+		finished := make(chan error, 1)
+		var result *fwResult
+		go func() {
+			var err error
+			result, _, err = (&Server{}).handleSuccessResponse(req, resp, resp.Header.Clone(), w, util.ProtocolCodex, stats, nil)
+			finished <- err
+		}()
+		send := func(data string) {
+			t.Helper()
+			if _, err := io.WriteString(upstream, data+"\n\n"); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		time.Sleep(16 * time.Second)
+		send(`data: {"type":"response.created","response":{"id":"resp_1"}}`)
+		time.Sleep(6 * time.Second)
+		send(`data: {"type":"response.output_text.delta","delta":"ok"}`)
+		time.Sleep(8 * time.Second)
+		send(": ping")
+		time.Sleep(3 * time.Second)
+		send(`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`)
+		if err := <-finished; err != nil {
+			t.Fatal(err)
+		}
+		if result.FirstByteTime != 22 {
+			t.Fatalf("first output = %v seconds, want 22", result.FirstByteTime)
+		}
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		for _, typ := range []string{"keepalive", "keepalive", "response.created", "response.output_text.delta", "", "keepalive", "response.completed"} {
+			frame, ok := nextSSEEvent(w.Body)
+			_, data := parseSSEEventChunk(frame)
+			if !ok || gjson.GetBytes(data, "type").String() != typ {
+				t.Fatalf("expected %q, got %q", typ, frame)
+			}
+		}
+		if w.Body.Len() != 0 {
+			t.Fatalf("unexpected SSE output after completion: %s", w.Body)
+		}
+	})
+}
+
+/**
+ * @brief 上游首帧迟迟未到且下游心跳写失败时，中断读取并保留下游错误，不触发上游冷却。
+ * @param t 测试上下文。
+ */
+func TestResponsesHTTPKeepaliveWriteFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, upstream := io.Pipe()
+		defer func() { _ = upstream.Close() }()
+		req := &requestContext{
+			ctx: t.Context(), startTime: time.Now(), isStreaming: true,
+			transformPlan: protocol.TransformPlan{
+				ClientProtocol: protocol.Codex, UpstreamProtocol: protocol.Codex,
+				RequestFamily: protocol.RequestFamilyResponses,
+			},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK, Body: reader,
+			Header: http.Header{"Content-Type": {"text/event-stream"}},
+		}
+		w := &streamStatsResponseWriter{writeErr: io.ErrClosedPipe}
+		result, _, err := (&Server{}).handleSuccessResponse(req, resp, resp.Header.Clone(), w, util.ProtocolCodex, &streamReadStats{}, nil)
+		if !errors.Is(err, io.ErrClosedPipe) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected downstream cancellation with original write error, got %v", err)
+		}
+		if w.writeCalls != 1 || result.ResponseCommitted || result.StreamDiagMsg != "" || result.FirstByteTime != 0 {
+			t.Fatalf("writes=%d, result=%+v", w.writeCalls, result)
+		}
+	})
+}
+
 func TestHandleSuccessResponseTracksRawStreamAndClientCancel(t *testing.T) {
 	const body = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
 	reqCtx := &requestContext{
@@ -615,7 +711,7 @@ func TestHandleSuccessResponseTracksRawStreamAndClientCancel(t *testing.T) {
 	}
 	attachFirstByteDetector(reqCtx, resp, readStats, nil)
 	target := &streamStatsResponseWriter{}
-	result, _, err := (&Server{}).handleSuccessResponse(
+	result, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 		reqCtx, resp, resp.Header.Clone(), target, "openai", readStats, nil,
 	)
 	if err == nil || !errors.Is(err, context.Canceled) {
@@ -624,7 +720,7 @@ func TestHandleSuccessResponseTracksRawStreamAndClientCancel(t *testing.T) {
 	if result == nil || result.StreamDiagMsg != "" {
 		t.Fatalf("client cancellation should keep StreamDiagMsg empty, result=%#v", result)
 	}
-	if !strings.Contains(err.Error(), "流时序:") || !strings.Contains(err.Error(), "下游最后写入") {
+	if !strings.Contains(err.Error(), "last read=") || !strings.Contains(err.Error(), "write=") {
 		t.Fatalf("client cancellation error lacks timing diagnostics: %v", err)
 	}
 	if readStats.lastReadSec <= 0 || readStats.downstreamBytes != int64(len(body)) ||
@@ -661,7 +757,7 @@ func TestHandleSuccessResponseTracksTranslatedStream(t *testing.T) {
 	target := &streamStatsResponseWriter{}
 	registry := protocol.NewRegistry()
 	builtin.Register(registry)
-	result, _, err := (&Server{protocolRegistry: registry}).handleSuccessResponse(
+	result, _, err := (newTestServer(&Server{protocolRegistry: registry})).handleSuccessResponse(
 		reqCtx, resp, resp.Header.Clone(), target, "openai", readStats, nil,
 	)
 	if err != nil {
@@ -855,37 +951,53 @@ func TestStreamTransformSSEEventsUntil_ReassemblesLongLinesAndMultipleEvents(t *
 	}
 }
 
+/**
+ * @brief 验证畸形 Codex 流修复后以独立事件转发，并保留 LF 或 CRLF 的线上分隔。
+ * @param t 测试上下文。
+ */
 func TestCodexFramingReaderFeedsSSETransformDistinctEvents(t *testing.T) {
-	input := readCodexMalformedSSEFixture(t)
-	var events [][]byte
-	recorder := newRecorder()
-	err := streamTransformSSEEventsUntil(
-		context.Background(),
-		newCodexSSEFramingReader(bytes.NewReader(input)),
-		recorder,
-		func(rawEvent []byte) error {
-			events = append(events, bytes.Clone(rawEvent))
-			return nil
-		},
-		func(rawEvent []byte) ([][]byte, error) { return [][]byte{rawEvent}, nil },
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("streamTransformSSEEventsUntil() error = %v", err)
+	// 样例可能被 Git 转成 CRLF；显式构造两种合法换行，避免测试依赖检出配置。
+	fixture := bytes.ReplaceAll(readCodexMalformedSSEFixture(t), []byte("\r\n"), []byte("\n"))
+	wantTypes := []string{
+		"response.created", "response.in_progress", "response.output_item.added",
+		"response.reasoning_summary_part.added", "response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.done",
 	}
-	if len(events) != 6 {
-		t.Fatalf("event count=%d, want 6", len(events))
-	}
-	for i, event := range events {
-		if !bytes.HasSuffix(event, []byte("\n\n")) {
-			t.Fatalf("event %d is not independently framed: %q", i, event)
-		}
-		if !bytes.Contains(event, []byte("event: response.")) || !bytes.Contains(event, []byte("data: {")) {
-			t.Fatalf("event %d missing Codex event/data fields: %q", i, event)
-		}
-	}
-	if got := strings.Count(recorder.Body.String(), "\n\n"); got != 6 {
-		t.Fatalf("output frame count=%d, want 6; body=%q", got, recorder.Body.String())
+	for _, newline := range []struct{ name, value string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
+		t.Run(newline.name, func(t *testing.T) {
+			input := bytes.ReplaceAll(fixture, []byte("\n"), []byte(newline.value))
+			var events [][]byte
+			recorder := newRecorder()
+			err := streamTransformSSEEventsUntil(
+				context.Background(),
+				newCodexSSEFramingReader(bytes.NewReader(input)),
+				recorder,
+				func(rawEvent []byte) error {
+					events = append(events, bytes.Clone(rawEvent))
+					return nil
+				},
+				func(rawEvent []byte) ([][]byte, error) { return [][]byte{rawEvent}, nil },
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("streamTransformSSEEventsUntil() error = %v", err)
+			}
+			if len(events) != len(wantTypes) {
+				t.Fatalf("event count=%d, want %d", len(events), len(wantTypes))
+			}
+			for i, event := range events {
+				if !bytes.HasSuffix(event, []byte(newline.value+newline.value)) || firstSSEEventEnd(event) != len(event) {
+					t.Fatalf("event %d is not independently framed: %q", i, event)
+				}
+				eventType, data := parseSSEEventChunk(event)
+				if eventType != wantTypes[i] || !gjson.ValidBytes(data) || gjson.GetBytes(data, "type").String() != wantTypes[i] {
+					t.Fatalf("event %d type=%q data=%s, want %q", i, eventType, data, wantTypes[i])
+				}
+			}
+			if !bytes.Equal(recorder.Body.Bytes(), bytes.Join(events, nil)) {
+				t.Fatalf("forwarded stream differs from the independently framed events: %q", recorder.Body.Bytes())
+			}
+		})
 	}
 }
 
@@ -965,5 +1077,77 @@ func TestStreamTransformSSEEventsUntil_ClosesReaderOnContextCancel(t *testing.T)
 	case <-time.After(200 * time.Millisecond):
 		_ = reader.Close()
 		t.Fatal("stream transform did not unblock Read after context cancellation")
+	}
+}
+
+/**
+ * @brief 记录每次上游请求是否复用了已有物理连接的 RoundTripper。
+ */
+type connReuseRecorder struct {
+	base   http.RoundTripper ///< 实际发送请求的 transport
+	mu     sync.Mutex        ///< 保护 reused
+	reused []bool            ///< 按请求顺序记录 GotConnInfo.Reused
+}
+
+/**
+ * @brief 附加 httptrace 后转发请求。
+ * @param req 上游请求
+ * @return 上游响应
+ * @return 底层 transport 错误
+ */
+func (r *connReuseRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		r.mu.Lock()
+		r.reused = append(r.reused, info.Reused)
+		r.mu.Unlock()
+	}}
+	return r.base.RoundTrip(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+}
+
+func TestProxy_TerminatedAnthropicStreamReusesUpstreamConnection(t *testing.T) {
+	t.Parallel()
+	const sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-reuse\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	// 终止事件先 flush，HTTP/1.1 chunked 结尾稍后才到，网关停止读取时连接上仍有未读正文。
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sse)
+		w.(http.Flusher).Flush()
+		time.Sleep(20 * time.Millisecond)
+	}))
+	t.Cleanup(upstream.Close)
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{path: "/v1/messages", body: map[string]any{"max_tokens": 16, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}},
+		{path: "/v1/chat/completions", body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hi"}}}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			t.Parallel()
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "reuse", upstreamProtocol: util.ProtocolAnthropic, models: "claude-reuse", apiKey: "sk-reuse",
+			}}, map[int]string{0: upstream.URL})
+			// 单连接上限让第二个请求等待第一条连接归还或关闭，结果与后台排空的调度时机无关。
+			transport := &http.Transport{MaxConnsPerHost: 1}
+			t.Cleanup(transport.CloseIdleConnections)
+			recorder := &connReuseRecorder{base: transport}
+			env.server.client = &http.Client{Transport: recorder}
+			tc.body["model"], tc.body["stream"] = "claude-reuse", true
+			for range 2 {
+				if response := doProxyRequest(t, env.engine, tc.path, tc.body, nil); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "hi") {
+					t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+				}
+			}
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			if len(recorder.reused) != 2 || !recorder.reused[1] {
+				t.Fatalf("second upstream request reused=%v, want the terminated stream's connection", recorder.reused)
+			}
+		})
 	}
 }

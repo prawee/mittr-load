@@ -2,13 +2,116 @@ package chat_completions
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
 
 	"ccLoad/internal/protocol/cliproxy/signature"
 )
+
+func TestConvertOpenAIRequestToGemini_StopSequences(t *testing.T) {
+	for _, tc := range []struct {
+		stop string
+		want []string
+	}{
+		{`"END"`, []string{"END"}},
+		{`["A","",4,null,"\n"]`, []string{"A", "\n"}},
+		{`null`, nil},
+		{`[]`, nil},
+		{`""`, nil},
+	} {
+		t.Run(tc.stop, func(t *testing.T) {
+			raw := []byte(`{"messages":[{"role":"user","content":"hello"}],"stop":` + tc.stop + `}`)
+			out, err := ConvertOpenAIRequestToGemini("gemini-2.5-pro", raw, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stops := ojson.GetBytes(out, "generationConfig.stopSequences")
+			if tc.want == nil {
+				if stops.Exists() {
+					t.Fatalf("stopSequences unexpectedly present: %s", out)
+				}
+				return
+			}
+			var got []string
+			for _, item := range stops.Array() {
+				got = append(got, item.String())
+			}
+			if !stops.IsArray() || !slices.Equal(got, tc.want) {
+				t.Fatalf("stopSequences = %s, want %q", stops.Raw, tc.want)
+			}
+		})
+	}
+}
+
+func TestConvertOpenAIRequestToGemini_ValidatesToolCallArguments(t *testing.T) {
+	tests := []struct {
+		name, arguments, wantObject, wrapped string
+	}{
+		{name: "object", arguments: `,"arguments":"  {\"amount\":9007199254740993}  "`, wantObject: `{"amount":9007199254740993}`},
+		{name: "missing", wantObject: "{}"},
+		{name: "blank", arguments: `,"arguments":"   "`, wantObject: "{}"},
+		{name: "null", arguments: `,"arguments":null`, wantObject: "{}"},
+		{name: "array", arguments: `,"arguments":"[1,2]"`, wrapped: "[1,2]"},
+		{name: "truncated", arguments: `,"arguments":"  {\"p\":1  "`, wrapped: `  {"p":1  `},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := []byte(`{"messages":[
+				{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read"` + tt.arguments + `}}]},
+				{"role":"tool","tool_call_id":"call_1","content":"ok"}
+			]}`)
+			out, err := ConvertOpenAIRequestToGemini("gemini-3-flash", request, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := ojson.GetBytes(out, "contents.0.parts.0.functionCall.args")
+			if !ojson.ValidBytes(out) || !args.IsObject() {
+				t.Fatalf("expected valid Gemini request with object arguments: %s", out)
+			}
+			if tt.wantObject != "" && args.Raw != tt.wantObject || tt.wrapped != "" && args.Get("params").Str != tt.wrapped {
+				t.Fatalf("translated args = %s, want object %q or params %q", args.Raw, tt.wantObject, tt.wrapped)
+			}
+		})
+	}
+}
+
+func TestConvertOpenAIRequestToGeminiGoogleThinkingPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields string
+		level  string
+		budget string
+	}{
+		{"extension level", `"extra_body":{"google":{"thinking_config":{"thinking_level":" XHIGH ","thinking_budget":512}}}`, "xhigh", ""},
+		{"nested extension budget", `"extra_body":{"extra_body":{"google":{"thinkingConfig":{"thinkingBudget":4096}}}}`, "", "4096"},
+		{"root auto", `"google":{"thinkingConfig":{"thinkingLevel":"auto"}}`, "", "-1"},
+		{"native budget", `"generationConfig":{"thinkingConfig":{"thinkingBudget":2048}},"google":{"thinking_config":{"thinking_level":"high"}}`, "", "2048"},
+		{"snake native level", `"generation_config":{"thinking_config":{"thinking_level":"low"}},"google":{"thinkingConfig":{"thinkingLevel":"xhigh"}}`, "low", ""},
+		{"explicit effort removes native budget", `"reasoning_effort":"medium","generationConfig":{"thinkingConfig":{"thinkingBudget":2048}},"google":{"thinkingConfig":{"thinkingLevel":"xhigh"}}`, "medium", ""},
+		{"explicit effort replaces native snake alias", `"reasoning_effort":"medium","generationConfig":{"thinking_config":{"thinking_budget":2048}}`, "medium", ""},
+		{"none maps to zero", `"reasoning_effort":"none","generationConfig":{"thinkingConfig":{"thinkingLevel":"high"}}`, "", "0"},
+		{"invalid native field lets extension apply", `"generationConfig":{"thinkingConfig":{"thinkingLevel":null}},"google":{"thinkingConfig":{"thinkingBudget":512}}`, "", "512"},
+		{"invalid budget", `"extra_body":{"google":{"thinkingConfig":{"thinkingBudget":-2}}}`, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(`{"messages":[{"role":"user","content":"hi"}],` + tc.fields + `}`)
+			out, err := ConvertOpenAIRequestToGemini("gemini-3-flash", input, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := ojson.GetBytes(out, "generationConfig.thinkingConfig")
+			if config.Get("thinkingLevel").String() != tc.level || config.Get("thinkingBudget").Raw != tc.budget {
+				t.Fatalf("thinkingConfig = %s, want level %q and budget %q", config.Raw, tc.level, tc.budget)
+			}
+			if ojson.GetBytes(out, "generationConfig.thinking_config").Exists() {
+				t.Fatalf("duplicate snake_case thinking config: %s", out)
+			}
+		})
+	}
+}
 
 func TestConvertOpenAIRequestToGemini_StripsTrailingAssistantPrefill(t *testing.T) {
 	inputJSON := `{
@@ -20,7 +123,7 @@ func TestConvertOpenAIRequestToGemini_StripsTrailingAssistantPrefill(t *testing.
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-	resultJSON := gjson.ParseBytes(result)
+	resultJSON := ojson.ParseBytes(result)
 	contents := resultJSON.Get("contents").Array()
 
 	if len(contents) != 1 {
@@ -46,7 +149,7 @@ func TestConvertOpenAIRequestToGeminiPreservesInputAudio(t *testing.T) {
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-	resultJSON := gjson.ParseBytes(result)
+	resultJSON := ojson.ParseBytes(result)
 	parts := resultJSON.Get("contents.0.parts").Array()
 
 	if len(parts) != 2 {
@@ -78,7 +181,7 @@ func TestConvertOpenAIRequestToGeminiPreservesVideoURL(t *testing.T) {
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
-	resultJSON := gjson.ParseBytes(result)
+	resultJSON := ojson.ParseBytes(result)
 	parts := resultJSON.Get("contents.0.parts").Array()
 
 	if len(parts) != 2 {
@@ -121,22 +224,22 @@ func TestConvertOpenAIRequestToGeminiSkipsEmptyTextPartsWithoutNulls(t *testing.
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
-	userParts := gjson.GetBytes(result, "contents.0.parts").Array()
+	userParts := ojson.GetBytes(result, "contents.0.parts").Array()
 	if len(userParts) != 1 {
 		t.Fatalf("user parts length = %d, want 1. Output: %s", len(userParts), result)
 	}
-	if userParts[0].Type == gjson.Null {
+	if userParts[0].Type == ojson.Null {
 		t.Fatalf("user parts.0 is null. Output: %s", result)
 	}
 	if got := userParts[0].Get("inlineData.mime_type").String(); got != "audio/mpeg" {
 		t.Fatalf("audio mime_type = %q, want audio/mpeg. Output: %s", got, result)
 	}
 
-	assistantParts := gjson.GetBytes(result, "contents.1.parts").Array()
+	assistantParts := ojson.GetBytes(result, "contents.1.parts").Array()
 	if len(assistantParts) != 1 {
 		t.Fatalf("assistant parts length = %d, want 1. Output: %s", len(assistantParts), result)
 	}
-	if assistantParts[0].Type == gjson.Null {
+	if assistantParts[0].Type == ojson.Null {
 		t.Fatalf("assistant parts.0 is null. Output: %s", result)
 	}
 	if !assistantParts[0].Get("functionCall").Exists() {
@@ -155,7 +258,7 @@ func TestConvertOpenAIRequestToGeminiPreservesReasoningContent(t *testing.T) {
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), true)
-	contents := gjson.GetBytes(result, "contents").Array()
+	contents := ojson.GetBytes(result, "contents").Array()
 	if len(contents) != 3 {
 		t.Fatalf("contents length = %d, want 3. Output: %s", len(contents), result)
 	}
@@ -186,7 +289,7 @@ func TestConvertOpenAIRequestToGeminiPreservesReasoningBeforeVisibleContentAndTo
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), true)
-	contents := gjson.GetBytes(result, "contents").Array()
+	contents := ojson.GetBytes(result, "contents").Array()
 	if len(contents) != 4 {
 		t.Fatalf("contents length = %d, want 4. Output: %s", len(contents), result)
 	}
@@ -212,6 +315,9 @@ func TestConvertOpenAIRequestToGeminiPreservesReasoningBeforeVisibleContentAndTo
 	if got := contents[2].Get("parts.0.functionResponse.name").String(); got != "read_file" {
 		t.Fatalf("functionResponse.name = %q, want read_file. Output: %s", got, result)
 	}
+	if got := contents[3].Get("parts.0.text").String(); got != "say ok" {
+		t.Fatalf("separate follow-up user text = %q, want say ok. Output: %s", got, result)
+	}
 }
 
 func TestConvertOpenAIRequestToGeminiSkipsEmptyAssistantMessages(t *testing.T) {
@@ -225,7 +331,7 @@ func TestConvertOpenAIRequestToGeminiSkipsEmptyAssistantMessages(t *testing.T) {
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), true)
-	contents := gjson.GetBytes(result, "contents").Array()
+	contents := ojson.GetBytes(result, "contents").Array()
 	if len(contents) != 2 {
 		t.Fatalf("contents length = %d, want 2. Output: %s", len(contents), result)
 	}
@@ -244,7 +350,7 @@ func TestConvertOpenAIRequestToGemini_MidSessionDeveloperMessageDoesNotMutateSys
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
-	output := gjson.ParseBytes(result)
+	output := ojson.ParseBytes(result)
 
 	// systemInstruction must contain only original system prompt
 	sysParts := output.Get("systemInstruction.parts").Array()
@@ -288,7 +394,7 @@ func TestConvertOpenAIRequestToGemini_MidSessionSystemReminderEnvelope(t *testin
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
-	output := gjson.ParseBytes(result)
+	output := ojson.ParseBytes(result)
 
 	contents := output.Get("contents").Array()
 	if len(contents) != 4 {
@@ -326,8 +432,8 @@ func TestConvertOpenAIRequestToGemini_MidSessionTransientSystemInstructionPreser
 	outWith, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(turnWithTransient), false)
 	outWithout, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(turnWithoutTransient), false)
 
-	contentsWith := gjson.GetBytes(outWith, "contents").Array()
-	contentsWithout := gjson.GetBytes(outWithout, "contents").Array()
+	contentsWith := ojson.GetBytes(outWith, "contents").Array()
+	contentsWithout := ojson.GetBytes(outWithout, "contents").Array()
 
 	// Ensure demoted system instruction is standalone and not merged into adjacent user turn
 	if len(contentsWith) != 4 {
@@ -366,7 +472,7 @@ func TestConvertOpenAIRequestToGemini_MidSessionSystemReminderObjectAndArrayCont
 	}`
 
 	result, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
-	output := gjson.ParseBytes(result)
+	output := ojson.ParseBytes(result)
 
 	contents := output.Get("contents").Array()
 	if len(contents) != 4 {
@@ -408,7 +514,7 @@ func TestConvertOpenAIRequestToGeminiMapsMaxTokens(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			out, _ := ConvertOpenAIRequestToGemini("gemini-2.0-flash", []byte(tt.body), false)
-			if got := gjson.GetBytes(out, "generationConfig.maxOutputTokens").Int(); got != tt.want {
+			if got := ojson.GetBytes(out, "generationConfig.maxOutputTokens").Int(); got != tt.want {
 				t.Fatalf("generationConfig.maxOutputTokens = %d, want %d. Output: %s", got, tt.want, out)
 			}
 		})
@@ -438,7 +544,7 @@ func TestConvertOpenAIRequestToGeminiCleansToolSchemaRequiredFields(t *testing.T
 	}`
 
 	output, _ := ConvertOpenAIRequestToGemini("gemini-2.0-flash", []byte(inputJSON), false)
-	schema := gjson.GetBytes(output, "tools.0.functionDeclarations.0.parametersJsonSchema")
+	schema := ojson.GetBytes(output, "tools.0.functionDeclarations.0.parametersJsonSchema")
 
 	if !schema.Exists() {
 		t.Fatalf("parametersJsonSchema missing. Output: %s", output)
@@ -482,7 +588,7 @@ func TestConvertOpenAIRequestToGeminiResponseFormatJSONSchema(t *testing.T) {
 	}`
 
 	output, _ := ConvertOpenAIRequestToGemini("gemini-3.1-flash-lite", []byte(inputJSON), false)
-	generationConfig := gjson.GetBytes(output, "generationConfig")
+	generationConfig := ojson.GetBytes(output, "generationConfig")
 
 	if got := generationConfig.Get("responseMimeType").String(); got != "application/json" {
 		t.Fatalf("responseMimeType = %q, want application/json. Output: %s", got, output)
@@ -511,7 +617,7 @@ func TestConvertOpenAIRequestToGeminiResponseFormatJSONObject(t *testing.T) {
 	}`
 
 	output, _ := ConvertOpenAIRequestToGemini("gemini-3.1-flash-lite", []byte(inputJSON), false)
-	generationConfig := gjson.GetBytes(output, "generationConfig")
+	generationConfig := ojson.GetBytes(output, "generationConfig")
 
 	if got := generationConfig.Get("responseMimeType").String(); got != "application/json" {
 		t.Fatalf("responseMimeType = %q, want application/json. Output: %s", got, output)
@@ -532,7 +638,7 @@ func TestConvertOpenAIRequestToGeminiResponseFormatJSONSchemaWithoutSchema(t *te
 	}`
 
 	output, _ := ConvertOpenAIRequestToGemini("gemini-3.1-flash-lite", []byte(inputJSON), false)
-	generationConfig := gjson.GetBytes(output, "generationConfig")
+	generationConfig := ojson.GetBytes(output, "generationConfig")
 
 	if got := generationConfig.Get("responseMimeType").String(); got != "application/json" {
 		t.Fatalf("responseMimeType = %q, want application/json. Output: %s", got, output)
@@ -560,7 +666,7 @@ func TestConvertOpenAIRequestToGeminiResponseFormatNoOp(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			output, _ := ConvertOpenAIRequestToGemini("gemini-3.1-flash-lite", []byte(tt.body), false)
-			generationConfig := gjson.GetBytes(output, "generationConfig")
+			generationConfig := ojson.GetBytes(output, "generationConfig")
 			if generationConfig.Get("responseMimeType").Exists() {
 				t.Fatalf("responseMimeType should not be set. Output: %s", output)
 			}
@@ -605,9 +711,9 @@ func TestConvertOpenAIRequestToGemini_MultiTurnRepeatedToolCallID_Issue5933(t *t
 
 	// In Turn 1 (contents[1] = model functionCall, contents[2] = user functionResponse):
 	// functionCall.name must be "glob", and functionResponse.name must be "glob".
-	call1Name := gjson.GetBytes(out, "contents.1.parts.0.functionCall.name").String()
-	resp1Name := gjson.GetBytes(out, "contents.2.parts.0.functionResponse.name").String()
-	resp1Result := gjson.GetBytes(out, "contents.2.parts.0.functionResponse.response.result").String()
+	call1Name := ojson.GetBytes(out, "contents.1.parts.0.functionCall.name").String()
+	resp1Name := ojson.GetBytes(out, "contents.2.parts.0.functionResponse.name").String()
+	resp1Result := ojson.GetBytes(out, "contents.2.parts.0.functionResponse.response.result").String()
 
 	if call1Name != "glob" {
 		t.Fatalf("turn 1 functionCall.name = %q, want glob", call1Name)
@@ -621,9 +727,9 @@ func TestConvertOpenAIRequestToGemini_MultiTurnRepeatedToolCallID_Issue5933(t *t
 
 	// In Turn 2 (contents[4] = model functionCall, contents[5] = user functionResponse):
 	// functionCall.name must be "read", and functionResponse.name must be "read".
-	call2Name := gjson.GetBytes(out, "contents.4.parts.0.functionCall.name").String()
-	resp2Name := gjson.GetBytes(out, "contents.5.parts.0.functionResponse.name").String()
-	resp2Result := gjson.GetBytes(out, "contents.5.parts.0.functionResponse.response.result").String()
+	call2Name := ojson.GetBytes(out, "contents.4.parts.0.functionCall.name").String()
+	resp2Name := ojson.GetBytes(out, "contents.5.parts.0.functionResponse.name").String()
+	resp2Result := ojson.GetBytes(out, "contents.5.parts.0.functionResponse.response.result").String()
 
 	if call2Name != "read" {
 		t.Fatalf("turn 2 functionCall.name = %q, want read", call2Name)
@@ -660,10 +766,10 @@ func TestConvertOpenAIRequestToGemini_ParallelAndOutOfOrderToolResponses(t *test
 
 	out, _ := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
 
-	resp0Name := gjson.GetBytes(out, "contents.2.parts.0.functionResponse.name").String()
-	resp0Result := gjson.GetBytes(out, "contents.2.parts.0.functionResponse.response.result").String()
-	resp1Name := gjson.GetBytes(out, "contents.2.parts.1.functionResponse.name").String()
-	resp1Result := gjson.GetBytes(out, "contents.2.parts.1.functionResponse.response.result").String()
+	resp0Name := ojson.GetBytes(out, "contents.2.parts.0.functionResponse.name").String()
+	resp0Result := ojson.GetBytes(out, "contents.2.parts.0.functionResponse.response.result").String()
+	resp1Name := ojson.GetBytes(out, "contents.2.parts.1.functionResponse.name").String()
+	resp1Result := ojson.GetBytes(out, "contents.2.parts.1.functionResponse.response.result").String()
 
 	if resp0Name != "tool_a" || resp0Result != `"res_a"` {
 		t.Fatalf("part 0 want tool_a / \"res_a\", got %s / %s", resp0Name, resp0Result)
@@ -688,8 +794,8 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
-		allowed := gjson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		allowed := ojson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
 		if mode != "ANY" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'ANY', got %q. Output: %s", mode, result)
 		}
@@ -708,7 +814,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'NONE', got %q. Output: %s", mode, result)
 		}
@@ -724,7 +830,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "AUTO" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'AUTO', got %q. Output: %s", mode, result)
 		}
@@ -740,7 +846,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "ANY" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'ANY', got %q. Output: %s", mode, result)
 		}
@@ -757,7 +863,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'NONE', got %q. Output: %s", mode, result)
 		}
@@ -774,7 +880,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'NONE', got %q. Output: %s", mode, result)
 		}
@@ -791,7 +897,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "AUTO" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'AUTO', got %q. Output: %s", mode, result)
 		}
@@ -808,7 +914,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "AUTO" {
 			t.Fatalf("expected toolConfig.functionCallingConfig.mode = 'AUTO', got %q. Output: %s", mode, result)
 		}
@@ -831,15 +937,15 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
-		allowed := gjson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames")
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		allowed := ojson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames")
 		if mode != "AUTO" {
 			t.Fatalf("expected mode = 'AUTO', got %q. Output: %s", mode, result)
 		}
 		if allowed.Exists() {
 			t.Fatalf("expected allowedFunctionNames to not be set for AUTO mode, got %v", allowed.Value())
 		}
-		decls := gjson.GetBytes(result, "tools.0.functionDeclarations").Array()
+		decls := ojson.GetBytes(result, "tools.0.functionDeclarations").Array()
 		if len(decls) != 1 || decls[0].Get("name").String() != "tool_b" {
 			t.Fatalf("expected functionDeclarations to contain only tool_b, got %v", decls)
 		}
@@ -862,8 +968,8 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
-		allowed := gjson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		allowed := ojson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
 		if mode != "ANY" {
 			t.Fatalf("expected mode = 'ANY', got %q. Output: %s", mode, result)
 		}
@@ -887,7 +993,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected mode = 'NONE', got %q. Output: %s", mode, result)
 		}
@@ -903,7 +1009,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected mode = 'NONE', got %q. Output: %s", mode, result)
 		}
@@ -924,7 +1030,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected mode = 'NONE' when exact original name not found, got %q. Output: %s", mode, result)
 		}
@@ -941,7 +1047,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected mode = 'NONE' on name collision, got %q. Output: %s", mode, result)
 		}
@@ -957,7 +1063,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "NONE" {
 			t.Fatalf("expected mode = 'NONE' for undeclared function, got %q. Output: %s", mode, result)
 		}
@@ -980,11 +1086,11 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "AUTO" {
 			t.Fatalf("expected mode = 'AUTO', got %q. Output: %s", mode, result)
 		}
-		decls := gjson.GetBytes(result, "tools.0.functionDeclarations").Array()
+		decls := ojson.GetBytes(result, "tools.0.functionDeclarations").Array()
 		if len(decls) != 1 || decls[0].Get("name").String() != "_1tool" {
 			t.Fatalf("expected only _1tool to remain in functionDeclarations, got: %v", decls)
 		}
@@ -1000,7 +1106,7 @@ func TestConvertOpenAIRequestToGemini_ToolChoice(t *testing.T) {
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		if gjson.GetBytes(result, "toolConfig").Exists() {
+		if ojson.GetBytes(result, "toolConfig").Exists() {
 			t.Fatalf("expected toolConfig not to be set when tool_choice is null, got: %s", result)
 		}
 	})
@@ -1076,15 +1182,15 @@ func TestConvertOpenAIRequestToGemini_ToolStrictMapsToValidatedMode(t *testing.T
 				]
 			}`, tt.toolChoice)
 			result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-			if gjson.GetBytes(result, "tools.0.functionDeclarations.0.strict").Exists() {
+			if ojson.GetBytes(result, "tools.0.functionDeclarations.0.strict").Exists() {
 				t.Fatalf("tools.0.functionDeclarations.0.strict should be removed from function declaration: %s", result)
 			}
-			mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+			mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 			if mode != tt.expectedMode {
 				t.Fatalf("expected toolConfig.functionCallingConfig.mode = %q, got %q. Output: %s", tt.expectedMode, mode, result)
 			}
 			if len(tt.allowedNames) > 0 {
-				allowed := gjson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
+				allowed := ojson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
 				if len(allowed) != len(tt.allowedNames) {
 					t.Fatalf("expected %d allowedFunctionNames, got %d", len(tt.allowedNames), len(allowed))
 				}
@@ -1123,7 +1229,7 @@ func TestConvertOpenAIRequestToGemini_ToolStrictMapsToValidatedMode(t *testing.T
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
+		mode := ojson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
 		if mode != "VALIDATED" {
 			t.Fatalf("expected mode = 'VALIDATED' for mixed tools, got %q", mode)
 		}
@@ -1154,7 +1260,7 @@ func TestConvertOpenAIRequestToGemini_ToolStrictMapsToValidatedMode(t *testing.T
 			]
 		}`
 		result, _ := ConvertOpenAIRequestToGemini("gemini-3.1-pro-high", []byte(inputJSON), false)
-		if gjson.GetBytes(result, "toolConfig").Exists() {
+		if ojson.GetBytes(result, "toolConfig").Exists() {
 			t.Fatalf("expected toolConfig not to be set when no strict tools and no tool_choice, got: %s", result)
 		}
 	})
@@ -1191,11 +1297,11 @@ func TestConvertOpenAIRequestToGemini_ParametersJsonSchema_PreservesAdditionalPr
 	}`)
 
 	output, _ := ConvertOpenAIRequestToGemini("gemini-2.5-flash", inputJSON, false)
-	schema := gjson.GetBytes(output, "tools.0.functionDeclarations.0.parametersJsonSchema")
+	schema := ojson.GetBytes(output, "tools.0.functionDeclarations.0.parametersJsonSchema")
 	if !schema.Exists() {
 		t.Fatalf("parametersJsonSchema missing. Output: %s", output)
 	}
-	if got := schema.Get("additionalProperties"); !got.Exists() || got.Type != gjson.False {
+	if got := schema.Get("additionalProperties"); !got.Exists() || got.Type != ojson.False {
 		t.Fatalf("additionalProperties should be preserved as false, got: %v. Schema: %s", got, schema.Raw)
 	}
 	if got := schema.Get("properties.recipient.pattern"); !got.Exists() || got.String() != "^(alice|bob)$" {
@@ -1224,16 +1330,16 @@ func TestConvertOpenAIRequestToGemini_MixedBuiltinToolsAndFunctions(t *testing.T
 			if err != nil {
 				t.Fatalf("convert error: %v", err)
 			}
-			if !gjson.GetBytes(out, "toolConfig.includeServerSideToolInvocations").Bool() {
+			if !ojson.GetBytes(out, "toolConfig.includeServerSideToolInvocations").Bool() {
 				t.Fatalf("expected includeServerSideToolInvocations for mixed tools, got: %s", out)
 			}
-			if mode := gjson.GetBytes(out, "toolConfig.functionCallingConfig.mode").String(); mode != "AUTO" {
+			if mode := ojson.GetBytes(out, "toolConfig.functionCallingConfig.mode").String(); mode != "AUTO" {
 				t.Fatalf("functionCallingConfig.mode = %q, want AUTO, got: %s", mode, out)
 			}
-			if !gjson.GetBytes(out, "tools.0.functionDeclarations.0.name").Exists() {
+			if !ojson.GetBytes(out, "tools.0.functionDeclarations.0.name").Exists() {
 				t.Fatalf("expected functionDeclarations, got: %s", out)
 			}
-			if !gjson.GetBytes(out, "tools.1."+builtin.output).Exists() {
+			if !ojson.GetBytes(out, "tools.1."+builtin.output).Exists() {
 				t.Fatalf("expected built-in tool %s, got: %s", builtin.output, out)
 			}
 		})
@@ -1244,7 +1350,7 @@ func TestConvertOpenAIRequestToGemini_MixedBuiltinToolsAndFunctions(t *testing.T
 	if err != nil {
 		t.Fatalf("convert error: %v", err)
 	}
-	if gjson.GetBytes(out, "toolConfig.includeServerSideToolInvocations").Exists() {
+	if ojson.GetBytes(out, "toolConfig.includeServerSideToolInvocations").Exists() {
 		t.Fatalf("includeServerSideToolInvocations must only be set for mixed tools, got: %s", out)
 	}
 
@@ -1253,7 +1359,182 @@ func TestConvertOpenAIRequestToGemini_MixedBuiltinToolsAndFunctions(t *testing.T
 	if err != nil {
 		t.Fatalf("convert error: %v", err)
 	}
-	if gjson.GetBytes(out, "toolConfig.includeServerSideToolInvocations").Exists() {
+	if ojson.GetBytes(out, "toolConfig.includeServerSideToolInvocations").Exists() {
 		t.Fatalf("includeServerSideToolInvocations must only be set for mixed tools, got: %s", out)
 	}
+}
+
+func TestConvertOpenAIRequestToGemini_PreservesDemotedInstructionBoundary(t *testing.T) {
+	inputJSON := `{
+		"model":"gemini-3-flash",
+		"messages":[
+			{"role":"user","content":"run tool"},
+			{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"test_tool","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"call_1","content":"tool output"},
+			{"role":"developer","content":"temporary reminder"},
+			{"role":"user","content":"now explain it"}
+		]
+	}`
+
+	result, errConvert := ConvertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), false)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIRequestToGemini error: %v", errConvert)
+	}
+	contents := ojson.GetBytesNoCopy(result, "contents").Array()
+	if len(contents) != 5 {
+		t.Fatalf("contents length = %d, want 5 preserving demoted instruction and user boundaries. Output: %s", len(contents), result)
+	}
+	if got := contents[3].Get("parts.0.text").String(); got != "<system-reminder>\ntemporary reminder\n</system-reminder>" {
+		t.Fatalf("demoted instruction = %q, want standalone reminder. Output: %s", got, result)
+	}
+}
+
+func TestConvertOpenAIRequestToGeminiMapsStopSequences(t *testing.T) {
+	tests := []struct {
+		name      string
+		stopJSON  string
+		wantStops []string
+	}{
+		{
+			name:      "single string",
+			stopJSON:  `"END"`,
+			wantStops: []string{"END"},
+		},
+		{
+			name:      "single newline string preserved",
+			stopJSON:  `"\n"`,
+			wantStops: []string{"\n"},
+		},
+		{
+			name:      "array preserves whitespace and filters invalid entries",
+			stopJSON:  `["STOP","\n\n"," ","",123,null]`,
+			wantStops: []string{"STOP", "\n\n", " "},
+		},
+		{
+			name:     "null omitted",
+			stopJSON: `null`,
+		},
+		{
+			name:     "empty string omitted",
+			stopJSON: `""`,
+		},
+		{
+			name:     "empty array omitted",
+			stopJSON: `[]`,
+		},
+		{
+			name:     "only invalid entries omitted",
+			stopJSON: `["",123,null]`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inputJSON := []byte(`{"model":"gemini-3-flash","messages":[{"role":"user","content":"hi"}],"stop":` + tt.stopJSON + `}`)
+			out, errConvert := ConvertOpenAIRequestToGemini("gemini-3-flash", inputJSON, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertOpenAIRequestToGemini error: %v", errConvert)
+			}
+			got := ojson.GetBytesNoCopy(out, "generationConfig.stopSequences")
+			if len(tt.wantStops) == 0 {
+				if got.Exists() {
+					t.Fatalf("expected stopSequences to be omitted, got %s", got.Raw)
+				}
+				return
+			}
+			arr := got.Array()
+			if len(arr) != len(tt.wantStops) {
+				t.Fatalf("stopSequences = %s, want %v. Output: %s", got.Raw, tt.wantStops, out)
+			}
+			for i, want := range tt.wantStops {
+				if arr[i].String() != want {
+					t.Fatalf("stopSequences[%d] = %q, want %q", i, arr[i].String(), want)
+				}
+			}
+		})
+	}
+}
+
+func TestConvertOpenAIRequestToGemini_PreservesParallelToolCallIDs(t *testing.T) {
+	t.Run("preserves_matching_ids_across_parallel_same_name_calls", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "gemini-4-neon",
+			"messages": [
+				{"role": "user", "content": "Research topics"},
+				{
+					"role": "assistant",
+					"tool_calls": [
+						{"id": "call_extract_1", "type": "function", "function": {"name": "web_extract", "arguments": "{\"url\":\"https://a.example\"}"}},
+						{"id": "call_search_2", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\":\"one\"}"}},
+						{"id": "call_search_3", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\":\"two\"}"}},
+						{"id": "call_search_4", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\":\"three\"}"}}
+					]
+				},
+				{"role": "tool", "tool_call_id": "call_search_4", "content": "res4"},
+				{"role": "tool", "tool_call_id": "call_search_2", "content": "res2"},
+				{"role": "tool", "tool_call_id": "call_extract_1", "content": "res1"},
+				{"role": "tool", "tool_call_id": "call_search_3", "content": "res3"}
+			]
+		}`)
+		if !ojson.ValidBytes(inputJSON) {
+			t.Fatalf("test fixture inputJSON is invalid JSON: %s", inputJSON)
+		}
+
+		out, err := ConvertOpenAIRequestToGemini("gemini-4-neon", inputJSON, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIRequestToGemini error: %v", err)
+		}
+		if errPairing := signature.ValidateGeminiFunctionCallPairing(out); errPairing != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; output=%s", errPairing, out)
+		}
+
+		wantIDs := []string{"call_extract_1", "call_search_2", "call_search_3", "call_search_4"}
+		wantResults := []string{`"res1"`, `"res2"`, `"res3"`, `"res4"`}
+		callParts := ojson.GetBytesNoCopy(out, "contents.1.parts").Array()
+		respParts := ojson.GetBytesNoCopy(out, "contents.2.parts").Array()
+		if len(callParts) != len(wantIDs) || len(respParts) != len(wantIDs) {
+			t.Fatalf("got %d calls and %d responses, want %d; output=%s", len(callParts), len(respParts), len(wantIDs), out)
+		}
+		for i, wantID := range wantIDs {
+			if got := callParts[i].Get("functionCall.id").String(); got != wantID {
+				t.Fatalf("contents[1].parts[%d].functionCall.id = %q, want %q; output=%s", i, got, wantID, out)
+			}
+			if got := respParts[i].Get("functionResponse.id").String(); got != wantID {
+				t.Fatalf("contents[2].parts[%d].functionResponse.id = %q, want %q; output=%s", i, got, wantID, out)
+			}
+			if got := respParts[i].Get("functionResponse.response.result").String(); got != wantResults[i] {
+				t.Fatalf("contents[2].parts[%d].functionResponse.response.result = %q, want %q; output=%s", i, got, wantResults[i], out)
+			}
+		}
+		if got := callParts[0].Get("functionCall.args.url").String(); got != "https://a.example" {
+			t.Fatalf("contents[1].parts[0].functionCall.args.url = %q, want https://a.example; output=%s", got, out)
+		}
+	})
+
+	t.Run("omits_id_fields_when_tool_call_id_is_empty", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "gemini-4-neon",
+			"messages": [
+				{"role": "user", "content": "Check"},
+				{
+					"role": "assistant",
+					"tool_calls": [
+						{"type": "function", "function": {"name": "ping", "arguments": "{}"}}
+					]
+				},
+				{"role": "tool", "content": "pong"}
+			]
+		}`)
+
+		out, err := ConvertOpenAIRequestToGemini("gemini-4-neon", inputJSON, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIRequestToGemini error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionCall.id").Exists() {
+			t.Fatalf("expected empty tool call id to omit functionCall.id; output=%s", out)
+		}
+		if ojson.GetBytesNoCopy(out, "contents.2.parts.0.functionResponse.id").Exists() {
+			t.Fatalf("expected empty tool call id to omit functionResponse.id; output=%s", out)
+		}
+	})
 }

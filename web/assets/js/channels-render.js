@@ -16,6 +16,7 @@ function buildPriorityRow(rowClass, valueClass, value) {
 
 const CHANNEL_PRIORITY_MIN = -99999;
 const CHANNEL_PRIORITY_MAX = 9999999;
+const CHANNEL_WEIGHT_MAX = 10000;
 
 // 列表只展示客户端请求用的模型名（去重），重定向目标在编辑页查看。
 function channelModelNames(models) {
@@ -143,16 +144,38 @@ function escapeChannelRefreshText(value) {
   }[c]));
 }
 
-const OAUTH_USAGE_AUTH_TYPES = [
+/**
+ * @brief 按公共能力集合判断是否为私有凭证渠道。
+ * @param authType 渠道认证类型。
+ * @return 属于私有凭证渠道返回 true，否则返回 false。
+ */
+function isCredentialChannelAuthType(authType) {
+  return CREDENTIAL_CHANNEL_AUTH_TYPES.includes(authType);
+}
+
+/**
+ * @brief 统一声明使用私有凭证编辑流程的认证类型。
+ * @details 包含 Vertex 等没有额度查询接口的凭证渠道，不能直接代替额度能力集合。
+ */
+const CREDENTIAL_CHANNEL_AUTH_TYPES = [
+  'loomy_session',
   'codex_oauth',
   'antigravity_oauth',
   'xai_oauth',
   'anthropic_oauth',
   'zai_oauth',
   'cursor_oauth',
-  'zed_oauth',
-  'codebuddy_oauth'
+  'codebuddy_oauth',
+  'vertex_oauth',
+  'qoder_oauth',
+  'accio_oauth'
 ];
+
+/**
+ * @brief 从凭证类型中筛选支持额度查询的认证类型。
+ * @details 排除没有额度接口的 Vertex，避免界面出现无法执行的刷新操作。
+ */
+const OAUTH_USAGE_AUTH_TYPES = CREDENTIAL_CHANNEL_AUTH_TYPES.filter(authType => authType !== 'vertex_oauth');
 
 // Mirrors the backend check on the saved URL. URL() is unsuitable: it drops
 // :443, resolves dot segments and hides empty userinfo before we can see them.
@@ -351,14 +374,12 @@ function buildEffectivePriorityHtml(channel) {
   const priorityLabel = window.t('channels.table.priority');
   const healthLabel = window.t('channels.stats.healthScoreLabel');
   const channelId = Number(channel.id) || 0;
-  const escapedPriorityLabel = escapeChannelRefreshText(priorityLabel);
-  const basePriorityValue = normalizeInlinePriorityValue(basePriority, 0);
-  const baseRow = buildPriorityEditorRow(channelId, basePriorityValue, escapedPriorityLabel);
+  const basePriorityValue = normalizeInlineChannelValue('priority', basePriority, 0);
+  const baseRow = buildInlineChannelEditorRow(channelId, 'priority', basePriorityValue, priorityLabel);
 
   if (channel.effective_priority === undefined || channel.effective_priority === null) {
     const title = `${priorityLabel}: ${basePriority}`;
-    const rows = [baseRow];
-    return `<div class="ch-priority-stack" title="${title.replace(/"/g, '&quot;')}">${rows.join('')}</div>`;
+    return `<div class="ch-priority-stack" title="${title.replace(/"/g, '&quot;')}">${baseRow}</div>`;
   }
 
   const effPriority = formatHealthScoreDisplay(channel.effective_priority);
@@ -378,9 +399,6 @@ function buildEffectivePriorityHtml(channel) {
   }
   const title = tooltipParts.join(' | ');
 
-  const baseValueClass = isConsistent
-    ? 'ch-priority-value ch-priority-base-value'
-    : 'ch-priority-value ch-priority-base-value ch-priority-stale';
   const healthValueClass = isConsistent
     ? 'ch-priority-value ch-priority-health-good'
     : 'ch-priority-value ch-priority-health-bad';
@@ -392,26 +410,82 @@ function buildEffectivePriorityHtml(channel) {
   return `<div class="ch-priority-stack" title="${title.replace(/"/g, '&quot;')}">${rows.join('')}</div>`;
 }
 
-function normalizeInlinePriorityValue(value, fallback) {
+/**
+ * @brief 渲染渠道列表权重列的行内编辑器
+ * @param channel 渠道列表项
+ * @return 权重单元格 HTML；自动权重（0）留空，编辑时提示按启用 Key 数计算的权重
+ */
+function buildChannelWeightHtml(channel) {
+  const channelId = Number(channel.id) || 0;
+  const weight = normalizeInlineChannelValue('weight', channel.weight, 0);
+  const autoCount = Math.max(Number(channel.key_count) || 0, 1);
+  const title = weight > 0 ? window.t('channels.weightHint') : window.t('channels.weightAutoTitle', { count: autoCount });
+  const autoHint = window.t('channels.weightAutoCurrent', { count: autoCount });
+  const row = buildInlineChannelEditorRow(channelId, 'weight', weight, window.t('channels.weight'), autoCount);
+  return `<div class="ch-priority-stack" title="${escapeChannelRefreshText(title)}">${row}<span class="ch-weight-auto-hint">${escapeChannelRefreshText(autoHint)}</span></div>`;
+}
+
+/**
+ * @brief 渠道列表可行内编辑的数值字段
+ * @details 服务端值以整数截断并夹到合法区间后显示；用户输入须为区间内整数，否则回滚。权重 0 表示自动，输入框显示为空
+ */
+const INLINE_CHANNEL_FIELDS = {
+  priority: { min: CHANNEL_PRIORITY_MIN, max: CHANNEL_PRIORITY_MAX, successKey: 'channels.priorityUpdateSuccess', failedKey: 'channels.priorityUpdateFailed', invalidKey: 'channels.priorityInvalid' },
+  weight: { min: 0, max: CHANNEL_WEIGHT_MAX, successKey: 'channels.weightUpdateSuccess', failedKey: 'channels.weightUpdateFailed', invalidKey: 'channels.weightInvalid' }
+};
+
+/**
+ * @brief 规整行内编辑字段的输入值
+ * @param field 字段名，取 INLINE_CHANNEL_FIELDS 的键
+ * @param value 原始值；空串按 0 处理（权重即自动）
+ * @param fallback 原始值非有限数时使用的值
+ * @return 截断为整数并夹到字段区间内的值
+ */
+function normalizeInlineChannelValue(field, value, fallback) {
+  const { min, max } = INLINE_CHANNEL_FIELDS[field];
   const fallbackValue = Number.isFinite(Number(fallback)) ? Number(fallback) : 0;
   const num = Number(value);
   if (!Number.isFinite(num)) return Math.trunc(fallbackValue);
-  return Math.max(CHANNEL_PRIORITY_MIN, Math.min(CHANNEL_PRIORITY_MAX, Math.trunc(num)));
+  return Math.max(min, Math.min(max, Math.trunc(num)));
 }
 
-function buildPriorityEditorRow(channelId, priority, priorityLabel) {
+/**
+ * @brief 行内编辑字段在输入框中的显示文本
+ * @param field 字段名
+ * @param value 已规整的值
+ * @return 权重 0 返回空串以显示自动模式，其余为数字文本
+ */
+function formatInlineChannelValue(field, value) {
+  return field === 'weight' && value === 0 ? '' : String(value);
+}
+
+/**
+ * @brief 渲染优先级/权重共用的行内数值编辑器
+ * @param channelId 渠道 ID；非正数或只读模式时输入框禁用
+ * @param field 字段名
+ * @param value 已规整的当前值
+ * @param label 输入框无障碍标签（未转义）
+ * @param autoCount 权重留空时显示的自动权重，优先级不传
+ * @return 编辑器行 HTML
+ */
+function buildInlineChannelEditorRow(channelId, field, value, label, autoCount) {
+  const { min, max } = INLINE_CHANNEL_FIELDS[field];
   const disabledAttr = channelId > 0 && !isTokenChannelsReadOnly() ? '' : ' disabled';
+  const autoLabel = field === 'weight'
+    ? `<span class="ch-weight-auto-label">${escapeChannelRefreshText(window.t('channels.weightAutoPlaceholder'))}<sup>${autoCount}</sup></span>`
+    : '';
   return `<div class="ch-priority-row ch-priority-base">
     <div class="ch-priority-editor-wrap" data-channel-id="${channelId}">
       <div class="ch-priority-editor">
-        <input class="ch-priority-input" type="number" min="${CHANNEL_PRIORITY_MIN}" max="${CHANNEL_PRIORITY_MAX}" step="1" value="${priority}" data-channel-id="${channelId}" data-original-priority="${priority}" aria-label="${priorityLabel}"${disabledAttr}>
+        <input class="ch-priority-input" type="number" min="${min}" max="${max}" step="1" value="${formatInlineChannelValue(field, value)}" data-channel-id="${channelId}" data-field="${field}" data-original-value="${value}" aria-label="${escapeChannelRefreshText(label)}"${autoLabel ? ' placeholder=" "' : ''}${disabledAttr}>
+        ${autoLabel}
       </div>
       <div class="ch-priority-hint" aria-hidden="true">${escapeChannelRefreshText(window.t('channels.priorityEditHint'))}</div>
     </div>
   </div>`;
 }
 
-function setInlinePrioritySaving(input, saving) {
+function setInlineChannelSaving(input, saving) {
   const editorWrap = input && input.closest ? input.closest('.ch-priority-editor-wrap') : null;
   if (!editorWrap) return;
   editorWrap.classList.toggle('is-saving', saving);
@@ -420,64 +494,109 @@ function setInlinePrioritySaving(input, saving) {
   });
 }
 
-function updateLocalChannelPriority(channelId, priority) {
+/**
+ * @brief 保存成功后同步本地渠道列表缓存中的字段
+ * @param channelId 渠道 ID
+ * @param field 字段名
+ * @param value 新值
+ * @note 修改共享的 channels / filteredChannels；优先级变化时动态优先级随之平移
+ */
+function updateLocalChannelField(channelId, field, value) {
   const updateList = (list) => {
     if (!Array.isArray(list)) return;
     list.forEach((channel) => {
       if (Number(channel && channel.id) !== channelId) return;
-      const oldPriority = normalizeInlinePriorityValue(channel.priority, 0);
-      if (channel.effective_priority !== undefined && channel.effective_priority !== null) {
-        const effectiveOffset = Number(channel.effective_priority) - oldPriority;
+      if (field === 'priority' && channel.effective_priority !== undefined && channel.effective_priority !== null) {
+        const effectiveOffset = Number(channel.effective_priority) - normalizeInlineChannelValue('priority', channel.priority, 0);
         if (Number.isFinite(effectiveOffset)) {
-          channel.effective_priority = priority + effectiveOffset;
+          channel.effective_priority = value + effectiveOffset;
         }
       }
-      channel.priority = priority;
+      channel[field] = value;
     });
   };
   if (typeof channels !== 'undefined') updateList(channels);
   if (typeof filteredChannels !== 'undefined') updateList(filteredChannels);
 }
 
-async function saveInlineChannelPriority(input) {
+/**
+ * @brief 提交单个渠道的优先级或权重
+ * @param channelId 渠道 ID
+ * @param field 字段名
+ * @param value 新值
+ * @return 接口失败时 reject，错误信息来自服务端
+ */
+function requestInlineChannelUpdate(channelId, field, value) {
+  const body = field === 'priority'
+    ? { updates: [{ id: channelId, priority: value }] }
+    : { channel_ids: [channelId], weight: value };
+  return fetchDataWithAuth(field === 'priority' ? '/admin/channels/batch-priority' : '/admin/channels/batch-advanced', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+}
+
+/**
+ * @brief 恢复行内编辑框到已保存的值
+ * @param input 优先级或权重输入框
+ */
+function resetInlineChannelInput(input) {
+  const field = input.dataset.field;
+  input.value = formatInlineChannelValue(field, normalizeInlineChannelValue(field, input.dataset.originalValue, 0));
+  input.classList.remove('is-dirty');
+}
+
+/**
+ * @brief 保存行内编辑框的改动；值未变化时只清除脏状态
+ * @param input 优先级或权重输入框
+ * @return Promise<void>：成功后重渲染列表；输入非区间内整数、渠道已不存在或接口失败时回滚输入并提示错误
+ */
+async function saveInlineChannelValue(input) {
   if (!input || isTokenChannelsReadOnly()) return;
   const channelId = Number(input.dataset.channelId);
   if (!Number.isFinite(channelId) || channelId <= 0) return;
 
-  const originalPriority = normalizeInlinePriorityValue(input.dataset.originalPriority, 0);
-  const nextPriority = normalizeInlinePriorityValue(input.value, originalPriority);
-  input.value = String(nextPriority);
-  if (nextPriority === originalPriority) {
+  const field = input.dataset.field;
+  const config = INLINE_CHANNEL_FIELDS[field];
+  const originalValue = normalizeInlineChannelValue(field, input.dataset.originalValue, 0);
+  // 空串按 0 处理（权重即自动）；badInput 时 value 同为空串，须单独拦下。
+  const nextValue = Number(input.value);
+  if (input.validity.badInput || !Number.isInteger(nextValue) || nextValue < config.min || nextValue > config.max) {
+    resetInlineChannelInput(input);
+    if (window.showError) window.showError(window.t(config.invalidKey, { min: config.min, max: config.max }));
+    return;
+  }
+  input.value = formatInlineChannelValue(field, nextValue);
+  if (nextValue === originalValue) {
     input.classList.remove('is-dirty');
     return;
   }
 
-  input.dataset.originalPriority = String(nextPriority);
+  input.dataset.originalValue = String(nextValue);
 
   try {
-    setInlinePrioritySaving(input, true);
-    await fetchDataWithAuth('/admin/channels/batch-priority', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ updates: [{ id: channelId, priority: nextPriority }] })
-    });
+    setInlineChannelSaving(input, true);
+    const result = await requestInlineChannelUpdate(channelId, field, nextValue);
+    if (result.not_found_count > 0) {
+      throw new Error(window.t('channels.inlineUpdateNotFound'));
+    }
 
     input.classList.remove('is-dirty');
-    updateLocalChannelPriority(channelId, nextPriority);
+    updateLocalChannelField(channelId, field, nextValue);
     if (typeof filterChannels === 'function') filterChannels();
-    if (window.showSuccess) window.showSuccess(window.t('channels.priorityUpdateSuccess'));
+    if (window.showSuccess) window.showSuccess(window.t(config.successKey));
   } catch (error) {
-    console.error('Update channel priority failed:', error);
-    input.dataset.originalPriority = String(originalPriority);
-    input.value = String(originalPriority);
-    input.classList.remove('is-dirty');
+    console.error(`Update channel ${field} failed:`, error);
+    input.dataset.originalValue = String(originalValue);
+    resetInlineChannelInput(input);
     if (window.showError) {
-      window.showError(error.message || window.t('channels.priorityUpdateFailed'));
+      window.showError(error.message || window.t(config.failedKey));
     }
   } finally {
-    setInlinePrioritySaving(input, false);
+    setInlineChannelSaving(input, false);
   }
 }
 
@@ -525,7 +644,7 @@ function buildChannelMetricsHtml(stats) {
     items.push(channelMetricPairHtml('timing', window.t('channels.stats.timingTitle'), `${CHANNEL_METRIC_ICONS.clock}${escapeChannelRefreshText(label)}`, values));
   }
   if (Number.isFinite(stats.outputTokensPerSecond) && stats.outputTokensPerSecond > 0) {
-    items.push(`<span class="ch-metric ch-metric--speed" title="${escapeChannelRefreshText(window.t('channels.stats.speed'))}">${channelMetricValueHtml(stats.outputTokensPerSecond.toFixed(1), window.getSpeedLevel(stats.outputTokensPerSecond))} tok/s</span>`);
+    items.push(`<span class="ch-metric ch-metric--speed" title="${escapeChannelRefreshText(window.t('common.speedTitle'))}">${channelMetricValueHtml(stats.outputTokensPerSecond.toFixed(1), window.getSpeedLevel(stats.outputTokensPerSecond))} tok/s</span>`);
   }
 
   const rate = successCount / total;
@@ -668,16 +787,21 @@ function formatOAuthAccumulatedCost(standardCostMicroUSD) {
   return formatOAuthCostMicroUSD(microUSD);
 }
 
+/**
+ * @brief 已用比例达到 1% 时按累计标准成本外推总额度，避免低用量放大采样误差
+ * @param standardCostMicroUSD 累计标准成本，单位为微美元
+ * @param remainingPercent 上游剩余额度百分比，使用未舍入的采样值
+ * @return 美元总额度文案；成本无效或已用不足 1% 时返回空串
+ */
 function formatOAuthEstimatedTotalCost(standardCostMicroUSD, remainingPercent) {
   const microUSD = Number(standardCostMicroUSD);
   const remaining = Number(remainingPercent);
-  if (!Number.isFinite(microUSD) || microUSD <= 0 || !Number.isFinite(remaining) || remaining >= 100) {
+  if (!Number.isFinite(microUSD) || microUSD <= 0 || !Number.isFinite(remaining) || remaining > 99) {
     return '';
   }
-  const usedRatio = 1 - Math.min(100, Math.max(0, remaining)) / 100;
-  if (usedRatio <= 0) return '';
+  const usedRatio = 1 - Math.max(0, remaining) / 100;
   const estimatedMicroUSD = microUSD / usedRatio;
-  if (!Number.isFinite(estimatedMicroUSD) || estimatedMicroUSD < 0) return '';
+  if (!Number.isFinite(estimatedMicroUSD)) return '';
   return formatOAuthCostMicroUSD(estimatedMicroUSD);
 }
 
@@ -711,18 +835,6 @@ function formatOAuthUsageWindowDuration(seconds) {
   return window.t('channels.oauth.usageQuota');
 }
 
-function isCodexSparkLimitName(limitName) {
-  const normalized = String(limitName || '').trim().toLowerCase();
-  return normalized === 'codex-spark' || normalized === 'gpt-5.3-codex-spark';
-}
-
-function formatCodexSparkUsageLabel(windowInfo) {
-  const duration = Math.max(0, Number(windowInfo?.limit_window_seconds) || 0);
-  if (duration === 5 * 60 * 60) return window.t('channels.oauth.usageCodexSparkFiveHour');
-  if (duration === 7 * 24 * 60 * 60) return window.t('channels.oauth.usageCodexSparkWeekly');
-  return '';
-}
-
 function orderCodexUsageWindows(windows) {
   const groupOrder = new Map();
   windows.forEach((windowInfo, index) => {
@@ -743,7 +855,6 @@ function orderCodexUsageWindows(windows) {
 function formatOAuthUsageLimitName(limitName) {
   const normalized = String(limitName || '').trim().toLowerCase();
   if (!normalized || normalized === 'codex') return '';
-  if (isCodexSparkLimitName(limitName)) return 'Spark';
   if (normalized === 'gemini models') return 'Gemini';
   // Z.ai 的 token 窗口只有时长有信息量，时长已单独渲染，避免出现「five_hour 5小时」。
   if (normalized === 'five_hour' || normalized === 'weekly' || normalized === 'monthly' || normalized === 'rolling') return '';
@@ -794,25 +905,18 @@ function orderCursorUsageWindows(windows) {
   });
 }
 
+/**
+ * @brief 隐藏 Cursor 与额度进度条重复的用量提示。
+ * @param value 上游额度提示。
+ * @return 非重复提示；用量百分比和额度用尽提示返回空字符串。
+ */
 function formatCursorUsageNotice(value) {
   const message = String(value || '').trim();
-  if (message.toLowerCase() === "you've hit your usage limit") {
+  if (message.toLowerCase() === "you've hit your usage limit" ||
+      /^you've used \d+(?:\.\d+)?% of your included usage$/i.test(message)) {
     return '';
   }
   return message;
-}
-
-function formatZedUsageNotice(data) {
-  switch (String(data?.entitlement_status || '').trim().toLowerCase()) {
-    case 'unmetered':
-      return window.t('channels.zed.usageUnmetered');
-    case 'restricted':
-      return window.t('channels.zed.usageRestricted');
-    case 'exhausted':
-      return window.t('channels.zed.usageExhausted');
-    default:
-      return '';
-  }
 }
 
 const QUOTA_ACTION_ICONS = {
@@ -862,23 +966,80 @@ function buildQuotaLoadingHtml(text) {
   return `<div class="ch-oauth-usage__loading" role="status">${QUOTA_ACTION_ICONS.loading}${escapeChannelRefreshText(text)}</div>`;
 }
 
-function buildCodeBuddyCheckinButton(channelID, state = {}) {
+/**
+ * @brief 使用公共签到文案生成按钮，并与额度变更状态互斥。
+ * @param action 事件委托识别的签到动作。
+ * @param channelID 按钮绑定的渠道 ID。
+ * @param state 当前渠道额度与签到请求状态。
+ * @param checkedIn 今天是否已签到；undefined 使用通用签到文案。
+ * @return 返回包含状态与禁用属性的按钮 HTML。
+ */
+function buildOAuthCheckinButton(action, channelID, state = {}, checkedIn) {
   const loading = state?.checkin_status === 'loading';
   const disabled = state?.status === 'loading' || state?.reset_status === 'loading';
   const text = loading
-    ? window.t('channels.codebuddy.checkinRunning')
-    : window.t('channels.codebuddy.checkin');
-  return buildQuotaActionButton('checkin-codebuddy', channelID, 'checkin', text, { disabled, busy: loading });
+    ? window.t('channels.oauth.checkinRunning')
+    : window.t(checkedIn === true ? 'channels.oauth.checkedIn'
+      : checkedIn === false ? 'channels.oauth.notCheckedIn' : 'channels.oauth.checkin');
+  return buildQuotaActionButton(action, channelID, 'checkin', text, { disabled, busy: loading });
 }
 
 // 空单元格占位：额度/运行表现列无内容时保持列对齐。
 const CHANNEL_EMPTY_CELL_HTML = '<span class="ch-cell-empty" aria-hidden="true">—</span>';
 
+/**
+ * @brief 为签到结果生成与管理账户一致的摘要结构。
+ * @param text 需要展示的纯文本状态。
+ * @return 返回已转义的摘要 HTML；文本为空时返回空字符串。
+ */
+function buildCheckinSummaryHtml(text) {
+  return text ? `<div class="ch-oauth-usage__credits-summary" role="status">${escapeChannelRefreshText(text)}</div>` : '';
+}
+
+/**
+ * @brief 统一生成 Qoder、国内 CodeBuddy 与 Loomy 签到状态和操作入口。
+ * @param channel 包含认证类型及持久签到日的渠道快照。
+ * @param state 本地请求状态及本次操作确认的签到日。
+ * @return 返回签到区域 HTML；不支持签到的类型返回空字符串。
+ * @details Loomy 按 UTC+8 合并持久与临时签到日；无余额快照仍显示状态，已签到保留补做任务入口。
+ */
 function buildOAuthUsageCheckinHtml(channel, state = {}) {
-  if (channel?.auth_type !== 'codebuddy_oauth' || channel?.codebuddy_enterprise || channel?.codebuddy_international) {
+  if (channel?.auth_type === 'qoder_oauth') {
+    const loading = state.checkin_status === 'loading';
+    const manual = buildQuotaActionButton('checkin-qoder', channel.id, 'checkin', window.t('channels.qoder.checkin'), { busy: loading, disabled: loading });
+    const message = state.checkin_status === 'error' ? state.checkin_error : state.checkin_message;
+    const notice = message ? `<div role="status">${escapeChannelRefreshText(message)}</div>` : '';
+    const install = state.checkin_result === 'missing_component' ? `<button type="button" class="ch-oauth-usage__trigger channel-action-btn" data-action="install-qoder-umid" data-channel-id="${channel.id}">${escapeChannelRefreshText(window.t('channels.qoder.install'))}</button>` : '';
+    return `${manual}${notice}${install}`;
+  }
+
+  const isLoomy = channel?.auth_type === 'loomy_session';
+  if (!isLoomy && (channel?.auth_type !== 'codebuddy_oauth' || channel?.codebuddy_enterprise || channel?.codebuddy_international)) {
     return '';
   }
-  return buildCodeBuddyCheckinButton(channel.id, state);
+  const today = loomyBusinessDay();
+  // 持久状态不依赖余额是否可用；旧手动请求不能覆盖自动签到后读到的当日日期。
+  const checkedIn = isLoomy ? state.checkin_day === today || channel.loomy_last_checkin_day === today : undefined;
+  const status = isLoomy ? window.t(checkedIn ? 'channels.oauth.checkedIn' : 'channels.oauth.notCheckedIn') : '';
+  const notice = state.checkin_status === 'ready'
+    ? isLoomy
+      ? (state.checkin_day === today ? String(state.checkin_notice || '') : '')
+      : window.t(state.checkin_result === 'already_checked' ? 'channels.codebuddy.alreadyCheckedIn' : 'channels.codebuddy.checkinSuccess')
+    : '';
+  const error = state.checkin_status === 'error' ? String(state.checkin_error || '').trim() : '';
+  // 签到反馈放进统一入口，余额缺省、加载或报错时也能显示；已签到仍可补任务。
+  return `${buildCheckinSummaryHtml(status)}
+    ${notice ? `<div class="ch-oauth-usage__notice" role="status">${escapeChannelRefreshText(notice)}</div>` : ''}
+    ${error ? `<div class="ch-oauth-usage__error" role="status" title="${escapeChannelRefreshText(error)}">${escapeChannelRefreshText(error)}</div>` : ''}
+    ${buildOAuthCheckinButton(isLoomy ? 'checkin-loomy' : 'checkin-codebuddy', channel.id, state, checkedIn)}`;
+}
+
+/**
+ * @brief 使用北京时间确定 Loomy 今日签到状态的业务日期。
+ * @return 返回当前 UTC+8 日期，格式 YYYY-MM-DD。
+ */
+function loomyBusinessDay() {
+  return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 const OAUTH_RESET_CREDIT_ICON = '<svg class="ch-oauth-usage__credit-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false"><rect x="1.75" y="3.25" width="12.5" height="9.5" rx="1.75" stroke="currentColor" stroke-width="1.3"/><path d="M1.75 6.25H14.25M4.5 10H7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
@@ -896,6 +1057,11 @@ function buildResetCreditCountTrigger(action, channelID, count, { disabled = fal
   });
 }
 
+/**
+ * @brief 展示持有的 Claude 重置次数和到期时间，不在本地预判兑换资格。
+ * @param channelID 渠道 ID。
+ * @return 重置操作及实际执行反馈的 HTML；无次数与反馈时为空字符串。
+ */
 function buildAnthropicResetCreditsHtml(channelID) {
   const state = typeof getAnthropicResetCreditsState === 'function'
     ? getAnthropicResetCreditsState(channelID) : null;
@@ -912,16 +1078,7 @@ function buildAnthropicResetCreditsHtml(channelID) {
     (!credit.expires_at || Date.parse(credit.expires_at) > Date.now()));
   const total = credits.reduce((sum, credit) => sum + Math.max(0, Number(credit.resets_left) || 0), 0);
   if (total <= 0) return feedback ? `<div class="ch-oauth-usage__credits">${feedback}</div>` : '';
-  const expiry = credit => {
-    const timestamp = Date.parse(String(credit.expires_at || ''));
-    return Number.isFinite(timestamp) ? timestamp : Infinity;
-  };
-  const primary = credits.find(credit => credit.redeemable) ||
-    [...credits].sort((left, right) => expiry(left) - expiry(right))[0];
-  const available = data.eligible && data.available_count > 0;
-  const status = !data.eligible ? 'channels.oauth.anthropicResetIneligible'
-    : available ? ''
-      : 'channels.oauth.anthropicResetUnavailable';
+  const primary = credits[0];
   const expiryText = primary?.expires_at
     ? window.t('channels.oauth.resetCreditExpires', { time: formatXAIUsageReset(primary.expires_at) })
     : window.t('channels.oauth.resetCreditExpiresUnknown');
@@ -929,24 +1086,24 @@ function buildAnthropicResetCreditsHtml(channelID) {
     const time = credit.expires_at ? formatXAIUsageReset(credit.expires_at) : '';
     return `${String(credit.label || '')}: ${Math.max(0, Number(credit.resets_left) || 0)}${time ? ` · ${window.t('channels.oauth.resetCreditExpires', { time })}` : ''}`;
   }).join('\n');
-  const cooldown = data.cooldown_until && Date.parse(data.cooldown_until) > Date.now()
-    ? formatXAIUsageReset(data.cooldown_until) : '';
   return `<div class="ch-oauth-usage__credits ch-oauth-usage__credits--reset" role="status">
     <div class="ch-oauth-usage__credits-summary">
       ${OAUTH_RESET_CREDIT_ICON}
       ${buildResetCreditCountTrigger('reset-anthropic-quota', channelID, total, { disabled: loading, busy: resetting })}
       <span class="ch-oauth-usage__credit-expiry" title="${escapeChannelRefreshText(details)}">${escapeChannelRefreshText(expiryText)}</span>
     </div>
-    ${status || cooldown ? `<div class="ch-oauth-usage__credits-summary">${[
-      status ? escapeChannelRefreshText(window.t(status)) : '',
-      cooldown ? escapeChannelRefreshText(window.t('channels.oauth.anthropicResetCooldown', { time: cooldown })) : ''
-    ].filter(Boolean).join(' · ')}</div>` : ''}
     ${feedback}
   </div>`;
 }
 
+/**
+ * @brief 格式化仍未到期的 Codex 重置券日期。
+ * @param expiresAt 上游到期时间。
+ * @return 本地日期及其时间戳；缺失、无效或已到期时返回 null。
+ */
 function formatCodexResetCreditExpiry(expiresAt) {
-  const date = new Date(String(expiresAt || '').trim());
+  if (typeof expiresAt !== 'string') return null;
+  const date = new Date(expiresAt);
   if (Number.isNaN(date.getTime()) || date.getTime() <= Date.now()) return null;
   const pad = value => String(value).padStart(2, '0');
   return {
@@ -955,19 +1112,30 @@ function formatCodexResetCreditExpiry(expiresAt) {
   };
 }
 
+/**
+ * @brief 展示可用的 Codex 重置券，确认时优先显示最早的有限到期日期。
+ * @param data OAuth 额度快照。
+ * @param state 当前重置状态。
+ * @param channelID 渠道 ID。
+ * @return 重置券操作 HTML；没有可用券时为空字符串。
+ */
 function buildCodexResetCreditsHtml(data, state, channelID) {
   const resetCredits = data?.rate_limit_reset_credits || {};
   const rawCount = Number(resetCredits.available_count);
   const normalizedCount = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
   const hasCreditList = Array.isArray(resetCredits.credits);
-  const expiries = (hasCreditList ? resetCredits.credits : [])
+  const credits = hasCreditList ? resetCredits.credits : [];
+  const permanentCount = credits.filter(credit => credit?.expires_at === null).length;
+  const expiries = credits
     .map(credit => formatCodexResetCreditExpiry(credit?.expires_at))
     .filter(Boolean)
     .sort((left, right) => left.timestamp - right.timestamp);
-  const availableCount = hasCreditList ? Math.min(normalizedCount, expiries.length) : normalizedCount;
+  const availableCount = hasCreditList ? Math.min(normalizedCount, expiries.length + permanentCount) : normalizedCount;
   if (availableCount <= 0) return '';
   const visibleExpiries = expiries.slice(0, availableCount);
-  const earliest = visibleExpiries[0]?.text || '';
+  const permanentText = permanentCount > 0 && visibleExpiries.length < availableCount
+    ? window.t('channels.oauth.resetCreditNoExpiry') : '';
+  const earliest = visibleExpiries[0]?.text || permanentText;
   const resetting = state?.reset_status === 'loading';
   const stale = state?.reset_status === 'stale';
   const resetError = String(state?.reset_error || '').trim();
@@ -975,11 +1143,12 @@ function buildCodexResetCreditsHtml(data, state, channelID) {
     ? window.t('channels.oauth.resetCreditExpires', {
         time: visibleExpiries.map(expiry => expiry.text).join('、')
       })
-    : window.t('channels.oauth.resetCreditExpiresUnknown');
+    : permanentText || window.t('channels.oauth.resetCreditExpiresUnknown');
   // 已购 Credit 的累计标准成本与重置次数同属额度信息，合并到同一行
   const creditCost = formatOAuthAccumulatedCost(data?.quota_cost_usage?.credit_standard_cost_microusd);
   const metaText = [
     expiryText,
+    visibleExpiries.length > 0 ? permanentText : '',
     creditCost ? window.t('channels.oauth.codexCreditCostShort', { cost: creditCost }) : ''
   ].filter(Boolean).join(' · ');
   const escapedMetaText = escapeChannelRefreshText(metaText);
@@ -1138,10 +1307,26 @@ function buildAntigravityCreditsHtml(credits) {
   return `<div class="ch-oauth-usage__credits"><div class="ch-oauth-usage__credits-summary">${escapeChannelRefreshText(text)}</div></div>`;
 }
 
-// 额度窗口行：左侧名称+金额，右侧主值+时间，悬浮展开明细，点击文字刷新；percent 为 null 时不画进度条。
-function buildOAuthUsageWindowHtml({ refresh, tooltipID, label, amount, value, time, detailLines, ariaLabel, percent = null, level = '' }) {
+/**
+ * @brief 渲染提供商共用的额度行、提示和进度条。
+ * @param refresh 额度刷新触发器配置。
+ * @param tooltipID 当前额度行唯一的提示节点 ID。
+ * @param label 左侧额度名称。
+ * @param amount 左侧金额或已用/总额文本，空值不显示。
+ * @param value 右侧主要数值文本，空值不显示。
+ * @param time 右侧重置时间文本，空值不显示。
+ * @param detailLines 悬浮提示的纯文本行数组，空行被过滤。
+ * @param ariaLabel 进度条的无障碍说明。
+ * @param percent 可用百分比，裁剪到 0–100；null 表示未知。
+ * @param level 进度条级别样式，空值按百分比推导。
+ * @param showTrack 占比未知时是否仍显示不含数值的空轨道。
+ * @return 返回已转义展示文本的额度行 HTML。
+ * @details 解构参数描述同一额度行；未知百分比不生成虚假读数。
+ */
+function buildOAuthUsageWindowHtml({ refresh, tooltipID, label, amount, value, time, detailLines, ariaLabel, percent = null, level = '', showTrack = false }) {
   const id = escapeChannelRefreshText(tooltipID);
-  let track = '';
+  // 积分额度缺少总额时仍保留统一轨道，但不伪造百分比或进度条读数。
+  let track = showTrack ? '<div class="ch-oauth-usage__track" aria-hidden="true"></div>' : '';
   if (percent !== null) {
     const clamped = Math.min(100, Math.max(0, percent));
     track = `<div class="ch-oauth-usage__track" role="progressbar" aria-label="${escapeChannelRefreshText(ariaLabel)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${escapeChannelRefreshText(formatOAuthUsagePercent(clamped))}">
@@ -1173,33 +1358,92 @@ function oauthUsageTooltipID(prefix, channelID, index) {
   return `${prefix}-${String(channelID).replace(/[^a-zA-Z0-9_-]/g, '')}-${index}`;
 }
 
+/**
+ * @brief 在公共完整积分布局与 CodeBuddy 原有余额摘要间按数据选择。
+ * @param credits CodeBuddy 原生积分余额、已用、总额及无限额标志。
+ * @param refresh 公共额度刷新配置。
+ * @return 返回积分 HTML；余额不是有限数时返回空字符串。
+ * @details 完整数据复用公共额度行，缺少已用或总额时保留已有摘要行为。
+ */
 function buildCodeBuddyCreditsHtml(credits, refresh) {
   const remain = Number(credits?.remain);
   if (!Number.isFinite(remain)) return '';
-  const formatCredits = value => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
-  const total = credits?.total;
-  const used = credits?.used;
-  if (!credits?.unlimited && Number.isFinite(total) && Number.isFinite(used)) {
-    const label = window.t('channels.codebuddy.credits');
-    const percent = total > 0 ? remain / total * 100 : 0;
-    const percentText = formatOAuthUsagePercent(Math.min(100, Math.max(0, percent)));
-    const usageText = window.t('channels.management.usage', { used: formatCredits(used), total: formatCredits(total) });
-    const availableText = window.t('channels.management.available', { percent: percentText });
-    return buildOAuthUsageWindowHtml({
-      refresh,
-      tooltipID: oauthUsageTooltipID('ch-codebuddy-credits-tooltip', refresh.channelID, 0),
-      label,
-      amount: `${formatCredits(used)}/${formatCredits(total)}`,
-      value: formatCredits(Math.max(0, remain)),
-      detailLines: [label, usageText, availableText],
-      ariaLabel: availableText,
-      percent
-    });
+  if (credits?.unlimited || (Number.isFinite(credits?.total) && Number.isFinite(credits?.used))) {
+    return buildOAuthCreditsHtml({ ...credits, remain }, refresh);
   }
-  const text = credits?.unlimited
-    ? window.t('channels.codebuddy.unlimitedCredits')
-    : window.t('channels.oauth.codeBuddyCredits', { remain: formatCredits(Math.max(0, remain)) });
+  const text = window.t('channels.oauth.codeBuddyCredits', {
+    remain: Math.max(0, remain).toLocaleString(undefined, { maximumFractionDigits: 2 })
+  });
   return `<div class="ch-oauth-usage__credits"><div class="ch-oauth-usage__credits-summary">${buildQuotaRefreshTrigger(refresh, escapeChannelRefreshText(text))}</div></div>`;
+}
+
+/**
+ * @brief 复用统一布局显示原生积分，不为缺失数据编造总额。
+ * @param credits 原生积分余额、已用、总额及无限额标志。
+ * @param refresh 公共额度刷新配置。
+ * @param label 解构选项中的积分名称，默认 CodeBuddy 积分。
+ * @param tooltipID 解构选项中的唯一提示 ID，默认根据渠道生成。
+ * @param percent 解构选项中的显示百分比，绑定为 displayPercent；null 时根据可靠数据计算。
+ * @return 返回完整积分行或无限额摘要 HTML。
+ * @details 未知数值显示 —，负余额按零展示；永久积分可以指定满格，不伪造已用或总额。
+ */
+function buildOAuthCreditsHtml(credits, refresh, {
+  label = window.t('channels.codebuddy.credits'),
+  tooltipID = oauthUsageTooltipID('ch-codebuddy-credits-tooltip', refresh.channelID, 0),
+  percent: displayPercent = null
+} = {}) {
+  /**
+   * @brief 以当前地区格式显示积分，避免非必要小数影响读取。
+   * @param value 已经确认有效的积分数值。
+   * @return 返回最多两位小数的本地化文本。
+   */
+  const formatCredits = value => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  if (credits?.unlimited) {
+    const text = window.t('channels.codebuddy.unlimitedCredits');
+    return `<div class="ch-oauth-usage__credits"><div class="ch-oauth-usage__credits-summary">${buildQuotaRefreshTrigger(refresh, escapeChannelRefreshText(text))}</div></div>`;
+  }
+  const remain = Number.isFinite(credits?.remain) ? Math.max(0, credits.remain) : null;
+  const total = Number.isFinite(credits?.total) ? credits.total : null;
+  const used = Number.isFinite(credits?.used) ? credits.used : null;
+  const totalText = total === null ? '—' : formatCredits(total);
+  const usedText = used === null ? '—' : formatCredits(used);
+  const remainingText = remain === null ? '—' : formatCredits(remain);
+  const percent = displayPercent ?? (remain !== null && total !== null && used !== null
+    ? (total > 0 ? remain / total * 100 : 0) : null);
+  const usageText = window.t('channels.management.usage', { used: usedText, total: totalText });
+  const availableText = percent === null ? '' : window.t('channels.management.available', {
+    percent: formatOAuthUsagePercent(Math.min(100, Math.max(0, percent)))
+  });
+  return buildOAuthUsageWindowHtml({
+    refresh,
+    tooltipID,
+    label,
+    amount: `${usedText}/${totalText}`,
+    value: remainingText,
+    detailLines: [label, usageText, window.t('channels.management.remaining', { amount: remainingText }), availableText],
+    ariaLabel: availableText,
+    percent,
+    showTrack: true
+  });
+}
+
+function buildQoderUsageRows(credits, refresh) {
+  if (!credits || !Number.isFinite(credits.remaining)) return [];
+  const format = value => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const label = [credits.plan, credits.unit].filter(Boolean).join(' · ') || 'Qoder';
+  const percent = credits.total > 0 ? credits.remaining / credits.total * 100 : null;
+  const buckets = Array.isArray(credits.buckets) ? credits.buckets : [];
+  const details = buckets.filter(bucket => Number.isFinite(bucket.remaining)).map(bucket => `${bucket.kind}: ${format(bucket.remaining)} ${bucket.unit || credits.unit || ''}`);
+  return [buildOAuthUsageWindowHtml({
+    refresh,
+    tooltipID: oauthUsageTooltipID('ch-qoder-credits-tooltip', refresh.channelID, 0),
+    label,
+    amount: Number.isFinite(credits.used) && credits.total > 0 ? `${format(credits.used)}/${format(credits.total)}` : '',
+    value: format(credits.remaining),
+    detailLines: [label, ...details],
+    ariaLabel: label,
+    percent
+  })];
 }
 
 const OAUTH_USAGE_VISIBLE_WINDOWS = 2;
@@ -1235,13 +1479,24 @@ function toggleOAuthUsageWindows(btn) {
   btn.textContent = oauthUsageWindowsToggleLabel(expanded, Number(btn.dataset.hiddenCount) || 0);
 }
 
+
+/**
+ * @brief 按公共额度能力和当前操作状态渲染渠道额度区域。
+ * @param channel 渠道及持久额度快照。
+ * @return 返回额度 HTML；不支持额度或 Token 只读模式时返回空字符串。
+ * @details 本地请求状态优先；Loomy 每日总额只使用当天数据，永久积分大于零显示满格，零或未知时隐藏。
+ */
 function buildOAuthUsageStatusHtml(channel) {
   if (!channelShowsOAuthUsage(channel) ||
       (typeof isTokenChannelsReadOnly === 'function' && isTokenChannelsReadOnly())) {
     return '';
   }
+  if (channel.auth_type === 'codex_oauth' && channel.codex_requires_reauthorization) {
+    return `<div class="ch-oauth-usage"><div class="ch-oauth-usage__error" role="alert">${escapeChannelRefreshText(window.t('channels.codex.requiresReauthorization'))}</div></div>`;
+  }
   const liveState = typeof getOAuthUsageState === 'function' ? getOAuthUsageState(channel.id) : null;
   const state = liveState || (channel?.oauth_usage ? { status: 'ready', data: channel.oauth_usage } : null);
+  const isZAI = channel?.auth_type === 'zai_oauth';
   const refresh = {
     action: 'refresh-oauth-usage',
     channelID: channel.id,
@@ -1251,7 +1506,10 @@ function buildOAuthUsageStatusHtml(channel) {
   const anthropicCreditsHtml = channel?.auth_type === 'anthropic_oauth'
     ? buildAnthropicResetCreditsHtml(channel.id) : '';
   if (!state) {
-    return `<div class="ch-oauth-usage">${buildQuotaRefreshPlaceholder(refresh)}${anthropicCreditsHtml}${checkinHtml}</div>`;
+    const placeholder = isZAI
+      ? buildQuotaRefreshTrigger(refresh, escapeChannelRefreshText(window.t('channels.zai.plansNotQueried')))
+      : buildQuotaRefreshPlaceholder(refresh);
+    return `<div class="ch-oauth-usage">${placeholder}${anthropicCreditsHtml}${checkinHtml}</div>`;
   }
   if (state.status === 'loading') {
     return `<div class="ch-oauth-usage">${buildQuotaLoadingHtml(window.t('channels.oauth.usageRefreshing'))}${anthropicCreditsHtml}${checkinHtml}</div>`;
@@ -1266,26 +1524,23 @@ function buildOAuthUsageStatusHtml(channel) {
   const isXAI = channel?.auth_type === 'xai_oauth' || state.data?.provider === 'xai';
   const isCodex = channel?.auth_type === 'codex_oauth';
   const isCursor = channel?.auth_type === 'cursor_oauth' || state.data?.provider === 'cursor';
-  const isZed = channel?.auth_type === 'zed_oauth' || state.data?.provider === 'zed';
+  const isQoder = channel?.auth_type === 'qoder_oauth' || state.data?.provider === 'qoder';
+  const isAccio = channel?.auth_type === 'accio_oauth' || state.data?.provider === 'accio';
   const isCodeBuddy = channel?.auth_type === 'codebuddy_oauth' || state.data?.provider === 'codebuddy';
   const displayedWindows = isCursor
     ? orderCursorUsageWindows(windows)
     : isCodex
       ? orderCodexUsageWindows(windows)
       : windows;
-  const rows = isXAI ? buildXAIUsageRows(state.data, refresh) : isCodeBuddy ? [] : displayedWindows.map((windowInfo, windowIndex) => {
+  const rows = isXAI ? buildXAIUsageRows(state.data, refresh) : (isCodeBuddy || isQoder || isAccio) ? [] : displayedWindows.map((windowInfo, windowIndex) => {
     const remaining = Math.min(100, Math.max(0, Number(windowInfo?.remaining_percent) || 0));
     const percent = formatOAuthUsagePercent(remaining);
-    const percentWithSymbol = `${percent}%`;
     const duration = isCursor ? '' : formatOAuthUsageWindowDuration(windowInfo?.limit_window_seconds);
     const limitName = formatOAuthUsageLimitName(windowInfo?.limit_name);
-    const codexSparkLabel = isCodex && isCodexSparkLimitName(windowInfo?.limit_name)
-      ? formatCodexSparkUsageLabel(windowInfo)
-      : '';
     // 名称与时长的连接方式交给语言包：中文直接相连，英文才需要空格。
-    const label = codexSparkLabel || (limitName
+    const label = limitName
       ? window.t('channels.oauth.usageLabel', { name: limitName, duration })
-      : duration);
+      : duration;
     const resetAt = formatOAuthUsageResetAt(windowInfo?.reset_at);
     const accumulatedCost = formatOAuthAccumulatedCost(windowInfo?.standard_cost_microusd);
     const estimatedTotalCost = formatOAuthEstimatedTotalCost(windowInfo?.standard_cost_microusd, remaining);
@@ -1318,33 +1573,79 @@ function buildOAuthUsageStatusHtml(channel) {
       percent: remaining
     });
   });
+  if (isQoder) rows.push(...buildQoderUsageRows(state.data?.qoder_credits, refresh));
+  if (isAccio) {
+    const subscription = state.data?.accio_usage?.subscription;
+    if (Number.isFinite(subscription?.remaining_quota)) {
+      const remain = subscription.remaining_quota;
+      const total = subscription.total_quota;
+      rows.push(buildOAuthCreditsHtml({
+        remain,
+        total,
+        used: Number.isFinite(total) ? Math.max(0, total - remain) : undefined
+      }, refresh, {
+        tooltipID: oauthUsageTooltipID('ch-accio-credits-tooltip', channel.id, 0),
+        label: `Accio · ${subscription.unit || window.t('channels.accio.credits')}`
+      }));
+    }
+  }
   const codeBuddyCreditsHtml = isCodeBuddy ? buildCodeBuddyCreditsHtml(state.data?.codebuddy_credits, refresh) : '';
+  if (channel?.auth_type === 'loomy_session') {
+    const credits = state.data?.loomy_credits;
+    const today = loomyBusinessDay();
+    const currentCycle = credits?.dailyCycleDate === today;
+    for (const [key, labelKey] of [['dailyBalance', 'channels.loomy.daily'], ['balance', 'channels.loomy.permanent']]) {
+      const permanent = key === 'balance';
+      const remain = credits?.[key];
+      // 永久积分仅在有余额时展示满格轨道，不据此编造已用或总额。
+      if (permanent && !(Number.isFinite(remain) && remain > 0)) continue;
+      rows.push(buildOAuthCreditsHtml({
+        remain,
+        total: key === 'dailyBalance' && currentCycle ? credits?.dailyQuota : undefined,
+        used: key === 'dailyBalance' && currentCycle ? credits?.dailyConsumed : undefined
+      }, refresh, {
+        tooltipID: oauthUsageTooltipID('ch-loomy-credits-tooltip', channel.id, key),
+        label: window.t(labelKey),
+        percent: permanent ? 100 : null
+      }));
+    }
+  }
   if (codeBuddyCreditsHtml) rows.push(codeBuddyCreditsHtml);
+  const zaiRows = isZAI ? [buildZAIPlanGroupsHtml(state.data?.zai_plans, refresh, {
+    formatOAuthUsageResetAt, formatOAuthUsagePercent, buildOAuthUsageWindowHtml, oauthUsageTooltipID, escapeChannelRefreshText
+  })].filter(Boolean) : [];
+  // 空套餐须同时确认体验和付费均不存在；查询失败不能当成没有套餐。
+  if (isZAI) {
+    const plans = state.data?.zai_plans;
+    const messageKey = state.data?.display_message === 'zai_login_required'
+      ? 'channels.zai.loginRequiredForQuota'
+      : !plans ? 'channels.zai.plansNotQueried'
+        : !plans.gift_known ? 'channels.zai.giftQueryFailed'
+          : !plans.gifts?.length && plans.paid_known && !plans.paid && windows.length === 0
+            ? 'channels.zai.noPlansReturned' : '';
+    if (messageKey) zaiRows.push(buildQuotaRefreshTrigger(refresh, escapeChannelRefreshText(window.t(messageKey))));
+  }
   // 每条额度行都是刷新入口；一条都没有时由占位符承担。
-  if (rows.length === 0) rows.push(buildQuotaRefreshPlaceholder(refresh));
+  if (rows.length === 0 && zaiRows.length === 0) {
+    // 未知套餐沿用横杆，不把占位符伪装成已确认的付费套餐。
+    (isZAI ? zaiRows : rows).push(buildQuotaRefreshPlaceholder(refresh));
+  }
   const notice = isCursor
     ? formatCursorUsageNotice(state.data?.display_message)
-    : isZed
-      ? formatZedUsageNotice(state.data)
-      : String(state.data?.display_message || '').trim();
+    : state.data?.display_message === 'zai_login_required' ? '' : String(state.data?.display_message || '').trim();
   const warnings = Array.isArray(state.data?.warnings)
     ? state.data.warnings.filter(Boolean).map(warning => `<li>${escapeChannelRefreshText(warning)}</li>`).join('')
     : '';
-  const codeBuddyCheckinNotice = isCodeBuddy && state.checkin_status === 'ready'
-    ? window.t(state.checkin_result === 'already_checked'
-      ? 'channels.codebuddy.alreadyCheckedIn'
-      : 'channels.codebuddy.checkinSuccess')
-    : '';
-  const codeBuddyCheckinError = isCodeBuddy && state.checkin_status === 'error'
-    ? String(state.checkin_error || '').trim()
-    : '';
+  // 体验套餐不随付费窗口折叠，未生效状态和时间必须直接可见。
+  const windowRows = buildOAuthUsageRowsHtml(channel.id, rows);
+  const paidName = state.data?.zai_plans?.paid_name || window.t('channels.zai.paidPlan');
   return `<div class="ch-oauth-usage">
-    ${buildOAuthUsageRowsHtml(channel.id, rows)}
+    ${isZAI && rows.length ? `<section class="ch-oauth-usage__plan" aria-label="${escapeChannelRefreshText(paidName)}">
+      <div class="ch-oauth-usage__plan-name" title="${escapeChannelRefreshText(paidName)}">${escapeChannelRefreshText(paidName)}</div>${windowRows}</section>` : windowRows}
+    ${zaiRows.join('')}
     ${anthropicCreditsHtml}
     ${isCodex ? (buildCodexResetCreditsHtml(state.data, state, channel.id) || buildCodexPurchasedCreditsHtml(state.data)) : ''}
     ${channel?.auth_type === 'antigravity_oauth' ? buildAntigravityCreditsHtml(state.data?.credits) : ''}
-    ${codeBuddyCheckinNotice ? `<div class="ch-oauth-usage__notice" role="status">${escapeChannelRefreshText(codeBuddyCheckinNotice)}</div>` : ''}
-    ${codeBuddyCheckinError ? `<div class="ch-oauth-usage__error" role="status" title="${escapeChannelRefreshText(codeBuddyCheckinError)}">${escapeChannelRefreshText(codeBuddyCheckinError)}</div>` : ''}
     ${notice ? `<div class="ch-oauth-usage__notice" role="status">${escapeChannelRefreshText(notice)}</div>` : ''}
     ${warnings ? `<div role="status"><span>${escapeChannelRefreshText(window.t('channels.oauth.usageWarnings'))}</span><ul>${warnings}</ul></div>` : ''}
     ${checkinHtml}
@@ -1432,6 +1733,11 @@ function buildManagementBalanceRows(refresh, balance) {
   return rows;
 }
 
+/**
+ * @brief 使用共用摘要展示渠道管理账户的签到与余额状态。
+ * @param channel 包含管理账户状态的渠道快照。
+ * @return 返回管理状态 HTML；无可展示信息时返回空字符串。
+ */
 function buildManagementAccountStatusHtml(channel) {
   const account = channel?.management_account;
   const profile = String(account?.profile || '').trim();
@@ -1491,7 +1797,7 @@ function buildManagementAccountStatusHtml(channel) {
 
   return `<div class="ch-oauth-usage">
     ${balanceHtml}
-    ${checkinSummary ? `<div class="ch-oauth-usage__credits-summary" role="status">${escapeChannelRefreshText(checkinSummary)}</div>` : ''}
+    ${buildCheckinSummaryHtml(checkinSummary)}
     ${checkinError ? `<div class="ch-oauth-usage__error" role="status" title="${escapeChannelRefreshText(checkinError)}">${escapeChannelRefreshText(checkinError)}</div>` : ''}
     ${checkedInHtml}
     ${checkinButton}
@@ -1563,6 +1869,12 @@ function buildChannelHealthHtml(channel, stats) {
  * @param {Object} channel - 渠道数据
  * @returns {HTMLElement|null} 行元素
  */
+/**
+ * @brief 按公共渠道能力生成卡片与可执行的管理操作。
+ * @param channel 用于构建卡片的渠道快照。
+ * @return 返回渠道卡片 DOM 节点。
+ * @note 复制入口交给各认证类型的复制保存流程处理。
+ */
 function createChannelCard(channel) {
   const isCooldown = channel.cooldown_remaining_ms > 0;
   const stats = channelStatsById[channel.id] || null;
@@ -1598,9 +1910,11 @@ function createChannelCard(channel) {
 		nameMultiplierBadge: buildCornerMultiplierBadge(channel.cost_multiplier_min, channel.cost_multiplier_max),
     oauthPlanBadge: buildOAuthPlanBadge(channel),
     url: configuredURLs.join('\n'),
+    reachabilityHtml: buildChannelReachabilityHtml(channel),
     batchRefreshStatusHtml: buildBatchRefreshStatusHtml(batchRefreshResult),
     modelsHtml,
     effectivePriorityHtml: buildEffectivePriorityHtml(channel),
+    weightHtml: buildChannelWeightHtml(channel),
     quotaHtml: quotaHtml || CHANNEL_EMPTY_CELL_HTML,
     healthHtml: healthHtml || CHANNEL_EMPTY_CELL_HTML,
     enabled: channel.enabled,
@@ -1611,11 +1925,96 @@ function createChannelCard(channel) {
     mobileLabelQuota: window.t('channels.table.quota'),
     mobileLabelHealth: window.t('channels.table.health'),
     mobileLabelPriority: window.t('channels.table.priority'),
+    mobileLabelWeight: window.t('channels.weight'),
     mobileLabelActions: window.t('channels.table.actions')
   };
 
-  const card = TemplateEngine.render('tpl-channel-card', cardData);
-  return card;
+  return TemplateEngine.render('tpl-channel-card', cardData);
+}
+
+/**
+ * @brief 为接口地址显示最近一次检测，并保留各 URL 的失败原因。
+ * @param channel 当前渠道快照。
+ * @return 紧凑状态行的安全 HTML；关闭检测时为空。
+ */
+function buildChannelReachabilityHtml(channel) {
+  if (!channel.reachability_enabled || channel.auth_type !== 'api_key') return '';
+
+  const urls = channel.reachability?.urls || [];
+  const reachable = urls.filter(entry => entry.status === 'reachable');
+  const now = Date.now();
+  const isLongTerm = entry => now - Date.parse(entry.unavailable_since) >= 3 * 86400000;
+  const t = (key, values) => window.t(`channels.reachability.${key}`, values);
+  let status = 'pending';
+  if (urls.length > 0) {
+    if (reachable.length === urls.length) status = 'reachable';
+    else if (reachable.length > 0) status = 'partial';
+    else if (urls.every(entry => entry.status === 'unavailable')) status = 'unavailable';
+    else status = 'service_error';
+  }
+
+  const summary = [t(status, { count: reachable.length, total: urls.length })];
+  if (status === 'reachable') summary.push(t('latency', { ms: Math.max(...reachable.map(entry => entry.latency_ms)) }));
+  if (status === 'unavailable' || status === 'service_error') {
+    const count = Math.min(...urls.map(entry => entry.consecutive_failures));
+    summary.push(t('failures', { count }));
+  }
+  if (urls.length > 0) summary.push(formatChannelRelativeTime(Math.max(...urls.map(entry => Date.parse(entry.checked_at))), now));
+  if (urls.some(isLongTerm)) summary.push(t('longTerm'));
+
+  const details = urls.map(entry => [
+    entry.url,
+    t(entry.status),
+    t('latency', { ms: entry.latency_ms }),
+    formatChannelRelativeTime(Date.parse(entry.checked_at), now),
+    entry.consecutive_failures > 0 ? t('failures', { count: entry.consecutive_failures }) : '',
+    isLongTerm(entry) ? t('longTerm') : '',
+    entry.error
+  ].filter(Boolean).join(' · '));
+  const readonly = isTokenChannelsReadOnly();
+  if (!readonly) details.push(t('checkNow'));
+  const title = escapeChannelRefreshText(details.join('\n'));
+  const className = `ch-reachability ch-reachability--${status}`;
+  const busy = checkingChannelReachability.has(channel.id);
+  const statusText = busy ? t('checking') : summary.filter(Boolean).join(' · ');
+  const label = escapeChannelRefreshText(statusText);
+  if (readonly) return `<span class="${className}" title="${title}">${label}</span>`;
+  const actionLabel = escapeChannelRefreshText(t('checkStatus', { status: statusText }));
+  return `<button type="button" class="${className} channel-action-btn" data-action="check-channel-reachability" data-channel-id="${channel.id}" title="${title}" aria-label="${actionLabel}"${busy ? ' disabled aria-busy="true"' : ''}>${label}</button>`;
+}
+
+/**
+ * @brief 当前正在通过渠道状态行手动检测的渠道 ID。
+ */
+const checkingChannelReachability = new Set();
+
+/**
+ * @brief 手动检测已配置的接口并更新列表中的状态行。
+ * @param channelId 要检测的渠道 ID。
+ * @return 检测结束后 resolve，接口失败时保留上次状态并显示错误。
+ * @note 同一渠道的检测请求结束前禁用按钮。
+ */
+async function checkChannelReachability(channelId) {
+  const channel = channels.find(entry => entry.id === channelId);
+  if (!channel?.reachability_enabled || checkingChannelReachability.has(channelId)) return;
+
+  const updateStatus = () => {
+    const current = channels.find(entry => entry.id === channelId);
+    const slot = document.querySelector(`[data-reachability-channel-id="${channelId}"]`);
+    if (slot && current) slot.innerHTML = buildChannelReachabilityHtml(current);
+  };
+  checkingChannelReachability.add(channelId);
+  updateStatus();
+  try {
+    const response = await fetchAPIWithAuth(`/admin/channels/${channelId}/reachability`, { method: 'POST' });
+    if (!response.success) throw new Error(response.error || window.t('channels.reachability.checkFailed'));
+    channel.reachability = response.data;
+  } catch (error) {
+    window.showError(error.message);
+  } finally {
+    checkingChannelReachability.delete(channelId);
+    updateStatus();
+  }
 }
 
 async function editChannelCoolingKeys(channelId) {
@@ -1638,6 +2037,10 @@ function confirmQuotaRefresh(refresh, failedKey) {
 
 /**
  * 初始化渠道卡片事件委托 (替代inline onclick)
+ */
+/**
+ * @brief 集中绑定渠道列表的管理操作与只读权限拦截。
+ * @note 注册列表事件；Loomy 签到成功但任务未完成或存在告警时显示警告级提示。
  */
 function initChannelEventDelegation() {
   const container = document.getElementById('channels-container');
@@ -1689,18 +2092,16 @@ function initChannelEventDelegation() {
     if (!input || isTokenChannelsReadOnly()) return;
     if (e.key === 'Enter') {
       e.preventDefault();
-      saveInlineChannelPriority(input);
+      saveInlineChannelValue(input);
     } else if (e.key === 'Escape') {
-      const originalPriority = normalizeInlinePriorityValue(input.dataset.originalPriority, 0);
-      input.value = String(originalPriority);
-      input.classList.remove('is-dirty');
+      resetInlineChannelInput(input);
     }
   });
 
   container.addEventListener('focusout', (e) => {
     const input = e.target.closest('.ch-priority-input');
     if (!input || isTokenChannelsReadOnly()) return;
-    saveInlineChannelPriority(input);
+    saveInlineChannelValue(input);
   });
 
   // 事件委托：处理所有渠道操作按钮
@@ -1744,7 +2145,7 @@ function initChannelEventDelegation() {
     if (!btn) return;
 
     const action = btn.dataset.action;
-    if (isTokenChannelsReadOnly() && ['edit', 'edit-cooling-keys', 'refresh-oauth-usage', 'reset-anthropic-quota', 'checkin-codebuddy', 'reset-codex-quota', 'refresh-management-balance', 'run-management-checkin', 'test', 'copy', 'delete', 'toggle'].includes(action)) {
+    if (isTokenChannelsReadOnly() && ['edit', 'edit-cooling-keys', 'refresh-oauth-usage', 'reset-anthropic-quota', 'checkin-codebuddy', 'checkin-loomy', 'checkin-qoder', 'install-qoder-umid', 'reset-codex-quota', 'refresh-management-balance', 'run-management-checkin', 'check-channel-reachability', 'test', 'copy', 'delete', 'toggle'].includes(action)) {
       return;
     }
     const channelId = parseInt(btn.dataset.channelId);
@@ -1761,6 +2162,9 @@ function initChannelEventDelegation() {
       case 'edit-cooling-keys':
         editChannelCoolingKeys(channelId);
         break;
+      case 'check-channel-reachability':
+        void checkChannelReachability(channelId);
+        break;
       case 'refresh-oauth-usage':
         if (typeof refreshOAuthUsage === 'function') {
           confirmQuotaRefresh(() => refreshOAuthUsage(channelId), 'channels.oauth.usageFailed');
@@ -1770,6 +2174,14 @@ function initChannelEventDelegation() {
         if (typeof confirmAnthropicQuotaReset === 'function') {
           confirmAnthropicQuotaReset(channelId).catch(() => {});
         }
+        break;
+      case 'checkin-qoder':
+        checkInQoder(channelId).then(result => {
+          if (['claimed', 'already_claimed'].includes(result?.status) && window.showSuccess) window.showSuccess(window.t(`channels.qoder.${result.status}`));
+        }).catch(error => { if (window.showError) window.showError(error?.message || window.t('channels.qoder.checkinFailed')); });
+        break;
+      case 'install-qoder-umid':
+        installQoderUMID().catch(error => { if (window.showError) window.showError(error?.message || window.t('channels.qoder.componentFailed')); });
         break;
       case 'checkin-codebuddy':
         if (typeof checkInCodeBuddy === 'function') {
@@ -1781,6 +2193,15 @@ function initChannelEventDelegation() {
           }).catch(error => {
             if (window.showError) window.showError(error?.message || window.t('channels.codebuddy.checkinFailed'));
           });
+        }
+        break;
+      case 'checkin-loomy':
+        if (typeof checkInLoomy === 'function') {
+          checkInLoomy(channelId).then(result => {
+            const message = loomyCheckinMessage(result);
+            if (result.onboarding === 'pending' || result.warnings?.length) window.showNotification?.(message, 'warning');
+            else window.showSuccess?.(message);
+          }).catch(error => window.showError?.(error.message));
         }
         break;
       case 'refresh-management-balance':
@@ -1853,7 +2274,15 @@ function buildChannelSortHeader(key, className, label) {
   return `<th class="${className} sortable${active ? ' sorted' : ''}" data-sort-key="${key}"${active ? ` data-sort-order="${channelsSort.order}"` : ''} aria-sort="${ariaSort}" tabindex="0">${label}<span class="sort-indicator" aria-hidden="true"></span></th>`;
 }
 
+/**
+ * @brief 渲染渠道列表，并为可见 ZAI 套餐安排到点显示更新。
+ * @param channelsToRender 当前显示的渠道，缺省为全部渠道。
+ */
 function renderChannels(channelsToRender = channels) {
+  scheduleZAIUsageDisplayUpdate(channelsToRender || [], {
+    getState: id => typeof getOAuthUsageState === 'function' ? getOAuthUsageState(id) : null,
+    renderCell: channel => buildOAuthUsageStatusHtml(channel) + buildManagementAccountStatusHtml(channel)
+  });
   const el = document.getElementById('channels-container');
   if ((!channelsToRender || channelsToRender.length === 0) && typeof channelsLoadFailed !== 'undefined' && channelsLoadFailed) {
     el.innerHTML = `<div class="glass-card channels-load-error" role="alert">
@@ -1884,6 +2313,7 @@ function renderChannels(channelsToRender = channels) {
       <th class="ch-col-health">${window.t('channels.table.health')}</th>
       <th class="ch-col-quota">${window.t('channels.table.quota')}</th>
       ${buildChannelSortHeader('priority', 'ch-col-priority', window.t('channels.table.priority'))}
+      <th class="ch-col-weight">${window.t('channels.weight')}</th>
       ${buildChannelSortHeader('enabled', 'ch-col-actions', window.t('channels.table.enabledAndActions'))}
     </tr>
   </thead>`;
@@ -1914,11 +2344,13 @@ function renderChannels(channelsToRender = channels) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    isCredentialChannelAuthType,
     buildChannelModelListHtml,
     buildChannelModelPopoverHtml,
     copyChannelModelName,
     buildChannelMetricsHtml,
     buildChannelHealthHtml,
+    buildChannelReachabilityHtml,
     buildOAuthUsageStatusHtml,
     toggleOAuthUsageWindows,
     buildManagementAccountStatusHtml,
@@ -1927,6 +2359,7 @@ if (typeof module !== 'undefined' && module.exports) {
     isOpenCodeGoChannel,
     isOpenCodeChannel,
     channelAvatarType,
-    channelShowsOAuthUsage
+    channelShowsOAuthUsage,
+    saveInlineChannelValue
   };
 }

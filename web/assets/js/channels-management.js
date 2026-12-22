@@ -54,11 +54,12 @@ let managementCheckinOperationSequence = 0;
 let managementAccountAuthType = 'api_key';
 let managementAccountChannelURLs = [];
 let managementAccountSavedProfile = '';
-let managementAccountSavedBaseURL = '';
+let managementAccountSavedDraft = null;
 let managementAccountUserIDConfigured = false;
 let managementAccountCredentialConfigured = false;
 let managementAccountState = null;
 let managementAccountPendingSession = null;
+let managementBalancePreviewRequest = null;
 
 function emptyManagementAccountDraft() {
   return {
@@ -224,6 +225,7 @@ function bindManagementProfileChange(select) {
   if (!select || select.dataset.managementProfileBound === '1') return;
   select.dataset.managementProfileBound = '1';
   select.addEventListener('change', () => {
+    clearManagementBalancePreview();
     const draft = readManagementAccountForm();
     if (draft.profile !== managementAccountSavedProfile) {
       // Credentials belong to the saved profile and must not carry across profiles.
@@ -280,6 +282,7 @@ function renderManagementAccountFields(draft) {
   if (group) group.hidden = !editable;
   const navItem = managementElement('channelManagementNavItem');
   if (navItem) navItem.hidden = !editable;
+  if (!editable) clearManagementBalancePreview();
   if (!isAPIKey) {
     clearManagementAccountErrors();
     return;
@@ -301,6 +304,8 @@ function renderManagementAccountFields(draft) {
   setManagementFieldVisibility('channelManagementRefreshTokenField', fields.login);
   setManagementFieldVisibility('channelManagementUserIDField', fields.userID);
   setManagementFieldVisibility('channelManagementCheckinField', fields.checkin);
+  setManagementFieldVisibility('channelManagementBalancePreviewField', editable && fields.baseURL);
+  bindManagementBalancePreviewInputs();
 
   setManagementFieldValue('channelManagementBaseURL', state.base_url);
   setManagementFieldValue('channelManagementToken', state.access_token);
@@ -342,11 +347,11 @@ function renderManagementAccountFields(draft) {
 }
 
 function resetManagementAccountDraft(view, channelURLs, authType) {
+  clearManagementBalancePreview();
   managementAccountAuthType = String(authType || 'api_key').trim().toLowerCase() || 'api_key';
   managementAccountChannelURLs = Array.isArray(channelURLs) ? channelURLs : [];
   const account = managementAccountAuthType === 'api_key' && view ? view : null;
   managementAccountSavedProfile = normalizeManagementProfile(account && account.profile);
-  managementAccountSavedBaseURL = String((account && account.base_url) || '').trim();
   managementAccountUserIDConfigured = Boolean(account && account.user_id_configured === true);
   managementAccountCredentialConfigured = Boolean(account && account.credential_configured === true);
   clearManagementPendingSession();
@@ -368,6 +373,7 @@ function resetManagementAccountDraft(view, channelURLs, authType) {
     daily_checkin_time: String((account && account.daily_checkin_time) || '').trim(),
     session: null
   };
+  managementAccountSavedDraft = managementAccountState;
   renderManagementAccountFields(managementAccountState);
   syncManagementSaveAction();
   return managementAccountState;
@@ -375,6 +381,7 @@ function resetManagementAccountDraft(view, channelURLs, authType) {
 
 /** 打开编辑抽屉时丢弃未提交的编辑，回到最近一次 commit 的草稿。 */
 function beginManagementAccountDraft() {
+  clearManagementBalancePreview();
   clearManagementPendingSession();
   renderManagementAccountFields({ ...managementAccountState });
 }
@@ -463,23 +470,43 @@ function validateManagementAccountDraft() {
   return false;
 }
 
+/**
+ * @brief 判断当前草稿是否仍使用建立会话时的管理账户配置。
+ * @param draft 当前草稿。
+ * @param session 登录时或上次保存时的账户配置。
+ * @return 会话凭据与草稿一致时为 true。
+ */
+function managementLoginMatchesDraft(draft, session) {
+  return draft.profile === session.profile && draft.refresh_token === session.refresh_token &&
+    draft.email === session.email && draft.password === session.password &&
+    managementBaseURLKey(draft.base_url) === managementBaseURLKey(session.base_url);
+}
+
+/**
+ * @brief 获取与当前草稿一致的待保存 Sub2API 登录会话。
+ * @param draft 当前草稿。
+ * @return 对应的会话，缺失或管理账户已修改时为 null。
+ */
 function matchingManagementPendingSession(draft) {
   const session = managementAccountPendingSession || (draft && draft.session) ||
     (managementAccountState && managementAccountState.session) || null;
   if (!session || !draft) return null;
-  if (session.refresh_token !== draft.refresh_token) return null;
-  if (managementBaseURLKey(session.base_url) !== managementBaseURLKey(draft.base_url)) return null;
+  if (!managementLoginMatchesDraft(draft, session)) return null;
   if (!session.access_token || !session.expires_at || !session.account_id) return null;
   return session;
 }
 
+/**
+ * @brief 敲定 Sub2API 草稿前检查管理账户是否已登录。
+ * @param draft 当前草稿。
+ * @param fields 当前管理类型的字段配置。
+ * @return 需要重新登录时返回错误文案键，否则为 null。
+ */
 function managementSessionError(draft, fields) {
   if (!fields.login) return null;
   if (matchingManagementPendingSession(draft)) return null;
-  const savedSession = managementAccountCredentialConfigured &&
-    normalizeManagementProfile(draft.profile) === managementAccountSavedProfile &&
-    managementBaseURLKey(draft.base_url) === managementBaseURLKey(managementAccountSavedBaseURL) &&
-    Boolean(draft.refresh_token);
+  const savedSession = managementAccountCredentialConfigured && draft.refresh_token &&
+    managementLoginMatchesDraft(draft, managementAccountSavedDraft);
   return savedSession ? null : 'channels.management.errSessionRequired';
 }
 
@@ -550,7 +577,7 @@ function completeManagementAccountSave() {
   const fields = managementProfileFields(managementAccountState.profile);
   if (!fields.login && !hasPendingManagementSession()) return;
   managementAccountSavedProfile = normalizeManagementProfile(managementAccountState.profile);
-  managementAccountSavedBaseURL = String(managementAccountState.base_url || '').trim();
+  managementAccountSavedDraft = managementAccountState;
   managementAccountCredentialConfigured = Boolean(managementAccountState.refresh_token) ||
     managementAccountCredentialConfigured;
   managementAccountState.totp_code = '';
@@ -618,9 +645,13 @@ function collectManagementAccountForSubmit() {
 }
 
 function applyManagementLoginSession(draft, session) {
+  clearManagementBalancePreview();
   const refreshToken = String(session.refresh_token || '').trim();
   managementAccountPendingSession = {
+    profile: draft.profile,
     base_url: String(draft.base_url || '').trim(),
+    email: draft.email,
+    password: draft.password,
     access_token: String(session.access_token || '').trim(),
     refresh_token: refreshToken,
     expires_at: session.expires_at,
@@ -684,6 +715,120 @@ async function loginManagementAccount(fetcher) {
     if (button) {
       button.disabled = false;
       button.removeAttribute('aria-busy');
+    }
+  }
+}
+
+/**
+ * @brief 修改账户标识、凭据或出站代理后，清除旧余额及未完成的查询。
+ */
+function bindManagementBalancePreviewInputs() {
+  for (const id of [
+    'channelManagementBaseURL', 'channelManagementToken', 'channelManagementUserID',
+    'channelManagementEmail', 'channelManagementPassword', 'channelManagementTOTP', 'channelProxyURL'
+  ]) {
+    const input = managementElement(id);
+    if (!input || input.dataset.managementBalancePreviewBound) continue;
+    input.dataset.managementBalancePreviewBound = '1';
+    input.addEventListener('input', clearManagementBalancePreview);
+  }
+}
+
+/**
+ * @brief 通过实时区域展示余额查询的状态。
+ * @param message 本地化内容，为空时隐藏。
+ * @param busy 是否正在查询。
+ */
+function renderManagementBalancePreview(message, busy = false) {
+  const result = managementElement('channelManagementBalancePreviewResult');
+  if (result) {
+    result.hidden = !message;
+    result.textContent = message;
+  }
+  const button = managementElement('channelManagementBalancePreviewBtn');
+  if (button) {
+    button.disabled = busy;
+    if (busy) button.setAttribute('aria-busy', 'true');
+    else button.removeAttribute('aria-busy');
+  }
+}
+
+/**
+ * @brief 取消余额预览并清除编辑器中的结果。
+ */
+function clearManagementBalancePreview() {
+  managementBalancePreviewRequest?.abort();
+  managementBalancePreviewRequest = null;
+  renderManagementBalancePreview('');
+}
+
+/**
+ * @brief 使用当前渠道编辑草稿查询管理账户余额。
+ * @param fetcher 可注入的管理员请求函数，默认使用页面的鉴权请求。
+ * @return 余额显示成功时为 true，取消或失败时为 false。
+ * @note 只更新当前编辑器的预览，草稿更改后会忽略尚未完成的查询。
+ */
+async function previewManagementBalance(fetcher = fetchDataWithAuth) {
+  if (!canEditManagementAccount()) return false;
+  const draft = readManagementAccountForm();
+  const fields = managementProfileFields(draft.profile);
+  if (!fields.baseURL) return false;
+  clearManagementBalancePreview();
+  const payload = {
+    profile: draft.profile,
+    base_url: draft.base_url,
+    proxy_url: String(managementElement('channelProxyURL')?.value || '').trim()
+  };
+  const failed = managementText('channels.management.previewBalanceFailed');
+  if (!isManagementBaseURLValid(draft.base_url)) {
+    renderManagementBalancePreview(failed);
+    return false;
+  }
+  if (fields.token) {
+    payload.access_token = draft.access_token;
+    if (draft.user_id) payload.user_id = Number(draft.user_id);
+    if (!payload.access_token || (draft.user_id && (!Number.isSafeInteger(payload.user_id) || payload.user_id <= 0))) {
+      renderManagementBalancePreview(failed);
+      return false;
+    }
+  } else {
+    const session = matchingManagementPendingSession(draft);
+    if (session && !draft.totp_code && Date.parse(session.expires_at) > Date.now()) {
+      payload.access_token = session.access_token;
+      payload.refresh_token = session.refresh_token;
+      payload.expires_at = session.expires_at;
+      payload.account_id = Number(session.account_id);
+    } else {
+      if (!validateManagementLoginDraft()) return false;
+      payload.email = draft.email;
+      payload.password = draft.password;
+      if (draft.totp_code) payload.totp_code = draft.totp_code;
+    }
+  }
+
+  const controller = new AbortController();
+  managementBalancePreviewRequest = controller;
+  renderManagementBalancePreview(managementText('channels.management.previewBalanceLoading'), true);
+  let message = failed;
+  try {
+    const result = await fetcher('/admin/channel-management/balance-preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    if (managementBalancePreviewRequest !== controller || !Number.isFinite(result?.balance?.remaining)) return false;
+    const amount = new Intl.NumberFormat(undefined, { style: 'currency', currency: result.balance.unit })
+      .format(result.balance.remaining);
+    message = managementText('channels.management.previewBalanceResult', { amount });
+    return true;
+  } catch (error) {
+    if (isManagementTOTPRequired(error)) message = managementText('channels.management.errTOTPRequired');
+    return false;
+  } finally {
+    if (managementBalancePreviewRequest === controller) {
+      managementBalancePreviewRequest = null;
+      renderManagementBalancePreview(message);
     }
   }
 }
@@ -833,6 +978,8 @@ if (typeof window !== 'undefined') {
   window.commitManagementAccountDraft = commitManagementAccountDraft;
   window.collectManagementAccountForSubmit = collectManagementAccountForSubmit;
   window.loginManagementAccount = loginManagementAccount;
+  window.previewManagementBalance = previewManagementBalance;
+  window.clearManagementBalancePreview = clearManagementBalancePreview;
   window.completeManagementAccountSave = completeManagementAccountSave;
   window.getManagementAccountRateConfig = getManagementAccountRateConfig;
   window.refreshManagementBalance = refreshManagementBalance;
@@ -861,6 +1008,7 @@ if (typeof module !== 'undefined' && module.exports) {
     commitManagementAccountDraft,
     collectManagementAccountForSubmit,
     loginManagementAccount,
+    previewManagementBalance,
     completeManagementAccountSave,
     getManagementAccountRateConfig,
     refreshManagementBalance,

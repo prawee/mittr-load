@@ -2,7 +2,6 @@ package app
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	neturl "net/url"
@@ -12,12 +11,15 @@ import (
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/model"
 	"ccLoad/internal/util"
+	"ccLoad/internal/zaiauth"
 )
 
 // ==================== 共享数据结构 ====================
 // 从admin.go提取共享类型,遵循SRP原则
 
-// ChannelRequest 渠道创建/更新请求结构
+/**
+ * @brief 渠道创建/更新输入；ZAI 账号允许在套餐提供模型前保存空目录。
+ */
 type ChannelRequest struct {
 	Name                          string                        `json:"name" binding:"required"`
 	AuthType                      string                        `json:"auth_type,omitempty"`
@@ -29,15 +31,18 @@ type ChannelRequest struct {
 	KeyStrategy                   string                        `json:"key_strategy,omitempty"` // Key使用策略:sequential, round_robin
 	URLs                          model.ChannelURLs             `json:"urls" binding:"required,min=1"`
 	Priority                      int                           `json:"priority"`
-	RPMLimit                      int                           `json:"rpm_limit"`                       // 每分钟请求数限制，0表示无限制
-	MaxConcurrency                int                           `json:"max_concurrency"`                 // 最大并发请求数，0表示无限制
-	Models                        []model.ModelEntry            `json:"models" binding:"required,min=1"` // 模型配置（包含重定向）
+	Weight                        *int                          `json:"weight,omitempty"` ///< 渠道权重；省略时更新保留原值、创建取 0（自动）
+	RPMLimit                      int                           `json:"rpm_limit"`        // 每分钟请求数限制，0表示无限制
+	MaxConcurrency                int                           `json:"max_concurrency"`  // 最大并发请求数，0表示无限制
+	Models                        []model.ModelEntry            `json:"models"`           ///< 模型配置；最少数量按认证类型校验。
 	Enabled                       bool                          `json:"enabled"`
 	ScheduledCheckEnabled         bool                          `json:"scheduled_check_enabled"`
 	ScheduledCheckModel           string                        `json:"scheduled_check_model"`
 	ScheduledCheckIntervalMinutes *int                          `json:"scheduled_check_interval_minutes,omitempty"`
 	ScheduledCheckStartTime       *string                       `json:"scheduled_check_start_time,omitempty"`
-	DailyCostLimit                float64                       `json:"daily_cost_limit"` // 每日成本限额（美元），0表示无限制
+	ReachabilityEnabled           *bool                         `json:"reachability_enabled,omitempty"`          ///< nil 时更新沿用当前开关。
+	ReachabilityIntervalMinutes   *int                          `json:"reachability_interval_minutes,omitempty"` ///< nil 时更新沿用当前间隔，创建采用默认间隔。
+	DailyCostLimit                float64                       `json:"daily_cost_limit"`                        // 每日成本限额（美元），0表示无限制
 	CustomRequestRules            *model.CustomRequestRules     `json:"custom_request_rules,omitempty"`
 	CooldownDetectionRules        *model.CooldownDetectionRules `json:"cooldown_detection_rules,omitempty"`
 	ProxyURL                      string                        `json:"proxy_url,omitempty"` // 渠道级代理（http/https/socks5/socks5h）
@@ -87,6 +92,7 @@ type ChannelAPIKeyRequest struct {
 	// 0 是合法的「免费 Key」。OAuth 渠道的合成 Key 行也用它携带渠道倍率。
 	CostMultiplier *float64 `json:"cost_multiplier,omitempty"`
 	Priority       *int     `json:"priority,omitempty"`
+	Weight         *int     `json:"weight,omitempty"` ///< Key 权重；省略时更新保留原值、创建取 0（自动）
 	// allowedModelsSet distinguishes an omitted field from an explicit empty list.
 	// Updates preserve an existing scope when old clients do not send the new field.
 	allowedModelsSet  bool
@@ -105,6 +111,7 @@ func (r *ChannelAPIKeyRequest) UnmarshalJSON(data []byte) error {
 		ModelScopeAuto  *bool           `json:"model_scope_auto"`
 		CostMultiplier  *float64        `json:"cost_multiplier"`
 		Priority        *int            `json:"priority"`
+		Weight          *int            `json:"weight"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -117,6 +124,7 @@ func (r *ChannelAPIKeyRequest) UnmarshalJSON(data []byte) error {
 	r.ModelScopeAuto = raw.ModelScopeAuto != nil && *raw.ModelScopeAuto
 	r.CostMultiplier = raw.CostMultiplier
 	r.Priority = raw.Priority
+	r.Weight = raw.Weight
 	r.AllowedModels = nil
 	r.DetectedModels = nil
 	r.allowedModelsSet = raw.AllowedModels != nil
@@ -147,6 +155,31 @@ func apiKeyPriority(entry ChannelAPIKeyRequest) int {
 	return *entry.Priority
 }
 
+/**
+ * @brief 解析提交的权重
+ * @param weight 提交值；nil 表示未提交
+ * @return 权重；未提交时为 0（自动权重）
+ */
+func submittedWeight(weight *int) int {
+	if weight == nil {
+		return 0
+	}
+	return *weight
+}
+
+/**
+ * @brief 校验渠道权重或 Key 权重的取值范围
+ * @param field 出错时报告的字段名
+ * @param weight 提交值；nil 表示未提交
+ * @return 超出 0～model.MaxRoutingWeight 时返回错误
+ */
+func validateWeight(field string, weight *int) error {
+	if weight != nil && (*weight < 0 || *weight > model.MaxRoutingWeight) {
+		return fmt.Errorf("%s must be between 0 and %d", field, model.MaxRoutingWeight)
+	}
+	return nil
+}
+
 const (
 	maxAPIKeyNoteLength              = 512
 	maxAPIKeyAllowedModelsJSONLength = 8000
@@ -170,6 +203,7 @@ func (cr *ChannelRequest) normalizeAPIKeys() []ChannelAPIKeyRequest {
 				modelScopeAutoSet: item.modelScopeAutoSet,
 				CostMultiplier:    item.CostMultiplier,
 				Priority:          item.Priority,
+				Weight:            item.Weight,
 				allowedModelsSet:  item.allowedModelsSet,
 				detectedModelsSet: item.detectedModelsSet,
 			})
@@ -193,6 +227,13 @@ func apiKeyStrings(keys []ChannelAPIKeyRequest) []string {
 	return values
 }
 
+/**
+ * @brief 校验渠道地址，决策渠道允许版本基址与原生决策端点。
+ * @param raw 渠道地址；尾部 # 表示保持原始精确端点
+ * @param authType 渠道认证类型，用于选择提供商基址规则
+ * @return 去除尾斜线的标准化地址，保留精确端点标记；失败时为空
+ * @return 地址格式、认证类型的路径规则不合法时返回错误
+ */
 func validateChannelBaseURL(raw, authType string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -223,8 +264,11 @@ func validateChannelBaseURL(raw, authType string) (string, error) {
 	// xAI OAuth 是提供商例外：其固定 base URL 本身以 /v1 结尾，运行时只追加 /responses。
 	isXAIVersionedBasePath := model.NormalizeAuthType(authType) == model.AuthTypeXAIOAuth &&
 		strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/v1")
-	// Z.ai Coding Plan is a second exception: ZCode publishes the routed
-	// endpoint (…/api/v1/ultra-zai/anthropic) and runtime appends /v1/messages.
+	decisionPath := strings.TrimRight(u.Path, "/")
+	isSystemOneBasePath := model.NormalizeAuthType(authType) == model.AuthTypeSystemOne &&
+		(strings.HasSuffix(decisionPath, "/v1") || strings.HasSuffix(decisionPath, "/v1beta") ||
+			strings.HasSuffix(decisionPath, "/systemone") || strings.HasSuffix(decisionPath, "/decisions"))
+	// 允许读取旧 ZCode 付费地址；URL 列表校验会将其归一为站点直连地址。
 	isZAIRoutedBasePath := model.NormalizeAuthType(authType) == model.AuthTypeZAIOAuth
 	// Vertex publisher bases are versioned (…/v1/projects/{p}/locations/{l}/publishers/google
 	// or …/v1/publishers/google); runtime appends /models/{model}:{action}.
@@ -232,7 +276,7 @@ func validateChannelBaseURL(raw, authType string) (string, error) {
 	if !exactURL && !isVertexPublisherBasePath && model.NormalizeAuthType(authType) == model.AuthTypeVertexOAuth {
 		return "", fmt.Errorf("vertex_oauth url must end with %s (current path: %q)", vertexPublisherPathSuffix, u.Path)
 	}
-	if !exactURL && !isXAIVersionedBasePath && !isZAIRoutedBasePath && !isVertexPublisherBasePath && strings.Contains(u.Path, "/v1") {
+	if !exactURL && !isXAIVersionedBasePath && !isSystemOneBasePath && !isZAIRoutedBasePath && !isVertexPublisherBasePath && strings.Contains(u.Path, "/v1") {
 		return "", fmt.Errorf("url should not contain API endpoint path like /v1 (current path: %q)", u.Path)
 	}
 
@@ -246,23 +290,30 @@ func validateChannelBaseURL(raw, authType string) (string, error) {
 	return normalized, nil
 }
 
+/**
+ * @brief 校验管理端输入的渠道代理地址，原样保留连接所需认证信息。
+ * @param raw 可为空的渠道代理设置。
+ * @return 去除首尾空白后的有效设置，或者空字符串。
+ * @return 无法作为渠道代理地址时返回诊断。
+ */
 func normalizeChannelProxyURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", nil
 	}
-	proxyURL, err := neturl.Parse(raw)
-	if err != nil || proxyURL.Host == "" {
-		return "", fmt.Errorf("invalid proxy_url: %q", raw)
+	if _, err := parseChannelProxyURL(raw); err != nil {
+		return "", err
 	}
-	switch proxyURL.Scheme {
-	case "http", "https", "socks5", "socks5h":
-		return raw, nil
-	default:
-		return "", fmt.Errorf("invalid proxy_url scheme: %q (allowed: http, https, socks5, socks5h)", proxyURL.Scheme)
-	}
+	return raw, nil
 }
 
+/**
+ * @brief 校验独立 URL 副本，并将 ZCode 旧付费端点归一为直连地址。
+ * @param urls 待校验的渠道地址列表，不修改传入切片。
+ * @param authType 当前认证类型，用于选择地址规则。
+ * @return 已归一化的独立地址副本；失败时为 nil。
+ * @return 地址为空、格式非法或不符合认证类型规则时返回错误；成功时为 nil。
+ */
 func validateChannelURLConfigs(urls model.ChannelURLs, authType string) (model.ChannelURLs, error) {
 	urls = urls.Clone()
 	if len(urls) == 0 {
@@ -282,6 +333,9 @@ func validateChannelURLConfigs(urls model.ChannelURLs, authType string) (model.C
 		}
 		urls[i].Exact = model.HasExactUpstreamURLMarker(normalized)
 		urls[i].URL = model.StripExactUpstreamURLMarker(normalized)
+		if model.NormalizeAuthType(authType) == model.AuthTypeZAIOAuth {
+			urls[i].URL = zaiauth.NormalizeCodingPlanURL(urls[i].URL)
+		}
 	}
 	if err := urls.Normalize(); err != nil {
 		return nil, err
@@ -292,8 +346,11 @@ func validateChannelURLConfigs(urls model.ChannelURLs, authType string) (model.C
 	return urls, nil
 }
 
-// Validate 实现RequestValidator接口
-// [FIX] P0-1: 添加白名单校验和标准化（Fail-Fast + 边界防御）
+/**
+ * @brief 在写入前校验管理请求的模型、认证、地址及调度配置。
+ * @return 请求无效时返回可用于管理端错误响应的原因。
+ * @note 在请求上归一化可编辑字段。
+ */
 func (cr *ChannelRequest) Validate() error {
 	// 必填字段校验（现有逻辑保留）
 	if strings.TrimSpace(cr.Name) == "" {
@@ -304,8 +361,9 @@ func (cr *ChannelRequest) Validate() error {
 		return fmt.Errorf("invalid auth_type %q", cr.AuthType)
 	}
 	cr.AuthType = authType
-	if authType == model.AuthTypeZedOAuth && cr.Websockets {
-		return errors.New("zed OAuth channels do not support WebSocket transport")
+	reachabilityEnabled, reachabilityMinutes := cr.reachabilitySettings()
+	if err := model.ValidateReachabilitySettings(authType, reachabilityEnabled, reachabilityMinutes); err != nil {
+		return err
 	}
 	apiKeys := cr.normalizeAPIKeys()
 	if model.UsesAPIKeyCredentials(authType) && len(apiKeys) == 0 {
@@ -336,11 +394,17 @@ func (cr *ChannelRequest) Validate() error {
 				return fmt.Errorf("api_keys[%d].priority must be between -99999 and 9999999", i)
 			}
 		}
+		if key.Weight != nil && !model.UsesAPIKeyCredentials(authType) {
+			return fmt.Errorf("OAuth channel API key weight is read-only")
+		}
+		if err := validateWeight(fmt.Sprintf("api_keys[%d].weight", i), key.Weight); err != nil {
+			return err
+		}
 		if key.CostMultiplier != nil && (math.IsNaN(*key.CostMultiplier) || math.IsInf(*key.CostMultiplier, 0) || *key.CostMultiplier < 0) {
 			return fmt.Errorf("api_keys[%d].cost_multiplier must be finite and >= 0 (got %v)", i, *key.CostMultiplier)
 		}
 	}
-	if len(cr.Models) == 0 {
+	if len(cr.Models) == 0 && authType != model.AuthTypeZAIOAuth {
 		return fmt.Errorf("models cannot be empty")
 	}
 	normalizedModels, validationErr := model.ValidateModelEntries(cr.Models)
@@ -450,6 +514,9 @@ func (cr *ChannelRequest) Validate() error {
 	if cr.SameChannelRetries < 0 || cr.SameChannelRetries > model.MaxSameChannelRetries {
 		return fmt.Errorf("same_channel_retries must be between 0 and %d (got %d)", model.MaxSameChannelRetries, cr.SameChannelRetries)
 	}
+	if err := validateWeight("weight", cr.Weight); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -514,10 +581,26 @@ func (cr *ChannelRequest) scheduledCheckSchedule() (int, string) {
 	return minutes, start
 }
 
-// ToConfig 转换为Config结构(不包含API Key,API Key单独处理)
-// 规范化重定向模型：如果 RedirectModel == Model 则清空（透传语义，节省存储）
+/**
+ * @brief 读取渠道连通性检测配置，未提供的字段采用创建默认值。
+ * @return 是否启用检测，未提供时返回 false。
+ * @return 检测间隔（分钟），未提供时返回 model.DefaultReachabilityIntervalMinutes。
+ */
+func (cr *ChannelRequest) reachabilitySettings() (bool, int) {
+	minutes := model.DefaultReachabilityIntervalMinutes
+	if cr.ReachabilityIntervalMinutes != nil {
+		minutes = *cr.ReachabilityIntervalMinutes
+	}
+	return cr.ReachabilityEnabled != nil && *cr.ReachabilityEnabled, minutes
+}
+
+/**
+ * @brief 将已校验的管理请求转为持久化配置。
+ * @return 独立的渠道配置；API Key 单独保存，相同的请求及重定向模型归一为透传。
+ */
 func (cr *ChannelRequest) ToConfig() *model.Config {
 	minutes, start := cr.scheduledCheckSchedule()
+	reachabilityEnabled, reachabilityMinutes := cr.reachabilitySettings()
 	// 规范化模型条目：同名重定向清空为透传
 	normalizedModels := make([]model.ModelEntry, len(cr.Models))
 	for i, m := range cr.Models {
@@ -542,6 +625,7 @@ func (cr *ChannelRequest) ToConfig() *model.Config {
 		ProtocolTransformMode:         cr.ProtocolTransformMode,
 		URLs:                          cr.URLs.Clone(),
 		Priority:                      cr.Priority,
+		Weight:                        submittedWeight(cr.Weight),
 		RPMLimit:                      cr.RPMLimit,
 		MaxConcurrency:                cr.MaxConcurrency,
 		ModelEntries:                  normalizedModels,
@@ -550,6 +634,8 @@ func (cr *ChannelRequest) ToConfig() *model.Config {
 		ScheduledCheckModel:           cr.ScheduledCheckModel,
 		ScheduledCheckIntervalMinutes: minutes,
 		ScheduledCheckStartTime:       start,
+		ReachabilityEnabled:           reachabilityEnabled,
+		ReachabilityIntervalMinutes:   reachabilityMinutes,
 		DailyCostLimit:                cr.DailyCostLimit,
 		CostMultiplier:                costMultiplier,
 		CustomRequestRules:            cr.CustomRequestRules.Clone(),
@@ -685,30 +771,36 @@ type ChannelModelStats struct {
 	AvgDurationSeconds      *float64 `json:"avg_duration_seconds,omitempty"`
 }
 
-// ChannelWithCooldown 带冷却状态的渠道响应结构
+/**
+ * @brief 组合渠道配置、冷却与公开凭证状态供管理视图使用。
+ * @details Loomy 签到日独立提供，避免额度读取失败导致签到状态丢失。
+ */
 type ChannelWithCooldown struct {
 	*model.Config
-	CodexPlanType                 string                 `json:"codex_plan_type,omitempty"`
-	CodexSubscriptionActiveUntil  *time.Time             `json:"codex_subscription_active_until,omitempty"`
-	AnthropicPlanType             string                 `json:"anthropic_plan_type,omitempty"`
-	OAuthUsage                    *oauthUsageSummary     `json:"oauth_usage,omitempty"`
-	AntigravityPaidTier           string                 `json:"antigravity_paid_tier,omitempty"`
-	XAIEmail                      string                 `json:"xai_email,omitempty"`
-	XAISubscriptionTier           string                 `json:"xai_subscription_tier,omitempty"`
-	XAIEntitlementStatus          string                 `json:"xai_entitlement_status,omitempty"`
-	CodeBuddyEnterprise           bool                   `json:"codebuddy_enterprise,omitempty"`
-	CodeBuddyInternational        bool                   `json:"codebuddy_international,omitempty"`
-	KeyStrategy                   string                 `json:"key_strategy,omitempty"` // [INFO] 修复 (2025-10-11): 添加key_strategy字段
-	CooldownUntil                 *time.Time             `json:"cooldown_until,omitempty"`
-	CooldownRemainingMS           int64                  `json:"cooldown_remaining_ms,omitempty"`
-	KeyCooldowns                  []KeyCooldownInfo      `json:"key_cooldowns,omitempty"`
-	ModelCooldowns                []ModelCooldownInfo    `json:"model_cooldowns,omitempty"`
-	ProtocolProbeRetryCount       int                    `json:"protocol_probe_retry_count,omitempty"`
-	ProtocolProbeRetryAt          *time.Time             `json:"protocol_probe_retry_at,omitempty"`
-	ProtocolProbeRetryRemainingMS int64                  `json:"protocol_probe_retry_remaining_ms,omitempty"`
-	EffectivePriority             *float64               `json:"effective_priority,omitempty"` // 健康度模式下的有效优先级
-	SuccessRate                   *float64               `json:"success_rate,omitempty"`       // 成功率(0-1)
-	ManagementAccount             *channelManagementView `json:"management_account,omitempty"`
+	CodexRequiresReauthorization  bool                     `json:"codex_requires_reauthorization,omitempty"`
+	CodexPlanType                 string                   `json:"codex_plan_type,omitempty"`
+	CodexSubscriptionActiveUntil  *time.Time               `json:"codex_subscription_active_until,omitempty"`
+	AnthropicPlanType             string                   `json:"anthropic_plan_type,omitempty"`
+	OAuthUsage                    *oauthUsageSummary       `json:"oauth_usage,omitempty"`
+	LoomyLastCheckinDay           string                   `json:"loomy_last_checkin_day,omitempty"` ///< 最近确认的北京时间签到日，空值表示尚未确认。
+	AntigravityPaidTier           string                   `json:"antigravity_paid_tier,omitempty"`
+	XAIEmail                      string                   `json:"xai_email,omitempty"`
+	XAISubscriptionTier           string                   `json:"xai_subscription_tier,omitempty"`
+	XAIEntitlementStatus          string                   `json:"xai_entitlement_status,omitempty"`
+	CodeBuddyEnterprise           bool                     `json:"codebuddy_enterprise,omitempty"`
+	CodeBuddyInternational        bool                     `json:"codebuddy_international,omitempty"`
+	KeyStrategy                   string                   `json:"key_strategy,omitempty"` // [INFO] 修复 (2025-10-11): 添加key_strategy字段
+	CooldownUntil                 *time.Time               `json:"cooldown_until,omitempty"`
+	CooldownRemainingMS           int64                    `json:"cooldown_remaining_ms,omitempty"`
+	KeyCooldowns                  []KeyCooldownInfo        `json:"key_cooldowns,omitempty"`
+	ModelCooldowns                []ModelCooldownInfo      `json:"model_cooldowns,omitempty"`
+	ProtocolProbeRetryCount       int                      `json:"protocol_probe_retry_count,omitempty"`
+	ProtocolProbeRetryAt          *time.Time               `json:"protocol_probe_retry_at,omitempty"`
+	ProtocolProbeRetryRemainingMS int64                    `json:"protocol_probe_retry_remaining_ms,omitempty"`
+	EffectivePriority             *float64                 `json:"effective_priority,omitempty"` // 健康度模式下的有效优先级
+	SuccessRate                   *float64                 `json:"success_rate,omitempty"`       // 成功率(0-1)
+	ManagementAccount             *channelManagementView   `json:"management_account,omitempty"`
+	Reachability                  *channelReachabilityView `json:"reachability,omitempty"` ///< 渠道列表中当前配置下的探活摘要。
 
 	// 成本倍率区间（角标展示）：api_key 渠道按启用 Key 计算，OAuth 渠道即渠道倍率；
 	// min 与 max 都为 1 时不下发。

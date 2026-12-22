@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"ccLoad/internal/thinktag"
+
 	"github.com/bytedance/sonic"
 )
 
@@ -17,6 +19,9 @@ type mergedResponseParts struct {
 	Tools     string `json:"tools,omitempty"`
 }
 
+/**
+ * @brief 聚合响应中的正文、思考及工具调用，保留跨 SSE 分片的思考标签状态。
+ */
 type mergedResponseBuilder struct {
 	reasoning          strings.Builder
 	content            strings.Builder
@@ -27,12 +32,11 @@ type mergedResponseBuilder struct {
 	toolDeltaKey       string
 	toolNamesByIndex   map[string]string
 	openAIToolKeys     map[string]string
-	streamState        chatFrontendStreamState
+	streamState        thinktag.Parser ///< 连续文本增量的思考标签解析状态。
 	lastContentItemKey string
 }
 
 type mergedToolCall struct {
-	key   string
 	name  string
 	value string
 }
@@ -69,15 +73,15 @@ func mergeResponseBody(raw string) mergedResponseParts {
 }
 
 func stripHTTPResponseEnvelope(raw string) string {
-	headerBreak := strings.Index(raw, "\n\n")
-	if headerBreak < 0 {
+	_, after, ok := strings.Cut(raw, "\n\n")
+	if !ok {
 		return strings.TrimSpace(raw)
 	}
 	firstLine := strings.TrimSpace(strings.Split(raw, "\n")[0])
 	if !strings.HasPrefix(strings.ToUpper(firstLine), "HTTP ") {
 		return strings.TrimSpace(raw)
 	}
-	return strings.TrimSpace(raw[headerBreak+2:])
+	return strings.TrimSpace(after)
 }
 
 func parseSSEJSONPayloads(body string) []map[string]any {
@@ -99,9 +103,9 @@ func parseSSEJSONPayloads(body string) []map[string]any {
 		}
 	}
 
-	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(line, "data:") {
-			value := strings.TrimPrefix(line, "data:")
+	for line := range strings.SplitSeq(body, "\n") {
+		if after, ok := strings.CutPrefix(line, "data:"); ok {
+			value := after
 			value = strings.TrimPrefix(value, " ")
 			dataLines = append(dataLines, value)
 			continue
@@ -114,6 +118,10 @@ func parseSSEJSONPayloads(body string) []map[string]any {
 	return payloads
 }
 
+/**
+ * @brief 收集响应事件，在结构化思考与工具调用边界排空连续文本的标签缓冲。
+ * @param obj 已解码的响应 JSON 对象；nil 时无可收集内容。
+ */
 func (b *mergedResponseBuilder) collectPayload(obj map[string]any) {
 	if obj == nil {
 		return
@@ -128,12 +136,16 @@ func (b *mergedResponseBuilder) collectPayload(obj map[string]any) {
 		return
 	}
 	if thinking := extractSSEThinkingDelta(obj); thinking != "" {
+		b.appendTextParts(b.streamState.Flush())
 		b.appendReasoning(thinking)
 	}
 	if b.appendCodexTextDelta(obj) {
 		// Codex text deltas carry item identity; keep item boundaries visible.
 	} else if delta := extractSSEDeltaText(obj); delta != "" {
 		b.appendTextDelta(delta)
+	}
+	if isChatContentBoundary(obj) {
+		b.appendTextParts(b.streamState.Flush())
 	}
 	b.collectOpenAIMessage(obj)
 	b.collectGeminiContent(obj)
@@ -246,9 +258,13 @@ func (b *mergedResponseBuilder) collectCodexPayload(obj map[string]any) {
 }
 
 func (b *mergedResponseBuilder) collectAnthropicPayload(obj map[string]any) {
+	index := indexKeyFromAny(obj["index"])
+	if block, ok := obj["content_block"].(map[string]any); ok {
+		b.rememberToolName(index, stringFromAny(block["name"]))
+		b.collectAnthropicToolUse(toolKeyFromIndex(index), block)
+	}
 	if delta, ok := obj["delta"].(map[string]any); ok {
-		key := toolKeyFromIndex(indexKeyFromAny(obj["index"]))
-		b.appendToolDelta(key, "tool_call", delta["partial_json"])
+		b.appendToolDelta(toolKeyFromIndex(index), b.toolNameForIndex(index, "tool_call"), delta["partial_json"])
 	}
 	content, ok := obj["content"].([]any)
 	if !ok {
@@ -260,7 +276,27 @@ func (b *mergedResponseBuilder) collectAnthropicPayload(obj map[string]any) {
 			continue
 		}
 		b.appendContentValue(block["text"])
+		b.collectAnthropicToolUse("id:"+stringFromAny(block["id"]), block)
 	}
+}
+
+/**
+ * @brief 收集 Claude 工具块；非工具块忽略
+ * @param key 工具调用的去重键
+ * @param block Claude 内容块
+ * @note 流式起始块的 input 为空对象，先占位以保留无参数调用，随后被同 key 的参数增量覆盖
+ */
+func (b *mergedResponseBuilder) collectAnthropicToolUse(key string, block map[string]any) {
+	name := stringFromAny(block["name"])
+	input, ok := block["input"].(map[string]any)
+	if name == "" || !ok {
+		return
+	}
+	arguments, err := indentJSONForDisplay(input)
+	if err != nil {
+		return
+	}
+	b.appendToolCall(key, name, arguments)
 }
 
 func (b *mergedResponseBuilder) collectToolCalls(value any, streaming bool, choiceIndex string) {
@@ -287,15 +323,24 @@ func (b *mergedResponseBuilder) collectToolCalls(value any, streaming bool, choi
 	}
 }
 
+/**
+ * @brief 聚合跨分片标签解析后可输出的正文与思考。
+ * @param delta 上游响应中的文本增量。
+ */
 func (b *mergedResponseBuilder) appendTextDelta(delta string) {
-	for _, part := range splitChatTextDeltaParts(delta, &b.streamState) {
-		if part.text == "" {
-			continue
-		}
-		if part.kind == "thinking" {
-			b.appendReasoning(part.text)
+	b.appendTextParts(b.streamState.Push(delta))
+}
+
+/**
+ * @brief 将标签解析结果按类别追加到聚合结果。
+ * @param parts 按原始顺序排列的非空正文或思考片段。
+ */
+func (b *mergedResponseBuilder) appendTextParts(parts []thinktag.Part) {
+	for _, part := range parts {
+		if part.Thinking {
+			b.appendReasoning(part.Text)
 		} else {
-			b.appendContent(part.text)
+			b.appendContent(part.Text)
 		}
 	}
 }
@@ -318,12 +363,19 @@ func (b *mergedResponseBuilder) appendCodexTextDelta(obj map[string]any) bool {
 	return true
 }
 
+/**
+ * @brief 在 Responses 消息条目切换时排空前一条目的标签残片并保留可见分隔。
+ * @param itemKey 当前消息条目标识；空值表示没有条目边界信息。
+ */
 func (b *mergedResponseBuilder) beginContentItem(itemKey string) {
 	if itemKey == "" {
 		return
 	}
-	if b.lastContentItemKey != "" && b.lastContentItemKey != itemKey && b.content.Len() > 0 {
-		b.content.WriteString(codexMessageItemSeparator)
+	if b.lastContentItemKey != "" && b.lastContentItemKey != itemKey {
+		b.appendTextParts(b.streamState.Flush())
+		if b.content.Len() > 0 {
+			b.content.WriteString(codexMessageItemSeparator)
+		}
 	}
 	b.lastContentItemKey = itemKey
 }
@@ -374,7 +426,12 @@ func (b *mergedResponseBuilder) appendContent(text string) {
 	b.content.WriteString(text)
 }
 
+/**
+ * @brief 排空标签与工具缓冲并返回可展示的聚合结果。
+ * @return 正文、思考与工具诊断；无对应内容时字段为空。
+ */
 func (b *mergedResponseBuilder) parts() mergedResponseParts {
+	b.appendTextParts(b.streamState.Flush())
 	b.flushToolDelta()
 	return mergedResponseParts{
 		Reasoning: strings.TrimSpace(b.reasoning.String()),
@@ -409,7 +466,15 @@ func (b *mergedResponseBuilder) rememberCodexToolName(obj map[string]any) {
 	if index == "" {
 		index = indexKeyFromAny(item["output_index"])
 	}
-	name := stringFromAny(item["name"])
+	b.rememberToolName(index, stringFromAny(item["name"]))
+}
+
+/**
+ * @brief 记录流式工具块的名称，供后续只带序号的参数增量取用
+ * @param index 工具块在响应中的序号；为空时不记录
+ * @param name 工具名称；为空时不记录
+ */
+func (b *mergedResponseBuilder) rememberToolName(index string, name string) {
 	if index == "" || name == "" {
 		return
 	}
@@ -476,7 +541,6 @@ func (b *mergedResponseBuilder) storeToolCall(key string, name string, value str
 		b.toolCallIndexes[key] = len(b.toolCalls)
 	}
 	b.toolCalls = append(b.toolCalls, mergedToolCall{
-		key:   key,
 		name:  name,
 		value: value,
 	})
@@ -600,11 +664,28 @@ func formatJSONForMergedContent(text string) string {
 	if err := sonic.Unmarshal([]byte(raw), &parsed); err != nil {
 		return text
 	}
-	formatted, err := json.MarshalIndent(parsed, "", "  ")
+	formatted, err := indentJSONForDisplay(parsed)
 	if err != nil {
 		return text
 	}
-	return codeFence("json", string(formatted))
+	return codeFence("json", formatted)
+}
+
+/**
+ * @brief 缩进 JSON 供阅读，保留 <、>、& 原字符
+ * @param value 已解码的 JSON 值
+ * @return 两空格缩进的 JSON 文本，末尾无换行；失败时为空
+ * @return value 无法编码为 JSON 时返回错误
+ */
+func indentJSONForDisplay(value any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(value); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
 func formatMergedToolDiagnostics(text string) string {
@@ -638,9 +719,9 @@ func formatSingleToolCallMarkdown(toolName string, parsed any, original string) 
 		if cmd, ok := obj["cmd"].(string); ok && strings.TrimSpace(cmd) != "" {
 			return "### exec_command\n\n" + codeFence("bash", cmd)
 		}
-		formatted, err := json.MarshalIndent(obj, "", "  ")
+		formatted, err := indentJSONForDisplay(obj)
 		if err == nil {
-			return "### " + toolName + "\n\n" + codeFence("json", string(formatted))
+			return "### " + toolName + "\n\n" + codeFence("json", formatted)
 		}
 	}
 	return "### " + toolName + "\n\n" + codeFence(toolCallRawLanguage(toolName, original), original)

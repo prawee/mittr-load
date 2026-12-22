@@ -7,6 +7,8 @@ package gemini
 
 import (
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 
 	translatorcommon "ccLoad/internal/protocol/cliproxy/common"
@@ -14,8 +16,7 @@ import (
 	"ccLoad/internal/protocol/cliproxy/thinking"
 	"ccLoad/internal/protocol/cliproxy/util"
 
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 // ConvertGeminiRequestToClaude parses and transforms a Gemini API request into Claude Code API format.
@@ -46,17 +47,18 @@ func ConvertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
+	var toolOutputErr error
 
 	userID := translatorcommon.DeriveClaudeUserID(rawJSON)
 
 	// Base Claude message payload
-	out := []byte(`{"model":"","max_tokens":32000,"messages":[],"metadata":{}}`)
-	out, _ = sjson.SetBytes(out, "metadata.user_id", userID)
+	outDoc := ojson.NewDoc([]byte(`{"model":"","max_tokens":32000,"messages":[],"metadata":{}}`))
+	_ = outDoc.Set("metadata.user_id", userID)
 
-	root := gjson.ParseBytes(rawJSON)
+	root := util.ParseGJSONBytesNoCopy(rawJSON)
 	messageAccumulator := translatorcommon.NewClaudeMessageAccumulator(int(root.Get("contents.#").Int()) + 1)
 
-	getGeminiToolID := func(value gjson.Result) string {
+	getGeminiToolID := func(value ojson.Result) string {
 		if toolID := strings.TrimSpace(value.Get("id").String()); toolID != "" {
 			return toolID
 		}
@@ -83,197 +85,172 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 	toolCallCounter := 0
 
 	// Model mapping to specify which Claude Code model to use
-	out, _ = sjson.SetBytes(out, "model", modelName)
-	if serviceTier := root.Get("service_tier"); serviceTier.Exists() && serviceTier.Type == gjson.String {
-		out, _ = sjson.SetBytes(out, "service_tier", serviceTier.String())
+	_ = outDoc.Set("model", modelName)
+	if serviceTier := root.Get("service_tier"); serviceTier.Exists() && serviceTier.Type == ojson.String {
+		_ = outDoc.Set("service_tier", serviceTier.String())
 	}
 
 	// Generation config extraction from Gemini format
-	if genConfig := root.Get("generationConfig"); genConfig.Exists() {
+	if genConfig := firstGeminiObject(root, "generationConfig", "generation_config"); genConfig.Exists() {
 		// Max output tokens configuration
-		if maxTokens := genConfig.Get("maxOutputTokens"); maxTokens.Exists() {
-			out, _ = sjson.SetBytes(out, "max_tokens", maxTokens.Int())
+		if maxTokens, ok := firstGeminiPositiveInt(genConfig, "maxOutputTokens", "max_output_tokens"); ok {
+			_ = outDoc.Set("max_tokens", maxTokens)
 		}
+		// Temperature is intentionally omitted for translated Claude requests (see #4071/#4383).
 		// Top P setting for nucleus sampling.
-		if topP := genConfig.Get("topP"); topP.Exists() {
-			out, _ = sjson.SetBytes(out, "top_p", topP.Float())
+		if topP := firstGeminiNumber(genConfig, "topP", "top_p"); topP.Exists() {
+			_ = outDoc.Set("top_p", topP.Float())
+		}
+		// Top K setting for sampling.
+		if topK, ok := firstGeminiNonNegativeInt(genConfig, "topK", "top_k"); ok {
+			_ = outDoc.Set("top_k", topK)
 		}
 		// Stop sequences configuration for custom termination conditions
-		if stopSeqs := genConfig.Get("stopSequences"); stopSeqs.Exists() && stopSeqs.IsArray() {
+		if stopSeqs := firstGeminiArray(genConfig, "stopSequences", "stop_sequences"); stopSeqs.Exists() {
 			var stopSequences []string
-			stopSeqs.ForEach(func(_, value gjson.Result) bool {
-				stopSequences = append(stopSequences, value.String())
+			stopSeqs.ForEach(func(_, value ojson.Result) bool {
+				if value.Type == ojson.String {
+					stopSequences = append(stopSequences, value.String())
+				}
 				return true
 			})
 			if len(stopSequences) > 0 {
-				out, _ = sjson.SetBytes(out, "stop_sequences", stopSequences)
-			}
-		}
-		// Include thoughts configuration for reasoning process visibility
-		// Translator only does format conversion, ApplyThinking handles model capability validation.
-		if thinkingConfig := genConfig.Get("thinkingConfig"); thinkingConfig.Exists() && thinkingConfig.IsObject() {
-			mi := registry.LookupModelInfo(modelName, "claude")
-			supportsAdaptive := mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0
-			supportsMax := supportsAdaptive && thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
-			supportsDynamic := supportsAdaptive && mi.Thinking.DynamicAllowed
-
-			// MapToClaudeEffort normalizes levels (e.g. minimal→low, xhigh→high) to avoid
-			// validation errors since validate treats same-provider unsupported levels as errors.
-			thinkingLevel := thinkingConfig.Get("thinkingLevel")
-			if !thinkingLevel.Exists() {
-				thinkingLevel = thinkingConfig.Get("thinking_level")
-			}
-			if thinkingLevel.Exists() {
-				level := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
-				if supportsAdaptive {
-					switch {
-					case level == "":
-					case level == "none":
-						out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
-						out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-						out, _ = sjson.DeleteBytes(out, "output_config.effort")
-					case level == "auto" && supportsDynamic:
-						out, _ = sjson.SetBytes(out, "thinking.type", "adaptive")
-						out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-						out, _ = sjson.DeleteBytes(out, "output_config.effort")
-					default:
-						if !thinking.HasLevel(mi.Thinking.Levels, level) {
-							if mapped, ok := thinking.MapToClaudeEffort(level, supportsMax); ok {
-								level = mapped
-							}
-						}
-						out, _ = sjson.SetBytes(out, "thinking.type", "adaptive")
-						out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-						out, _ = sjson.SetBytes(out, "output_config.effort", level)
-					}
-				} else {
-					switch level {
-					case "":
-					case "none":
-						out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
-						out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-					case "auto":
-						out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-						out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-					default:
-						if budget, ok := thinking.ConvertLevelToBudget(level); ok {
-							out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-							out, _ = sjson.SetBytes(out, "thinking.budget_tokens", budget)
-						}
-					}
-				}
-			} else {
-				thinkingBudget := thinkingConfig.Get("thinkingBudget")
-				if !thinkingBudget.Exists() {
-					thinkingBudget = thinkingConfig.Get("thinking_budget")
-				}
-				if thinkingBudget.Exists() {
-					budget := int(thinkingBudget.Int())
-					if supportsAdaptive {
-						switch {
-						case budget == 0:
-							out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
-							out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-							out, _ = sjson.DeleteBytes(out, "output_config.effort")
-						case budget == -1 && supportsDynamic:
-							out, _ = sjson.SetBytes(out, "thinking.type", "adaptive")
-							out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-							out, _ = sjson.DeleteBytes(out, "output_config.effort")
-						default:
-							level, ok := thinking.ConvertBudgetToLevel(budget)
-							if ok {
-								if !thinking.HasLevel(mi.Thinking.Levels, level) {
-									if mapped, okM := thinking.MapToClaudeEffort(level, supportsMax); okM {
-										level = mapped
-									}
-								}
-								out, _ = sjson.SetBytes(out, "thinking.type", "adaptive")
-								out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-								out, _ = sjson.SetBytes(out, "output_config.effort", level)
-							}
-						}
-					} else {
-						switch budget {
-						case 0:
-							out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
-							out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-						case -1:
-							out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-							out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-						default:
-							out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-							out, _ = sjson.SetBytes(out, "thinking.budget_tokens", budget)
-						}
-					}
-				}
-			}
-		}
-	}
-	if thinkingConfig := root.Get("generationConfig.thinkingConfig"); thinkingConfig.Exists() && thinkingConfig.IsObject() {
-		thinkingLevel := thinkingConfig.Get("thinkingLevel")
-		if !thinkingLevel.Exists() {
-			thinkingLevel = thinkingConfig.Get("thinking_level")
-		}
-		if thinkingLevel.Exists() {
-			level := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
-			switch level {
-			case "":
-			case "none":
-				out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
-				out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-				out, _ = sjson.DeleteBytes(out, "output_config.effort")
-			default:
-				if mapped, ok := thinking.MapToClaudeEffort(level, true); ok {
-					level = mapped
-				}
-				out, _ = sjson.SetBytes(out, "thinking.type", "adaptive")
-				out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
-				out, _ = sjson.SetBytes(out, "output_config.effort", level)
+				_ = outDoc.Set("stop_sequences", stopSequences)
 			}
 		}
 	}
 
-	// Anthropic requires at least one message. Keep Gemini system instructions
-	// in the native system field when conversation content exists; otherwise
-	// turn the instruction into the sole user prompt.
-	sysInstr := root.Get("systemInstruction")
-	if !sysInstr.Exists() {
-		sysInstr = root.Get("system_instruction")
-	}
-	if sysInstr.Exists() {
-		if parts := sysInstr.Get("parts"); parts.Exists() && parts.IsArray() {
-			var systemText strings.Builder
-			parts.ForEach(func(_, part gjson.Result) bool {
-				if translatorcommon.IsGeminiThoughtPart(part) {
-					return true
+	// The excluded runtime thinking validation is applied here against the routed model.
+	level, value, hasBudget := translatorcommon.GeminiThinkingConfig(root)
+	if level != "" {
+		model := registry.LookupModelInfo(util.ResolveClaudeThinkingModelAlias(strings.TrimSpace(modelName)), "claude")
+		switch {
+		case level == "none":
+			_ = outDoc.Set("thinking.type", "disabled")
+		case model != nil && model.Thinking == nil:
+			// The model does not support thinking.
+		case model != nil && len(model.Thinking.Levels) == 0:
+			if budget, ok := thinking.ConvertLevelToBudget(level); ok && budget > 0 {
+				minBudget := model.Thinking.Min
+				maxTokens := outDoc.Get("max_tokens").Int()
+				if maxTokens <= int64(minBudget) {
+					return nil, fmt.Errorf("max output tokens must exceed %d for thinking level %q on %s", minBudget, level, modelName)
 				}
-				if text := part.Get("text"); text.Exists() {
-					if systemText.Len() > 0 {
-						systemText.WriteString("\n")
+				budget = max(budget, minBudget)
+				if model.Thinking.Max > 0 {
+					budget = min(budget, model.Thinking.Max)
+				}
+				budget = int(min(int64(budget), maxTokens-1))
+				_ = outDoc.Set("thinking.type", "enabled")
+				_ = outDoc.Set("thinking.budget_tokens", budget)
+			}
+		default:
+			var levels []string
+			if model != nil {
+				levels = model.Thinking.Levels
+			}
+			_ = outDoc.Set("thinking.type", "adaptive")
+			if level != "auto" || model == nil || !model.Thinking.DynamicAllowed {
+				if !thinking.HasLevel(levels, level) {
+					supportsMax := model == nil || thinking.HasLevel(levels, "max")
+					if mapped, ok := thinking.MapToClaudeEffort(level, supportsMax); ok {
+						level = mapped
 					}
-					systemText.WriteString(text.String())
 				}
-				return true
-			})
-			if systemText.Len() > 0 {
-				systemMessage := []byte(`{"role":"user","content":[{"type":"text","text":""}]}`)
-				systemMessage, _ = sjson.SetBytes(systemMessage, "content.0.text", systemText.String())
-				messageAccumulator.Append(systemMessage)
-				messageAccumulator.Flush()
+				_ = outDoc.Set("output_config.effort", level)
 			}
 		}
+	} else if hasBudget {
+		budget := int(value)
+		mi := registry.LookupModelInfo(util.ResolveClaudeThinkingModelAlias(strings.TrimSpace(modelName)), "claude")
+		supportsAdaptive := mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0
+		switch {
+		case budget == 0:
+			_ = outDoc.Set("thinking.type", "disabled")
+		case supportsAdaptive:
+			if budget == -1 && mi.Thinking.DynamicAllowed {
+				_ = outDoc.Set("thinking.type", "adaptive")
+			} else if level, ok := thinking.ConvertBudgetToLevel(budget); ok {
+				if level == string(thinking.LevelMax) {
+					level = thinking.ClampEffortToLevels(level, mi.Thinking.Levels)
+				} else if !thinking.HasLevel(mi.Thinking.Levels, level) {
+					supportsMax := thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
+					if mapped, ok := thinking.MapToClaudeEffort(level, supportsMax); ok {
+						level = mapped
+					}
+				}
+				_ = outDoc.Set("thinking.type", "adaptive")
+				_ = outDoc.Set("output_config.effort", level)
+			}
+		case budget != -1 || mi == nil:
+			_ = outDoc.Set("thinking.type", "enabled")
+			if budget != -1 {
+				_ = outDoc.Set("thinking.budget_tokens", budget)
+			}
+		}
+	}
+
+	// Keep the Gemini system instruction in its established Claude preamble turn.
+	if text := translatorcommon.GeminiSystemInstructionText(root, "systemInstruction", "system_instruction"); text != "" {
+		systemMessage := []byte(`{"role":"user","content":[{"type":"text","text":""}]}`)
+		systemMessage, _ = ojson.SetBytes(systemMessage, "content.0.text", text)
+		messageAccumulator.Append(systemMessage)
+		messageAccumulator.Flush()
+	}
+	format, outputInstruction, err := translatorcommon.GeminiResponseFormat(root, false)
+	if err != nil {
+		return nil, err
+	}
+	if format != nil {
+		responseFormat := util.ParseGJSONBytesNoCopy(format)
+		if schema, ok := translatorcommon.ClaudeOutputFormatSchema(modelName, responseFormat); ok && supportsNativeClaudeGeminiOutputSchema(schema) {
+			_ = outDoc.Set("output_config.format.type", "json_schema")
+			_ = outDoc.SetRaw("output_config.format.schema", schema.Raw)
+		} else {
+			outputInstruction = translatorcommon.BuildClaudeStructuredOutputInstruction(responseFormat)
+		}
+	}
+	if outputInstruction != "" {
+		_ = outDoc.SetRaw("system", `[{"type":"text","text":""}]`)
+		_ = outDoc.Set("system.0.text", outputInstruction)
 	}
 
 	// Contents conversion to messages with proper role mapping
 	if contents := root.Get("contents"); contents.Exists() && contents.IsArray() {
-		contents.ForEach(func(_, content gjson.Result) bool {
-			role := translatorcommon.GeminiMessageRole(content.Get("role").String())
+		contents.ForEach(func(_, content ojson.Result) bool {
+			parts := content.Get("parts")
+			role := translatorcommon.GeminiMessageRole(content.Get("role").String(), parts)
+			// Some Gemini clients label tool results as model turns; Claude requires user turns.
+			hasFunctionResponse := translatorcommon.GeminiPartsHaveFunctionResponse(parts)
+			if hasFunctionResponse && !translatorcommon.GeminiPartsHaveFunctionCall(parts) {
+				role = "user"
+			}
 
 			contentItems := make([][]byte, 0, 4)
 			// Counts what this turn sends; whitespace-only text is forwarded but never sendable.
 			sendable := 0
-			if parts := content.Get("parts"); parts.Exists() && parts.IsArray() {
-				parts.ForEach(func(_, part gjson.Result) bool {
+			flushContent := func() {
+				if role != "assistant" {
+					drops.EndTurn(sendable)
+				}
+				if len(contentItems) > 0 {
+					msgDoc := ojson.NewDoc([]byte(`{"role":"","content":[]}`))
+					_ = msgDoc.Set("role", role)
+					_ = msgDoc.SetRawBytes("content", translatorcommon.JoinRawArray(contentItems))
+					messageAccumulator.Append(msgDoc.Bytes())
+				}
+				contentItems = contentItems[:0]
+				sendable = 0
+			}
+			// Split mixed function calls and results without losing their order or IDs.
+			switchRole := func(nextRole string) {
+				if role != nextRole {
+					flushContent()
+					role = nextRole
+				}
+			}
+			if parts.Exists() && parts.IsArray() {
+				parts.ForEach(func(_, part ojson.Result) bool {
 					if translatorcommon.IsGeminiThoughtPart(part) {
 						return true
 					}
@@ -281,7 +258,7 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 					// Text content conversion
 					if text := part.Get("text"); text.Exists() {
 						textContent := []byte(`{"type":"text","text":""}`)
-						textContent, _ = sjson.SetBytes(textContent, "text", text.String())
+						textContent, _ = ojson.SetBytes(textContent, "text", text.String())
 						contentItems = append(contentItems, textContent)
 						if strings.TrimSpace(text.String()) != "" {
 							sendable++
@@ -290,8 +267,9 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 					}
 
 					// Function call (from model/assistant) conversion to tool use
-					if fc := part.Get("functionCall"); fc.Exists() && role == "assistant" {
-						toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
+					if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() && (role == "assistant" || hasFunctionResponse) {
+						switchRole("assistant")
+						toolUseDoc := ojson.NewDoc([]byte(`{"type":"tool_use","id":"","name":"","input":{}}`))
 
 						// Reuse gateway-provided IDs when present, otherwise generate one for pairing.
 						toolID := getGeminiToolID(fc)
@@ -300,22 +278,23 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 							toolID = fmt.Sprintf("toolu_gemini_%016d", toolCallCounter)
 						}
 						pendingToolIDs = append(pendingToolIDs, toolID)
-						toolUse, _ = sjson.SetBytes(toolUse, "id", toolID)
+						_ = toolUseDoc.Set("id", toolID)
 
 						if name := fc.Get("name"); name.Exists() {
-							toolUse, _ = sjson.SetBytes(toolUse, "name", util.SanitizeClaudeFunctionName(name.String()))
+							_ = toolUseDoc.Set("name", util.SanitizeClaudeFunctionName(name.String()))
 						}
 						if args := fc.Get("args"); args.Exists() && args.IsObject() {
-							toolUse, _ = sjson.SetRawBytes(toolUse, "input", []byte(args.Raw))
+							_ = toolUseDoc.SetRaw("input", args.Raw)
 						}
-						contentItems = append(contentItems, toolUse)
+						contentItems = append(contentItems, toolUseDoc.Bytes())
 						sendable++
 						return true
 					}
 
 					// Function response (from user) conversion to tool result
-					if fr := part.Get("functionResponse"); fr.Exists() {
-						toolResult := []byte(`{"type":"tool_result","tool_use_id":"","content":""}`)
+					if fr := translatorcommon.GeminiPartFunctionResponse(part); fr.Exists() {
+						switchRole("user")
+						toolResultDoc := ojson.NewDoc([]byte(`{"type":"tool_result","tool_use_id":"","content":""}`))
 
 						// Attach the oldest queued tool_id to pair the response
 						// with its call. If the queue is empty, generate a new id.
@@ -332,15 +311,13 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 							toolCallCounter++
 							toolID = fmt.Sprintf("toolu_gemini_%016d", toolCallCounter)
 						}
-						toolResult, _ = sjson.SetBytes(toolResult, "tool_use_id", toolID)
+						_ = toolResultDoc.Set("tool_use_id", toolID)
 
-						// Extract result content from the function response
-						if result := fr.Get("response.result"); result.Exists() {
-							toolResult, _ = sjson.SetBytes(toolResult, "content", result.String())
-						} else if response := fr.Get("response"); response.Exists() {
-							toolResult, _ = sjson.SetBytes(toolResult, "content", response.Raw)
+						// Extract result content and any nested multimodal parts from functionResponse.
+						if errTool := setClaudeToolResultContentFromGemini(toolResultDoc, fr, role == "assistant", &drops); errTool != nil && toolOutputErr == nil {
+							toolOutputErr = errTool
 						}
-						contentItems = append(contentItems, toolResult)
+						contentItems = append(contentItems, toolResultDoc.Bytes())
 						sendable++
 						return true
 					}
@@ -372,132 +349,226 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 					return true
 				})
 			}
-			if role != "assistant" {
-				drops.EndTurn(sendable)
-			}
-
-			// Only add message if it has content.
-			if len(contentItems) > 0 {
-				msg := []byte(`{"role":"","content":[]}`)
-				msg, _ = sjson.SetBytes(msg, "role", role)
-				msg, _ = sjson.SetRawBytes(msg, "content", translatorcommon.JoinRawArray(contentItems))
-				messageAccumulator.Append(msg)
-			}
+			flushContent()
 
 			return true
 		})
 	}
-	out = translatorcommon.SetRawArrayItems(out, "messages", messageAccumulator.Messages())
+	messages := messageAccumulator.Messages()
+	orderGeminiClaudeToolResults(messages)
+	translatorcommon.SetRawArrayItemsDoc(outDoc, "messages", messages)
 
-	// Tools mapping: Gemini functionDeclarations -> Claude Code tools
-	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
-		var anthropicTools []interface{}
-
-		tools.ForEach(func(_, tool gjson.Result) bool {
-			if funcDecls := tool.Get("functionDeclarations"); funcDecls.Exists() && funcDecls.IsArray() {
-				funcDecls.ForEach(func(_, funcDecl gjson.Result) bool {
-					anthropicTool := []byte(`{"name":"","description":"","input_schema":{"type":"object","properties":{}}}`)
-
-					if name := funcDecl.Get("name"); name.Exists() {
-						anthropicTool, _ = sjson.SetBytes(anthropicTool, "name", util.SanitizeClaudeFunctionName(name.String()))
-					}
-					if desc := funcDecl.Get("description"); desc.Exists() {
-						anthropicTool, _ = sjson.SetBytes(anthropicTool, "description", desc.String())
-					}
-					if params := funcDecl.Get("parameters"); params.Exists() {
-						cleaned := normalizeClaudeToolSchema(params)
-						anthropicTool, _ = sjson.SetRawBytes(anthropicTool, "input_schema", cleaned)
-					} else if params = funcDecl.Get("parametersJsonSchema"); params.Exists() {
-						cleaned := normalizeClaudeToolSchema(params)
-						anthropicTool, _ = sjson.SetRawBytes(anthropicTool, "input_schema", cleaned)
-					} else {
-						anthropicTool, _ = sjson.SetRawBytes(anthropicTool, "input_schema", []byte(`{"type":"object","properties":{}}`))
-					}
-
-					anthropicTool = lowercaseClaudeToolSchemaTypes(anthropicTool)
-					anthropicTools = append(anthropicTools, gjson.ParseBytes(anthropicTool).Value())
-					return true
-				})
-			}
-			return true
-		})
-
-		if len(anthropicTools) > 0 {
-			out, _ = sjson.SetBytes(out, "tools", anthropicTools)
+	declarations := translatorcommon.GeminiFunctionDeclarations(root)
+	mode, allowedNames, err := translatorcommon.GeminiFunctionCallingOptions(root, declarations)
+	if err != nil {
+		return nil, err
+	}
+	var tools [][]byte
+	for _, declaration := range declarations {
+		name := declaration.Get("name")
+		if len(allowedNames) > 0 && !slices.Contains(allowedNames, name.String()) {
+			continue
 		}
+		toolDoc := ojson.NewDoc([]byte(`{"name":"","description":"","input_schema":{"type":"object","properties":{}}}`))
+		if name.Exists() {
+			_ = toolDoc.Set("name", util.SanitizeClaudeFunctionName(name.String()))
+		}
+		if description := declaration.Get("description"); description.Exists() {
+			_ = toolDoc.Set("description", description.String())
+		}
+		if parameters := translatorcommon.GeminiConfigObject(declaration, "parameters", "parametersJsonSchema", "parameters_json_schema"); parameters.Exists() {
+			_ = toolDoc.SetRawBytes("input_schema", normalizeClaudeToolSchema(parameters))
+		}
+		tools = append(tools, toolDoc.Bytes())
+	}
+	if len(tools) > 0 {
+		_ = outDoc.SetRawBytes("tools", translatorcommon.JoinRawArray(tools))
 	}
 
-	// Tool config mapping from Gemini format to Claude Code format
-	if toolConfig := root.Get("tool_config"); toolConfig.Exists() {
-		out = setClaudeToolChoiceFromGeminiToolConfig(out, toolConfig.Get("function_calling_config"))
-	} else if toolConfig := root.Get("toolConfig"); toolConfig.Exists() {
-		out = setClaudeToolChoiceFromGeminiToolConfig(out, toolConfig.Get("functionCallingConfig"))
+	switch mode {
+	case "AUTO":
+		_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
+	case "NONE":
+		_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+	case "ANY":
+		if len(allowedNames) == 1 {
+			choice := []byte(`{"type":"tool","name":""}`)
+			choice, _ = ojson.SetBytes(choice, "name", util.SanitizeClaudeFunctionName(allowedNames[0]))
+			_ = outDoc.SetRawBytes("tool_choice", choice)
+		} else {
+			_ = outDoc.SetRaw("tool_choice", `{"type":"any"}`)
+		}
 	}
 
 	// Stream setting configuration
-	out, _ = sjson.SetBytes(out, "stream", stream)
+	_ = outDoc.Set("stream", stream)
 
-	return out, drops.Err()
+	if err := drops.Err(); err != nil {
+		return outDoc.Bytes(), err
+	}
+	return outDoc.Bytes(), toolOutputErr
 }
 
-func normalizeClaudeToolSchema(parameters gjson.Result) []byte {
-	cleaned := []byte(parameters.Raw)
-	if parameters.Get("additionalProperties").Type != gjson.False {
-		cleaned, _ = sjson.SetBytes(cleaned, "additionalProperties", false)
+// supportsNativeClaudeGeminiOutputSchema recognizes closed schemas that Claude
+// can enforce directly. Other schemas are sent intact in the system instruction.
+func supportsNativeClaudeGeminiOutputSchema(schema ojson.Result) bool {
+	if !schema.IsObject() {
+		return false
+	}
+	kind := schema.Get("type").Str
+	switch kind {
+	case "object":
+		if schema.Get("additionalProperties").Type != ojson.False {
+			return false
+		}
+	case "array", "string", "integer", "number", "boolean", "null":
+	case "":
+		if !schema.Get("anyOf").IsArray() {
+			return false
+		}
+	default:
+		return false
+	}
+
+	supported := true
+	schema.ForEach(func(key, value ojson.Result) bool {
+		switch key.Str {
+		case "title", "description":
+			supported = value.Type == ojson.String
+		case "type", "default":
+			supported = kind != ""
+		case "additionalProperties":
+			supported = kind == "object"
+		case "required":
+			supported = kind == "object" && value.IsArray() && !slices.ContainsFunc(value.Array(), func(item ojson.Result) bool {
+				return item.Type != ojson.String
+			})
+		case "properties":
+			supported = kind == "object" && value.IsObject() && allNativeClaudeGeminiOutputSchemasSupported(value)
+		case "items":
+			supported = kind == "array" && supportsNativeClaudeGeminiOutputSchema(value)
+		case "anyOf":
+			supported = kind == "" && value.IsArray() && value.Get("#").Int() != 0 && allNativeClaudeGeminiOutputSchemasSupported(value)
+		case "const":
+			supported = kind != "" && !value.IsObject() && !value.IsArray()
+		case "enum":
+			supported = kind != "" && value.IsArray() && value.Get("#").Int() != 0 && !slices.ContainsFunc(value.Array(), func(item ojson.Result) bool {
+				return item.IsObject() || item.IsArray()
+			})
+		case "minItems":
+			supported = kind == "array" && value.Type == ojson.Number && (value.Num == 0 || value.Num == 1)
+		case "format":
+			supported = kind == "string" && slices.Contains([]string{"date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"}, value.Str)
+		default:
+			supported = false
+		}
+		return supported
+	})
+	return supported
+}
+
+func allNativeClaudeGeminiOutputSchemasSupported(schemas ojson.Result) bool {
+	supported := true
+	schemas.ForEach(func(_, schema ojson.Result) bool {
+		supported = supportsNativeClaudeGeminiOutputSchema(schema)
+		return supported
+	})
+	return supported
+}
+
+// orderGeminiClaudeToolResults keeps tool results before other user content,
+// including when adjacent Gemini user turns were merged into one Claude turn.
+func orderGeminiClaudeToolResults(messages [][]byte) {
+	for i, message := range messages {
+		root := util.ParseGJSONBytesNoCopy(message)
+		if root.Get("role").String() != "user" {
+			continue
+		}
+		var results, other [][]byte
+		hasOther, needsReorder := false, false
+		root.Get("content").ForEach(func(_, part ojson.Result) bool {
+			if part.Get("type").String() == "tool_result" {
+				results = append(results, []byte(part.Raw))
+				needsReorder = needsReorder || hasOther
+			} else {
+				other = append(other, []byte(part.Raw))
+				hasOther = true
+			}
+			return true
+		})
+		if needsReorder {
+			messageDoc := ojson.NewDoc(message)
+			_ = messageDoc.SetRawBytes("content", translatorcommon.JoinRawArray(append(results, other...)))
+			messages[i] = messageDoc.Bytes()
+		}
+	}
+}
+
+func normalizeClaudeToolSchema(parameters ojson.Result) []byte {
+	cleanedDoc := ojson.NewDocString(util.NormalizeGeminiToolSchema(parameters.Raw))
+	if parameters.Get("additionalProperties").Type != ojson.False {
+		_ = cleanedDoc.Set("additionalProperties", false)
 	}
 	const schema = "http://json-schema.org/draft-07/schema#"
 	currentSchema := parameters.Get("$schema")
-	if currentSchema.Type != gjson.String || currentSchema.String() != schema {
-		cleaned, _ = sjson.SetBytes(cleaned, "$schema", schema)
+	if currentSchema.Type != ojson.String || currentSchema.String() != schema {
+		_ = cleanedDoc.Set("$schema", schema)
 	}
-	return cleaned
+	return cleanedDoc.Bytes()
 }
 
-func lowercaseClaudeToolSchemaTypes(tool []byte) []byte {
-	var pathsToLower []string
-	util.Walk(gjson.ParseBytes(tool), "", "type", &pathsToLower)
-	for _, path := range pathsToLower {
-		typeValue := gjson.GetBytes(tool, path)
-		normalizedType := strings.ToLower(typeValue.String())
-		if typeValue.Type == gjson.String && normalizedType == typeValue.String() {
+func firstGeminiObject(parent ojson.Result, keys ...string) ojson.Result {
+	for _, key := range keys {
+		if value := parent.Get(key); value.Exists() && value.IsObject() {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func firstGeminiArray(parent ojson.Result, keys ...string) ojson.Result {
+	for _, key := range keys {
+		if value := parent.Get(key); value.Exists() && value.IsArray() {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func firstGeminiNumber(parent ojson.Result, keys ...string) ojson.Result {
+	for _, key := range keys {
+		if value := parent.Get(key); value.Exists() && value.Type == ojson.Number {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func firstGeminiPositiveInt(parent ojson.Result, keys ...string) (int64, bool) {
+	for _, key := range keys {
+		if value := parent.Get(key); value.Exists() && value.Type == ojson.Number && value.Int() > 0 {
+			return value.Int(), true
+		}
+	}
+	return 0, false
+}
+
+func firstGeminiNonNegativeInt(parent ojson.Result, keys ...string) (int64, bool) {
+	for _, key := range keys {
+		value := parent.Get(key)
+		if !value.Exists() || value.Type != ojson.Number {
 			continue
 		}
-		tool, _ = sjson.SetBytes(tool, path, normalizedType)
+		f := value.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f >= float64(math.MaxInt64) {
+			continue
+		}
+		return int64(f), true
 	}
-	return tool
+	return 0, false
 }
 
-func setClaudeToolChoiceFromGeminiToolConfig(out []byte, funcCalling gjson.Result) []byte {
-	if !funcCalling.Exists() {
-		return out
-	}
-	mode := funcCalling.Get("mode")
-	if !mode.Exists() {
-		return out
-	}
-	switch mode.String() {
-	case "AUTO":
-		out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"auto"}`))
-	case "NONE":
-		out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"none"}`))
-	case "ANY":
-		allowedNames := funcCalling.Get("allowedFunctionNames")
-		if !allowedNames.Exists() {
-			allowedNames = funcCalling.Get("allowed_function_names")
-		}
-		allowedNameItems := allowedNames.Array()
-		if allowedNames.IsArray() && len(allowedNameItems) == 1 {
-			choice := []byte(`{"type":"tool","name":""}`)
-			choice, _ = sjson.SetBytes(choice, "name", util.SanitizeClaudeFunctionName(allowedNameItems[0].String()))
-			out, _ = sjson.SetRawBytes(out, "tool_choice", choice)
-		} else {
-			out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"any"}`))
-		}
-	}
-	return out
-}
-
-func geminiClaudeInlineData(part gjson.Result) gjson.Result {
+func geminiClaudeInlineData(part ojson.Result) ojson.Result {
 	inlineData := part.Get("inlineData")
 	if inlineData.Exists() {
 		return inlineData
@@ -505,7 +576,7 @@ func geminiClaudeInlineData(part gjson.Result) gjson.Result {
 	return part.Get("inline_data")
 }
 
-func geminiClaudeFileData(part gjson.Result) gjson.Result {
+func geminiClaudeFileData(part ojson.Result) ojson.Result {
 	fileData := part.Get("fileData")
 	if fileData.Exists() {
 		return fileData
@@ -516,7 +587,7 @@ func geminiClaudeFileData(part gjson.Result) gjson.Result {
 // claudeContentPartFromGeminiInlineData maps inline bytes onto a Claude block.
 // Media that Claude cannot read becomes placeholder text only when
 // keepPlaceholder is set; otherwise it reports false so the caller can refuse it.
-func claudeContentPartFromGeminiInlineData(inlineData gjson.Result, keepPlaceholder bool) ([]byte, bool) {
+func claudeContentPartFromGeminiInlineData(inlineData ojson.Result, keepPlaceholder bool) ([]byte, bool) {
 	mimeType := inlineData.Get("mimeType").String()
 	if mimeType == "" {
 		mimeType = inlineData.Get("mime_type").String()
@@ -528,15 +599,15 @@ func claudeContentPartFromGeminiInlineData(inlineData gjson.Result, keepPlacehol
 	lowerMimeType := strings.ToLower(mimeType)
 	switch {
 	case strings.HasPrefix(lowerMimeType, "image/"):
-		imageContent := []byte(`{"type":"image","source":{"type":"base64","media_type":"","data":""}}`)
-		imageContent, _ = sjson.SetBytes(imageContent, "source.media_type", mimeType)
-		imageContent, _ = sjson.SetBytes(imageContent, "source.data", data)
-		return imageContent, true
+		imageDoc := ojson.NewDoc([]byte(`{"type":"image","source":{"type":"base64","media_type":"","data":""}}`))
+		_ = imageDoc.Set("source.media_type", mimeType)
+		_ = imageDoc.Set("source.data", data)
+		return imageDoc.Bytes(), true
 	case strings.HasPrefix(lowerMimeType, "application/"), strings.HasPrefix(lowerMimeType, "text/"):
-		documentContent := []byte(`{"type":"document","source":{"type":"base64","media_type":"","data":""}}`)
-		documentContent, _ = sjson.SetBytes(documentContent, "source.media_type", mimeType)
-		documentContent, _ = sjson.SetBytes(documentContent, "source.data", data)
-		return documentContent, true
+		docDoc := ojson.NewDoc([]byte(`{"type":"document","source":{"type":"base64","media_type":"","data":""}}`))
+		_ = docDoc.Set("source.media_type", mimeType)
+		_ = docDoc.Set("source.data", data)
+		return docDoc.Bytes(), true
 	default:
 		if !keepPlaceholder {
 			return nil, false
@@ -545,7 +616,7 @@ func claudeContentPartFromGeminiInlineData(inlineData gjson.Result, keepPlacehol
 	}
 }
 
-func claudeContentPartFromGeminiFileData(fileData gjson.Result) ([]byte, bool) {
+func claudeContentPartFromGeminiFileData(fileData ojson.Result) ([]byte, bool) {
 	fileURI := fileData.Get("fileUri").String()
 	if fileURI == "" {
 		fileURI = fileData.Get("file_uri").String()
@@ -561,15 +632,15 @@ func claudeContentPartFromGeminiFileData(fileData gjson.Result) ([]byte, bool) {
 	switch {
 	case strings.HasPrefix(lowerMimeType, "image/"):
 		imageContent := []byte(`{"type":"image","source":{"type":"url","url":""}}`)
-		imageContent, _ = sjson.SetBytes(imageContent, "source.url", fileURI)
+		imageContent, _ = ojson.SetBytes(imageContent, "source.url", fileURI)
 		return imageContent, true
 	case strings.HasPrefix(lowerMimeType, "application/"), strings.HasPrefix(lowerMimeType, "text/"):
-		documentContent := []byte(`{"type":"document","source":{"type":"url","url":""}}`)
-		documentContent, _ = sjson.SetBytes(documentContent, "source.url", fileURI)
+		docDoc := ojson.NewDoc([]byte(`{"type":"document","source":{"type":"url","url":""}}`))
+		_ = docDoc.Set("source.url", fileURI)
 		if mimeType != "" {
-			documentContent, _ = sjson.SetBytes(documentContent, "source.media_type", mimeType)
+			_ = docDoc.Set("source.media_type", mimeType)
 		}
-		return documentContent, true
+		return docDoc.Bytes(), true
 	default:
 		fileInfo := "File: " + fileURI
 		if mimeType != "" {
@@ -581,6 +652,112 @@ func claudeContentPartFromGeminiFileData(fileData gjson.Result) ([]byte, bool) {
 
 func claudeTextContentPart(text string) []byte {
 	textContent := []byte(`{"type":"text","text":""}`)
-	textContent, _ = sjson.SetBytes(textContent, "text", text)
+	textContent, _ = ojson.SetBytes(textContent, "text", text)
 	return textContent
+}
+
+func isEmptyGeminiClaudeResponseObject(v ojson.Result) bool {
+	if !v.Exists() {
+		return true
+	}
+	if v.IsObject() {
+		empty := true
+		v.ForEach(func(_, _ ojson.Result) bool {
+			empty = false
+			return false
+		})
+		return empty
+	}
+	return strings.TrimSpace(v.Raw) == ""
+}
+
+func geminiClaudeResponseHasOnlyResultKey(responseField ojson.Result) bool {
+	if !responseField.IsObject() {
+		return false
+	}
+	hasResult := false
+	onlyResult := true
+	responseField.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() == "result" {
+			hasResult = true
+			return true
+		}
+		onlyResult = false
+		return false
+	})
+	return hasResult && onlyResult
+}
+
+func setClaudeToolResultContentFromGemini(toolResultDoc *ojson.Doc, fr ojson.Result, isAssistant bool, drops *translatorcommon.UserTurnDrops) error {
+	resultField := fr.Get("response.result")
+	responseField := fr.Get("response")
+	hasBaseText := false
+	baseText := ""
+	if resultField.Exists() && geminiClaudeResponseHasOnlyResultKey(responseField) {
+		baseText = resultField.String()
+		hasBaseText = strings.TrimSpace(baseText) != ""
+	} else if !isEmptyGeminiClaudeResponseObject(responseField) {
+		baseText = responseField.Raw
+		hasBaseText = true
+	}
+
+	var nestedBlocks [][]byte
+	droppedType := ""
+	if frParts := fr.Get("parts"); frParts.Exists() && frParts.IsArray() {
+		frParts.ForEach(func(_, nested ojson.Result) bool {
+			if text := nested.Get("text"); text.Exists() {
+				if strings.TrimSpace(text.String()) != "" {
+					nestedBlocks = append(nestedBlocks, claudeTextContentPart(text.String()))
+				}
+				return true
+			}
+			if inlineData := geminiClaudeInlineData(nested); inlineData.Exists() {
+				if contentPart, ok := claudeContentPartFromGeminiInlineData(inlineData, isAssistant); ok {
+					nestedBlocks = append(nestedBlocks, contentPart)
+				} else if !isAssistant {
+					if droppedType == "" {
+						droppedType = "inlineData"
+					}
+					if drops != nil {
+						drops.Drop("inlineData")
+					}
+				}
+				return true
+			}
+			if fileData := geminiClaudeFileData(nested); fileData.Exists() {
+				if contentPart, ok := claudeContentPartFromGeminiFileData(fileData); ok {
+					nestedBlocks = append(nestedBlocks, contentPart)
+				} else if !isAssistant {
+					if droppedType == "" {
+						droppedType = "fileData"
+					}
+					if drops != nil {
+						drops.Drop("fileData")
+					}
+				}
+				return true
+			}
+			return true
+		})
+	}
+
+	if len(nestedBlocks) > 0 {
+		blocks := make([][]byte, 0, len(nestedBlocks)+1)
+		if hasBaseText {
+			blocks = append(blocks, claudeTextContentPart(baseText))
+		}
+		blocks = append(blocks, nestedBlocks...)
+		_ = toolResultDoc.SetRawBytes("content", translatorcommon.JoinRawArray(blocks))
+		return nil
+	}
+
+	if resultField.Exists() && geminiClaudeResponseHasOnlyResultKey(responseField) {
+		_ = toolResultDoc.Set("content", resultField.String())
+	} else if responseField.Exists() {
+		_ = toolResultDoc.Set("content", responseField.Raw)
+	}
+	if droppedType != "" && !hasBaseText {
+		return &translatorcommon.UnsupportedPartError{Type: droppedType}
+	}
+	return nil
 }

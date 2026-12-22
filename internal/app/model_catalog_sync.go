@@ -148,17 +148,11 @@ func modelCatalogSyncFailure(startedAt time.Time, stage string, err error) (Mode
 // Sync 从远端拉取并安装最新模型目录。
 func (s *ModelCatalogSyncer) Sync(ctx context.Context) (ModelCatalogSyncResult, error) {
 	startedAt := time.Now()
-	if s == nil {
-		return modelCatalogSyncFailure(startedAt, "sync", fmt.Errorf("model catalog syncer is nil"))
-	}
 	if !s.running.CompareAndSwap(false, true) {
 		return newModelCatalogSyncResult(ModelCatalogSyncSkipped, startedAt), nil
 	}
 	defer s.running.Store(false)
 
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	ctx, cancel := context.WithTimeout(ctx, modelCatalogRequestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.endpoint, nil)
@@ -209,9 +203,6 @@ func (s *ModelCatalogSyncer) Sync(ctx context.Context) (ModelCatalogSyncResult, 
 
 // LoadCache 加载并安装最后一次成功的归一化模型目录快照。
 func (s *ModelCatalogSyncer) LoadCache() error {
-	if s == nil {
-		return fmt.Errorf("model catalog syncer is nil")
-	}
 	cachePath := strings.TrimSpace(s.cachePath)
 	if cachePath == "" {
 		return fmt.Errorf("model catalog cache path is empty")
@@ -239,9 +230,6 @@ func (s *ModelCatalogSyncer) LoadCache() error {
 	var snapshot util.ModelCatalogSnapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
 		return fmt.Errorf("decode model catalog cache: %w", err)
-	}
-	if snapshot.Version != util.ModelCatalogSchemaVersion {
-		return fmt.Errorf("unsupported model catalog cache version %d", snapshot.Version)
 	}
 	if err := util.InstallModelCatalog(&snapshot, "cache"); err != nil {
 		return fmt.Errorf("install model catalog cache: %w", err)
@@ -295,9 +283,6 @@ func (s *Server) runModelCatalogSyncLoop(syncer *ModelCatalogSyncer, interval ti
 	defer s.wg.Done()
 
 	ctx := s.baseCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	s.syncModelCatalog(ctx, syncer)
 
 	ticker := time.NewTicker(interval)

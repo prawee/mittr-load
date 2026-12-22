@@ -43,7 +43,7 @@ func TestProtocolCapabilityCacheClearChannelsKeepsOtherChannels(t *testing.T) {
 func TestProtocolCapabilityModelUsesRedirectTarget(t *testing.T) {
 	t.Parallel()
 
-	server := &Server{}
+	server := newTestServer(&Server{})
 	cfg := &model.Config{ModelEntries: []model.ModelEntry{
 		{Model: "alias-a", RedirectModel: "GPT-5.5-Codex"},
 		{Model: "plain-b"},
@@ -85,6 +85,26 @@ func TestInvalidateChannelListCacheKeepsLearnedProtocols(t *testing.T) {
 
 	if got, known := server.protocolCapabilities.get(key); !known || got != protocol.Anthropic {
 		t.Fatalf("capability=%q known=%v after InvalidateChannelListCache, want anthropic", got, known)
+	}
+}
+
+func TestInvalidateChannelListCacheKeepsChannelRoundRobinState(t *testing.T) {
+	server, _, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	server.channelBalancer = NewSmoothWeightedRR()
+	pick := func() int64 {
+		group := []*model.Config{{ID: 1}, {ID: 2}}
+		return server.channelBalancer.selectByWeight(group, []int{1, 1})[0].ID
+	}
+	if got := pick(); got != 1 {
+		t.Fatalf("first pick = %d, want 1", got)
+	}
+
+	// 被动额度、Token 刷新、额度页刷新都会走这里；清零会让同档渠道总从最小 ID 起步。
+	server.InvalidateChannelListCache()
+
+	if got := pick(); got != 2 {
+		t.Fatalf("pick after InvalidateChannelListCache = %d, want 2", got)
 	}
 }
 

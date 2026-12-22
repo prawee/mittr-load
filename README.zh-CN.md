@@ -112,8 +112,9 @@ curl http://localhost:8080/health
 
 进入 **渠道管理** 页，点击 **添加渠道**：
 
-- **API Key 类上游**（官方 API、第三方中转站）：最简单的是点 **一键填充渠道配置**，粘贴服务商给你的地址和 Key（例如 `OPENAI_BASE_URL=https://api.example.com` 和 `OPENAI_API_KEY=sk-...`），ccLoad 会检查连通性并自动拉取模型列表。手动填写时，API URL 只填基础地址，不要带 `/v1` 或具体接口路径。
-- **订阅账号**（Codex/ChatGPT、Claude、Antigravity、xAI、CodeBuddy、Z.ai Coding Plan、Cursor、Zed）：在渠道管理中选择对应的账号类型，按页面提示在浏览器授权或导入凭证。
+- **API Key 类上游**（官方 API、第三方中转站）：最简单的是点 **一键填充渠道配置**，粘贴服务商给你的地址和 Key（例如 `OPENAI_BASE_URL=https://api.example.com` 和 `OPENAI_API_KEY=sk-...`），ccLoad 会检查连通性并自动拉取模型列表。手动填写时，API URL 只填基础地址，不要带 `/v1` 或具体接口路径。OpenCode Zen / Zen Go 有单独的入口，选好后地址已预填，只需填 Key。
+- **订阅账号**（Codex/ChatGPT、Claude、Antigravity、xAI、CodeBuddy、Accio、Qoder、Loomy、Z.ai Coding Plan、Cursor）：在渠道管理中选择对应的账号类型，按页面提示授权或导入凭证。Accio 支持浏览器授权或凭据 JSON，Qoder 还支持 PAT，两者均需选择与账号一致的国内版或国际版；Loomy 使用短信登录，支持每日签到。已获 Google AICode 授权且具备可用许可的 Antigravity 账号，可按[配置指南](docs/guide/configuration.zh-CN.md)启用 v1alpha。
+- **Google Vertex AI**：导入 Google Cloud 服务账号密钥 JSON，ccLoad 自动换取访问令牌，提供 Gemini 模型。
 
 **模型列表决定渠道会不会被选中。** ccLoad 按客户端请求的模型名挑选渠道：客户端要 `claude-sonnet-4-6`，就必须有渠道配置了 `claude-sonnet-4-6`。可以用 **获取模型** 或 **常用模型** 按钮添加；上游的模型名和客户端不一样时，在 **重定向目标** 里填上游的模型名。
 
@@ -219,10 +220,12 @@ curl -X POST http://localhost:8080/v1/messages \
 
 反向代理只负责转发。ccLoad 面向的是会长时间流式输出、连续运行数小时、并且真金白银计费的编程智能体，所有设计都围绕两件事：会话不断、账单可控。
 
-- **订阅账号也能当渠道，不只是 API Key**：把 Codex（ChatGPT）、Claude、Antigravity、xAI、CodeBuddy、Z.ai Coding Plan、Cursor、Zed 账号接入为渠道。令牌自动刷新，额度用量按各家的重置窗口统计。
+- **订阅账号也能当渠道，不只是 API Key**：把 Codex（ChatGPT）、Claude、Antigravity、xAI、CodeBuddy、Accio、Qoder、Loomy、Z.ai Coding Plan、Cursor 账号以及 Vertex AI 服务账号接入为渠道。支持的提供商自动刷新令牌，额度按各家的重置窗口或积分余额展示。
 - **任意客户端用任意上游**：Anthropic Messages、OpenAI Chat、Codex Responses、Gemini 四种客户端都能使用任何提供该模型的渠道。协议不同时自动转换请求和流式响应，Codex 的 Responses WebSocket 也一样。
 - **客户端无感的故障切换**：上游在首字节到达客户端之前失败，ccLoad 就直接重试下一个候选渠道。伪装成 HTTP 200 的错误、SSE 流里的限流标记同样按失败处理。
 - **按准确范围冷却**：失效的 Key、被限流的模型、不可用的 URL 各自按指数退避冷却，并遵循上游给出的重置时间；同一渠道的其余部分照常服务。
+- **每轮自动选思考深度**：开启动态思考等级后，客户端不用改任何配置，ccLoad 每轮先让快速决策模型读一遍对话，再决定这轮用多深的思考：简单的跟进回得快，难题才深想。
+- **敏感信息不出网关**：可选在发往上游前把密钥、密码、个人信息和自定义词换成占位符，回复回来再还原，客户端看到的仍是原文。
 - **成本可核对、可封顶**：计价覆盖缓存读写、长上下文分档、OpenAI `service_tier` 和图片生成。可按渠道设每日限额，按令牌设总额、每日和每月限额。
 - **部署轻量**：一个 Go 二进制，内置 SQLite 和管理后台。需要时再接 MySQL 或 PostgreSQL，也可以免费跑在 Hugging Face Spaces 上。
 
@@ -230,7 +233,7 @@ curl -X POST http://localhost:8080/v1/messages \
 
 ### 路由与容错
 
-- **优先级路由**：高优先级渠道优先使用，同级渠道按平滑加权轮询分流，并按健康度动态排序。
+- **优先级路由**：高优先级渠道优先使用，同级渠道按渠道权重平滑加权轮询（未设权重按可用 Key 数），并按健康度动态排序；渠道内的 Key 也可设置权重。
 - **按作用域故障切换**：错误分为 Key 级、模型级、渠道级和客户端级，只跳过出问题的那一层。冷却统一使用指数退避，上游给出明确恢复时间时以它为准。
 - **模型感知冷却**：单个模型故障只冷却该模型，同渠道其他模型继续可用；只有所有配置模型或所有启用 Key 都在冷却时才冷却整个渠道。
 - **软错误检测**：HTTP 200 但响应体是错误、SSE `error` 事件中的明确限流、额度用尽错误，都走和普通上游故障相同的切换路径。
@@ -243,18 +246,46 @@ curl -X POST http://localhost:8080/v1/messages \
 
 - **每个渠道接受四种客户端协议**：Anthropic、OpenAI、Codex（Responses）和 Gemini。每个上游 URL 可声明支持的线协议，留空则由 ccLoad 探测并缓存；客户端协议与上游不一致时自动转换。
 - **Responses WebSocket**：Codex 客户端保持下游 WebSocket，各候选渠道使用原生 Codex WebSocket 或 HTTP/SSE。
-- **账号类渠道**：Codex（ChatGPT）OAuth 与个人访问令牌、Anthropic（Claude）、Antigravity、xAI OAuth，以及 Z.ai Coding Plan、Cursor、Zed；支持的提供商自动刷新令牌，可批量导入、刷新额度，凭证被上游永久拒绝时自动禁用。
+- **账号类渠道**：Codex（ChatGPT）OAuth 与个人访问令牌、Anthropic（Claude）、Antigravity、xAI OAuth，以及 CodeBuddy、Accio、Qoder、Loomy、Z.ai Coding Plan、Cursor 和 Vertex AI 服务账号；支持的提供商自动刷新令牌，可批量导入、刷新额度，凭证被上游永久拒绝时自动禁用。
+- **ZCode 体验套餐**：浏览器登录支持仅有体验套餐或同时有付费套餐的账号。默认优先使用可用体验额度，普通模型可在输出前失败时回退付费服务，显式 `-Trial` 模型不回退付费。仅有 Coding Plan API Key 时只能使用付费服务，详见[使用指南](docs/guide/usage.zh-CN.md#zai-coding-planzcode)。
 - **模型思考后缀**：`model(high)` 或 `model(16384)` 映射为上游协议的思考参数，选路仍按基础模型名。
 - **多模态回退**：含图片或文件的请求在选路前从非视觉模型改用配置的回退模型。
 - **自定义请求规则**：渠道级请求头和 JSON 请求体改写，认证头受保护。
 - **本地 Token 计数**：`/v1/messages/count_tokens` 在本地计算，不调用上游。
 
-### 成本与权限
+### 动态思考等级
+
+编程智能体的大多数轮次是读文件、跑命令、小改动，用不着深度思考；少数涉及架构判断或疑难排查的轮次又需要想透。固定一个思考等级，要么浪费时间和费用，要么关键时刻想得不够。动态思考等级让决策模型逐轮判断：
+
+- **对客户端透明**：Claude Code、Codex 等客户端不用改配置。判断结果按实际上游协议写入思考参数（Anthropic `thinking`、OpenAI/Codex `reasoning.effort`、Gemini `thinkingLevel`），并裁剪到该模型支持的档位；目录列出 `max` 的模型才会被选到 `max`。
+- **多家决策模型**：支持 System One（Jev、vllm-sr、SubQ）、阿里云、Gemini Decisions 和 OpenAI Decisions。内置指令按提供商分别调优，自动匹配；也可以在设置页直接编辑判断指令和五档标准。
+- **决策渠道同样故障切换**：同一个决策模型可以配置在多个决策渠道上，也可以跨提供商：决策渠道预设把 `decision-auto` 映射到各家模型，决策模型设为 `decision-auto` 即可在它们之间切换；按优先级、健康度和冷却规则选路，在总判断超时（默认 2 秒，可设 0.1–10 秒）内换渠道重试。
+- **失败不拖累请求**：判断超时、出错或置信度不足时，沿用本会话上一轮的等级，没有则按原请求发送；客户端显式指定的等级（如 `model(high)`、`(none)`、数字预算）不参与判断。
+- **可观察**：请求日志会记录每次判断的建议等级、置信度、与客户端原等级的差异和判断调用的费用。
+- **只作用于选定模型**：在设置页勾选生效的请求模型，保存后立即生效，无需重启。
+
+支持的决策模型按渠道重定向后实际上游模型的名称前缀识别，自动选用对应的原生接口和内置指令：
+
+| 决策模型 | 提供商 | 上游接口 |
+| --- | --- | --- |
+| `jev-*` | Jev（System One） | `/v1/systemone` |
+| `vllm-sr/d3*` | vllm-sr（System One） | `/v1/systemone` |
+| `subq-snap-1.3*` | SubQ（System One） | `/v1/systemone` |
+| `decision-model*` | 阿里云 | `/compatible-mode/v1/systemone` |
+| `gemini-decision*` | Google Gemini | `/v1beta/decisions` |
+| `gpt-6-luna*` | OpenAI | `/v1/decisions` |
+
+其他名称按 System One 接口和 Jev 指令处理。生效请求模型（被判断的业务模型）须在模型目录中至少有两档思考等级，设置页只列出满足条件的模型。
+
+配置步骤见[使用指南](docs/guide/usage.zh-CN.md#动态思考等级)。
+
+### 成本、权限与隐私
 
 - **API 令牌**：每个令牌可设费用上限、模型限制、渠道白名单/黑名单和并发上限。上游凭证留在网关。
 - **成本核算**：OpenAI `service_tier` 倍率、长上下文分层定价、缓存 Token 折扣和图像生成工具计费。
 - **OAuth 额度成本**：按凭证累计周/月标准成本，对齐上游额度窗口。
-- **令牌只读登录**：API 令牌可登录管理后台，只能查看自己的用量。
+- **令牌只读登录**：管理员启用 `api_token_login_enabled` 后，API 令牌可登录管理后台查看自己的用量；此设置默认关闭，保存后重启生效。渠道信息默认隐藏，需另行开启 `api_token_show_channels`。
+- **隐私脱敏**：发往上游前识别密钥、密码、个人信息和自定义词表/规则，替换为占位符，在 HTTP、SSE 和 Responses WebSocket 回复中还原；映射按调用方令牌隔离，只存在内存里。
 
 ### 可观测
 
@@ -284,7 +315,7 @@ curl -X POST http://localhost:8080/v1/messages \
 | 主题 | 内容 |
 |------|------|
 | [部署](docs/guide/deployment.zh-CN.md) | Docker、二进制、源码编译、Hugging Face Spaces、数据库、镜像标签、更新、故障排除 |
-| [使用说明](docs/guide/usage.zh-CN.md) | API 端点、Codex CLI 与 Responses WebSocket、思考后缀、渠道管理、请求规则、CSV 导入导出、管理后台 |
+| [使用说明](docs/guide/usage.zh-CN.md) | API 端点、Codex CLI 与 Responses WebSocket、思考后缀与动态思考等级、隐私脱敏、渠道管理、请求规则、CSV 导入导出、管理后台 |
 | [配置说明](docs/guide/configuration.zh-CN.md) | 环境变量、存储模式、系统设置、渠道排序、API 令牌、认证 |
 | [架构](docs/guide/architecture.zh-CN.md) | 协议路由、依赖、模块划分、数据库结构 |
 
@@ -295,6 +326,7 @@ curl -X POST http://localhost:8080/v1/messages \
 - 设置强密码 `CCLOAD_PASS`；未设置时服务不会启动。
 - 给客户端发 ccLoad API 令牌，不要发上游 Key。令牌在 `/web/tokens.html` 管理。
 - 上游 API Key 和账号凭证保存在数据库中，CSV 导出也包含它们。保护好数据库，导出文件用完即删。
+- 不希望密钥或个人信息发给上游时，在 **系统设置 → 隐私脱敏** 开启。它只处理可识别的文本，可能漏报或误报，不能代替访问控制。
 - 浏览器只保存随机的 Web 会话令牌，24 小时过期。
 - 部署在 HTTPS 反向代理之后，并设置 `TRUSTED_PROXIES`，避免伪造转发的客户端地址。
 
@@ -307,7 +339,7 @@ Go 命令必须带 `sonic` 构建标签。提交改动前，按影响范围运�
 ```bash
 go test -tags sonic ./internal/...
 make verify-web     # 前端 node:test 验证
-make race-fast      # 并发敏感包；全量使用 make race
+make race           # race 检测，按进程分片并行
 golangci-lint run ./...
 bash .agents/skills/sync-cliproxy-core/scripts/verify.sh --tests  # 协议转换有改动时
 ```

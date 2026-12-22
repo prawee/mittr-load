@@ -1,7 +1,12 @@
+const { saveZAIFreeFirst, syncZAIOptions } = require('./channels-zai.js');
+Object.assign(global, require('./channels-zai.js'));
 const test = require('node:test');
 const assert = require('node:assert/strict');
+global.isCredentialChannelAuthType = require('./channels-render.js').isCredentialChannelAuthType;
+global.channelShowsOAuthUsage = require('./channels-render.js').channelShowsOAuthUsage;
 
 const {
+  submitZAICodingPlanKey,
   applyChannelAuthEditorMode,
   cancelOAuth,
   cancelOAuthCredentialCleanup,
@@ -42,6 +47,47 @@ const {
   submitVertexCredential,
   submitOAuthCallback
 } = require('./channels-codex-auth.js');
+
+test('ZCode preference sends only its boolean and rejects invalid input', async () => {
+  const calls = [];
+  const fetcher = async (url, options) => { calls.push({ url, options }); return { free_first: false }; };
+  assert.deepEqual(await saveZAIFreeFirst(42, false, fetcher), { free_first: false });
+  assert.equal(calls[0].url, '/admin/channels/42/zai-options');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.deepEqual(JSON.parse(calls[0].options.body), { free_first: false });
+  await assert.rejects(() => saveZAIFreeFirst(0, true, fetcher));
+  await assert.rejects(() => saveZAIFreeFirst(42, 'false', fetcher));
+  assert.equal(calls.length, 1);
+});
+
+test('ZCode preference restores failures and ignores responses from a previous editor', async () => {
+  const previous = { document: global.document, window: global.window, fetcher: global.fetchDataWithAuth };
+  const elements = new Map(['channelZAIFreeFirstField', 'channelZAIFreeFirst', 'channelZAIFreeFirstHint'].map(id => [id, {}]));
+  global.document = { getElementById: id => elements.get(id) };
+  global.window = { t: key => key, showError() {} };
+  const input = elements.get('channelZAIFreeFirst');
+  try {
+    global.fetchDataWithAuth = async () => { throw new Error('save failed'); };
+    syncZAIOptions('zai_oauth', { jwt_token: 'jwt' }, { id: 1 });
+    input.checked = false;
+    await input.onchange();
+    assert.equal(input.checked, true);
+    assert.equal(input.disabled, false);
+    let resolve;
+    global.fetchDataWithAuth = () => new Promise(done => { resolve = done; });
+    input.checked = false;
+    const saving = input.onchange();
+    syncZAIOptions('zai_oauth', { free_first: true, jwt_token: 'other' }, { id: 2 });
+    resolve({ free_first: false });
+    await saving;
+    assert.equal(input.checked, true);
+    assert.equal(input.disabled, false);
+  } finally {
+    global.document = previous.document;
+    global.window = previous.window;
+    global.fetchDataWithAuth = previous.fetcher;
+  }
+});
 
 async function loadAnthropicUsage(channelID, fetcher) {
   return refreshOAuthUsage(channelID, async () => ({
@@ -84,13 +130,20 @@ test('Claude usage refresh includes reset credits and ignores an older response'
 test('Claude cached reset credits can be redeemed without refreshing or cached eligibility', async () => {
   const previousChannels = global.channels;
   const previousWindow = global.window;
-  const data = { eligible: false, available_count: 0, credits: [
-    { resets_left: 1, redeemable: false, clears: ['seven_day'] }
+  const data = { eligible: false, available_count: 0, cooldown_until: '2099-01-01T00:00:00Z', credits: [
+    { resets_left: 1, redeemable: false, clears: ['seven_day'] },
+    { resets_left: 0, redeemable: true, clears: ['five_hour'] }
   ] };
   global.channels = [{ id: 8120, auth_type: 'anthropic_oauth', oauth_usage: { anthropic_reset_credits: data } }];
   let confirmed = false;
   let calls = 0;
-  global.window = { t: key => key, showConfirm: async () => confirmed };
+  global.window = {
+    t: (key, values) => key === 'channels.oauth.anthropicResetConfirm' ? JSON.stringify(values) : key,
+    showConfirm: async ({ message }) => {
+      assert.deepEqual(JSON.parse(message), { windows: 'channels.oauth.anthropicResetSevenDay', count: 0 });
+      return confirmed;
+    }
+  };
   const fetcher = async (url, options) => {
     calls++;
     assert.equal(url, '/admin/channels/8120/anthropic-reset-credits/redeem');
@@ -457,23 +510,165 @@ test('Vertex import posts the raw key and passes location only when set', async 
   }
 });
 
-test('OAuth login start submits the session proxy and Zed installation identity', () => {
+test('OAuth login start submits the session proxy', () => {
+  const options = oauthStartOptions('codex', { proxyURL: ' socks5://127.0.0.1:1080 ' });
+  assert.equal(options.method, 'POST');
+  assert.equal(options.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(options.body), { proxy_url: 'socks5://127.0.0.1:1080' });
+  for (const site of ['zai', 'bigmodel']) {
+    assert.deepEqual(JSON.parse(oauthStartOptions('zai', { site }).body), { proxy_url: '', site });
+  }
+  assert.deepEqual(JSON.parse(oauthStartOptions('zai').body), { proxy_url: '', site: 'zai' });
+  assert.deepEqual(JSON.parse(oauthStartOptions('codex', { site: 'bigmodel' }).body), { proxy_url: '' });
+});
+
+test('ZCode key import preserves the selected site and clears the submitted secret', async () => {
   const previousWindow = global.window;
   global.window = { t: key => key };
   try {
-    const options = oauthStartOptions('zed', {
-      proxyURL: ' socks5://127.0.0.1:1080 ', systemID: ' 9d4b8c17-12ae-4091-96bc-1a79ce2de601 '
-    });
-    assert.equal(options.method, 'POST');
-    assert.equal(options.headers['Content-Type'], 'application/json');
-    assert.deepEqual(JSON.parse(options.body), {
-      proxy_url: 'socks5://127.0.0.1:1080', system_id: '9d4b8c17-12ae-4091-96bc-1a79ce2de601'
-    });
-    assert.deepEqual(JSON.parse(oauthStartOptions('codex', { systemID: 'ignored' }).body), { proxy_url: '' });
-    assert.throws(() => oauthStartOptions('zed', { systemID: 'not-a-uuid' }), /channels\.zed\.systemIDInvalid/);
+    for (const site of ['zai', 'bigmodel']) {
+      const input = { value: ' key.secret ', removeAttribute() {}, setAttribute() {} };
+      const controller = new AbortController();
+      await submitZAICodingPlanKey(input, async (url, options) => {
+        assert.equal(url, '/admin/zai/credentials/import');
+        assert.deepEqual(JSON.parse(options.body), { api_key: 'key.secret', proxy_url: 'http://proxy.local:8080', site });
+        assert.equal(options.signal, controller.signal);
+        assert.equal(input.value, '');
+        return { channel_id: 1 };
+      }, controller.signal, ' http://proxy.local:8080 ', site);
+    }
+  } finally { global.window = previousWindow; }
+});
+
+test('ZCode cancellation keeps its site locked until the server acknowledges cancellation', async () => {
+  const saved = { document: global.document, window: global.window, fetch: global.fetchDataWithAuth };
+  const target = properties => ({ dataset: {}, listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; }, ...properties });
+  const dialog = target({ open: true, close() { this.open = false; } });
+  const form = target({});
+  const site = target({ value: 'bigmodel', disabled: false });
+  const button = target({ disabled: false, setAttribute() {} });
+  const elements = new Map([
+    ['oauthLoginDialog', dialog], ['oauthLoginForm', form], ['zaiOAuthSite', site],
+    ['oauthProviderSelect', target({ value: 'zai' })], ['zaiOAuthMethod', target({ value: 'oauth' })],
+    ['oauthAuthorizeButton', button], ['oauthLoginDialogStatus', target({})]
+  ]);
+  let finishInit, finishCancel;
+  const requests = [];
+  global.document = { getElementById: id => elements.get(id) || null, querySelectorAll: () => [] };
+  global.window = { t: key => key };
+  global.fetchDataWithAuth = (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    if (url.endsWith('/start')) return new Promise(resolve => { finishInit = resolve; });
+    return new Promise(resolve => { finishCancel = resolve; });
+  };
+  try {
+    setupOAuthActions();
+    const submission = form.listeners.submit({ preventDefault() {} });
+    assert.equal(site.disabled, true);
+    assert.equal(requests[0].body.site, 'bigmodel');
+    dialog.listeners.cancel({ preventDefault() {} });
+    finishInit({ url: 'https://bigmodel.cn/login', state: 'cn-flow' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests[1].url, '/admin/zai/oauth/cancel');
+    assert.deepEqual(requests[1].body, { state: 'cn-flow' });
+    assert.equal(site.disabled, true);
+    assert.equal(button.disabled, true);
+    assert.equal(dialog.open, true);
+    finishCancel({});
+    await submission;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(site.disabled, false);
+    assert.equal(button.disabled, false);
+    assert.equal(dialog.open, false);
   } finally {
-    global.window = previousWindow;
+    global.document = saved.document; global.window = saved.window; global.fetchDataWithAuth = saved.fetch;
   }
+});
+
+test('ZCode resumes the same login after cancellation fails, including an in-flight terminal result', async () => {
+  const saved = { document: global.document, window: global.window, fetch: global.fetchDataWithAuth, reload: global.reloadChannelsList };
+  try {
+    for (const stage of ['starting', 'polling']) {
+      for (const terminal of ['complete', 'error', 'cancelled']) {
+        for (const failure of ['conflict', 'network']) {
+          const target = properties => ({ dataset: {}, listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; }, ...properties });
+          const dialog = target({ open: true, close() { this.open = false; } });
+          const form = target({});
+          const site = target({ value: 'bigmodel', disabled: false });
+          const button = target({ disabled: false, setAttribute() {} });
+          const elements = new Map([
+            ['oauthLoginDialog', dialog], ['oauthLoginForm', form], ['zaiOAuthSite', site],
+            ['oauthProviderSelect', target({ value: 'zai' })], ['zaiOAuthMethod', target({ value: 'oauth' })],
+            ['oauthAuthorizeButton', button], ['oauthLoginDialogStatus', target({})],
+            ...['oauthSessionFields', 'oauthAuthorizationURL', 'oauthOpenLink', 'oauthCallbackURL'].map(id => [id, target({})])
+          ]);
+          let finishInit, failCancel, finishStatus, reloads = 0;
+          const requests = [];
+          const errors = [];
+          const tick = () => new Promise(resolve => setImmediate(resolve));
+          global.document = { getElementById: id => elements.get(id) || null, querySelectorAll: () => [] };
+          global.window = { t: key => key, showError: message => errors.push(message) };
+          global.reloadChannelsList = async () => { reloads++; };
+          global.fetchDataWithAuth = (url, options) => {
+            requests.push({ url, body: options?.body ? JSON.parse(options.body) : null });
+            if (url.endsWith('/start')) return new Promise(resolve => { finishInit = resolve; });
+            if (url.endsWith('/cancel')) return new Promise((resolve, reject) => { failCancel = reject; });
+            assert.equal(url, '/admin/zai/oauth/status?state=cn-flow');
+            return new Promise(resolve => { finishStatus = resolve; });
+          };
+          setupOAuthActions();
+          const submission = form.listeners.submit({ preventDefault() {} });
+          if (stage === 'starting') dialog.listeners.cancel({ preventDefault() {} });
+          finishInit({ url: 'https://bigmodel.cn/login', state: 'cn-flow' });
+          await tick();
+          if (stage === 'polling') {
+            dialog.listeners.cancel({ preventDefault() {} });
+            // 终态先于取消结果到达时，不能丢弃已经收到的结果或另启轮询。
+            finishStatus({ status: terminal, error: 'login rejected' });
+            await tick();
+          }
+          assert.equal(site.disabled, true);
+          assert.equal(button.disabled, true);
+          assert.equal(dialog.open, true);
+          failCancel(failure === 'network' ? new TypeError('Failed to fetch') : new Error('session cannot be cancelled while complete'));
+          await tick();
+          if (stage === 'starting') finishStatus({ status: terminal, error: 'login rejected' });
+          await submission;
+          await tick();
+          assert.equal(site.disabled, false);
+          assert.equal(button.disabled, false);
+          assert.equal(reloads, terminal === 'complete' ? 1 : 0);
+          assert.equal(errors.length, terminal === 'complete' ? 0 : 1);
+          assert.equal(requests.filter(request => request.url.endsWith('/start')).length, 1);
+          assert.equal(requests.filter(request => request.url.includes('/status?')).length, 1);
+          assert.deepEqual(requests.find(request => request.url.endsWith('/cancel')).body, { state: 'cn-flow' });
+          dialog.listeners.cancel({ preventDefault() {} });
+          await tick();
+          assert.equal(dialog.open, false);
+          assert.equal(requests.filter(request => request.url.endsWith('/cancel')).length, 1);
+        }
+      }
+    }
+  } finally {
+    global.document = saved.document; global.window = saved.window; global.fetchDataWithAuth = saved.fetch; global.reloadChannelsList = saved.reload;
+  }
+});
+
+test('ZCode keeps polling a committing login until completion', async () => {
+  const states = ['committing', 'complete'];
+  const paths = [];
+  let delays = 0;
+  const result = await pollOAuthStatus('zai', 'existing-state', {
+    fetchStatus: async path => {
+      paths.push(path);
+      return { status: states.shift(), channel_id: 7 };
+    },
+    delay: async () => { delays++; }
+  });
+  assert.equal(result.status, 'complete');
+  assert.equal(result.channel_id, 7);
+  assert.equal(delays, 1);
+  assert.deepEqual(paths, Array(2).fill('/admin/zai/oauth/status?state=existing-state'));
 });
 
 test('Cursor credential import accepts only a user API key', async () => {
@@ -1973,20 +2168,33 @@ test('OAuth credential import polls a background job, recovers from network erro
   }
 });
 
-test('manual Codex credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { access_token: 'at-new' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  });
-
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/codex-credential/refresh',
-    options: { method: 'POST' }
-  });
-  await assert.rejects(() => refreshOAuthCredential(0, async () => response), /saved Codex channel/);
+test('manual OAuth credential refresh targets the saved channel for each provider', async () => {
+  const providers = [
+    { authType: undefined, provider: 'codex', label: 'Codex' },
+    { authType: 'antigravity_oauth', provider: 'antigravity', label: 'Antigravity' },
+    { authType: 'anthropic_oauth', provider: 'anthropic', label: 'Anthropic' },
+    { authType: 'cursor_oauth', provider: 'cursor', label: 'Cursor' },
+    { authType: 'xai_oauth', provider: 'xai', label: 'xAI' },
+    { authType: 'zai_oauth', provider: 'zai', label: 'Z.ai' },
+    { authType: 'codebuddy_oauth', provider: 'codebuddy', label: 'CodeBuddy' }
+  ];
+  for (const { authType, provider, label } of providers) {
+    const response = { oauth_credential: { api_key: 'test-key', access_token: 'test-access', refresh_token: 'test-refresh' } };
+    const requests = [];
+    const fetcher = async (url, options) => {
+      requests.push({ url, options });
+      return response;
+    };
+    assert.deepEqual(await refreshOAuthCredential(42, fetcher, authType), response, label);
+    assert.deepEqual(requests, [{
+      url: `/admin/channels/42/${provider}-credential/refresh`,
+      options: { method: 'POST' }
+    }], label);
+    await assert.rejects(() => refreshOAuthCredential(0, fetcher, authType), {
+      message: `A saved ${label} channel is required`
+    });
+    assert.equal(requests.length, 1, label);
+  }
 });
 
 test('credential refresh succeeds in an editor without the channels list', async () => {
@@ -2092,115 +2300,6 @@ test('credential refresh writes a masked synthetic key row and keeps the cost mu
       else delete global[name];
     }
   }
-});
-
-test('manual Antigravity credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { access_token: 'gravity-at' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  }, 'antigravity_oauth');
-
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/antigravity-credential/refresh',
-    options: { method: 'POST' }
-  });
-});
-
-test('manual Anthropic credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { access_token: 'anthropic-at' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  }, 'anthropic_oauth');
-
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/anthropic-credential/refresh',
-    options: { method: 'POST' }
-  });
-});
-
-test('manual Cursor credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { access_token: 'cursor-at' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  }, 'cursor_oauth');
-
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/cursor-credential/refresh',
-    options: { method: 'POST' }
-  });
-  await assert.rejects(() => refreshOAuthCredential(0, async () => response, 'cursor_oauth'), /saved Cursor channel/);
-});
-
-test('manual xAI credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { access_token: 'xai-at' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  }, 'xai_oauth');
-
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/xai-credential/refresh',
-    options: { method: 'POST' }
-  });
-  await assert.rejects(() => refreshOAuthCredential(0, async () => response, 'xai_oauth'), /saved xAI channel/);
-});
-
-test('manual Z.ai credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { api_key: 'zai-key' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  }, 'zai_oauth');
-
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/zai-credential/refresh',
-    options: { method: 'POST' }
-  });
-  await assert.rejects(() => refreshOAuthCredential(0, async () => response, 'zai_oauth'), /saved Z.ai channel/);
-});
-
-test('manual Zed credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { access_token: 'zed-jwt' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  }, 'zed_oauth');
-
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/zed-credential/refresh',
-    options: { method: 'POST' }
-  });
-  await assert.rejects(() => refreshOAuthCredential(0, async () => response, 'zed_oauth'), /saved Zed channel/);
-});
-
-test('manual CodeBuddy credential refresh targets the saved channel', async () => {
-  let captured;
-  const response = { oauth_credential: { access_token: 'codebuddy-access', refresh_token: 'rotated-refresh' } };
-  const result = await refreshOAuthCredential(42, async (url, options) => {
-    captured = { url, options };
-    return response;
-  }, 'codebuddy_oauth');
-  assert.equal(result, response);
-  assert.deepEqual(captured, {
-    url: '/admin/channels/42/codebuddy-credential/refresh',
-    options: { method: 'POST' }
-  });
-  await assert.rejects(() => refreshOAuthCredential(0, async () => response, 'codebuddy_oauth'), /saved CodeBuddy channel/);
 });
 
 test('manual credential refresh rejects unsupported auth types', async () => {
@@ -2831,9 +2930,11 @@ test('selected quota refresh skips non-OAuth channels and reports one batch resu
     { id: 61, auth_type: 'codex_oauth' },
     { id: 62, auth_type: 'api_key' },
     { id: 63, auth_type: 'antigravity_oauth' },
-    { id: 64, auth_type: 'anthropic_oauth' }
+    { id: 64, auth_type: 'anthropic_oauth' },
+    { id: 65, auth_type: 'qoder_oauth' },
+    { id: 66, auth_type: 'accio_oauth' }
   ]);
-  setGlobal('getSelectedChannelIDs', () => [61, 62, 63, 64]);
+  setGlobal('getSelectedChannelIDs', () => [61, 62, 63, 64, 65, 66]);
   setGlobal('filterChannels', () => {});
   setGlobal('loadChannels', async () => {});
   setGlobal('updateBatchChannelSelectionUI', () => {});
@@ -2842,32 +2943,34 @@ test('selected quota refresh skips non-OAuth channels and reports one batch resu
     const summary = await batchRefreshSelectedOAuthUsage(async (url, options) => {
       requested.push({ url, options });
       return oauthUsageBatchSSE([
-        { event: 'start', processed: 0, total: 3, succeeded: 0, failed: 0 },
+        { event: 'start', processed: 0, total: 5, succeeded: 0, failed: 0 },
         {
-          event: 'progress', processed: 1, total: 3, succeeded: 1, failed: 0,
+          event: 'progress', processed: 1, total: 5, succeeded: 1, failed: 0,
           result: { channel_id: 61, status: 'succeeded', usage: { windows: [] } }
         },
         {
-          event: 'progress', processed: 2, total: 3, succeeded: 2, failed: 0,
+          event: 'progress', processed: 2, total: 5, succeeded: 2, failed: 0,
           result: { channel_id: 63, status: 'succeeded', usage: { windows: [] } }
         },
         {
-          event: 'progress', processed: 3, total: 3, succeeded: 3, failed: 0,
+          event: 'progress', processed: 3, total: 5, succeeded: 3, failed: 0,
           result: { channel_id: 64, status: 'succeeded', usage: { windows: [] } }
         },
-        { event: 'complete', processed: 3, total: 3, succeeded: 3, failed: 0 }
+        { event: 'progress', processed: 4, total: 5, succeeded: 4, failed: 0, result: { channel_id: 65, status: 'succeeded', usage: { provider: 'qoder', windows: [], qoder_credits: { remaining: 5 } } } },
+        { event: 'progress', processed: 5, total: 5, succeeded: 5, failed: 0, result: { channel_id: 66, status: 'succeeded', usage: { provider: 'accio', windows: [] } } },
+        { event: 'complete', processed: 5, total: 5, succeeded: 5, failed: 0 }
       ]);
     });
 
     assert.equal(requested.length, 1);
     assert.equal(requested[0].url, '/admin/channels/oauth-usage/batch/stream');
-    assert.deepEqual(JSON.parse(requested[0].options.body), { channel_ids: [61, 63, 64] });
-    assert.deepEqual(summary, { total: 4, succeeded: 3, failed: 0, skipped: 1 });
+    assert.deepEqual(JSON.parse(requested[0].options.body), { channel_ids: [61, 63, 64, 65, 66] });
+    assert.deepEqual(summary, { total: 6, succeeded: 5, failed: 0, skipped: 1 });
     assert.deepEqual(notices, [{
       type: 'success',
       message: {
         key: 'channels.batchOAuthUsageSummary',
-        params: { total: 4, succeeded: 3, failed: 0, skipped: 1 }
+        params: { total: 6, succeeded: 5, failed: 0, skipped: 1 }
       }
     }]);
     assert.equal(button.disabled, false);
@@ -2924,7 +3027,7 @@ test('OAuth editor keeps credentials read-only and applies provider-specific con
   try {
     for (const authType of [
       'codebuddy_oauth', 'codex_oauth', 'antigravity_oauth', 'xai_oauth',
-      'anthropic_oauth', 'zai_oauth', 'cursor_oauth', 'zed_oauth', 'vertex_oauth'
+      'anthropic_oauth', 'zai_oauth', 'cursor_oauth', 'vertex_oauth', 'loomy_session'
     ]) {
       elements.get('channelOAuthQuotaPassthrough').checked = true;
       applyChannelAuthEditorMode(authType);
@@ -3035,11 +3138,34 @@ test('OAuth editor keeps credentials read-only and applies provider-specific con
     assert.equal(elements.get('codexCredentialRefreshButton').hidden, false);
     assert.equal(elements.get('codexCredentialContent').textContent, JSON.stringify(zaiOAuthCredential, null, 2));
 
+    const accioCredential = { type: 'accio', region: 'global', access_token: 'accio-at', refresh_token: 'accio-rt', expires_at: 1800000000 };
+    applyChannelAuthEditorMode('accio_oauth', accioCredential);
+    assert.equal(elements.get('codexCredentialTab').hidden, false);
+    assert.equal(elements.get('codexCredentialRefreshButton').hidden, false);
+    assert.equal(elements.get('channelApiKey').required, false);
+    assert.equal(elements.get('importKeysBtn').disabled, true);
+    assert.equal(elements.get('codexCredentialContent').textContent, JSON.stringify(accioCredential, null, 2));
+    applyChannelAuthEditorMode('accio_oauth', { ...accioCredential, refresh_token: '' });
+    assert.equal(elements.get('codexCredentialRefreshButton').hidden, true);
+
     const vertexCredential = { type: 'service_account', project_id: 'vertex-project', client_email: 'sa@vertex-project.iam.gserviceaccount.com' };
     applyChannelAuthEditorMode('vertex_oauth', vertexCredential);
     assert.equal(elements.get('codexCredentialTab').hidden, false);
     assert.equal(elements.get('codexCredentialRefreshButton').hidden, true);
     assert.equal(elements.get('codexCredentialContent').textContent, JSON.stringify(vertexCredential, null, 2));
+
+    const loomyCredential = {
+      session: 'loomy-session', user_id: 'loomy-user',
+      last_checkin_day: '2026-11-04', onboarding_completed_at: '2026-11-04T01:00:00+08:00'
+    };
+    applyChannelAuthEditorMode('loomy_session', loomyCredential);
+    assert.equal(elements.get('codexCredentialTab').hidden, false);
+    assert.equal(elements.get('codexCredentialRefreshButton').hidden, true);
+    assert.equal(elements.get('channelApiKey').value, '');
+    assert.equal(rowKeyInput.readOnly, true);
+    let copiedLoomyCredential;
+    await copyOAuthCredential(async text => { copiedLoomyCredential = JSON.parse(text); });
+    assert.deepEqual(copiedLoomyCredential, loomyCredential);
 
     applyChannelAuthEditorMode('api_key');
     assert.equal(elements.get('channelAPIKeyHeader').hidden, false);
@@ -3064,5 +3190,553 @@ test('OAuth editor keeps credentials read-only and applies provider-specific con
     assert.equal(rowToggleButton.disabled, false);
   } finally {
     global.document = previousDocument;
+  }
+});
+
+test('Qoder PAT import sends the selected edition and clears secrets before network failures', async () => {
+  const { submitQoderCredential } = require('./channels-codex-auth.js');
+  const previousWindow = global.window;
+  global.window = { t: key => key };
+  const input = { value: ' personal-secret ' };
+  try {
+    await assert.rejects(submitQoderCredential('global', 'pat', input, async (url, options) => {
+      assert.equal(url, '/admin/qoder/credentials/import');
+      assert.equal(options.method, 'POST');
+      assert.equal(input.value, '');
+      assert.deepEqual(JSON.parse(options.body), { region: 'global', pat: 'personal-secret' });
+      throw new Error('network unavailable');
+    }), /network unavailable/);
+    assert.equal(input.value, '');
+  } finally { global.window = previousWindow; }
+});
+
+test('Qoder JSON import validates the edition and preserves the private envelope', async () => {
+  const { submitQoderCredential } = require('./channels-codex-auth.js');
+  const previousWindow = global.window;
+  global.window = { t: key => key };
+  let calls = 0;
+  const credential = { type: 'qoder', region: 'cn', access_token: 'dt-secret', refresh_token: 'drt-secret', machine_id: 'machine' };
+  const fetcher = async (url, options) => {
+    calls++;
+    assert.equal(url, '/admin/qoder/credentials/import');
+    assert.deepEqual(JSON.parse(options.body), { region: 'cn', credential });
+    return { channel_id: 7 };
+  };
+  try {
+    assert.deepEqual(await submitQoderCredential('cn', 'json', { value: JSON.stringify(credential) }, fetcher), { channel_id: 7 });
+    for (const raw of ['null', '[]', '{', JSON.stringify({ ...credential, region: 'global' }), JSON.stringify({ ...credential, type: 'codex' })]) {
+      const input = { value: raw };
+      await assert.rejects(submitQoderCredential('cn', 'json', input, fetcher), /invalidJSON/);
+      assert.equal(input.value, '');
+    }
+    await assert.rejects(submitQoderCredential('', 'pat', { value: 'secret' }, fetcher), /invalidRegion/);
+    assert.equal(calls, 1);
+  } finally { global.window = previousWindow; }
+});
+
+test('Qoder OAuth polling, cancellation and refresh target their own API resources', async () => {
+  const previousWindow = global.window;
+  global.window = { t: key => key };
+  try {
+    const status = await pollOAuthStatus('qoder', 'state/a', {
+      fetchStatus: async url => {
+        assert.equal(url, '/admin/qoder/oauth/status?state=state%2Fa');
+        return { status: 'complete', channel_id: 8 };
+      }, delay: async () => {}
+    });
+    assert.equal(status.channel_id, 8);
+    await cancelOAuth('qoder', 'state/a', async (url, options) => {
+      assert.equal(url, '/admin/qoder/oauth/cancel');
+      assert.deepEqual(JSON.parse(options.body), { state: 'state/a' });
+    });
+    await refreshOAuthCredential(8, async (url, options) => {
+      assert.equal(url, '/admin/channels/8/qoder-credential/refresh');
+      assert.equal(options.method, 'POST');
+    }, 'qoder_oauth');
+  } finally { global.window = previousWindow; }
+});
+
+test('Qoder unavailable check-in preserves quota and never becomes a claimed state', async () => {
+  const { checkInQoder } = require('./channels-codex-auth.js');
+  const previousWindow = global.window;
+  const previousChannels = global.channels;
+  global.window = { t: key => key };
+  const usage = { provider: 'qoder', windows: [], qoder_credits: { remaining: 12.5 } };
+  global.channels = [{ id: 9182, auth_type: 'qoder_oauth', oauth_usage: usage }];
+  try {
+    for (const status of ['missing_component', 'unavailable', 'already_claimed', 'claimed']) {
+      const result = await checkInQoder(9182, async (url, options) => {
+        assert.equal(url, '/admin/channels/9182/qoder-checkin');
+        assert.equal(options.method, 'POST');
+        return { status };
+      });
+      assert.equal(result.status, status);
+      const state = getOAuthUsageState(9182);
+      assert.equal(state.checkin_result, status);
+      assert.equal(state.checkin_message, `channels.qoder.${status}`);
+      assert.deepEqual(state.data, usage);
+    }
+    await assert.rejects(checkInQoder(9182, async () => ({ status: 'success' })), /checkinFailed/);
+    assert.deepEqual(getOAuthUsageState(9182).data, usage);
+    assert.equal(getOAuthUsageState(9182).checkin_status, 'error');
+  } finally { global.window = previousWindow; global.channels = previousChannels; }
+});
+
+function qoderUMIDElements() {
+  return {
+    qoderUMIDStatus: { textContent: '' },
+    qoderUMIDProgress: { hidden: true, max: 1, removeAttribute(name) { delete this[name]; } },
+    qoderUMIDInstall: { hidden: true, disabled: false }
+  };
+}
+
+const flushQoderUMID = () => new Promise(resolve => setImmediate(resolve));
+
+const qoderUMIDText = (key, params) => (params ? `${key} ${JSON.stringify(params)}` : key);
+
+test('Qoder component status offers installation only when it can help', async () => {
+  const { loadQoderUMIDStatus } = require('./channels-codex-auth.js');
+  const previousDocument = global.document;
+  const previousWindow = global.window;
+  const elements = qoderUMIDElements();
+  const { qoderUMIDStatus: label, qoderUMIDInstall: button } = elements;
+  global.window = { t: qoderUMIDText };
+  global.document = { getElementById: id => elements[id] || null };
+  try {
+    const status = await loadQoderUMIDStatus(async url => {
+      assert.equal(url, '/admin/qoder/umid');
+      return { available: false, install_supported: false, platform: 'windows/amd64', error: 'unsupported Qoder UMID platform' };
+    });
+    assert.equal(status.available, false);
+    assert.equal(label.textContent, 'channels.qoder.componentMissing');
+    assert.equal(button.hidden, true);
+    await loadQoderUMIDStatus(async () => ({ available: false, install_supported: true }));
+    assert.equal(button.hidden, false);
+    assert.equal(button.disabled, false);
+    await loadQoderUMIDStatus(async () => ({ available: false, install_supported: true, error: 'registry failed' }));
+    assert.equal(label.textContent, 'channels.qoder.installFailed {"error":"registry failed"}');
+    assert.equal(button.hidden, false);
+    await loadQoderUMIDStatus(async () => ({ available: true, install_supported: true }));
+    assert.equal(label.textContent, 'channels.qoder.componentAvailable');
+    assert.equal(button.hidden, true);
+    await assert.rejects(loadQoderUMIDStatus(async () => { throw new Error('offline'); }), /offline/);
+    assert.equal(label.textContent, 'offline');
+    assert.equal(button.hidden, true);
+  } finally { global.document = previousDocument; global.window = previousWindow; }
+});
+
+test('Qoder component status follows another installation only while the dialog shows it', async () => {
+  const { loadQoderUMIDStatus } = require('./channels-codex-auth.js');
+  const previousDocument = global.document;
+  const previousWindow = global.window;
+  const dialog = { open: true };
+  const elements = { ...qoderUMIDElements(), qoderUMIDControls: { hidden: false, closest: () => dialog } };
+  const { qoderUMIDStatus: label, qoderUMIDInstall: button } = elements;
+  global.window = { t: qoderUMIDText };
+  global.document = { getElementById: id => elements[id] || null };
+  try {
+    let polls = 0;
+    const fetcher = async () => { polls++; return { installing: true, install_supported: true, progress: { phase: 'verify' } }; };
+    let releasePoll;
+    const wait = () => new Promise(resolve => { releasePoll = resolve; });
+    await loadQoderUMIDStatus(fetcher, wait);
+    assert.equal(label.textContent, 'channels.qoder.installVerifying');
+    assert.equal(button.disabled, true);
+    releasePoll();
+    await flushQoderUMID();
+    assert.equal(polls, 2);
+
+    dialog.open = false;
+    releasePoll();
+    await flushQoderUMID();
+    assert.equal(polls, 2, 'closed dialog stops polling');
+
+    dialog.open = true;
+    let server = { installing: true, install_supported: true };
+    await loadQoderUMIDStatus(async () => server, wait);
+    server = { available: true, install_supported: true };
+    releasePoll();
+    await flushQoderUMID();
+    assert.equal(label.textContent, 'channels.qoder.componentAvailable');
+    assert.equal(button.hidden, true);
+  } finally { global.document = previousDocument; global.window = previousWindow; }
+});
+
+test('Qoder component install returns immediately, reports progress and ignores repeated clicks', async () => {
+  const { installQoderUMID } = require('./channels-codex-auth.js');
+  const previousDocument = global.document;
+  const previousWindow = global.window;
+  const elements = qoderUMIDElements();
+  const { qoderUMIDStatus: label, qoderUMIDProgress: bar, qoderUMIDInstall: button } = elements;
+  const successes = [];
+  global.window = { t: qoderUMIDText, showSuccess: message => successes.push(message) };
+  global.document = { getElementById: id => elements[id] || null };
+  try {
+    let acceptInstall;
+    let posts = 0;
+    let server = { installing: true, install_supported: true, progress: { phase: 'download', downloaded: 1048576, total: 4194304 } };
+    const fetcher = async (url, options) => {
+      if (options?.method === 'POST') {
+        assert.equal(url, '/admin/qoder/umid/install');
+        posts++;
+        return new Promise(resolve => { acceptInstall = resolve; });
+      }
+      assert.equal(url, '/admin/qoder/umid');
+      return server;
+    };
+    let releasePoll;
+    const wait = () => new Promise(resolve => { releasePoll = resolve; });
+
+    const install = installQoderUMID(fetcher, wait);
+    assert.equal(button.hidden, false);
+    assert.equal(button.disabled, true);
+    assert.equal(bar.hidden, false);
+    assert.equal('value' in bar, false, 'progress stays indeterminate before the size is known');
+    assert.equal(label.textContent, 'channels.qoder.installing');
+    assert.equal(await installQoderUMID(fetcher, wait), null);
+    assert.equal(posts, 1);
+
+    acceptInstall({ installing: true, install_supported: true, progress: { phase: 'metadata' } });
+    await flushQoderUMID();
+    releasePoll();
+    await flushQoderUMID();
+    assert.equal(bar.max, 4194304);
+    assert.equal(bar.value, 1048576);
+    assert.equal(label.textContent, 'channels.qoder.installDownloading {"downloaded":"1.0","total":"4.0","percent":25}');
+    assert.equal(button.disabled, true);
+
+    server = { available: true, install_supported: true, installing: false };
+    releasePoll();
+    assert.equal(await install, server);
+    assert.deepEqual(successes, ['channels.qoder.componentAvailable']);
+    assert.equal(label.textContent, 'channels.qoder.componentAvailable');
+    assert.equal(bar.hidden, true);
+    assert.equal(button.hidden, true);
+
+    const failing = async (url, options) => (options?.method === 'POST'
+      ? { installing: true, install_supported: true }
+      : { available: false, install_supported: true, error: 'registry failed' });
+    await assert.rejects(installQoderUMID(failing, flushQoderUMID), /channels\.qoder\.installFailed .*registry failed/);
+    assert.equal(label.textContent, 'channels.qoder.installFailed {"error":"registry failed"}');
+    assert.equal(bar.hidden, true);
+    assert.equal(button.hidden, false);
+    assert.equal(button.disabled, false);
+
+    let polled = false;
+    const abandoned = async (url, options) => {
+      if (options?.method !== 'POST') polled = true;
+      return { installing: true, install_supported: true };
+    };
+    assert.equal(await installQoderUMID(abandoned, flushQoderUMID, () => false), null);
+    assert.equal(polled, false, 'closing the dialog stops waiting for the result');
+
+    await assert.rejects(installQoderUMID(async () => { throw new Error('offline'); }, flushQoderUMID), /offline/);
+    assert.equal(label.textContent, 'offline');
+    assert.equal(button.hidden, false, 'a failed request can be retried');
+    assert.equal(button.disabled, false);
+    assert.equal(successes.length, 1);
+  } finally { global.document = previousDocument; global.window = previousWindow; }
+});
+
+test('Qoder browser login submits the chosen edition and completes through the existing dialog', async () => {
+  const makeTarget = values => ({
+    dataset: {}, listeners: {},
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
+    ...values
+  });
+  const form = makeTarget({});
+  const dialog = makeTarget({ open: true, close() { this.open = false; } });
+  const fields = new Map([
+    ['oauthLoginForm', form], ['oauthLoginDialog', dialog],
+    ['oauthProviderSelect', makeTarget({ value: 'qoder' })],
+    ['oauthAuthorizeButton', makeTarget({ disabled: false })],
+    ['oauthSessionFields', makeTarget({ hidden: true })],
+    ['oauthAuthorizationURL', makeTarget({ value: '' })],
+    ['oauthOpenLink', makeTarget({})], ['oauthCallbackURL', makeTarget({ value: '' })],
+    ['qoderOAuthRegion', makeTarget({ value: 'global' })],
+    ['qoderOAuthMethod', makeTarget({ value: 'oauth' })]
+  ]);
+  const previous = new Map();
+  const install = (key, value) => {
+    previous.set(key, Object.getOwnPropertyDescriptor(global, key));
+    Object.defineProperty(global, key, { configurable: true, writable: true, value });
+  };
+  install('window', { t: key => key });
+  install('document', { getElementById: id => fields.get(id) || null, querySelectorAll: () => [] });
+  let reloads = 0;
+  install('reloadChannelsList', async () => { reloads++; });
+  const requests = [];
+  install('fetchDataWithAuth', async (url, options) => {
+    requests.push(url);
+    if (url === '/admin/qoder/oauth/start') {
+      assert.equal(options.method, 'POST');
+      assert.deepEqual(JSON.parse(options.body), { region: 'global' });
+      return { state: 'qoder-state', url: 'https://qoder.com/device/selectAccounts?challenge=public', status: 'pending' };
+    }
+    assert.equal(url, '/admin/qoder/oauth/status?state=qoder-state');
+    return { status: 'complete', channel_id: 9185 };
+  });
+  try {
+    setupOAuthActions();
+    await form.listeners.submit({ preventDefault() {} });
+    assert.deepEqual(requests, ['/admin/qoder/oauth/start', '/admin/qoder/oauth/status?state=qoder-state']);
+    assert.equal(reloads, 1);
+    assert.equal(dialog.open, false);
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, key, descriptor);
+      else delete global[key];
+    }
+  }
+});
+
+
+test('Accio import preserves canonical and official JSON and consumes secrets on every attempt', async () => {
+  const { submitAccioCredential } = require('./channels-codex-auth.js');
+  const previousWindow = global.window;
+  global.window = { t: key => key };
+  let calls = 0;
+  try {
+    for (const credential of [
+      { type: 'accio', region: 'cn', access_token: 'at', refresh_token: 'rt', expires_at: 1800000000 },
+      { accessToken: 'at', refreshToken: 'rt', expiresAt: 1800000000 }
+    ]) {
+      const input = { value: JSON.stringify(credential) };
+      const result = await submitAccioCredential('cn', input, async (url, options) => {
+        calls++;
+        assert.equal(url, '/admin/accio/credentials/import');
+        assert.equal(options.method, 'POST');
+        assert.equal(input.value, '');
+        assert.deepEqual(JSON.parse(options.body), { region: 'cn', credential });
+        return { channel_id: 9200 };
+      });
+      assert.equal(result.channel_id, 9200);
+    }
+    for (const [region, value] of [
+      ['', '{}'], ['other', '{}'], ['cn', '[]'], ['cn', 'null'], ['cn', '{'],
+      ['cn', '{"type":"qoder"}'], ['global', '{"type":"accio","region":"cn"}']
+    ]) {
+      const input = { value };
+      await assert.rejects(submitAccioCredential(region, input, async () => { calls++; }));
+      assert.equal(input.value, '');
+    }
+    const input = { value: '{"accessToken":"secret"}' };
+    await assert.rejects(submitAccioCredential('global', input, async () => { throw new Error('offline'); }), /offline/);
+    assert.equal(input.value, '');
+    assert.equal(calls, 2);
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = { value: '{"accessToken":"secret"}' };
+    await assert.rejects(submitAccioCredential('cn', aborted, async () => { calls++; }, controller.signal));
+    assert.equal(aborted.value, '');
+    assert.equal(calls, 2);
+    await refreshOAuthCredential(9200, async (url, options) => {
+      assert.equal(url, '/admin/channels/9200/accio-credential/refresh');
+      assert.equal(options.method, 'POST');
+      return { oauth_credential: { type: 'accio', access_token: 'renewed' } };
+    }, 'accio_oauth');
+  } finally { global.window = previousWindow; }
+});
+
+test('Accio JSON login imports files with the chosen region and cancels pending imports', async () => {
+  const makeTarget = values => ({
+    dataset: {}, listeners: {}, value: '',
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
+    ...values
+  });
+  const form = makeTarget({});
+  const dialog = makeTarget({ open: false, showModal() { this.open = true; }, close() { this.open = false; } });
+  const fields = new Map([
+    ['oauthLoginForm', form], ['oauthLoginDialog', dialog],
+    ['oauthProviderSelect', makeTarget({ value: 'codex' })],
+    ['oauthAuthorizeButton', makeTarget({ disabled: false })],
+    ['oauthSessionFields', makeTarget({ hidden: false })],
+    ['oauthAuthorizationURL', makeTarget({})],
+    ['oauthOpenLink', makeTarget({})], ['oauthCallbackURL', makeTarget({})],
+    ['accioOAuthControls', makeTarget({ hidden: true })],
+    ['accioOAuthMethod', makeTarget({ value: 'oauth' })],
+    ['accioCredentialField', makeTarget({ hidden: true })],
+    ['accioOAuthRegion', makeTarget({})],
+    ['accioCredentialContent', makeTarget({})],
+    ['accioCredentialFile', makeTarget({ files: [] })]
+  ]);
+  const previous = new Map();
+  const install = (key, value) => {
+    previous.set(key, Object.getOwnPropertyDescriptor(global, key));
+    Object.defineProperty(global, key, { configurable: true, writable: true, value });
+  };
+  install('window', { t: key => key });
+  install('document', { getElementById: id => fields.get(id) || null, querySelectorAll: () => [] });
+  let reloads = 0;
+  install('reloadChannelsList', async () => { reloads++; });
+  const requests = [];
+  install('fetchDataWithAuth', async (url, options) => {
+    requests.push(url);
+    assert.equal(url, '/admin/accio/credentials/import');
+    assert.deepEqual(JSON.parse(options.body), { region: 'global', credential: { accessToken: 'at', refreshToken: 'rt' } });
+    return { channel_id: 9201 };
+  });
+  try {
+    setupOAuthActions();
+    assert.equal(openOAuthLoginDialog(null, 'accio'), true);
+    assert.equal(fields.get('accioOAuthRegion').value, '');
+    assert.equal(fields.get('accioOAuthRegion').required, true);
+    assert.equal(fields.get('accioOAuthMethod').value, 'oauth');
+    assert.equal(fields.get('accioCredentialContent').required, false);
+    assert.equal(fields.get('oauthSessionFields').hidden, true);
+    fields.get('accioOAuthMethod').value = 'json';
+    await fields.get('accioOAuthMethod').listeners.change();
+    assert.equal(fields.get('accioCredentialContent').required, true);
+    fields.get('accioOAuthRegion').value = 'global';
+    const file = { size: 42, text: async () => '{"accessToken":"at","refreshToken":"rt"}' };
+    fields.get('accioCredentialFile').files = [file];
+    await fields.get('accioCredentialFile').listeners.change();
+    await form.listeners.submit({ preventDefault() {} });
+    assert.deepEqual(requests, ['/admin/accio/credentials/import']);
+    assert.equal(reloads, 1);
+    assert.equal(dialog.open, false);
+    assert.equal(fields.get('accioCredentialContent').value, '');
+    assert.equal(fields.get('accioCredentialFile').value, '');
+    assert.equal(fields.get('oauthAuthorizeButton').disabled, false);
+    assert.equal(fields.get('oauthProviderSelect').disabled, false);
+    openOAuthLoginDialog(null, 'codex');
+    assert.equal(fields.get('accioOAuthRegion').required, false);
+    assert.equal(fields.get('accioCredentialContent').required, false);
+
+    openOAuthLoginDialog(null, 'accio');
+    fields.get('accioOAuthMethod').value = 'json';
+    await fields.get('accioOAuthMethod').listeners.change();
+    fields.get('accioOAuthRegion').value = 'global';
+    fields.get('accioCredentialContent').value = '{"accessToken":"at"}';
+    let resolveImport;
+    let requestSignal;
+    global.fetchDataWithAuth = async (_url, options) => {
+      requestSignal = options.signal;
+      return new Promise(resolve => { resolveImport = resolve; });
+    };
+    const pending = form.listeners.submit({ preventDefault() {} });
+    assert.equal(fields.get('oauthAuthorizeButton').disabled, true);
+    dialog.listeners.cancel({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requestSignal.aborted, true);
+    assert.equal(dialog.open, false);
+    assert.equal(fields.get('accioCredentialContent').value, '');
+    resolveImport({ channel_id: 9203 });
+    await pending;
+    assert.equal(reloads, 1, 'late completion after cancellation does not reload');
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, key, descriptor);
+      else delete global[key];
+    }
+  }
+});
+
+test('Accio browser login submits its region, accepts remote callbacks and cancels stale starts on region changes', async () => {
+  const makeTarget = values => ({
+    dataset: {}, listeners: {}, value: '',
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
+    ...values
+  });
+  const fields = new Map([
+    ['oauthLoginForm', makeTarget({})],
+    ['oauthLoginDialog', makeTarget({ open: false, showModal() { this.open = true; }, close() { this.open = false; } })],
+    ...['oauthProviderSelect', 'oauthAuthorizeButton', 'oauthLoginActions', 'oauthSessionFields',
+      'oauthAuthorizationURL', 'oauthOpenLink', 'oauthCallbackURL', 'oauthCallbackForm', 'oauthSubmitCallback',
+      'accioOAuthControls', 'accioOAuthMethod', 'accioOAuthRegion', 'accioCredentialField',
+      'accioCredentialContent', 'accioCredentialFile'].map(id => [id, makeTarget({})])
+  ]);
+  const previous = new Map();
+  const install = (key, value) => {
+    previous.set(key, Object.getOwnPropertyDescriptor(global, key));
+    Object.defineProperty(global, key, { configurable: true, writable: true, value });
+  };
+  install('window', { t: key => key });
+  install('document', { getElementById: id => fields.get(id) || null, querySelectorAll: () => [] });
+  let reloads = 0;
+  install('reloadChannelsList', async () => { reloads++; });
+  const requests = [];
+  let resolveStatus;
+  install('fetchDataWithAuth', async (url, options) => {
+    requests.push(url);
+    if (url === '/admin/accio/oauth/start') {
+      assert.deepEqual(JSON.parse(options.body), { region: 'global' });
+      return { state: 'accio-global', url: 'https://login.example/authorize' };
+    }
+    if (url === '/admin/accio/oauth/status?state=accio-global') {
+      return new Promise(resolve => { resolveStatus = resolve; });
+    }
+    assert.equal(url, '/admin/accio/oauth/callback');
+    assert.deepEqual(JSON.parse(options.body), {
+      callback_url: 'http://localhost:51721/auth/callback-accio?code=remote-code&state=accio-global'
+    });
+    resolveStatus({ state: 'accio-global', status: 'complete', channel_id: 9204 });
+    return { status: 'exchanging' };
+  });
+  const submit = () => fields.get('oauthLoginForm').listeners.submit({ preventDefault() {} });
+  try {
+    setupOAuthActions();
+    openOAuthLoginDialog(null, 'accio');
+    await submit();
+    assert.deepEqual(requests, [], 'the region must be explicitly selected');
+    fields.get('accioOAuthRegion').value = 'global';
+    const login = submit();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fields.get('accioOAuthRegion').disabled, true);
+    assert.equal(fields.get('accioOAuthMethod').disabled, true);
+    assert.equal(fields.get('oauthCallbackForm').hidden, false, 'remote deployments can submit the full callback URL');
+    fields.get('oauthCallbackURL').value = 'http://localhost:51721/auth/callback-accio?code=remote-code&state=accio-global';
+    await fields.get('oauthCallbackForm').listeners.submit({ preventDefault() {} });
+    await login;
+    assert.equal(reloads, 1);
+    assert.equal(fields.get('oauthLoginDialog').open, false);
+    assert.equal(fields.get('oauthCallbackURL').value, '');
+    assert.equal(fields.get('oauthAuthorizationURL').value, '');
+    assert.equal(fields.get('accioOAuthRegion').value, '');
+
+    let resolveStart;
+    global.fetchDataWithAuth = async (url, options) => {
+      requests.push(url);
+      if (url === '/admin/accio/oauth/start') {
+        assert.deepEqual(JSON.parse(options.body), { region: 'global' });
+        return new Promise(resolve => { resolveStart = resolve; });
+      }
+      assert.equal(url, '/admin/accio/oauth/cancel');
+      assert.deepEqual(JSON.parse(options.body), { state: 'old-region' });
+      return { status: 'cancelled' };
+    };
+    openOAuthLoginDialog(null, 'accio');
+    fields.get('accioOAuthRegion').value = 'global';
+    const staleLogin = submit();
+    fields.get('accioOAuthRegion').value = 'cn';
+    const changedRegion = fields.get('accioOAuthRegion').listeners.change();
+    resolveStart({ state: 'old-region', url: 'https://login.example/stale' });
+    await changedRegion;
+    await staleLogin;
+    assert.equal(fields.get('accioOAuthRegion').value, 'cn');
+    assert.equal(fields.get('accioOAuthRegion').disabled, false);
+    assert.equal(fields.get('oauthProviderSelect').disabled, false);
+    assert.equal(fields.get('oauthAuthorizationURL').value, '');
+    assert.equal(fields.get('oauthSessionFields').hidden, true);
+    assert.equal(reloads, 1, 'the previous region cannot complete the new login');
+    fields.get('accioOAuthMethod').value = 'json';
+    await fields.get('accioOAuthMethod').listeners.change();
+    fields.get('accioCredentialContent').value = '{"accessToken":"secret"}';
+    fields.get('accioOAuthMethod').value = 'oauth';
+    await fields.get('accioOAuthMethod').listeners.change();
+    assert.equal(fields.get('accioCredentialContent').value, '');
+    fields.get('oauthLoginDialog').listeners.cancel({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, key, descriptor);
+      else delete global[key];
+    }
   }
 });

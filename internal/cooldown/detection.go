@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,14 +290,44 @@ func isValidCaptureName(name string) bool {
 	return true
 }
 
-// EvaluateCooldownDetectionRules evaluates the configured rules in
-// priority order. It does not persist state and can therefore be shared by the
-// proxy path and the admin rule-test endpoint.
+/**
+ * @brief 筛选显式检查当前成功状态码及正文的冷却规则
+ * @param rules 已配置的冷却规则；nil 表示未配置
+ * @param statusCode 当前上游 HTTP 状态码；仅处理 2xx
+ * @return 按原顺序保留的启用规则；没有适用规则时返回 nil
+ * @note 不修改原规则或优先级；返回规则的只读切片字段与原规则共享
+ */
+func SuccessResponseDetectionRules(rules *model.CooldownDetectionRules, statusCode int) *model.CooldownDetectionRules {
+	if statusCode < 200 || statusCode >= 300 || rules == nil {
+		return nil
+	}
+	var selected []model.CooldownDetectionRule
+	for _, rule := range rules.Rules {
+		if rule.Enabled && rule.MessagePattern != "" && slices.Contains(rule.StatusCodes, statusCode) {
+			selected = append(selected, rule)
+		}
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	return &model.CooldownDetectionRules{Rules: selected}
+}
+
+/**
+ * @brief 按优先级评估首条命中的冷却规则，不写入冷却状态。
+ * @param rules 已配置规则，nil 表示未配置。
+ * @param input 上游状态与正文。配置规则时，HTTP 300 及以上的非 JSON 正文直接作为错误文案。
+ * @param now 固定时长和相对重置时间的起算时间。
+ * @return 提取出的错误字段和冷却决策，未命中或无法计算时不可执行。
+ */
 func EvaluateCooldownDetectionRules(rules *model.CooldownDetectionRules, input DetectionInput, now time.Time) DetectionEvaluation {
 	code, message := util.ExtractUpstreamErrorCodeAndMessage(input.ErrorBody)
 	evaluation := DetectionEvaluation{Code: code, Message: message}
 	if rules == nil || rules.IsEmpty() {
 		return evaluation
+	}
+	if evaluation.Message == "" && input.StatusCode >= 300 && !json.Valid(input.ErrorBody) {
+		evaluation.Message = string(input.ErrorBody)
 	}
 
 	compiledRules, err := compileCooldownDetectionRules(rules)
@@ -307,7 +338,7 @@ func EvaluateCooldownDetectionRules(rules *model.CooldownDetectionRules, input D
 		if !compiled.rule.Enabled {
 			continue
 		}
-		if !compiled.matches(input.StatusCode, message) {
+		if !compiled.matches(input.StatusCode, evaluation.Message) {
 			continue
 		}
 
@@ -315,7 +346,7 @@ func EvaluateCooldownDetectionRules(rules *model.CooldownDetectionRules, input D
 		evaluation.Priority = compiled.rule.Priority
 		evaluation.Scope = compiled.rule.Scope
 		evaluation.Mode = compiled.rule.Mode
-		captures := compiled.captures(message)
+		captures := compiled.captures(evaluation.Message)
 		evaluation.Captures = captures
 
 		if compiled.rule.Mode == model.CooldownModeFixed {

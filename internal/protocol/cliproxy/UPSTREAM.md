@@ -1,11 +1,9 @@
 # CLIProxyAPI translator provenance
 
-- Repository: `https://github.com/caidaoli/CLIProxyAPI`
+- Repository: `https://github.com/router-for-me/CLIProxyAPI`
 - Module source path: `github.com/router-for-me/CLIProxyAPI/v8`
-- Last synchronized commit: `90c447d3a8727d115aa7552ec93ce023736ed492` (official commit beyond the `fork/v11.8.0` baseline)
-- Snapshot target repository: `https://github.com/router-for-me/CLIProxyAPI`
-- Stable fork tag series: `fork/v` (no new fork release is claimed)
-- Synchronized at: `2026-10-30`
+- Last synchronized commit: `fb3ba1e15de80ffc2465c635ce82f8e4fe70fe0d` (official `v8.1.35`)
+- Synchronized at: `2026-12-22`
 
 This directory is maintained by one atomic synchronization operation. It currently
 contains the four-protocol conversion core. Allowlisted provider-specific pure
@@ -24,357 +22,104 @@ fails on every unclassified or unstamped core change. The manifest deliberately
 does not carry a second commit or date; the previous commit is anchored to the
 version of this file stored in Git `HEAD` before the synchronization edits.
 
-## Synchronization adaptations (2026-10-30)
+## Core snapshot
 
-The core and allowlisted Antigravity adapters were reviewed together against the
-immutable official target above, using the existing local CLIProxyAPI checkout.
-The maintained fork repository remains unchanged; this target is not a newly
-published fork tag. Runtime/auth/config/routing/cache/plugin/Interactions code
-remains excluded, and the fork's pseudo-thinking/web-search revert stays local.
+The four-protocol snapshot maps `internal/translator` to
+`internal/protocol/cliproxy`. Pure helpers from `internal/signature`,
+`internal/thinking`, `internal/util` and `internal/client/codex/apply-patch`
+live under `signature`, `thinking`, `util` and `applypatch` respectively.
+In this interval Chat-to-Responses streaming tolerates `finish_reason` that
+arrives before the tool arguments end or repeats on every frame, and recovers a
+complete bare `apply_patch` body through the `ChatApplyPatchHandler` context
+hook. The edit callback added by `38bebf425`
+(`SanitizeOrphanResponsesToolOutputsInputDocWithCallback` and its Codex request
+caller) is not imported: it only avoids repeated serialization in the excluded
+executor and changes no wire output.
+Gemini image capability resolves shared model IDs within the Gemini, Vertex,
+AI Studio, Antigravity and Gemini CLI static catalogs through the local
+`registry.LookupStaticModelInfoByChannel`. It omits the dynamic-registry
+pass and the upstream `Type`/`MetadataModelID` checks because the local
+`ModelInfo` has neither field. Interactions-only helpers
+(`common/interactions_tool_choice.go`, `util/json_schema_refs.go` and
+`NormalizeJSONSchemaNumericConstraintsDoc`) are not imported.
+The Gemini-to-Gemini response converter and its tests remain excluded.
 
-Adopted: implicitly open tool schemas preserve arguments and streaming JSON;
-`$ref` siblings retain intersecting constraints and array placeholders are added
-after reference/allOf resolution; Codex commentary is separate from final-answer
-messages and round-trips through the internal commentary marker; Gemini tool
-indices span chunks, Antigravity preserves explicit call IDs, tool-search item
-IDs use `tsc_`, and Claude thinking-token details map to Chat reasoning usage.
-Vertex `partialArgs` now assemble nested paths and string continuations in the
-Claude, Chat and Responses converters. The catalog adds GPT 6.1 Terra, Kimi 3.1
-and xAI image/video entries. GPT 5.5 capability records stay as a local
-difference: removing them breaks existing configured channels, model manifests
-and reasoning-level clamping. Existing ccLoad catalog additions remain.
+## Maintained integration differences
 
-Local adaptations:
+The [protocol guide](../../../.claude/agent-guide/protocol.md) documents the
+Registry contracts. The [proxy guide](../../../.claude/agent-guide/proxy.md)
+and [upstream guide](../../../.claude/agent-guide/upstream.md) document the app
+ports for stream termination, retry, authentication and provider wire behavior.
+The manifests record individual source mappings and test exclusions.
 
-- Keep native non-stream wire shapes, model override, call ID aliases,
-  STOP/length handling and reasoning-token fallbacks. Gemini-to-Chat preserves
-  the local successful [DONE] marker and same-chunk ordinary tool finish_reason;
-  pending or invalid Vertex arguments cannot emit that success marker. The two Gemini terminal
-  fixes were already implemented; their upstream tests are now included.
-- Expose invalid or incomplete ordinary Vertex tool arguments through the
-  existing ToolInputError/FinalizeToolInput boundary, not only apply_patch.
-  Responses emits at most one response.failed; malformed or truncated arguments
-  cannot be finalized as a successful tool call.
-- Recognize observed-key Vertex bare-Tink signatures in the pure core. The local
-  SanitizeVertexSignaturesForNonVertex entry only removes those incompatible
-  signatures at confirmed Google Gemini API and Antigravity Gemini exits,
-  preserving unrelated native signatures. Unknown relay backends retain their
-  signatures instead of being inferred non-Vertex from an unrecognized URL.
-  Actual Vertex OAuth/publisher API-key endpoints retain them, including exact
-  full model URLs. Antigravity Claude keeps its separate CAQS/turn-level policy.
-- CAQS no longer pins the transport channel number. Gemini text-separated tool
-  groups each require their first-call signature; thought parts do not split a
-  group. This does not replace the Antigravity Claude model-turn policy.
-- The commentary marker is restored before native Anthropic passthrough too,
-  including compatible providers whose model is not a Claude family and the
-  OpenCode vendor-reasoning normalization branch.
-- Merge the new schema-ref tests into the existing schema suite. Exclude the
-  Interactions commentary test. The JSON-delete helper and its tests are excluded
-  entirely because their callers belong to excluded thinking runtime code. Pure Antigravity continuation tests
-  are imported into the existing app wire test suite, separately from its
-  runtime-dependent excluded response suite.
+### Request and response boundaries
 
-The app-owned changes accompanying this snapshot bind WebSocket interrupts to
-current response ownership, honor transient-capacity Retry-After deadlines,
-and normalize legacy tool-search IDs on both HTTP and WebSocket Codex exits.
-Ordinary 429 responses retain policy backoff; only recognized transient capacity
-errors use exact Retry-After deadlines. The classifier also handles capacity
-errors passed directly as internal 597 by channel tests. WebSocket interrupt
-acceptance is the live/response-ID snapshot under the state lock; socket writes
-hold only the writer lock, allowing reads and disconnects to progress. Queued
-turns have no response ownership and ignore interrupts.
+- Snapshot JSON paths use `moego/ojson` through the local `util/gjson.go`
+  aliases. The app's tidwall readers use their own event views. The core stays
+  independent of the upstream runtime, endpoint handlers and dynamic registry.
+- Same-protocol traffic uses the Registry's passthrough path. Native Gemini
+  retains the original usage fields and frames. ccLoad does not run the
+  upstream request normalizer or append a synthetic usage event.
+  Vertex and Antigravity apply their own wire transformations at their outbound
+  boundaries.
+- Cross-protocol requests preserve remote media and valid file references where
+  the target can represent them. If unsupported input empties an actual user
+  turn, the Registry reports `RequestTranslationError` so the proxy can try
+  another compatible route and return HTTP 400 if none can represent it.
+  For example, Chat-to-Codex keeps the supported parts of a mixed user turn
+  and rejects a video-only turn.
+- Native JSON response conversion uses the original objects and usage fields.
+  The stream boundary consumes tool-input validation errors and finalizes
+  incomplete argument fragments after source terminal handling. Semantic
+  completion can supply a missing terminator for cross-protocol conversion.
+- The local Codex commentary carrier preserves commentary separately from the
+  final answer, including replay through native Anthropic passthrough.
+  Upstream's opt-in visible-commentary mirror and executor context stay excluded.
+- Gemini and Antigravity preserve partial visible output on
+  `MALFORMED_FUNCTION_CALL`. Zero visible output after that abnormal finish
+  takes the error path. The app owns failover before output, committed-stream
+  error delivery, and retention of tail usage. Bare Tink signatures associated
+  with Vertex are removed only at confirmed incompatible outbound dialects.
+- Antigravity conversion retains `functionResponse.response.result` for the
+  existing Cloud Code wire and uses structured replacement of
+  `cpaUsageMetadata` to produce `usageMetadata`. Summary visibility,
+  account-scoped replay, and request finalization live in the app.
 
-Vertex partialArgs reject non-empty text/thought interleaving before a call ends
-without opening another content block. All three converters and continuation
-matching use id/call_id/callId in that order; existing client ID generation is
-unchanged. Cleaner input serialization shares the 4 MiB limit, including sparse
-array holes and JSON escaping. Responses tool-input failures share one payload
-builder; the native Anthropic invariant restores commentary for OpenCode too.
+AICode uses the channel's Google OAuth client, a verified single-scope token
+and the account's catalog on each request. Credentials and catalog entries
+stay within that request. A Cloud Code continuation rechecks the original
+account. ccLoad keeps its existing account-scoped signature replay cache.
+Client-supplied signatures remain subject to the selected wire dialect's
+validation; ccLoad does not build a cross-tenant index of signature owners.
+Upstream Home's shared registry, CLI file ownership, pool-wide pause and
+telemetry/client identity are outside this integration. Local cooling and
+paid-credit admission remain per channel and credential.
 
-These adaptations do not import upstream executors or change the established
-1011 client-replay and final Codex 429-to-503 contracts.
+### Tool and model contracts
 
-## Synchronization adaptations (2026-10-24)
+- Responses client `tool_search` replays through Chat and Gemini. The
+  Anthropic bridge rejects the client tool-search event types. Claude
+  `tool_addition` remains available for ordinary tool declarations targeting
+  Chat and Responses.
+- Custom `apply_patch` uses the single string input envelope when bridged
+  through function tools. Snapshot converters preserve identity and exact
+  patch bytes; the app propagates conversion errors before reporting terminal
+  success. Native Chat calls for nested custom declarations retain
+  `type:"custom"` and raw input.
+- Local catalog entries preserve configured models and describe the app's
+  supported single-segment output, thinking capabilities and media types.
+  Routing and account entitlement remain app concerns.
+- Codex reasoning modes stay distinct from ordered effort levels. The app
+  applies client version limits and leaves active Persistent requests alone.
+  Vertex argument streaming remains opt-in through native requests or channel
+  body rules. Interrupted calls fail explicitly and late signatures retain
+  their standalone carrier when the adjacent call cannot be identified.
 
-The core and the allowlisted Antigravity adapter share the target above.
-Adopted: Claude stop-reason mapping (`model_context_window_exceeded`, `refusal`,
-`pause_turn`), `parallel_tool_calls` forwarding, standalone `output_config.effort`,
-per-stream request echo and tool-name caches, orphan Responses web-search
-continuation results, Codex replay-target signature checks and the Codex/Gemini
-thought-signature carrier, OpenAI-to-Gemini function-call thought signatures,
-Gemini `includeServerSideToolInvocations` for mixed tools, Gemini and Antigravity
-client `tool_search` round-trips, Antigravity `tool_choice: none` keeping tool
-declarations, and the fork revert `0c1ea99a` that drops Antigravity pseudo
-`<thinking>` text splitting and the Chat `web_search` mapping. `util/sanitize_test.go`
-now tests pure code and is synchronized.
-
-The Gemini Responses converter now implements client `tool_search`, so the old
-rejection reason is gone: the Codex-to-Gemini Registry bridge accepts
-`tool_search_call`/`tool_search_output` and still rejects `compaction`. The
-Anthropic bridge keeps rejecting both because the Claude switch stays off.
-Gemini-to-Claude reports `MALFORMED_FUNCTION_CALL` without a tool call as an
-Anthropic `api_error`; streams carry it as an `error` event, and the non-stream
-bridge returns a translation error instead of a 2xx error body.
-
-Local differences:
-
-- Native non-stream converters stay separate from stream converters. Upstream's
-  OpenAI-to-Claude `StreamResolved` routing is not taken
-  (`TestConvertOpenAIResponseToClaude_NonStreamingRequestStaysNonStreaming` is
-  `skip-test`); native OpenAI-to-Claude JSON reports `tool_use` unless the finish
-  is `length`/`content_filter`, and native Claude-to-Chat JSON lets `length` win
-  over `tool_calls`. The native Responses path has no `pause_turn` branch because
-  it rejects server tools.
-- OpenAI Responses native non-stream keeps its reasoning-array and encrypted
-  content capture on top of the adopted request echo; `tool_search` names are
-  computed once per stream. OpenAI-to-Gemini keeps one-template function-call
-  emission and adds upstream's `thoughtSignature`.
-- Codex-to-Claude keeps top-level `usage.thinking_tokens` (removed by `0c1ea99a`;
-  ccLoad's Registry test asserts it), the `completion_tokens_details` fallback,
-  and the synthesized `message_start`. Codex-to-Gemini emits each completed
-  function call immediately instead of upstream's `StorageOutputs` queue, keeping
-  order and signatures. Codex Chat nested custom-tool detection folds into
-  upstream's per-stream `codexChatToolMetadata`; the cached-token stream and
-  non-stream tests that an upstream provider refactor deleted remain.
-- Gemini Responses web-search mode reads only the emitted request; upstream's
-  extra `determineWebSearchStreamMode` argument is unused.
-- `thinking/suffix.go` stays local: `HasThinkingSuffix` serves only the excluded
-  `apply.go`.
-- The upstream catalog is adopted, so Antigravity drops `gemini-3.6-flash-high`,
-  `gemini-pro-agent`, and `gemini-3.1-pro-low` and gains `gemini-4-argon-high`;
-  the local `gemini-3.7-flash-high` entry stays. Local tests that used
-  `gemini-3.6-flash-high` now use `gemini-3.8-flash-high`.
-- The local orphan web-search test that expected no output is replaced by
-  upstream's continuation test, which upstream also substituted. The now-unused
-  `convertResponsesWebSearchCallToClaudeBlocks` is removed.
-- Performance-only tests, the Codex `race_*_test.go` build switches, and the
-  allocation budget `TestConvertClaudeRequestToCodex_ResolvesReplayTargetModelOncePerRequest`
-  (`skip-test`) are not copied. Runtime thinking-application tests and
-  `util/provider_test.go` follow their excluded sources.
-
-## Synchronization adaptations (2026-10-12)
-
-The core and the allowlisted Antigravity adapter share the target above.
-Adopted: Gemini schema cleanup that strips the unsupported `dependentRequired`,
-`dependentSchemas`, and `dependencies` keywords; Chat-to-Codex shortening of over-length `call_id`s, applied identically to the
-assistant call and its tool result; and Antigravity Chat stream deltas that omit
-`tool_calls: null`.
-
-Upstream's Claude-target Responses `tool_search` translation is imported with
-its process switch (`SetClientToolSearchEnabled`, default off) and request pin
-(`WithClientToolSearch`). ccLoad never enables the switch, so the default wire
-output equals upstream's `dev_golden.json` fixture, and the Registry still
-rejects `tool_search_call`/`tool_search_output` input for the Anthropic target
-(Gemini accepts it since 2026-10-24). ccLoad's native non-stream path, which converts a Claude message
-JSON directly instead of replaying SSE, follows the same switch. The
-`RequestEnvelope` entry point is SDK code and stays excluded, so
-`TestToolSearchPinnedContextWinsOverSwitch` was recorded as `skip-test`; the
-unmapped-item counter feeds the excluded runtime logger and is dropped.
-
-## Synchronization adaptations (2026-10-09)
-
-The core and the allowlisted Antigravity adapter share the target above.
-Adopted: request converters that return `([]byte, error)` together with
-`common.UserTurnDrops` / `UnsupportedPartError`, so a user turn emptied by
-unsendable parts is refused instead of being sent empty; OpenAI-to-Claude
-streams that defer `message_delta`/`message_stop` from the `finish_reason`
-chunk to the trailing usage-only chunk or `[DONE]`, keeping authoritative
-cache usage; Claude-to-OpenAI base64 documents as data-URL `file` parts; and the
-Gemini-to-Claude response carrier thinking blocks and refusal `stop_reason`.
-
-ccLoad boundaries: `builtin/cliproxy_adapter.go` and the Antigravity wire return
-converter errors, which the Registry wraps as `RequestTranslationError` (no
-cooldown; protocol fallback continues and ends in HTTP 400 when no candidate can
-represent the request). The Responses-to-Codex normalizer never reports an
-unsendable part, so its error is ignored. Upstream's `...WithError` Responses-to-
-Chat wrapper is gone; ccLoad's tool-search validation is folded into the
-exported converter.
-
-Retained local wire shapes: Claude-to-Codex keeps any image URL, `file_id`, and
-non-PDF `file_data` inputs; Claude-to-Gemini and Chat-to-Gemini send remote image
-URLs as `fileData` (`image/*`) and Claude document URL/`file_id` as `fileData`;
-Responses-to-Gemini forwards `input_file.file_id` as `fileData`; Responses-to-Chat
-forwards `file_id` and `file_url`; Claude-to-OpenAI documents map URL to
-`file_url`, file source to `file_id`, and `title` to `filename`. Gemini-to-Claude
-keeps the client model override and emits `message_stop` on the finish chunk.
-Upstream user-turn tests that treated those references as unsendable use a
-reference-less part instead, Gemini field assertions follow ccLoad's camelCase
-output, and `TestConvertClaudeRequestToGemini_ImageURLAndRedactedThinkingStaySkipped`
-is recorded as `skip-test`. The local test helper `requestEnvelope` stands in for
-the excluded SDK envelope.
-
-## Synchronization adaptations (2026-10-04)
-
-The core and the allowlisted Antigravity adapter share the target above.
-Adopted: Antigravity Claude 5.5 double-layer CAQS signature validation and
-replay gating, the shared synthetic `signaturetest` envelope, the local shell
-tool for OpenAI Responses, Codex URL citation annotations in Chat output,
-Claude Responses request fixes, Gemini Responses usage/terminal handling, and
-the target model catalog.
-
-The Gemini-to-Responses converter now waits for usage or `[DONE]` after a
-`finishReason`. Gemini has no `[DONE]` on the wire; upstream's executor feeds
-one at EOF, and ccLoad's application boundary now synthesizes the same
-terminator for Gemini upstreams with Responses clients when the source stream
-is semantically complete (Zed's Gemini relay does the same on `stream_ended`).
-Gemini-to-Claude is not fed a synthetic `[DONE]`: it drops `finishReason` on
-`[DONE]` and would report `MAX_TOKENS` as `end_turn`.
-
-The ported `pause_turn` buffered test calls the non-stream converter directly.
-ccLoad's production non-stream path first runs `NormalizeAnthropicResponse`,
-which rejects `server_tool_use` / `web_search_tool_result` blocks, so
-non-stream Claude server-tool responses remain unsupported; streaming is
-unaffected.
-
-Upstream's `common/claude_native_response.go` (native Claude JSON replayed as
-SSE) is excluded. ccLoad keeps its direct native JSON converters, which emit
-one output item per Claude block and preserve structured reasoning, usage
-details and `apply_patch` identity; the ported native-response test uses a
-single text block accordingly. The Codex request converter keeps preserving the
-client `include` list, so the two upstream include-normalization tests are
-recorded as `skip-test`. Antigravity in-stream error frames, multi-line
-payloads and post-terminal client cancellation are handled at ccLoad's wire
-boundary rather than by the excluded executor.
-
-## Synchronization adaptations (2026-10-02)
-
-The four-protocol core and every allowlisted Antigravity adapter share the
-explicit target above. The pure `internal/client/codex/apply-patch` helpers are
-mapped to `applypatch/`; the shared input decoder, event builders and Responses
-bridge are mapped to `common/`. No upstream client runtime, executor, plugin,
-configuration system, or Interactions wire support is imported.
-
-Custom `apply_patch` declarations now retain their grammar while describing the
-JSON input wrapper required by function-tool upstreams. Claude no longer drops
-the tool. Responses output restores custom-tool identity, preserves patch
-whitespace and Unicode, emits decoded input deltas, and rejects invalid argument
-envelopes and conflicting identity/snapshot evidence. Antigravity reuses the
-Gemini converter and carries its matching provider contract test. Ordinary
-same-name functions retain their original identity and behavior.
-
-ccLoad's Registry/builtin and application boundaries consume tool input errors
-and finalize converter state at EOF. When the upstream already carried its
-semantic terminal (for example an OpenAI `finish_reason` without `[DONE]`),
-ccLoad synthesizes the terminator first so finalization only rejects truly
-truncated patch-enabled streams; transport errors keep their original error.
-Failure chunks
-are delivered before returning conversion errors, and a completed upstream
-cannot erase a conversion failure. Existing upstream errors take precedence
-over missing-terminator checks. HTTP, Antigravity, Cursor and Zed paths retain
-their cancellation and error behavior; parsed usage is preserved even when
-non-stream response translation fails. Native same-protocol passthrough and
-the client model catalog's disabled `apply_patch_tool_type` remain unchanged.
-
-The Codex-to-Chat converter also carries a local correction to the target:
-input.done, output_item.done and response.completed snapshots complete any
-unstreamed patch suffix. Conflicting snapshots and a missing source terminator
-are reported through the same tool-error boundary instead of returning a
-truncated successful function call. Native Claude JSON remains supported with
-the new custom-tool validation; cache accounting, terminal SSE events, client
-tool_search, and namespace restoration retain ccLoad's existing contracts.
-The Chat-to-Codex request and Codex-to-Chat response converters also accept
-OpenAI Chat's nested custom tools (`{"type":"custom","custom":{...}}`) as a
-local correction. Declarations, grammar formats and tool_choice are flattened
-to the Responses shape. Calls to those tools return as native Chat
-`type:"custom"` tool_calls with raw input.
-Flat custom declarations keep the function-envelope behavior.
-
-Other adopted changes include self-terminating shared SSE frames, Claude tool
-name collision handling and thinking replay separation, explicit Claude effort
-preservation, empty Codex function-history arguments normalized to `{}`, and the
-target model catalog. The locally added Antigravity model entry remains intact.
-Gemini diagnostic logging remains excluded; its new log-only tests, the opaque
-Responses output digest, and two allocation/literal-description tests are
-explicitly recorded in the manifest. The runtime thinking-policy test remains
-excluded with its implementation. The license and upstream attribution are unchanged.
-
-## Synchronization adaptations (2026-09-30)
-
-Core sources remain the four-protocol trees and shared helpers under
-`internal/translator/{claude,codex,gemini,openai,common}`, plus the allowlisted
-`internal/{signature,thinking,util,misc}` sources and embedded model catalog.
-They are synchronized under `internal/protocol/cliproxy`; Antigravity's source
-and destination directories are recorded in the provider section below.
-The upstream module changed from `/v7` to `/v8`; all local imports remain under
-`ccLoad/internal/protocol/cliproxy`, with no runtime module dependency.
-
-Chat Completions-to-Codex now normalizes trimmed, case-insensitive `fast` and
-`priority` service tiers to `priority`, preserves `ultrafast`, and omits other
-values. Claude requests targeting Antigravity Claude models now isolate tool
-results immediately after their model call turn, combine parallel result turns,
-and move intervening text/reminders after those results. Gemini model targets
-retain their existing merge behavior. The shared split helper and public model
-predicates are imported with their tests; `util/claude_model.go` is no longer
-excluded as a runtime helper because the provider converter directly uses its
-pure model classification. The existing HTTP provider contract tests cover the
-different Claude/Gemini ordering rules.
-
-Antigravity Responses summary visibility still belongs to ccLoad's application
-boundary. Upstream's `thinking.ExtractSummaryConfig`/`ApplySummaryConfig` changes
-are not imported into the pure provider; the synchronized summary test retains
-the local no-injection contract for explicit auto/null/none/legacy summary
-values as well as effort-only input. Existing signature, usage/cache, SSE,
-request-validation, and same-protocol passthrough contracts remain intact.
-
-The new `thinking/configuration_update.go` helpers are used only by the excluded
-runtime `thinking/apply.go` policy. No mapped converter moved field injection to
-that layer. The model catalog's new `support_configuration_update` flags are
-copied as source data but are not consumed by ccLoad's static loader; this sync
-does not enable the upstream runtime policy. Authentication, dynamic registries,
-executors, caches, logging, Interactions, and runtime-only tests remain excluded.
-The upstream license and attribution are unchanged.
-
-## Synchronization adaptations (2026-09-25)
-
-The earlier one-entry `claude-opus-5-5` catalog backport is absorbed by the full
-`models.json` sync. Claude-to-OpenAI Chat Completions now follows upstream for
-`tool_result` media: the tool message keeps the text, and images/documents are
-relayed in the immediately following user message. Gemini Responses input files
-use camelCase `fileData` with the upstream `file_id` fallback; Codex/OpenAI cache
-aliases and the `fast` to `priority` service tier follow upstream precedence.
-
-Responses-to-Chat adopts upstream's request-scoped `responsesToolIndex` for
-declaration, namespace, and custom-tool lookup. ccLoad's native client
-`tool_search` bridge is layered on top of that index instead of keeping a second
-scan. Upstream's `thinking.ApplyTranslatedSummaryToClaude` call sites in the
-Claude-target request converters stay excluded: summary visibility depends on the
-excluded dynamic registry and remains an application runtime policy. The new
-Antigravity Responses `RequestEnvelope` entry point and its dynamic web-search
-capability probes are SDK/runtime code and stay excluded; its pure media tests are
-synchronized. Upstream gemini sanitizer log-suppression tests require the
-excluded logrus runtime. Helpers left without callers by upstream's
-`responsesToolIndex` refactor are dropped locally so lint stays clean.
-
-## Synchronization adaptations (2026-09-17)
-
-The earlier scoped Antigravity search/reminder backport is now included in the
-shared atomic baseline. Responses tool history repair, namespace-aware tool name
-capping/collision handling and tool choice conversion, OpenAI reasoning aliases
-and interrupted tool-call finish reasons are synchronized with their tests.
-Single-system-message input remains the user's sole prompt; only mid-conversation
-system/developer messages receive the reminder envelope.
-
-Native search capability reads use the immutable model catalog, without dynamic
-registration or probes. Gemini Responses request tests use a catalog model with
-explicit search capability; response tests pass the effective translated Gemini
-request so search buffering reflects the actual outgoing tools. The upstream
-runtime-only dynamic capability veto test is explicitly excluded in the manifest;
-provider isolation is checked through generic versus dedicated search requests. Grounding and citation behavior is tested through public converter
-outputs rather than private merge helpers. The new search test file follows its
-upstream source; previously backported duplicate tests were consolidated into it.
-Antigravity keeps app-selected search models and request-driven
-thinking visibility. Claude usage/cache accounting and stream termination fixes
-remain local contracts. Codex Responses Lite HTTP/WS header recognition stays
-excluded because it is only used by upstream runtime executors and handlers.
-
-Signature recovery lives in `internal/app/antigravity_replay.go`, outside this
-pure snapshot. It restores Anthropic thinking signatures and Responses reasoning
-or detached text carriers within caller/session/account/model/origin/protocol
-boundaries, commits only complete successful responses, and invalidates the scope
-on signature rejection. Explicit carriers remain authoritative. No upstream
-runtime cache or executor is imported, and signature-400 history-stripping retries
-are removed. The app auth service follows the upstream `02e9e852` Hub UA contract: release
-changelists for known versions and a `2.24.0` fallback.
+- `builtin/bare_apply_patch.go` implements the `ChatApplyPatchHandler` hook that
+  upstream's executor supplies, with the same patch grammar and no diagnostic
+  logging in `Reject`. The Registry supplies `[DONE]` after a semantic finish, so
+  a complete bare patch is still recovered when the source omits `[DONE]`;
+  upstream rejects it.
 
 ## Provider adapter snapshot
 
@@ -389,31 +134,57 @@ Antigravity is the first eligible provider adapter:
 - Upstream sources: `internal/translator/antigravity/{claude,gemini,openai/chat-completions,openai/responses}`
 - Local destination: `internal/protocol/cliproxy/providers/antigravity`
 - Snapshot status: synchronized at shared commit
+- Delta: no non-Interactions changes to the Antigravity adapter in this interval.
 - Excluded: dynamic `init.go` registration, noop/allocation tests, runtime cache/logging services, executors, auth, Interactions, and the two Claude request/response suites coupled to those runtime services
-- Pure provider test files synchronized: 13; ccLoad HTTP wire contracts cover request, non-stream response, and stream response for Claude, Codex, Gemini, and OpenAI clients
+- The provider manifest lists the imported tests for each protocol. HTTP wire contracts cover requests, non-stream responses and streams from Claude, Responses, Gemini and Chat clients.
+
+## Runtime review
+
+The official `v8.1.32..v8.1.35` interval contains 23 non-merge commits. Three
+only change README sponsor content. Of 20 runtime commits, four were ported,
+14 were inapplicable and two are outstanding. None were covered or rejected.
+
+### Ported
+
+- `eaa493953` recovers complete bare `apply_patch` bodies in
+  `internal/protocol/builtin/bare_apply_patch.go`.
+- `d65cad05e` keeps tool arguments open across early or repeated
+  `finish_reason`. When the source ends with incomplete arguments,
+  `internal/app/proxy_forward.go:handleTranslatedStreamSuccessResponse` reports
+  a truncated stream and the Responses client receives `response.failed`.
+- `d13d5ee17` reads quota resets and `model_cooldown` from `response.error` in
+  `internal/util/classifier.go:parseStructuredQuotaError`. Its duplex 1012
+  replay does not apply.
+- `811425bc4` ignores late results from attempts that started before a
+  recovery. `internal/cooldown/manager.go` keeps the recovery times in process
+  memory and compares them with the attempt start time. Only cooldowns with an
+  explicit deadline are fenced. Exponential backoff, credential rejections and
+  late successes keep their previous behavior.
+
+### Outstanding
+
+- `0545bd09a` and `f43c96fd6` translate Responses SDK Persistent requests and
+  hosted `clock` tools for Codex OAuth. ccLoad has no such translation.
+
+### Inapplicable
+
+- Allocation and buffering changes without wire effects (`f7286dbea`,
+  `a5624fe75`, `96c567ee3`, `1d02cfde0`, `b50ad772f`, and the runtime part of
+  `38bebf425`).
+- Plugin hooks, plugin shutdown and the plugin model catalog (`9ba759c9d`,
+  `7b7df7a2f`, `04c87be99`).
+- Configuration file handling: per-key account IDs and `-check-config`
+  (`31461bdd1`, `8928acc3d`).
+- Windows standby refresh gate (`d5188c837`).
+- Collaboration namespace renaming (`04920b21a`). ccLoad passes native Codex
+  tool namespaces through unchanged.
+- Persistent state removal from compaction (`56eaf7974`). Local compaction runs
+  only for translated requests, which never carry Persistent state.
 
 ## Synchronized tests
 
-The core snapshot includes 112 `_test.go` files from the same commit as the
-production sources:
-
-- `applypatch`: 1
-- `claude/gemini`: 3
-- `claude/openai/chat-completions`: 7
-- `claude/openai/responses`: 16
-- `codex/claude`: 8
-- `codex/gemini`: 2
-- `codex/openai/chat-completions`: 3
-- `codex/openai/responses`: 2
-- `common`: 17
-- `gemini/claude`: 4
-- `gemini/openai/chat-completions`: 7
-- `gemini/openai/responses`: 9
-- `openai/claude`: 4
-- `openai/gemini`: 2
-- `openai/openai/responses`: 8
-- `signature`: 11
-- `util`: 8
+The core and provider manifests identify the mapped sources, tests and
+reviewed exceptions. Both use the commit recorded above.
 
 Tests for excluded packages are not copied. Performance-only benchmarks are
 also excluded: the translator-wide benchmark requires the excluded dynamic
@@ -427,6 +198,9 @@ and `TestByteEntropyRatio_SingleByteReturnsZero`: pointer identity, internal pat
 sorting, and entropy for a one-byte buffer rejected by the public validator's
 length check do not define converter behavior. JSON parsing, nested schema
 cleanup, and malformed/low-entropy signature rejection remain covered.
+The Claude issue 8933 regression measures the two public sanitizers on 200
+clean tool calls and verifies byte preservation and drop counts. The legacy
+duplicate-key mutation test conflicts with local last-value semantics.
 The `thinking` package keeps only the pure
 conversion sources (`convert.go`, `suffix.go`, `text.go`, `types.go`); upstream's
 runtime thinking application (`apply.go`, `configuration_update.go`, `strip.go`, `summary.go`,
@@ -469,6 +243,7 @@ documented adaptations:
   encrypted reasoning carriers; readable reasoning summaries remain available
   as `reasoning_content`; the local top-level `cache_creation_input_tokens` alias
   remains accepted.
+- Codex-to-Claude web search fixtures use `gpt-5.4` as the response model.
 - Codex-to-Claude maps both top-level `cache_creation_input_tokens` and
   `input_tokens_details.cache_write_tokens` (including its
   `cache_creation_tokens` alias) to Anthropic
@@ -488,7 +263,14 @@ documented adaptations:
 - Codex-to-OpenAI accepts both `reasoning_summary_text` and `reasoning_text`
   stream events. Non-stream output preserves ccLoad's full-content-first rule:
   reasoning `content` wins when present, with `summary` as the fallback, rather
-  than concatenating two representations of the same reasoning.
+  than concatenating two representations of the same reasoning. Chat
+  separates visible messages with blank lines and puts commentary in
+  `reasoning_content`. An indexed delta can wait for an item or terminal
+  snapshot to establish phase, preserving the existing per-part recovery and
+  citation positions. A failure terminal releases buffered message parts
+  before the error; an error without any translated output remains eligible
+  for failover. Chat-to-Codex retains uniquely identified explicit tool
+  calls across intervening turns, with local turn inference for missing IDs.
 - Codex-to-Gemini requests keep the caller's `stream` flag and do not force
   `reasoning.summary`.
 - OpenAI Chat Completions-to-Responses keeps ccLoad's custom-tool namespace and
@@ -541,6 +323,12 @@ documented adaptations:
   in Responses-to-Gemini are nested inside `functionResponse.parts`. Schema
   cleaning supplies missing array `items` for tool schemas without changing the
   Antigravity response-schema contract.
+- Gemini Responses selects the primary candidate by index in JSON and SSE.
+  Extra candidates contribute images with independent signature carriers.
+  Primary text is flushed before those images. The Chat adapter keeps
+  ccLoad's pending finish handling for sparse usage and blank finish reasons.
+- Codex-to-Gemini accounting (`89d0772b0`) uses the shared usage mapper,
+  including explicit zero counts and nonnegative visible output.
 - Gemini Responses `[DONE]` finalization is upstream behavior as of
   `fork/v8.57.0`; the previously documented local divergence was adopted
   upstream.
@@ -559,9 +347,15 @@ documented adaptations:
   The shared Antigravity wire finalizer also performs the excluded runtime
   `ApplyThinking` effort-alias normalization (`minimal` to `low`, `xhigh`/`max`
   to `high`) for every client protocol before the request is sent.
+  Chat tool-result data URL images travel under `functionResponse.parts`
+  while the response payload retains `response.result`. Removing an empty
+  Claude model turn merges adjacent plain user turns while keeping paired
+  tool-result turns separate. Stream terminal detection accepts string
+  reasons from both field spellings and preserves later usage without
+  treating placeholder reasons or unknown numeric values as completion.
   Signature-carrier validation now considers neighboring semantic blocks and
   carrier direction. Provider-native signature output was adopted upstream;
-  client signature recovery from a runtime cache remains excluded. The app's
+  the app owns account-scoped signature recovery. The app's
   existing protocol-mismatch guard still rejects OpenAI-only `developer` roles
   on the Anthropic Messages endpoint; synchronization does not broaden ingress.
   The complete provider-test audit also restored two omitted sanitizer cases.
@@ -571,8 +365,7 @@ documented adaptations:
   raw-path deletion could leave a signature hidden in a duplicate parent key.
   At `fork/v8.75.0`, upstream's Claude response adapter also tries to cache
   trailing signature-only carriers with an empty thinking-text key. Its cache
-  rejects empty text, making those calls no-ops; ccLoad has no runtime signature
-  cache and keeps the existing pure wire carrier path instead.
+  rejects empty text. ccLoad preserves these carriers on the wire.
 - Antigravity-to-Claude reports cached prompt tokens the same way Gemini-to-Claude
   does: `usage.input_tokens` excludes `cachedContentTokenCount` and the cached
   amount is reported separately as `cache_read_input_tokens`. Upstream subtracts
@@ -590,18 +383,15 @@ documented adaptations:
   ordered provider base-URL fallback policy.
 - Executor/runtime parity remains implemented at the app boundary rather than in
   this snapshot. Antigravity uses refresh-token-scoped HTTP/1.1 pools with native
-  keepalive limits and bounded LRU eviction. Its runtime User-Agent is resolved
-  once at startup from the official Hub updater manifest, falls back to Hub 2.8.1,
-  and is shared by data, project/model, and quota requests (the OAuth token
+  keepalive limits and bounded LRU eviction. Its User-Agent is a fixed Hub
+  version/changelist pair (the official updater manifest omits the changelist)
+  shared by data, project/model, and quota requests (the OAuth token
   endpoint retains its native client UA); its request finalizer performs one
   object-tree rewrite per attempt. Claude OAuth preserves confirmed native and
   measured Haiku-helper request shapes, owns cache placement only for cloaked
   callers, rejects legacy mid-conversation system messages locally for Anthropic's
   first-party origin, and removes only automatically injected context management
   that outlives eligible thinking.
-  The excluded plugin registry and Antigravity reasoning replay cache still have
-  no ccLoad runtime equivalent, so plugin-hook and replay-index changes are not
-  copied as translator code.
 - ccLoad has no Kimi OAuth authenticator or executor. The upstream
   `models.json` may still include a top-level kimi catalog; ccLoad's
   `modelCatalog` does not deserialize that key, so Lookup never sees those
@@ -626,7 +416,9 @@ documented adaptations:
 - Responses tool namespace discovery and sanitization live in the pure
   `util/responses_tools.go` helper. Top-level declarations win over
   `additional_tools`, namespace children retain qualified names, and the
-  helper carries no runtime registry or network dependency.
+  helper carries no runtime registry or network dependency. The Claude bridge
+  resolves a bare tool name only for a unique namespace child with no direct
+  declaration (`a2f218938`).
 - The embedded capability catalog exposes Antigravity models to Gemini wire
   conversion. `gemini-3.7-flash-high` follows the canonical entry added by
   `router-for-me/models` commit `cbe1e6c59429bc92dd8d6654873670fc0c274cad`;
@@ -656,31 +448,8 @@ documented adaptations:
 
 ## Updating from CLIProxyAPI
 
-Run this procedure through the repository skill: use `$sync-cliproxy-core` in
-Codex or `/sync-cliproxy-core` in Claude Code. Both entry points resolve to the
-canonical skill under `.agents/skills/sync-cliproxy-core`.
-
-1. Fetch the ccLoad CLIProxyAPI fork and choose one immutable commit or tag.
-2. Generate one combined diff for the four-protocol core and every provider in
-   the canonical allowlist. All production sources and tests must come from that commit.
-3. Copy changed pure conversion files and matching tests only; do not add a Go
-   module import, `replace`, authentication, configuration, routing, cache services,
-   plugins, SDK registries, executors, or network update code.
-4. Port provider-specific pure request/response semantics into `providers/<provider>`
-   and connect request, non-stream response, and stream response paths. Keep
-   Interactions excluded until ccLoad supports that public wire protocol.
-5. Resolve the combined diff against Registry and provider wire contracts. If any
-   domain cannot be integrated or tested, leave the whole synchronization incomplete.
-6. After core, all providers, production wiring, and tests pass, update the single
-   shared commit and date above once.
-7. Run the core scope verifier self-test, then run the atomic verifier with the
-   previous synchronized commit as `--base-commit`.
-8. Run `go test -tags sonic ./internal/protocol/cliproxy/...`,
-   `go test -tags sonic ./internal/protocol`, and the repository verification
-   commands from `CLAUDE.md`.
-
-The upstream core/provider tests prove the snapshot was synchronized without
-losing conversion behavior. Registry and provider boundary tests remain ccLoad's
-compatibility authority. A future upstream sync is incomplete if either layer
-fails, any of the 12 core request/non-stream/stream directions regresses, or an
-allowlisted provider is omitted.
+Run every upstream alignment through the repository skill: `$sync-cliproxy-core`
+in Codex or `/sync-cliproxy-core` in Claude Code. Its canonical procedure lives in
+`.agents/skills/sync-cliproxy-core/SKILL.md`. The last synchronized commit above
+means both that the snapshot matches it and that every upstream runtime commit up
+to it has been reviewed for fixes to port into ccLoad.

@@ -14,7 +14,46 @@ import (
 	"ccLoad/internal/util"
 )
 
-// Channel authentication mechanisms and protocol transformation modes.
+/**
+ * @brief 按 ID 读取的渠道不存在。
+ */
+var ErrChannelNotFound = errors.New("not found")
+
+/**
+ * @brief 渠道或 Key 编辑状态已变化，拒绝按旧快照保存。
+ */
+var ErrChannelEditConflict = errors.New("channel edit conflict")
+
+/**
+ * @brief 新建渠道未指定检测间隔时使用的分钟数。
+ */
+const DefaultReachabilityIntervalMinutes = 15
+
+/**
+ * @brief 校验渠道连通性检测的开关和间隔。
+ * @param authType 已归一化的渠道认证类型。
+ * @param enabled 是否启用检测。
+ * @param minutes 两次计划检测间隔的分钟数。
+ * @return 启用时认证类型不受支持或分钟数不在 1–1440 内则返回错误。
+ */
+func ValidateReachabilitySettings(authType string, enabled bool, minutes int) error {
+	if enabled && authType != AuthTypeAPIKey {
+		return errors.New("reachability_enabled is only supported for api_key channels")
+	}
+	if minutes < 1 || minutes > 1440 {
+		return errors.New("reachability_interval_minutes must be an integer between 1 and 1440")
+	}
+	return nil
+}
+
+/**
+ * @brief Accio 账号额度窗口在模型冷却表中的保留键；普通模型名禁止换行。
+ */
+const AccioQuotaWindowModel = "\n"
+
+/**
+ * @brief 定义渠道认证机制与协议转换模式。
+ */
 const (
 	AuthTypeAPIKey           = "api_key"
 	AuthTypeCodexOAuth       = "codex_oauth"
@@ -23,8 +62,10 @@ const (
 	AuthTypeAnthropicOAuth   = "anthropic_oauth"
 	AuthTypeZAIOAuth         = "zai_oauth"
 	AuthTypeCursorOAuth      = "cursor_oauth"
-	AuthTypeZedOAuth         = "zed_oauth"
 	AuthTypeCodeBuddyOAuth   = "codebuddy_oauth"
+	AuthTypeLoomySession     = "loomy_session" ///< Loomy 会话认证，无已知续期接口。
+	AuthTypeQoderOAuth       = "qoder_oauth"
+	AuthTypeAccioOAuth       = "accio_oauth"
 	// AuthTypeVertexOAuth authenticates Vertex AI with a Google service account.
 	AuthTypeVertexOAuth = "vertex_oauth"
 	// AuthTypeSystemOne is a decision-only channel authenticated by API keys.
@@ -41,8 +82,11 @@ const (
 	ExactUpstreamURLMarker = "#"
 )
 
-// NormalizeAuthType normalizes the channel credential mechanism. Empty is the
-// database migration default for every pre-existing channel.
+/**
+ * @brief 归一渠道认证类型并拒绝未登记的机制。
+ * @param value 待归一的认证类型文本。
+ * @return 返回去空白和小写后的已知类型；空输入采用 api_key，未知类型返回空字符串。
+ */
 func NormalizeAuthType(value string) string {
 	switch strings.TrimSpace(strings.ToLower(value)) {
 	case "", AuthTypeAPIKey:
@@ -59,10 +103,14 @@ func NormalizeAuthType(value string) string {
 		return AuthTypeZAIOAuth
 	case AuthTypeCursorOAuth:
 		return AuthTypeCursorOAuth
-	case AuthTypeZedOAuth:
-		return AuthTypeZedOAuth
+	case AuthTypeAccioOAuth:
+		return AuthTypeAccioOAuth
+	case AuthTypeQoderOAuth:
+		return AuthTypeQoderOAuth
 	case AuthTypeCodeBuddyOAuth:
 		return AuthTypeCodeBuddyOAuth
+	case AuthTypeLoomySession:
+		return AuthTypeLoomySession
 	case AuthTypeVertexOAuth:
 		return AuthTypeVertexOAuth
 	case AuthTypeSystemOne:
@@ -102,6 +150,22 @@ func CountsTowardQuotaWindows(authType string, cost float64, codexHasCredits boo
 	normalized := NormalizeAuthType(authType)
 	return TracksQuotaCost(normalized) && cost > 0 &&
 		(!codexHasCredits || normalized != AuthTypeCodexOAuth)
+}
+
+/**
+ * @brief 判断渠道是否使用 Loomy 短信会话认证。
+ * @return 非 nil 配置且归一认证类型为 loomy_session 时返回 true，否则返回 false。
+ */
+func (c *Config) UsesLoomySession() bool {
+	return c != nil && c.GetAuthType() == AuthTypeLoomySession
+}
+
+// UsesAccioOAuth reports whether this channel uses Accio credentials.
+func (c *Config) UsesAccioOAuth() bool { return c != nil && c.GetAuthType() == AuthTypeAccioOAuth }
+
+// UsesQoderOAuth reports whether this channel uses Qoder credentials.
+func (c *Config) UsesQoderOAuth() bool {
+	return c != nil && c.GetAuthType() == AuthTypeQoderOAuth
 }
 
 // UsesCodeBuddyOAuth reports whether this channel uses CodeBuddy credentials.
@@ -399,6 +463,7 @@ const (
 // ModelImportMode 为空时不修改模型；非空时 ModelEntries 必须至少包含一个条目。
 type BatchConfigPatch struct {
 	Priority              *int
+	Weight                *int ///< 渠道权重，0 为自动；范围 0..MaxRoutingWeight
 	CostMultiplier        *float64
 	DailyCostLimit        *float64
 	RPMLimit              *int
@@ -432,13 +497,20 @@ type BatchModelDeleteResult struct {
 
 // Normalize validates a batch patch and returns an independent normalized copy.
 func (p BatchConfigPatch) Normalize() (BatchConfigPatch, error) {
-	if p.Priority == nil && p.CostMultiplier == nil && p.DailyCostLimit == nil && p.RPMLimit == nil && p.MaxConcurrency == nil &&
+	if p.Priority == nil && p.Weight == nil && p.CostMultiplier == nil && p.DailyCostLimit == nil && p.RPMLimit == nil && p.MaxConcurrency == nil &&
 		p.ProtocolTransformMode == nil && p.ProxyURL == nil && p.ModelImportMode == "" && p.ModelEntries == nil {
 		return BatchConfigPatch{}, errors.New("batch config patch cannot be empty")
 	}
 	if p.Priority != nil {
 		value := *p.Priority
 		p.Priority = &value
+	}
+	if p.Weight != nil {
+		value := *p.Weight
+		if value < 0 || value > MaxRoutingWeight {
+			return BatchConfigPatch{}, fmt.Errorf("weight must be between 0 and %d (got %d)", MaxRoutingWeight, value)
+		}
+		p.Weight = &value
 	}
 	if p.CostMultiplier != nil {
 		value := *p.CostMultiplier
@@ -660,10 +732,17 @@ type ChannelInfo struct {
 	CostMultiplierMax float64
 }
 
+/**
+ * @brief 渠道权重与 Key 权重的上限；下限为 0（自动权重）
+ */
+const MaxRoutingWeight = 10000
+
 // MaxSameChannelRetries 是渠道级同渠道原地重试次数上限。
 const MaxSameChannelRetries = 10
 
-// Config 渠道配置
+/**
+ * @brief 渠道配置及选路快照。
+ */
 type Config struct {
 	// AntigravityCredits is request-local; never accepted or persisted by admin APIs.
 	AntigravityCredits            bool        `json:"-"`
@@ -675,6 +754,7 @@ type Config struct {
 	ProtocolTransformMode         string      `json:"protocol_transform_mode"`
 	URLs                          ChannelURLs `json:"urls"`
 	Priority                      int         `json:"priority"`
+	Weight                        int         `json:"weight"`          ///< 同优先级渠道分流权重，0 为自动（按可用 Key 数）
 	RPMLimit                      int         `json:"rpm_limit"`       // 每分钟请求数限制，0表示无限制
 	MaxConcurrency                int         `json:"max_concurrency"` // 最大并发请求数，0表示无限制
 	Enabled                       bool        `json:"enabled"`
@@ -682,6 +762,8 @@ type Config struct {
 	ScheduledCheckModel           string      `json:"scheduled_check_model"`
 	ScheduledCheckIntervalMinutes int         `json:"scheduled_check_interval_minutes"`
 	ScheduledCheckStartTime       string      `json:"scheduled_check_start_time"`
+	ReachabilityEnabled           bool        `json:"reachability_enabled"`          ///< 是否检测普通 API Key 渠道的连通性。
+	ReachabilityIntervalMinutes   int         `json:"reachability_interval_minutes"` ///< 连通性检查的间隔，单位为分钟。
 
 	// 模型配置（统一管理模型和重定向）
 	ModelEntries []ModelEntry `json:"models"`
@@ -745,9 +827,23 @@ type Config struct {
 	indexMu    sync.RWMutex             `json:"-"` // 保护索引的并发访问
 }
 
-// Clone 返回 Config 的深拷贝。
-// 拷贝所有可变字段，
-// 重置懒加载索引（modelIndex + indexMu），避免共享 sync.RWMutex 与指向旧 slice 的 map。
+/**
+ * @brief 为程序内部新构建的渠道填充连通性检测间隔并校验。
+ * @param authType 已确认且归一化的实际认证类型。
+ * @return 启用时认证类型不受支持或分钟数超出范围则返回错误。
+ * @note 修改接收者中的零值间隔；管理入口在此之前校验用户显式提交的零值。
+ */
+func (c *Config) NormalizeReachabilitySettings(authType string) error {
+	if c.ReachabilityIntervalMinutes == 0 {
+		c.ReachabilityIntervalMinutes = DefaultReachabilityIntervalMinutes
+	}
+	return ValidateReachabilitySettings(authType, c.ReachabilityEnabled, c.ReachabilityIntervalMinutes)
+}
+
+/**
+ * @brief 复制渠道配置并在副本中重新建立懒加载索引。
+ * @return 独立的配置副本；接收者为空时返回 nil。
+ */
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return nil
@@ -762,6 +858,7 @@ func (c *Config) Clone() *Config {
 		ProtocolTransformMode:         c.ProtocolTransformMode,
 		URLs:                          c.URLs.Clone(),
 		Priority:                      c.Priority,
+		Weight:                        c.Weight,
 		RPMLimit:                      c.RPMLimit,
 		MaxConcurrency:                c.MaxConcurrency,
 		Enabled:                       c.Enabled,
@@ -769,6 +866,8 @@ func (c *Config) Clone() *Config {
 		ScheduledCheckModel:           c.ScheduledCheckModel,
 		ScheduledCheckIntervalMinutes: c.ScheduledCheckIntervalMinutes,
 		ScheduledCheckStartTime:       c.ScheduledCheckStartTime,
+		ReachabilityEnabled:           c.ReachabilityEnabled,
+		ReachabilityIntervalMinutes:   c.ReachabilityIntervalMinutes,
 		CooldownUntil:                 c.CooldownUntil,
 		CooldownDurationMs:            c.CooldownDurationMs,
 		DailyCostLimit:                c.DailyCostLimit,
@@ -840,11 +939,6 @@ func (c *Config) UsesCursorOAuth() bool {
 	return c != nil && c.GetAuthType() == AuthTypeCursorOAuth
 }
 
-// UsesZedOAuth reports whether this channel is backed by a Zed credential.
-func (c *Config) UsesZedOAuth() bool {
-	return c != nil && c.GetAuthType() == AuthTypeZedOAuth
-}
-
 // UsesVertexOAuth reports whether this channel is backed by a Vertex AI service account.
 func (c *Config) UsesVertexOAuth() bool {
 	return c != nil && c.GetAuthType() == AuthTypeVertexOAuth
@@ -887,9 +981,6 @@ func (c *Config) GetProtocolTransformMode() string {
 // NormalizeAvailableTime validates and canonicalizes an availability window.
 // An empty pair means all day. A window may cross midnight, for example 22:00-08:00.
 func (c *Config) NormalizeAvailableTime() error {
-	if c == nil {
-		return errors.New("config cannot be nil")
-	}
 	start := strings.TrimSpace(c.AvailableTimeStart)
 	end := strings.TrimSpace(c.AvailableTimeEnd)
 	if start == "" && end == "" {
@@ -914,7 +1005,7 @@ func (c *Config) NormalizeAvailableTime() error {
 // IsAvailableAt reports whether the channel accepts traffic at local time t.
 // The interval is half-open; equal start/end is treated as all day.
 func (c *Config) IsAvailableAt(t time.Time) bool {
-	if c == nil || (c.AvailableTimeStart == "" && c.AvailableTimeEnd == "") {
+	if c.AvailableTimeStart == "" && c.AvailableTimeEnd == "" {
 		return true
 	}
 	start, startErr := time.Parse("15:04", c.AvailableTimeStart)
@@ -988,9 +1079,6 @@ func (c *Config) buildIndexIfNeeded() {
 // EnabledModelEntries returns the enabled rows for an exact model or its
 // thinking-suffix alias, preserving the channel's configured order.
 func (c *Config) EnabledModelEntries(name string) []ModelEntry {
-	if c == nil {
-		return nil
-	}
 	c.buildIndexIfNeeded()
 	c.indexMu.RLock()
 	defer c.indexMu.RUnlock()
@@ -1055,6 +1143,7 @@ type APIKey struct {
 	ModelScopeAuto  bool     `json:"model_scope_auto,omitempty"`  // true 表示范围来自明确应用的模型探测，可自动刷新
 
 	Priority    int    `json:"priority"`     // 数值越大越优先，仅在渠道内比较
+	Weight      int    `json:"weight"`       ///< 同 Key 优先级档内的分流权重，0 为自动（与同档自动 Key 等分）
 	KeyStrategy string `json:"key_strategy"` // 历史配置字段，保留读写；同优先级统一轮询
 	Disabled    bool   `json:"disabled"`
 
@@ -1195,11 +1284,8 @@ func compareModelVersion(a, b string) int {
 	// 2. 版本数字序列比较
 	verA := extractVersionNumbers(a)
 	verB := extractVersionNumbers(b)
-	maxLen := len(verA)
-	if len(verB) > maxLen {
-		maxLen = len(verB)
-	}
-	for i := 0; i < maxLen; i++ {
+	maxLen := max(len(verB), len(verA))
+	for i := range maxLen {
 		va, vb := 0, 0
 		if i < len(verA) {
 			va = verA[i]
@@ -1227,10 +1313,7 @@ func extractDateSuffix(model string) string {
 	// 查找最后一个分隔符
 	lastDash := strings.LastIndexByte(model, '-')
 	lastDot := strings.LastIndexByte(model, '.')
-	lastSep := lastDash
-	if lastDot > lastSep {
-		lastSep = lastDot
-	}
+	lastSep := max(lastDot, lastDash)
 	if lastSep < 0 {
 		return ""
 	}

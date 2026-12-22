@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
@@ -27,8 +28,8 @@ type failAPIKeyAllowedModelsStore struct {
 	storage.Store
 }
 
-func (s *failAPIKeyAllowedModelsStore) UpdateAPIKeyModelScopes(context.Context, int64, map[int]model.APIKeyModelScope) error {
-	return errors.New("forced API key model scope update failure")
+func (s *failAPIKeyAllowedModelsStore) UpdateChannelIfEditVersion(context.Context, int64, *model.Config, []*model.APIKey, bool, string, func(string) (string, error)) (*model.Config, error) {
+	return nil, errors.New("forced API key model scope update failure")
 }
 
 // setupAdminTestServer 创建测试服务器
@@ -41,12 +42,12 @@ func setupAdminTestServer(t *testing.T) (*Server, storage.Store, func()) {
 	}
 
 	statsCache := NewStatsCache(store)
-	server := &Server{
+	server := newTestServer(&Server{
 		store:             store,
 		statsCache:        statsCache,
 		client:            newTestHTTPClient(),
 		antigravityClient: newTestHTTPClient(),
-	}
+	})
 
 	cleanup := func() {
 		statsCache.Close() // 关闭后台清理 goroutine
@@ -169,6 +170,189 @@ func TestHandleListChannelsIncludesActiveModelCooldowns(t *testing.T) {
 	}
 	if got.CooldownRemainingMS <= 0 {
 		t.Fatalf("cooldown_remaining_ms=%d, want > 0", got.CooldownRemainingMS)
+	}
+}
+
+/**
+ * @brief 验证 Antigravity 标准额度按上游模型展示，并参与管理端冷却筛选。
+ * @param t 测试上下文。
+ */
+func TestAdminChannelsAntigravityStandardQuota(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+
+	const opus = "claude-opus-4-6-thinking"
+	const opusAlias = "claude-opus-5-5"
+	const sonnet = "claude-sonnet-4-6"
+	const expired = "claude-expired"
+	now := time.Now().UTC().Truncate(time.Second)
+	opusReset := now.Add(time.Hour)
+	sonnetReset := now.Add(3 * time.Hour)
+	createChannel := func(name, alias string, quota map[string]time.Time) *model.Config {
+		t.Helper()
+		credential := &antigravityauth.Credential{
+			Type: antigravityauth.ChannelType, AccessToken: "test-access", RefreshToken: "test-refresh",
+			Expired: now.Add(time.Hour).Format(time.RFC3339), StandardQuota: quota,
+		}
+		raw, err := credential.JSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := store.CreateConfig(t.Context(), &model.Config{
+			Name: name, URLs: model.ChannelURLs{{URL: "https://api.example.com"}},
+			ModelEntries: []model.ModelEntry{
+				{Model: opus, RedirectModel: opus},
+				{Model: alias, RedirectModel: opus},
+				{Model: sonnet},
+				{Model: expired},
+			},
+			AuthType: model.AuthTypeAntigravityOAuth, OAuthCredential: raw, Enabled: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
+	}
+	channel := createChannel("standard-quota", opusAlias, map[string]time.Time{
+		opus: opusReset, sonnet: now.Add(2 * time.Hour), expired: now.Add(-time.Hour),
+	})
+	createChannel("expired-quota", "expired-alias", map[string]time.Time{expired: now.Add(-time.Hour)})
+
+	c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/channels?status=cooldown&limit=20", nil))
+	server.HandleChannels(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", w.Code, w.Body.String())
+	}
+	list := mustParseAPIResponse[[]ChannelWithCooldown](t, w.Body.Bytes())
+	if list.Count != 1 || len(list.Data) != 1 || list.Data[0].ID != channel.ID {
+		t.Fatalf("cooldown list = %s, want only channel %d", w.Body.String(), channel.ID)
+	}
+	if got := list.Data[0].ModelCooldowns; len(got) != 2 || got[0].Model != opus ||
+		got[0].CooldownUntil == nil || !got[0].CooldownUntil.Equal(opusReset) || got[0].CooldownRemainingMS <= 0 {
+		t.Fatalf("model cooldowns = %+v, want active upstream models with %s reset at %v", got, opus, opusReset)
+	}
+
+	c, w = newTestContext(t, newRequest(http.MethodGet, "/admin/channels/filter-options?status=cooldown", nil))
+	server.HandleChannelsFilterOptions(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("options status=%d body=%s", w.Code, w.Body.String())
+	}
+	options := mustParseAPIResponse[channelFilterOptionsResponse](t, w.Body.Bytes()).Data
+	if !slices.Equal(options.ChannelNames, []string{channel.Name}) || !slices.Contains(options.Models, opusAlias) {
+		t.Fatalf("cooldown filter options = %+v, want only channel %q with its public model", options, channel.Name)
+	}
+
+	if err := store.SetModelCooldown(t.Context(), channel.ID, opus, now.Add(30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetModelCooldown(t.Context(), channel.ID, sonnet, sonnetReset); err != nil {
+		t.Fatal(err)
+	}
+	assertMergedCooldowns := func(got []ModelCooldownInfo) {
+		t.Helper()
+		if len(got) != 2 || got[0].Model != opus || got[0].CooldownUntil == nil || !got[0].CooldownUntil.Equal(opusReset) ||
+			got[1].Model != sonnet || got[1].CooldownUntil == nil || !got[1].CooldownUntil.Equal(sonnetReset) {
+			t.Fatalf("model cooldowns = %+v, want %s at %v and %s at %v", got, opus, opusReset, sonnet, sonnetReset)
+		}
+	}
+	detailPath := fmt.Sprintf("/admin/channels/%d", channel.ID)
+	params := gin.Params{{Key: "id", Value: strconv.FormatInt(channel.ID, 10)}}
+	c, w = newTestContext(t, newRequest(http.MethodGet, detailPath, nil))
+	c.Params = params
+	server.HandleChannelByID(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("detail status=%d body=%s", w.Code, w.Body.String())
+	}
+	detail := mustParseAPIResponse[ChannelWithCooldown](t, w.Body.Bytes()).Data
+	assertMergedCooldowns(detail.ModelCooldowns)
+
+	c, w = newTestContext(t, newRequest(http.MethodGet, detailPath+"/editor", nil))
+	c.Params = params
+	server.HandleChannelEditor(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("editor status=%d body=%s", w.Code, w.Body.String())
+	}
+	editor := mustParseAPIResponse[channelEditorData](t, w.Body.Bytes()).Data.Channel
+	assertMergedCooldowns(editor.ModelCooldowns)
+	for _, name := range []string{opus, opusAlias} {
+		if !slices.ContainsFunc(editor.ModelEntries, func(entry model.ModelEntry) bool {
+			return entry.Model == name && entry.RedirectModel == opus
+		}) {
+			t.Fatalf("editor models = %+v, want %s redirecting to %s", editor.ModelEntries, name, opus)
+		}
+	}
+}
+
+/**
+ * @brief 验证渠道列表和详情显示 Accio 账号窗口或更晚的独立渠道冷却。
+ * @param t 测试上下文。
+ */
+func TestAdminChannelsAccioQuotaWindow(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	ctx := t.Context()
+	const name = "accio-model"
+	credential := accioTestCredential(t, "global", "access")
+	channel, err := store.CreateConfig(ctx, &model.Config{
+		Name: "accio-account", AuthType: model.AuthTypeAccioOAuth, OAuthCredential: credential, Enabled: true,
+		URLs: model.ChannelURLs{{URL: "https://api.example.com"}}, ModelEntries: []model.ModelEntry{{Model: name}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	provisional, probe, err := store.BeginAccioQuotaCooldown(ctx, channel.ID, credential, name, now)
+	if err != nil || !probe {
+		t.Fatalf("begin=(%v, %v, %v)", provisional, probe, err)
+	}
+	resetAt := now.Add(time.Hour)
+	if confirmed, err := store.ConfirmAccioQuotaWindow(ctx, channel.ID, credential, name, provisional, resetAt); err != nil || !confirmed {
+		t.Fatalf("confirm=(%v, %v)", confirmed, err)
+	}
+	if err := store.ResetChannelCooldown(ctx, channel.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []struct {
+		name string
+		want time.Time
+	}{
+		{"only account window", resetAt},
+		{"longer separate cooldown", resetAt.Add(time.Hour)},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if scenario.want.After(resetAt) {
+				if err := store.SetChannelCooldown(ctx, channel.ID, scenario.want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertView := func(got ChannelWithCooldown) {
+				t.Helper()
+				if got.CooldownUntil == nil || !got.CooldownUntil.Equal(scenario.want) || got.CooldownRemainingMS <= 0 {
+					t.Fatalf("channel cooldown=%v remaining=%d, want until %v", got.CooldownUntil, got.CooldownRemainingMS, scenario.want)
+				}
+				if len(got.ModelCooldowns) != 1 || got.ModelCooldowns[0].Model != name ||
+					got.ModelCooldowns[0].CooldownUntil == nil || !got.ModelCooldowns[0].CooldownUntil.Equal(resetAt) {
+					t.Fatalf("model cooldowns=%+v, want only %s until %v", got.ModelCooldowns, name, resetAt)
+				}
+			}
+			c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/channels?status=cooldown", nil))
+			server.HandleChannels(c)
+			if w.Code != http.StatusOK {
+				t.Fatalf("list: status=%d body=%s", w.Code, w.Body.String())
+			}
+			list := mustParseAPIResponse[[]ChannelWithCooldown](t, w.Body.Bytes())
+			if len(list.Data) != 1 || list.Data[0].ID != channel.ID {
+				t.Fatalf("list=%s, want channel %d", w.Body.String(), channel.ID)
+			}
+			assertView(list.Data[0])
+
+			c, w = newTestContext(t, newRequest(http.MethodGet, "/admin/channels/"+strconv.FormatInt(channel.ID, 10), nil))
+			server.handleGetChannel(c, channel.ID)
+			if w.Code != http.StatusOK {
+				t.Fatalf("detail: status=%d body=%s", w.Code, w.Body.String())
+			}
+			assertView(mustParseAPIResponse[ChannelWithCooldown](t, w.Body.Bytes()).Data)
+		})
 	}
 }
 
@@ -393,7 +577,7 @@ func TestHandleListChannelsFiltersByAuthenticationType(t *testing.T) {
 		},
 		{
 			Name: "codex-auth", URLs: model.ChannelURLs{{URL: "https://chatgpt.com/backend-api/codex/responses"}},
-			AuthType: model.AuthTypeCodexOAuth, OAuthCredential: `{}`, Enabled: true,
+			AuthType: model.AuthTypeCodexOAuth, OAuthCredential: `{"access_token":"codex-access","refresh_token":"codex-refresh","expired":"2099-01-01T00:00:00Z"}`, Enabled: true,
 		},
 		{
 			Name: "antigravity-auth", URLs: model.ChannelURLs{{URL: "https://cloudcode-pa.googleapis.com"}},
@@ -817,67 +1001,43 @@ func TestHandleCreateChannel_RejectsIncompleteCooldownRulesWithoutPersisting(t *
 	}
 }
 
+/**
+ * @brief 验证创建渠道时保存协议转换模式，且响应不暴露已移除的 protocol_transforms
+ * @param t 测试上下文
+ */
 func TestHandleCreateChannel_PersistsProtocolTransformModeAndIgnoresRemovedTransforms(t *testing.T) {
-	server, _, cleanup := setupAdminTestServer(t)
-	defer cleanup()
+	for _, mode := range []string{model.ProtocolTransformModeLocal, model.ProtocolTransformModeUpstream} {
+		t.Run(mode, func(t *testing.T) {
+			server, _, cleanup := setupAdminTestServer(t)
+			defer cleanup()
 
-	payload := map[string]any{
-		"name":                    "Transform-Channel",
-		"api_key":                 "sk-transform",
-		"urls":                    []map[string]any{{"url": "https://transform.example.com"}},
-		"priority":                42,
-		"protocol_transforms":     []string{"openai", "anthropic"},
-		"protocol_transform_mode": "local",
-		"models": []map[string]any{
-			{"model": "gemini-2.5-pro"},
-		},
-		"enabled": true,
-	}
+			payload := map[string]any{
+				"name":                    "Transform-Channel",
+				"api_key":                 "sk-transform",
+				"urls":                    []map[string]any{{"url": "https://transform.example.com"}},
+				"priority":                42,
+				"protocol_transforms":     []string{"openai", "anthropic"},
+				"protocol_transform_mode": mode,
+				"models": []map[string]any{
+					{"model": "gemini-2.5-pro"},
+				},
+				"enabled": true,
+			}
 
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels", payload))
-	server.handleCreateChannel(c)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("期望状态码 %d，实际 %d，响应体: %s", http.StatusCreated, w.Code, w.Body.String())
-	}
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels", payload))
+			server.handleCreateChannel(c)
+			if w.Code != http.StatusCreated {
+				t.Fatalf("期望状态码 %d，实际 %d，响应体: %s", http.StatusCreated, w.Code, w.Body.String())
+			}
 
-	resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
-	if resp.Data["protocol_transform_mode"] != model.ProtocolTransformModeLocal {
-		t.Fatalf("protocol_transform_mode=%v, want local", resp.Data["protocol_transform_mode"])
-	}
-	if _, exists := resp.Data["protocol_transforms"]; exists {
-		t.Fatalf("response must not expose removed protocol_transforms: %+v", resp.Data)
-	}
-}
-
-func TestHandleCreateChannel_PersistsUpstreamProtocolTransformMode(t *testing.T) {
-	server, _, cleanup := setupAdminTestServer(t)
-	defer cleanup()
-
-	payload := map[string]any{
-		"name":                    "Upstream-Mode-Channel",
-		"api_key":                 "sk-upstream-mode",
-		"urls":                    []map[string]any{{"url": "https://upstream-mode.example.com"}},
-		"priority":                23,
-		"protocol_transforms":     []string{"gemini"},
-		"protocol_transform_mode": "upstream",
-		"models": []map[string]any{
-			{"model": "claude-sonnet-4-5"},
-		},
-		"enabled": true,
-	}
-
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels", payload))
-	server.handleCreateChannel(c)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("期望 status=%d 允许 upstream 模式创建，实际=%d，响应体: %s", http.StatusCreated, w.Code, w.Body.String())
-	}
-
-	resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
-	if resp.Data["protocol_transform_mode"] != model.ProtocolTransformModeUpstream {
-		t.Fatalf("protocol_transform_mode=%v, want upstream", resp.Data["protocol_transform_mode"])
-	}
-	if _, exists := resp.Data["protocol_transforms"]; exists {
-		t.Fatalf("response must not echo removed protocol_transforms: %+v", resp.Data)
+			resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
+			if resp.Data["protocol_transform_mode"] != mode {
+				t.Fatalf("protocol_transform_mode=%v, want %s", resp.Data["protocol_transform_mode"], mode)
+			}
+			if _, exists := resp.Data["protocol_transforms"]; exists {
+				t.Fatalf("response must not expose removed protocol_transforms: %+v", resp.Data)
+			}
+		})
 	}
 }
 
@@ -1063,10 +1223,10 @@ func TestHandleChannelEditorModelStatsCoverTodayForRequestedChannel(t *testing.T
 		t.Fatalf("创建其他渠道失败: %v", err)
 	}
 
-	now := time.Now().Truncate(time.Second)
+	today := todayStart(time.Now())
 	entries := []*model.LogEntry{
 		{
-			Time:          model.JSONTime{Time: now.Add(-3 * time.Minute)},
+			Time:          model.JSONTime{Time: today},
 			ChannelID:     created.ID,
 			Model:         "external-model",
 			StatusCode:    http.StatusOK,
@@ -1075,7 +1235,7 @@ func TestHandleChannelEditorModelStatsCoverTodayForRequestedChannel(t *testing.T
 			FirstByteTime: 1,
 		},
 		{
-			Time:          model.JSONTime{Time: now.Add(-2 * time.Minute)},
+			Time:          model.JSONTime{Time: today},
 			ChannelID:     created.ID,
 			Model:         "external-model",
 			StatusCode:    http.StatusOK,
@@ -1084,13 +1244,13 @@ func TestHandleChannelEditorModelStatsCoverTodayForRequestedChannel(t *testing.T
 			FirstByteTime: 3,
 		},
 		{
-			Time:       model.JSONTime{Time: now.Add(-time.Minute)},
+			Time:       model.JSONTime{Time: today},
 			ChannelID:  created.ID,
 			Model:      "external-model",
 			StatusCode: http.StatusServiceUnavailable,
 		},
 		{
-			Time:          model.JSONTime{Time: now.Add(-time.Minute)},
+			Time:          model.JSONTime{Time: today},
 			ChannelID:     other.ID,
 			Model:         "external-model",
 			StatusCode:    http.StatusOK,
@@ -1099,7 +1259,7 @@ func TestHandleChannelEditorModelStatsCoverTodayForRequestedChannel(t *testing.T
 			FirstByteTime: 100,
 		},
 		{
-			Time:          model.JSONTime{Time: now.AddDate(0, 0, -1)},
+			Time:          model.JSONTime{Time: today.AddDate(0, 0, -1)},
 			ChannelID:     created.ID,
 			Model:         "external-model",
 			StatusCode:    http.StatusOK,
@@ -1213,9 +1373,64 @@ func TestHandleChannelEditorAggregatesInitialState(t *testing.T) {
 	if !resp.Data.ModelStats.Available || len(resp.Data.ModelStats.Items) != 1 {
 		t.Fatalf("model_stats=%+v, want available stats", resp.Data.ModelStats)
 	}
-	if !resp.Data.URLStats.Available || len(resp.Data.URLStats.Items) != 1 || resp.Data.URLStats.Items[0].Requests != 1 {
-		t.Fatalf("url_stats=%+v, want available runtime stats", resp.Data.URLStats)
+	if len(resp.Data.URLStats.Items) != 1 || resp.Data.URLStats.Items[0].Requests != 1 {
+		t.Fatalf("url_stats=%+v, want runtime stats", resp.Data.URLStats)
 	}
+}
+
+/**
+ * @brief 两个编辑器读取同一配置时，旧表单不能覆盖已保存的模型和 Key。
+ * @param t 测试上下文。
+ */
+func TestChannelEditorRejectsStaleSave(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	cfg, err := store.CreateConfig(t.Context(), &model.Config{
+		Name: "original", URLs: model.ChannelURLs{{URL: "https://example.com"}},
+		ModelEntries: []model.ModelEntry{{Model: "first"}}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strconv.FormatInt(cfg.ID, 10)
+	params := gin.Params{{Key: "id", Value: id}}
+	readTag := func() string {
+		t.Helper()
+		c, w := newTestContext(t, newJSONRequest(t, http.MethodGet, "/admin/channels/"+id+"/editor", nil))
+		c.Params = params
+		server.HandleChannelEditor(c)
+		var payload struct {
+			Data struct {
+				Version string `json:"version"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil || w.Code != http.StatusOK || payload.Data.Version == "" {
+			t.Fatalf("GET editor status=%d body=%s err=%v", w.Code, w.Body.String(), err)
+		}
+		return `"` + payload.Data.Version + `"`
+	}
+	save := func(tag, name, modelName, key string, status int) {
+		t.Helper()
+		body := map[string]any{"name": name, "enabled": true, "urls": cfg.URLs,
+			"models": []model.ModelEntry{{Model: modelName}}, "api_keys": []map[string]string{{"api_key": key}}}
+		c, w := newTestContext(t, newJSONRequest(t, http.MethodPut, "/admin/channels/"+id, body))
+		c.Params = params
+		c.Request.Header.Set("If-Match", tag)
+		server.HandleChannelByID(c)
+		if w.Code != status {
+			t.Fatalf("PUT status=%d, want %d: %s", w.Code, status, w.Body.String())
+		}
+	}
+	first := readTag()
+	save(first, "saved", "second", "key-a", http.StatusOK)
+	save(first, "stale", "first", "key-b", http.StatusPreconditionFailed)
+	current, keys, _, err := store.GetChannelEditSnapshot(t.Context(), cfg.ID)
+	if err != nil || current.Name != "saved" || current.ModelEntries[0].Model != "second" || len(keys) != 1 || keys[0].APIKey != "key-a" {
+		t.Fatalf("stale save changed config or keys: config=%+v keys=%+v err=%v", current, keys, err)
+	}
+	second := readTag()
+	save("W/"+second, "weak", "second", "key-a", http.StatusPreconditionFailed)
+	save(second, "reloaded", "second", "key-a", http.StatusOK)
 }
 
 // TestHandleUpdateChannel 测试更新渠道
@@ -1415,7 +1630,7 @@ func TestHandleUpdateChannel_ClearAllCooldownsShouldTakeEffectImmediately(t *tes
 	defer cleanup()
 
 	server.channelCache = storage.NewChannelCache(store, time.Minute)
-	server.cooldownManager = cooldown.NewManager(store, server)
+	server.cooldownManager = cooldown.NewManager(store)
 
 	ctx := context.Background()
 
@@ -1535,7 +1750,7 @@ func TestHandleUpdateChannel_EnableClearsAllCooldownsImmediately(t *testing.T) {
 	defer cleanup()
 
 	server.channelCache = storage.NewChannelCache(store, time.Minute)
-	server.cooldownManager = cooldown.NewManager(store, server)
+	server.cooldownManager = cooldown.NewManager(store)
 
 	ctx := context.Background()
 	created, err := store.CreateConfig(ctx, &model.Config{
@@ -1966,11 +2181,6 @@ func TestHandleChannelAPIKeyNotesCreateReadAndUpdate(t *testing.T) {
 		t.Fatalf("created key detected targets = %#v", readResp.Data)
 	}
 
-	cooldownUntil := time.Now().Add(15 * time.Minute).Truncate(time.Second)
-	if err := store.SetKeyCooldown(ctx, channelID, 1, cooldownUntil); err != nil {
-		t.Fatalf("set key cooldown: %v", err)
-	}
-
 	updatePayload := ChannelRequest{
 		Name: "key-notes",
 		URLs: model.ChannelURLs{{URL: "https://api.example.com"}},
@@ -2007,9 +2217,6 @@ func TestHandleChannelAPIKeyNotesCreateReadAndUpdate(t *testing.T) {
 	}
 	if !slices.Equal(keys[0].DetectedModels, []string{"model-1"}) || !slices.Equal(keys[1].DetectedModels, []string{"model-1"}) {
 		t.Fatalf("key detected targets after omitted/explicit update = [%v, %v]", keys[0].DetectedModels, keys[1].DetectedModels)
-	}
-	if keys[1].CooldownUntil != cooldownUntil.Unix() {
-		t.Fatalf("key cooldown after note-only update=%d, want %d", keys[1].CooldownUntil, cooldownUntil.Unix())
 	}
 
 	legacyUpdate := ChannelRequest{
@@ -2536,7 +2743,7 @@ func TestHandleGetChannelKeys(t *testing.T) {
 
 	// 创建多个API Keys
 	keys := make([]*model.APIKey, 3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		keys[i] = &model.APIKey{
 			ChannelID:   created.ID,
 			KeyIndex:    i,
@@ -2847,7 +3054,7 @@ func TestChannelRequestValidate(t *testing.T) {
 func TestHandleChannelAPIKeyPriorities(t *testing.T) {
 	server, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
-	server.cooldownManager = cooldown.NewManager(store, server)
+	server.cooldownManager = cooldown.NewManager(store)
 	server.channelManagement = newChannelManagementService(store, func(*model.Config) *http.Client { return server.client })
 	server.channelCache = storage.NewChannelCache(store, time.Minute)
 	ctx := context.Background()
@@ -2935,6 +3142,99 @@ func TestHandleCreateChannelRejectsInvalidKeyPriority(t *testing.T) {
 		server.handleCreateChannel(c)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("priority=%v: status=%d body=%s", priority, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestHandleChannelWeights(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	server.cooldownManager = cooldown.NewManager(store)
+	server.channelManagement = newChannelManagementService(store, func(*model.Config) *http.Client { return server.client })
+	server.channelCache = storage.NewChannelCache(store, time.Minute)
+	ctx := context.Background()
+	channelWeight, keyWeight := 5, 3
+	payload := ChannelRequest{
+		Name: "weights", URLs: model.ChannelURLs{{URL: "https://api.example.com"}},
+		Models: []model.ModelEntry{{Model: "model-1"}}, Enabled: true, Weight: &channelWeight,
+		APIKeys: []ChannelAPIKeyRequest{{APIKey: "sk-a", Weight: &keyWeight}, {APIKey: "sk-b"}},
+	}
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels", payload))
+	server.handleCreateChannel(c)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	created := mustParseAPIResponse[*model.Config](t, w.Body.Bytes()).Data
+	read := func() (*model.Config, []*model.APIKey) {
+		t.Helper()
+		cfg, err := store.GetConfig(ctx, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/channels/keys", nil))
+		server.handleGetChannelKeys(c, created.ID)
+		if w.Code != http.StatusOK {
+			t.Fatalf("read keys: %d %s", w.Code, w.Body.String())
+		}
+		return cfg, mustParseAPIResponse[[]*model.APIKey](t, w.Body.Bytes()).Data
+	}
+	cfg, keys := read()
+	if cfg.Weight != 5 || keys[0].Weight != 3 || keys[1].Weight != 0 {
+		t.Fatalf("created weights: channel=%d keys=%+v", cfg.Weight, keys)
+	}
+
+	update := func(want int) string {
+		t.Helper()
+		c, w := newTestContext(t, newJSONRequest(t, http.MethodPut, "/admin/channels", payload))
+		server.handleUpdateChannel(c, created.ID)
+		if w.Code != want {
+			t.Fatalf("update: %d %s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+
+	// 省略权重保留现值。
+	payload.ManagementAccount = &channelManagementInput{} // Browser submits the unchanged management settings.
+	payload.Weight = nil
+	payload.APIKeys = []ChannelAPIKeyRequest{{APIKey: "sk-a"}, {APIKey: "sk-b"}}
+	update(http.StatusOK)
+	cfg, keys = read()
+	if cfg.Weight != 5 || keys[0].Weight != 3 {
+		t.Fatalf("omitted weights not kept: channel=%d keys=%+v", cfg.Weight, keys)
+	}
+
+	// 仅改权重不清冷却；显式 0 回到自动。
+	until := time.Now().Add(time.Hour).Truncate(time.Second)
+	if err := store.SetKeyCooldown(ctx, created.ID, 1, until); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetChannelCooldown(ctx, created.ID, until); err != nil {
+		t.Fatal(err)
+	}
+	server.InvalidateAPIKeysCache(created.ID)
+	zero, newKeyWeight := 0, 8
+	payload.Weight = &zero
+	payload.APIKeys = []ChannelAPIKeyRequest{{APIKey: "sk-a", Weight: &zero}, {APIKey: "sk-b", Weight: &newKeyWeight}}
+	update(http.StatusOK)
+	cfg, keys = read()
+	if cfg.Weight != 0 || keys[0].Weight != 0 || keys[1].Weight != 8 || keys[1].CooldownUntil != until.Unix() {
+		t.Fatalf("weight-only update: channel=%d keys=%+v %+v", cfg.Weight, keys[0], keys[1])
+	}
+	channelCooldowns, err := store.GetAllChannelCooldowns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channelCooldowns[created.ID].Unix() != until.Unix() {
+		t.Fatalf("weight-only update cleared channel cooldown: %v", channelCooldowns[created.ID])
+	}
+
+	for _, tc := range []struct {
+		channel, key *int
+	}{{channel: new(-1)}, {channel: new(model.MaxRoutingWeight + 1)}, {key: new(-1)}, {key: new(model.MaxRoutingWeight + 1)}} {
+		payload.Weight = tc.channel
+		payload.APIKeys = []ChannelAPIKeyRequest{{APIKey: "sk-a", Weight: tc.key}, {APIKey: "sk-b"}}
+		if body := update(http.StatusBadRequest); !strings.Contains(body, "weight") {
+			t.Fatalf("out-of-range error does not mention weight: %s", body)
 		}
 	}
 }

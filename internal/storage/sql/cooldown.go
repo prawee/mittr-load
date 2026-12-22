@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"ccLoad/internal/model"
 	"ccLoad/internal/util"
 )
 
@@ -37,40 +38,91 @@ func (s *SQLStore) cooldownSelectLockClause() string {
 	return ""
 }
 
-// BumpChannelCooldown 渠道级冷却：使用统一 CooldownPolicy 指数退避。
+/**
+ * @brief 使用现有指数退避策略增加渠道冷却。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param now 冷却起算时间。
+ * @param statusCode 退避策略使用的状态码。
+ * @return 写入的冷却时长。
+ * @return 渠道不存在或存储失败时返回错误。
+ */
 func (s *SQLStore) BumpChannelCooldown(ctx context.Context, channelID int64, now time.Time, statusCode int) (time.Duration, error) {
-	// 使用事务保护Read-Modify-Write操作,防止并发竞态
-	// 问题场景同BumpKeyCooldown,多个并发请求可能导致指数退避计算错误
+	return s.applyChannelCooldown(ctx, channelID, "", "", now, statusCode, 0)
+}
 
+/**
+ * @brief 仅对仍启用且认证类型与凭证原文都匹配的渠道应用冷却。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param expectedAuthType 失败凭证的 OAuth 类型。
+ * @param expectedCredential 与持久化原文匹配的凭证快照。
+ * @param now 冷却起算时间。
+ * @param statusCode 退避策略使用的状态码。
+ * @param duration 固定冷却时长，零值使用指数退避。
+ * @return 写入的冷却时长；渠道或凭证不匹配时为零。
+ * @return 参数无效或存储失败时返回错误。
+ */
+func (s *SQLStore) CooldownChannelIfOAuthCredential(ctx context.Context, channelID int64, expectedAuthType, expectedCredential string, now time.Time, statusCode int, duration time.Duration) (time.Duration, error) {
+	authType := model.NormalizeAuthType(expectedAuthType)
+	if authType == "" || model.UsesAPIKeyCredentials(authType) {
+		return 0, errors.New("invalid expected OAuth type")
+	}
+	return s.applyChannelCooldown(ctx, channelID, authType, expectedCredential, now, statusCode, duration)
+}
+
+/**
+ * @brief 锁定渠道行后计算并写入冷却，OAuth 写入在同一事务核对凭证。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param authType 已归一的 OAuth 类型，空字符串允许普通渠道退避。
+ * @param expectedCredential 条件写入时必须匹配的凭证原文。
+ * @param now 冷却起算时间。
+ * @param statusCode 退避策略使用的状态码。
+ * @param duration 固定冷却时长，零值使用历史状态计算退避。
+ * @return 写入的冷却时长；OAuth 条件不匹配时为零。
+ * @return 普通渠道不存在或存储失败时返回错误。
+ */
+func (s *SQLStore) applyChannelCooldown(ctx context.Context, channelID int64, authType, expectedCredential string, now time.Time, statusCode int, duration time.Duration) (time.Duration, error) {
+	fields := "cooldown_until, cooldown_duration_ms"
+	if authType != "" {
+		fields += ", enabled, auth_type, COALESCE(oauth_credential, '')"
+	}
+	query := "SELECT " + fields + " FROM channels WHERE id = ?" + s.cooldownSelectLockClause()
 	var nextDuration time.Duration
-
 	err := s.WithTransaction(ctx, func(tx *sql.Tx) error {
-		// 1. 读取当前冷却状态。MySQL 必须显式 FOR UPDATE 锁行，否则两个事务可读到同一旧值。
+		nextDuration = 0
+		var enabled bool
+		var currentAuthType, currentCredential string
 		var cooldownUntil, cooldownDurationMs int64
-		err := s.queryRowTx(ctx, tx, `
-			SELECT cooldown_until, cooldown_duration_ms
-			FROM channels
-			WHERE id = ?
-		`+s.cooldownSelectLockClause(), channelID).Scan(&cooldownUntil, &cooldownDurationMs)
+		dest := []any{&cooldownUntil, &cooldownDurationMs}
+		if authType != "" {
+			dest = append(dest, &enabled, &currentAuthType, &currentCredential)
+		}
+		err := s.queryRowTx(ctx, tx, query, channelID).Scan(dest...)
 
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
+				if authType != "" {
+					return nil
+				}
 				return errors.New("channel not found")
 			}
 			return fmt.Errorf("query channel cooldown: %w", err)
 		}
+		if authType != "" && (!enabled || currentAuthType != authType || currentCredential != expectedCredential) {
+			return nil
+		}
 
-		// 2. 计算新的冷却时间(指数退避)
-		until := unixToTime(cooldownUntil)
-		nextDuration = s.calculateBackoffDuration(cooldownDurationMs, until, now, &statusCode)
-		newUntil := now.Add(nextDuration)
-
-		// 3. 更新 channels 表(事务内)
+		nextDuration = duration
+		if nextDuration == 0 {
+			nextDuration = s.calculateBackoffDuration(cooldownDurationMs, unixToTime(cooldownUntil), now, &statusCode)
+		}
 		_, err = s.execTx(ctx, tx, `
 			UPDATE channels
 			SET cooldown_until = ?, cooldown_duration_ms = ?, updated_at = ?
 			WHERE id = ?
-		`, timeToUnix(newUntil), int64(nextDuration/time.Millisecond), timeToUnix(now), channelID)
+		`, timeToUnix(now.Add(nextDuration)), int64(nextDuration/time.Millisecond), timeToUnix(now), channelID)
 
 		if err != nil {
 			return fmt.Errorf("update channel cooldown: %w", err)
@@ -79,7 +131,10 @@ func (s *SQLStore) BumpChannelCooldown(ctx context.Context, channelID int64, now
 		return nil
 	})
 
-	return nextDuration, err
+	if err != nil {
+		return 0, err
+	}
+	return nextDuration, nil
 }
 
 // ResetChannelCooldown 重置渠道冷却状态
@@ -180,6 +235,14 @@ func (s *SQLStore) GetAllChannelCooldowns(ctx context.Context) (map[int64]time.T
 
 // ==================== 模型级冷却机制（channel_id + 实际上游模型）====================
 
+/**
+ * @brief 模型冷却 upsert 共享的插入列及其顺序。
+ */
+const modelCooldownInsert = `
+	INSERT INTO channel_model_cooldowns
+		(channel_id, model, cooldown_until, cooldown_duration_ms, updated_at)
+	VALUES `
+
 func normalizeCooldownModel(model string) (string, error) {
 	model = strings.TrimSpace(model)
 	if model == "" {
@@ -191,7 +254,16 @@ func normalizeCooldownModel(model string) (string, error) {
 	return model, nil
 }
 
-// BumpModelCooldown 模型级冷却：与 Key、渠道共用同一套指数退避策略。
+/**
+ * @brief 使用当前存储的公共策略递增模型冷却。
+ * @param ctx 存储上下文。
+ * @param channelID 渠道 ID。
+ * @param model 非空模型键。
+ * @param now 故障发生时间。
+ * @param statusCode 上游状态码。
+ * @return 新冷却时长；失败返回零值。
+ * @return 模型非法、取消或事务失败时返回错误，否则 nil。
+ */
 func (s *SQLStore) BumpModelCooldown(
 	ctx context.Context,
 	channelID int64,
@@ -206,54 +278,70 @@ func (s *SQLStore) BumpModelCooldown(
 
 	var nextDuration time.Duration
 	err = s.WithTransaction(ctx, func(tx *sql.Tx) error {
-		var insertQuery string
-		if s.supportsONConflict() {
-			insertQuery = `
-				INSERT INTO channel_model_cooldowns
-					(channel_id, model, cooldown_until, cooldown_duration_ms, updated_at)
-				VALUES (?, ?, 0, 0, ?)
-				ON CONFLICT(channel_id, model) DO NOTHING
-			`
-		} else {
-			insertQuery = `
-				INSERT INTO channel_model_cooldowns
-					(channel_id, model, cooldown_until, cooldown_duration_ms, updated_at)
-				VALUES (?, ?, 0, 0, ?)
-				ON DUPLICATE KEY UPDATE model = VALUES(model)
-			`
-		}
-		if _, err := s.execTx(ctx, tx, insertQuery, channelID, model, timeToUnix(now)); err != nil {
-			return fmt.Errorf("ensure model cooldown: %w", err)
-		}
-
-		var cooldownUntil, cooldownDurationMs int64
-		if err := s.queryRowTx(ctx, tx, `
-			SELECT cooldown_until, cooldown_duration_ms
-			FROM channel_model_cooldowns
-			WHERE channel_id = ? AND model = ?
-		`+s.cooldownSelectLockClause(), channelID, model).Scan(&cooldownUntil, &cooldownDurationMs); err != nil {
-			return fmt.Errorf("query model cooldown: %w", err)
-		}
-
-		nextDuration = s.calculateBackoffDuration(
-			cooldownDurationMs,
-			unixToTime(cooldownUntil),
-			now,
-			&statusCode,
-		)
-		newUntil := now.Add(nextDuration)
-		if _, err := s.execTx(ctx, tx, `
-			UPDATE channel_model_cooldowns
-			SET cooldown_until = ?, cooldown_duration_ms = ?, updated_at = ?
-			WHERE channel_id = ? AND model = ?
-		`, timeToUnix(newUntil), int64(nextDuration/time.Millisecond), timeToUnix(now), channelID, model); err != nil {
-			return fmt.Errorf("update model cooldown: %w", err)
-		}
-
-		return nil
+		var err error
+		nextDuration, err = s.bumpModelCooldownTx(ctx, tx, channelID, model, now, statusCode)
+		return err
 	})
-
 	return nextDuration, err
+}
+
+/**
+ * @brief 在调用方事务内使用存储生效策略递增模型冷却。
+ * @param ctx 数据库操作上下文。
+ * @param tx 调用方持有的事务。
+ * @param channelID 目标渠道 ID。
+ * @param model 已归一的模型键。
+ * @param now 本次错误时间。
+ * @param statusCode 已归一的上游状态码。
+ * @return 本次写入的持续时间，失败时为零值。
+ * @return 查询或写入失败时返回错误。
+ * @note 调用方负责事务提交及可选的身份校验。
+ */
+func (s *SQLStore) bumpModelCooldownTx(ctx context.Context, tx *sql.Tx, channelID int64, model string, now time.Time, statusCode int) (time.Duration, error) {
+	var insertQuery string
+	if s.supportsONConflict() {
+		insertQuery = `
+			INSERT INTO channel_model_cooldowns
+				(channel_id, model, cooldown_until, cooldown_duration_ms, updated_at)
+			VALUES (?, ?, 0, 0, ?)
+			ON CONFLICT(channel_id, model) DO NOTHING
+		`
+	} else {
+		insertQuery = `
+			INSERT INTO channel_model_cooldowns
+				(channel_id, model, cooldown_until, cooldown_duration_ms, updated_at)
+			VALUES (?, ?, 0, 0, ?)
+			ON DUPLICATE KEY UPDATE model = VALUES(model)
+		`
+	}
+	if _, err := s.execTx(ctx, tx, insertQuery, channelID, model, timeToUnix(now)); err != nil {
+		return 0, fmt.Errorf("ensure model cooldown: %w", err)
+	}
+
+	var cooldownUntil, cooldownDurationMs int64
+	if err := s.queryRowTx(ctx, tx, `
+		SELECT cooldown_until, cooldown_duration_ms
+		FROM channel_model_cooldowns
+		WHERE channel_id = ? AND model = ?
+	`+s.cooldownSelectLockClause(), channelID, model).Scan(&cooldownUntil, &cooldownDurationMs); err != nil {
+		return 0, fmt.Errorf("query model cooldown: %w", err)
+	}
+
+	nextDuration := s.calculateBackoffDuration(
+		cooldownDurationMs,
+		unixToTime(cooldownUntil),
+		now,
+		&statusCode,
+	)
+	newUntil := now.Add(nextDuration)
+	if _, err := s.execTx(ctx, tx, `
+		UPDATE channel_model_cooldowns
+		SET cooldown_until = ?, cooldown_duration_ms = ?, updated_at = ?
+		WHERE channel_id = ? AND model = ?
+	`, timeToUnix(newUntil), int64(nextDuration/time.Millisecond), timeToUnix(now), channelID, model); err != nil {
+		return 0, fmt.Errorf("update model cooldown: %w", err)
+	}
+	return nextDuration, nil
 }
 
 // GetAllModelCooldowns 批量查询未过期的模型冷却状态。
@@ -289,40 +377,98 @@ func (s *SQLStore) GetAllModelCooldowns(ctx context.Context) (map[int64]map[stri
 
 // SetModelCooldown 设置指定渠道的实际上游模型冷却截止时间。
 func (s *SQLStore) SetModelCooldown(ctx context.Context, channelID int64, model string, until time.Time) error {
-	model, err := normalizeCooldownModel(model)
+	query, args, err := s.modelCooldownUpsert(channelID, model, until)
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	durationMs := util.CalculateCooldownDuration(until, now)
+	if _, err := s.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("set model cooldown: %w", err)
+	}
+	return nil
+}
 
-	var query string
+/**
+ * @brief 向同一渠道多个模型原子写入更晚的冷却截止时间。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param models 非空模型列表，按归一化后的名称排序并去重。
+ * @param until 共用的冷却截止时间。
+ * @return 模型名称无效、取消或数据库写入失败时返回错误，否则 nil。
+ */
+func (s *SQLStore) ExtendModelCooldowns(ctx context.Context, channelID int64, models []string, until time.Time) error {
+	now := time.Now()
+	untilUnix, nowUnix := timeToUnix(until), timeToUnix(now)
+	durationMs := util.CalculateCooldownDuration(until, now)
+	values := make([]string, len(models))
+	args := make([]any, 0, 5*len(models))
+	for i, model := range models {
+		name, err := normalizeCooldownModel(model)
+		if err != nil {
+			return err
+		}
+		values[i] = "(?, ?, ?, ?, ?)"
+		args = append(args, channelID, name, untilUnix, durationMs, nowUnix)
+	}
+	query := modelCooldownInsert + strings.Join(values, ", ")
 	if s.supportsONConflict() {
-		query = `
-			INSERT INTO channel_model_cooldowns
-				(channel_id, model, cooldown_until, cooldown_duration_ms, updated_at)
-			VALUES (?, ?, ?, ?, ?)
+		query += `
+			ON CONFLICT(channel_id, model) DO UPDATE SET
+				cooldown_until = excluded.cooldown_until,
+				cooldown_duration_ms = excluded.cooldown_duration_ms,
+				updated_at = excluded.updated_at
+			WHERE channel_model_cooldowns.cooldown_until < excluded.cooldown_until`
+	} else {
+		// MySQL 从左到右更新，截止时间最后写入，确保前两个字段比较原值。
+		query += `
+			ON DUPLICATE KEY UPDATE
+				cooldown_duration_ms = IF(cooldown_until < VALUES(cooldown_until), VALUES(cooldown_duration_ms), cooldown_duration_ms),
+				updated_at = IF(cooldown_until < VALUES(cooldown_until), VALUES(updated_at), updated_at),
+				cooldown_until = GREATEST(cooldown_until, VALUES(cooldown_until))`
+	}
+	if _, err := s.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("extend model cooldowns: %w", err)
+	}
+	return nil
+}
+
+/**
+ * @brief 构造模型冷却 upsert，普通写入与凭证条件写入共用同一份方言 SQL。
+ * @param channelID 冷却所属渠道 ID。
+ * @param model 模型冷却键，会先归一化。
+ * @param until 冷却截止时间。
+ * @return 按当前方言选择的 upsert 语句。
+ * @return 语句参数，持续时长与更新时间以调用时刻计算。
+ * @return 模型键为空时返回 normalizeCooldownModel 的错误。
+ */
+func (s *SQLStore) modelCooldownUpsert(channelID int64, model string, until time.Time) (string, []any, error) {
+	model, err := normalizeCooldownModel(model)
+	if err != nil {
+		return "", nil, err
+	}
+	now := time.Now()
+	return s.modelCooldownUpsertSQL(), []any{channelID, model, timeToUnix(until), util.CalculateCooldownDuration(until, now), timeToUnix(now)}, nil
+}
+
+/**
+ * @brief 构造普通模型和内部额度状态共用的冷却写入语句。
+ * @return 适配当前数据库方言的 upsert 语句。
+ */
+func (s *SQLStore) modelCooldownUpsertSQL() string {
+	query := modelCooldownInsert + `(?, ?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			cooldown_until = VALUES(cooldown_until),
+			cooldown_duration_ms = VALUES(cooldown_duration_ms),
+			updated_at = VALUES(updated_at)
+	`
+	if s.supportsONConflict() {
+		query = modelCooldownInsert + `(?, ?, ?, ?, ?)
 			ON CONFLICT(channel_id, model) DO UPDATE SET
 				cooldown_until = excluded.cooldown_until,
 				cooldown_duration_ms = excluded.cooldown_duration_ms,
 				updated_at = excluded.updated_at
 		`
-	} else {
-		query = `
-			INSERT INTO channel_model_cooldowns
-				(channel_id, model, cooldown_until, cooldown_duration_ms, updated_at)
-			VALUES (?, ?, ?, ?, ?)
-			ON DUPLICATE KEY UPDATE
-				cooldown_until = VALUES(cooldown_until),
-				cooldown_duration_ms = VALUES(cooldown_duration_ms),
-				updated_at = VALUES(updated_at)
-		`
 	}
-
-	if _, err := s.ExecContext(ctx, query, channelID, model, timeToUnix(until), durationMs, timeToUnix(now)); err != nil {
-		return fmt.Errorf("set model cooldown: %w", err)
-	}
-	return nil
+	return query
 }
 
 // ResetModelCooldown 清除指定渠道模型的冷却状态。
@@ -449,16 +595,24 @@ func (s *SQLStore) BumpKeyCooldown(ctx context.Context, configID int64, keyIndex
 	return nextDuration, err
 }
 
-// SetKeyCooldown 设置指定Key的冷却截止时间（操作 api_keys 表）
+/**
+ * @brief 记录 Key 的冷却期限，并发失败时保留较晚的恢复时间。
+ * @param ctx 数据库操作上下文。
+ * @param configID 渠道 ID。
+ * @param keyIndex 当前 Key 的索引。
+ * @param until 冷却截止时间。
+ * @return 数据库更新失败时返回错误。
+ */
 func (s *SQLStore) SetKeyCooldown(ctx context.Context, configID int64, keyIndex int, until time.Time) error {
 	now := time.Now()
 	durationMs := util.CalculateCooldownDuration(until, now)
+	deadline := timeToUnix(until)
 
 	_, err := s.ExecContext(ctx, `
 		UPDATE api_keys
 		SET cooldown_until = ?, cooldown_duration_ms = ?, updated_at = ?
-		WHERE channel_id = ? AND key_index = ?
-	`, timeToUnix(until), durationMs, timeToUnix(now), configID, keyIndex)
+		WHERE channel_id = ? AND key_index = ? AND cooldown_until < ?
+	`, deadline, durationMs, timeToUnix(now), configID, keyIndex, deadline)
 
 	return err
 }

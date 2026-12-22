@@ -18,8 +18,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
+	"ccLoad/internal/accioauth"
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
@@ -27,8 +30,11 @@ import (
 	"ccLoad/internal/config"
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/cursorauth"
+	sdkv1 "ccLoad/internal/cursorauth/sdkgen/sdk/v1"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/oauthcost"
+	"ccLoad/internal/storage"
 	"ccLoad/internal/testutil"
 	"ccLoad/internal/util"
 	"ccLoad/internal/xaiauth"
@@ -41,12 +47,246 @@ import (
 
 const antigravityCapacityBodyForAdminTest = `{"error":{"code":503,"message":"No capacity available for model gemini-3-flash on the server","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"error_number":"2010","model":"gemini-3-flash"}}]}}`
 
+/**
+ * @brief 模拟条件禁用写库失败，验证测试结果不会谎报渠道已禁用。
+ */
+type failingLoomyDisableStore struct {
+	storage.Store ///< 复用底层存储，仅替换条件禁用的失败行为。
+}
+
+/**
+ * @brief 模拟凭证匹配后的条件禁用持久化失败。
+ * @param 1 未命名的 context.Context，表示存储操作上下文。
+ * @param 2 未命名的 int64，表示渠道 ID。
+ * @param 3 第一个未命名 string，表示认证类型。
+ * @param 4 第二个未命名 string，表示要匹配的私有凭证快照。
+ * @return 始终为 false，不修改底层渠道。
+ * @return 始终返回模拟存储错误。
+ * @note 参数标签按无名参数的位置编号；本替身仅用于满足存储接口。
+ */
+func (s *failingLoomyDisableStore) DisableOAuthChannelIfCredentialMatches(context.Context, int64, string, string) (bool, error) {
+	return false, errors.New("forced disable failure")
+}
+
+/**
+ * @brief 验证管理测试的 Loomy 协议、会话失效与并发重新登录保护。
+ * @param t 当前测试上下文。
+ */
+func TestLoomyManagementWireAndRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string ///< 子用例名称。
+		expired              bool   ///< 是否模拟明确会话失效。
+		reauthorized         bool   ///< 是否在旧请求完成前重新登录。
+		disableFailure       bool   ///< 是否模拟条件禁用写库失败。
+		alreadyDisabled      bool   ///< 检测前渠道已禁用。
+		disableDuringRequest bool   ///< 模拟管理员在请求期间禁用渠道。
+		wantAction           string ///< 期望返回的实际冷却或禁用动作。
+	}{
+		{name: "success"},
+		{name: "expired", expired: true, wantAction: "channel_disabled"},
+		{name: "reauthorized", expired: true, reauthorized: true, wantAction: "credential_changed_no_cooldown"},
+		{name: "disable_failure", expired: true, disableFailure: true, wantAction: "unknown_action"},
+		{name: "already_disabled", expired: true, alreadyDisabled: true, wantAction: "unknown_action"},
+		{name: "disabled_during_request", expired: true, disableDuringRequest: true, wantAction: "unknown_action"},
+		{name: "reauthorized_and_disabled", expired: true, reauthorized: true, disableDuringRequest: true, wantAction: "credential_changed_no_cooldown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			/**
+			 * @brief 固定管理测试会话，用于验证请求认证与旧凭证禁用保护。
+			 */
+			const session = "private-loomy-session"
+			// 在启动后台任务前注入故障存储，避免测试自己改写运行中的共享依赖。
+			srv := newInMemoryServerWithCustomStore(t, func(store storage.Store) storage.Store {
+				if tc.disableFailure {
+					return &failingLoomyDisableStore{Store: store}
+				}
+				return store
+			})
+			var cfg *model.Config
+			checkinDay := time.Now().In(loomyLocation).Format("2006-01-02")
+			reauthorized, err := (&loomyauth.Credential{Session: "new-loomy-session", UserID: "user", LastCheckinDay: checkinDay}).JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Header.Get("Token") != session || r.Header.Get("Authorization") != "Bearer "+session {
+					t.Error("missing Loomy auth")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if tc.reauthorized {
+					// 模拟旧检测仍在途时重登成功，通过持久状态和返回动作核验竞态。
+					changed, err := srv.store.CompareAndSwapOAuthCredential(r.Context(), cfg.ID, model.AuthTypeLoomySession, cfg.OAuthCredential, reauthorized)
+					if err != nil || !changed {
+						t.Errorf("reauthorization changed=%v err=%v", changed, err)
+					}
+				}
+				if tc.disableDuringRequest {
+					// 禁用来自另一项管理员操作，检测不能把最终状态认领为自己的动作。
+					current, err := srv.store.GetConfig(r.Context(), cfg.ID)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					current.Enabled = false
+					if _, err := srv.store.UpdateConfig(r.Context(), current.ID, current); err != nil {
+						t.Error(err)
+					}
+				}
+				if tc.expired {
+					w.WriteHeader(403)
+					_, _ = io.WriteString(w, `{"code":"100002"}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":"chat-1","object":"chat.completion","model":"chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+			}))
+			raw, err := (&loomyauth.Credential{Session: session, UserID: "user", LastCheckinDay: checkinDay}).JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err = srv.store.CreateConfig(context.Background(), &model.Config{Name: "loomy", AuthType: model.AuthTypeLoomySession, OAuthCredential: raw, Enabled: !tc.alreadyDisabled, CostMultiplier: 1,
+				URLs: model.ChannelURLs{{URL: upstream.URL + "/api/v1/chat/completions", Exact: true, Protocols: []string{"openai"}}}, ModelEntries: []model.ModelEntry{{Model: "chat"}}, ProtocolTransformMode: model.ProtocolTransformModeLocal})
+			if err != nil {
+				t.Fatal(err)
+			}
+			testReq := &testutil.TestChannelRequest{Model: "chat", ClientProtocol: "openai", Content: "hello"}
+			result := srv.testChannelAPIWithCooldownTarget(context.Background(), cfg, session, testReq, cooldown.NoKeyIndex, true)
+			result = srv.applyChannelTestResultCooldown(context.Background(), cfg, cooldown.NoKeyIndex, testReq, true, result)
+			if result["success"] != !tc.expired || calls.Load() != 1 {
+				t.Fatalf("result=%v calls=%d", result, calls.Load())
+			}
+			if !tc.expired {
+				headers, _ := result["upstream_request_headers"].(map[string]string)
+				if headers["Token"] == session || headers["Authorization"] == "Bearer "+session || headers["Token"] == "" {
+					t.Fatal("session leaked from management test")
+				}
+			}
+			stored, err := srv.store.GetConfig(context.Background(), cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantEnabled := (!tc.expired || tc.reauthorized || tc.disableFailure) && !tc.alreadyDisabled && !tc.disableDuringRequest
+			if stored.Enabled != wantEnabled {
+				t.Fatalf("enabled=%v, want %v", stored.Enabled, wantEnabled)
+			}
+			if tc.expired && result["cooldown_action"] != tc.wantAction {
+				t.Fatalf("action=%v, want %s", result["cooldown_action"], tc.wantAction)
+			}
+			if tc.reauthorized && stored.OAuthCredential != reauthorized {
+				t.Fatal("old test must preserve the reauthorized credential")
+			}
+		})
+	}
+}
+
+func TestAdminTestAccioCapturesNativeWire(t *testing.T) {
+	t.Parallel()
+	for _, debugEnabled := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			for _, networkFailure := range []bool{false, true} {
+				t.Run(fmt.Sprintf("debug=%v/stream=%v/networkFailure=%v", debugEnabled, stream, networkFailure), func(t *testing.T) {
+					t.Parallel()
+					srv := newInMemoryServerWithSettings(t, map[string]string{"debug_log_enabled": strconv.FormatBool(debugEnabled)})
+					cfg := newAccioChannel("Accio", accioTestCredential(t, "global", "native-access-secret"))
+					credential, err := accioauth.ParseCredential([]byte(cfg.OAuthCredential))
+					if err != nil {
+						t.Fatal(err)
+					}
+					credential.SGCookie = "native-session-cookie-value"
+					cfg.OAuthCredential, err = credential.JSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg.ModelEntries = []model.ModelEntry{{Model: "accio-test"}}
+					cfg.CustomRequestRules = &model.CustomRequestRules{Headers: []model.CustomHeaderRule{{Action: model.RuleActionOverride, Name: "utdid", Value: "native-device-secret"}}}
+					var wireURL string
+					var wireHeaders http.Header
+					var wireBody map[string]any
+					accioTestClient(srv, func(req *http.Request) (*http.Response, error) {
+						switch req.URL.Path {
+						case "/api/llm/config":
+							return accioTestResponse(req, http.StatusOK, accioTestCatalog), nil
+						case "/api/adk/llm/generateContent":
+							wireURL, wireHeaders = req.URL.String(), req.Header.Clone()
+							if err := json.NewDecoder(req.Body).Decode(&wireBody); err != nil {
+								t.Fatal(err)
+							}
+							if networkFailure {
+								return nil, errors.New("connection reset by peer")
+							}
+							return accioTestResponse(req, http.StatusOK, accioTestCompletion), nil
+						default:
+							t.Fatalf("unexpected upstream path %s", req.URL.Path)
+							return nil, errors.New("unexpected upstream path")
+						}
+					})
+					result := srv.testChannelAPI(context.Background(), cfg, "native-access-secret", &testutil.TestChannelRequest{
+						Model: "accio-test", ClientProtocol: "openai", Content: "hello", Stream: stream,
+						Headers: map[string]string{"utDID": "client-device-secret"},
+					})
+					if result["success"] != !networkFailure {
+						t.Fatalf("success=%v error=%v", result["success"], result["error"])
+					}
+					if wireURL == "" || result["upstream_request_url"] != wireURL {
+						t.Fatalf("diagnostic URL=%v, want native URL=%s", result["upstream_request_url"], wireURL)
+					}
+					headers, _ := result["upstream_request_headers"].(map[string]string)
+					wantHeaders := flattenHeader(wireHeaders)
+					wantHeaders["Utdid"] = "******"
+					wantHeaders["Sgcookie"] = "nati******alue"
+					if !reflect.DeepEqual(headers, wantHeaders) || !strings.HasPrefix(headers["User-Agent"], "Mozilla/5.0 ") || strings.Contains(strings.ToLower(headers["User-Agent"]), "ccload") || headers["Authorization"] != "" || wireHeaders.Get("utdid") == "" || wireHeaders.Get("utdid") == "******" || wireHeaders.Get("sgcookie") != credential.SGCookie {
+						t.Fatal("diagnostic headers differ from the native request beyond device redaction")
+					}
+					if wireBody["token"] != "native-access-secret" {
+						t.Fatal("diagnostic capture changed the actual authentication token")
+					}
+					body, _ := result["upstream_request_body"].(string)
+					var diagnosticBody map[string]any
+					if err := json.Unmarshal([]byte(body), &diagnosticBody); err != nil {
+						t.Fatal(err)
+					}
+					if diagnosticBody["token"] != "******" {
+						t.Fatal("native authentication token was not redacted")
+					}
+					wireBody["token"] = "******"
+					if !reflect.DeepEqual(diagnosticBody, wireBody) {
+						t.Fatal("diagnostic body differs from the native request beyond redaction")
+					}
+					debug, _ := result["debug_data"].(*model.DebugLogEntry)
+					if debugEnabled {
+						if debug == nil || debug.ReqURL != wireURL || string(debug.ReqBody) != body || !debug.ProtocolTransformed || !gjson.GetBytes(debug.OriginalReqBody, "messages").Exists() {
+							t.Fatal("debug log did not capture native wire and original client request")
+						}
+						var debugHeaders map[string]string
+						if err := json.Unmarshal([]byte(debug.ReqHeaders), &debugHeaders); err != nil || !reflect.DeepEqual(debugHeaders, headers) {
+							t.Fatal("debug log headers differ from the native request")
+						}
+					} else if debug != nil {
+						t.Fatal("debug logging enabled unexpectedly")
+					}
+					encoded, err := json.Marshal(result)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.Contains(string(encoded), "native-access-secret") || strings.Contains(string(encoded), "refresh-secret") || strings.Contains(string(encoded), "client-device-secret") || strings.Contains(string(encoded), wireHeaders.Get("utdid")) {
+						t.Fatal("credential leaked in diagnostics")
+					}
+					if strings.Contains(string(encoded), credential.SGCookie) {
+						t.Fatal("session cookie leaked in diagnostics")
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestCodeBuddySystemSensitiveWordsOnWire(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
 			t.Parallel()
 			messages := []map[string]any{
-				{"role": "system", "content": "Claude API"},
+				{"role": "system", "content": "Claude API C\u034Flaude"},
 				{"role": "developer", "content": []any{map[string]any{"type": "text", "text": "claude API"}}},
 				{"role": "user", "content": "Claude API"},
 				{"role": "assistant", "content": "Claude API", "tool_calls": []any{map[string]any{"id": "call-1", "type": "function", "function": map[string]any{"name": "API", "arguments": `{"text":"Claude"}`}}}},
@@ -67,9 +307,10 @@ func TestCodeBuddySystemSensitiveWordsOnWire(t *testing.T) {
 				if err := json.Unmarshal(raw, &want); err != nil {
 					t.Error(err)
 				}
+				want[1]["role"] = "system"
 				if enabled {
-					want[0]["content"] = "C\u200blaude A\u200bPI"
-					want[1]["content"].([]any)[0].(map[string]any)["text"] = "c\u200blaude A\u200bPI"
+					want[0]["content"] = "C\u034Flaude A\u034FPI C\u034Flaude"
+					want[1]["content"].([]any)[0].(map[string]any)["text"] = "c\u034Flaude A\u034FPI"
 				}
 				if !reflect.DeepEqual(request.Messages, want) {
 					t.Errorf("wire messages = %+v, want %+v", request.Messages, want)
@@ -95,19 +336,38 @@ func TestCodeBuddySystemSensitiveWordsOnWire(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证管理测试的上游请求编码及 CodeBuddy 聊天模板兼容性。
+ * @param t 测试上下文。
+ */
 func TestCodeBuddyAdminWireAndTemplateCompatibility(t *testing.T) {
 	t.Parallel()
-	for _, effort := range []string{"", "low", "none", "high"} {
+	for _, tc := range []struct {
+		name     string ///< 测试的出站地址类型。
+		baseURL  string ///< 凭证发行地址，空串沿用国内站。
+		endpoint string ///< 管理测试配置的精确 URL。
+		effort   string ///< 渠道覆盖的思考档位，空串沿用默认值。
+	}{
+		{name: "domestic", endpoint: codebuddyauth.CompletionsURL + "?source=admin"},
+		{name: "international", baseURL: codebuddyauth.InternationalBaseURL, endpoint: codebuddyauth.InternationalCompletionsURL, effort: "low"},
+		{name: "custom", endpoint: "https://custom.example/v2/chat/completions", effort: "none"},
+		{name: "other domestic path", endpoint: codebuddyauth.BaseURL + "/custom/chat", effort: "high"},
+	} {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("effort=%s/stream=%v", effort, stream), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
 				t.Parallel()
 				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					body, _ := io.ReadAll(r.Body)
+					body, err := readGzipCodeBuddyTestRequest(r)
+					if err != nil {
+						t.Errorf("read upstream request: %v", err)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
 					if !gjson.GetBytes(body, "stream").Bool() {
 						t.Error("admin upstream not streaming")
 					}
 					actual := gjson.GetBytes(body, "reasoning_effort").String()
-					want := effort
+					want := tc.effort
 					if want == "" {
 						want = "high"
 					}
@@ -117,6 +377,8 @@ func TestCodeBuddyAdminWireAndTemplateCompatibility(t *testing.T) {
 					messages := gjson.GetBytes(body, "messages").Array()
 					if len(messages) == 0 {
 						t.Error("missing messages")
+						w.WriteHeader(http.StatusInternalServerError)
+						return
 					}
 					if role := messages[0].Get("role").String(); role != "system" {
 						t.Errorf("first message role = %q, want system", role)
@@ -137,11 +399,15 @@ func TestCodeBuddyAdminWireAndTemplateCompatibility(t *testing.T) {
 				}))
 				defer upstream.Close()
 				srv := newInMemoryServer(t)
-				credential, _ := (&codebuddyauth.Credential{AccessToken: "access", RefreshToken: "refresh"}).JSON()
+				srv.client = codeBuddyTestUpstreamClient(upstream, tc.endpoint)
+				credential, err := (&codebuddyauth.Credential{AccessToken: "access", RefreshToken: "refresh", BaseURL: tc.baseURL}).JSON()
+				if err != nil {
+					t.Fatal(err)
+				}
 				cfg := newCodeBuddyChannel("CodeBuddy", credential)
-				cfg.URLs[0].URL = upstream.URL + "/v2/chat/completions"
-				if effort != "" {
-					cfg.CustomRequestRules = &model.CustomRequestRules{Body: []model.CustomBodyRule{{Action: model.RuleActionOverride, Path: "reasoning_effort", Value: json.RawMessage(fmt.Sprintf("%q", effort))}}}
+				cfg.URLs[0].URL = tc.endpoint
+				if tc.effort != "" {
+					cfg.CustomRequestRules = &model.CustomRequestRules{Body: []model.CustomBodyRule{{Action: model.RuleActionOverride, Path: "reasoning_effort", Value: json.RawMessage(fmt.Sprintf("%q", tc.effort))}}}
 				}
 				result := srv.testChannelAPI(context.Background(), cfg, "access", &testutil.TestChannelRequest{Model: "hy3", ClientProtocol: "openai", Stream: stream, Content: "You are Claude Code, Anthropic's official CLI for Claude.\nMain branch (you will usually use this for PRs)"})
 				if result["success"] != true {
@@ -153,6 +419,51 @@ func TestCodeBuddyAdminWireAndTemplateCompatibility(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+/**
+ * @brief 验证管理侧遇到 CodeBuddy 请求解码错误后重放相同正文，并将成功降级复用到普通代理。
+ * @param t 测试上下文。
+ */
+func TestCodeBuddyAdminCompressionFallback(t *testing.T) {
+	t.Parallel()
+	credential, err := (&codebuddyauth.Credential{AccessToken: "access"}).JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "https://custom.example/gateway/chat"
+	env := setupProxyTestEnv(t, []testChannel{{name: "codebuddy", models: "hy3", authType: model.AuthTypeCodeBuddyOAuth, oauthCredential: credential}}, map[int]string{0: endpoint + "#"})
+	configs, err := env.store.ListConfigs(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts []codeBuddyCompressionTestAttempt
+	env.server.client = codeBuddyCompressionTestClient(&attempts, func(w http.ResponseWriter, attempt int) {
+		if attempt == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"code":11101,"msg":"unmarshal chat params failed: invalid character '\u001f' looking for beginning of value"}`)
+			return
+		}
+		writeCodeBuddyCommaRetrySuccess(w)
+	})
+	result := env.server.testChannelAPI(t.Context(), configs[0], "access",
+		&testutil.TestChannelRequest{Model: "hy3", ClientProtocol: "openai", Content: "hello"})
+	if result["success"] != true || len(attempts) != 2 {
+		t.Fatalf("channel test result=%+v attempts=%d", result, len(attempts))
+	}
+	if attempts[0].encoding != "gzip" || attempts[1].encoding != "" || !bytes.Equal(attempts[0].body, attempts[1].body) {
+		t.Fatalf("channel test did not replay the same body uncompressed: first encoding=%q body=%s; replay encoding=%q body=%s", attempts[0].encoding, attempts[0].body, attempts[1].encoding, attempts[1].body)
+	}
+	response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+		"model": "hy3", "messages": []map[string]string{{"role": "user", "content": "hello"}},
+	}, nil)
+	if response.Code != http.StatusOK || len(attempts) != 3 {
+		t.Fatalf("proxy after channel-test fallback: status=%d attempts=%d body=%s", response.Code, len(attempts), response.Body.String())
+	}
+	if attempts[2].encoding != "" {
+		t.Fatalf("proxy did not reuse channel-test fallback: encoding=%q", attempts[2].encoding)
 	}
 }
 
@@ -184,7 +495,14 @@ func createCodexOAuthChannelForAdminTest(t testing.TB, srv *Server, upstreamURL 
 	return created
 }
 
-func createAntigravityOAuthChannelForAdminTest(t testing.TB, srv *Server, upstreamURL string) *model.Config {
+/**
+ * @brief 创建管理端测试使用的 Antigravity OAuth 渠道。
+ * @param t 测试上下文。
+ * @param srv 提供测试存储的服务。
+ * @param upstreamURLs 该渠道按配置顺序尝试的上游地址。
+ * @return 已存储的渠道。
+ */
+func createAntigravityOAuthChannelForAdminTest(t testing.TB, srv *Server, upstreamURLs ...string) *model.Config {
 	t.Helper()
 	credential := &antigravityauth.Credential{
 		Type: antigravityauth.ChannelType, AccessToken: "at-gravity-admin", RefreshToken: "rt-gravity-admin",
@@ -195,9 +513,13 @@ func createAntigravityOAuthChannelForAdminTest(t testing.TB, srv *Server, upstre
 	if err != nil {
 		t.Fatal(err)
 	}
+	urls := make(model.ChannelURLs, len(upstreamURLs))
+	for i, upstreamURL := range upstreamURLs {
+		urls[i] = model.ChannelURL{URL: upstreamURL, Protocols: []string{util.ProtocolGemini}}
+	}
 	created, err := srv.store.CreateConfig(context.Background(), &model.Config{
 		Name: "antigravity-oauth-admin-test", AuthType: model.AuthTypeAntigravityOAuth, OAuthCredential: payload,
-		URLs:                  model.ChannelURLs{{URL: upstreamURL, Protocols: []string{util.ProtocolGemini}}},
+		URLs:                  urls,
 		ProtocolTransformMode: model.ProtocolTransformModeLocal,
 		ModelEntries:          []model.ModelEntry{{Model: "gemini-3-flash"}}, Enabled: true,
 	})
@@ -486,7 +808,9 @@ func TestOAuthCredentialCleanupRunsConcurrentlyAndDeletesOnlyRefreshFailures(t *
 		case "rt-cleanup-rejected-empty-401":
 			statusCode = http.StatusUnauthorized
 			responseBody = ""
-		case "rt-cleanup-transient":
+		// A transient renewal outage must still verify the existing token,
+		// even when its recorded expiry has passed.
+		case "rt-cleanup-transient", "rt-cleanup-healthy-expired":
 			statusCode = http.StatusServiceUnavailable
 			responseBody = `{"error":"temporarily_unavailable"}`
 		case "rt-cleanup-expired-refreshed-rejected":
@@ -1166,6 +1490,79 @@ func TestOAuthCredentialCleanupDisablesRejectedPersonalAccessTokenByDefault(t *t
 	}
 }
 
+/**
+ * @brief Qoder 清理使用自动刷新后的凭证快照，在新令牌和刷新令牌均失效时禁用渠道。
+ * @param t 当前测试上下文。
+ */
+func TestOAuthCredentialCleanupQoderAdoptsRefreshedCredential(t *testing.T) {
+	t.Parallel()
+	srv := newInMemoryServer(t)
+	credential := qoderIntegrationCredential(t, "cn", "cleanup-expired-token")
+	credential.ExpiresAt = time.Now().Add(-time.Hour).Unix()
+	cfg := newQoderChannel("cleanup-qoder", qoderIntegrationJSON(t, credential))
+	cfg.ModelEntries = []model.ModelEntry{{Model: "QwenTest"}}
+	created, err := srv.store.CreateConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refreshes atomic.Int32
+	qoderIntegrationClient(srv, func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/api/v1/deviceToken/refresh":
+			if refreshes.Add(1) == 1 {
+				return qoderIntegrationResponse(req, http.StatusOK, `{"device_token":"cleanup-refreshed-token","refresh_token":"cleanup-refreshed-refresh","user_id":"same-user","expires_in":3600}`), nil
+			}
+			return qoderIntegrationResponse(req, http.StatusUnauthorized, `{"error":"invalid_grant"}`), nil
+		case "/algo/api/v2/model/list":
+			return qoderIntegrationResponse(req, http.StatusOK, `{"app":[{"key":"native-key","display_name":"Qwen Test","enable":true}]}`), nil
+		default:
+			return qoderIntegrationResponse(req, http.StatusUnauthorized, `{"error":{"code":"unauthorized","message":"expired"}}`), nil
+		}
+	})
+	startContext, startResponse := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/oauth/credentials/cleanup/jobs", map[string]any{
+		"auth_type": model.AuthTypeQoderOAuth, "model": "QwenTest",
+	}))
+	srv.HandleStartOAuthCredentialCleanupJob(startContext)
+	if startResponse.Code != http.StatusAccepted {
+		t.Fatalf("start cleanup status=%d body=%s", startResponse.Code, startResponse.Body.String())
+	}
+	var started oauthCredentialCleanupJobStart
+	mustUnmarshalAPIResponseData(t, startResponse.Body.Bytes(), &started)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	streamRequest := newRequest(http.MethodGet, "/admin/oauth/credentials/cleanup/jobs/"+started.JobID+"/stream", nil).WithContext(ctx)
+	streamContext, streamResponse := newTestContext(t, streamRequest)
+	streamContext.Params = gin.Params{{Key: "id", Value: started.JobID}}
+	srv.HandleOAuthCredentialCleanupStream(streamContext)
+	completed := false
+	for line := range strings.SplitSeq(streamResponse.Body.String(), "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var event oauthCredentialCleanupEvent
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Event == "complete" {
+			completed = true
+			if event.Disabled != 1 || event.Failed != 0 || event.Skipped != 0 {
+				t.Fatalf("cleanup summary=%+v", event)
+			}
+		}
+	}
+	if !completed || refreshes.Load() != 2 {
+		t.Fatalf("completed=%v refreshes=%d events=%s", completed, refreshes.Load(), streamResponse.Body.String())
+	}
+	persisted, err := srv.store.GetConfig(context.Background(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Enabled {
+		t.Fatal("cleanup kept the channel after the refreshed credential was rejected")
+	}
+}
+
 func TestOAuthCredentialCleanupConcurrentEditKeepsCurrentChannel(t *testing.T) {
 	t.Parallel()
 	requestStarted := make(chan struct{})
@@ -1366,7 +1763,7 @@ func TestOAuthDetectionPersistsUsageAndCost(t *testing.T) {
 			srv := newInMemoryServer(t)
 			cfg := createAnthropicOAuthChannelForAdminTest(t, srv, upstream.URL)
 			var previousCost int64
-			for i := 0; i < 2; i++ {
+			for i := range 2 {
 				if mode == "scheduled" {
 					srv.runScheduledChannelCheck(context.Background(), cfg, nil, "hello")
 				} else {
@@ -1429,7 +1826,7 @@ func TestAnthropicChannelTestUsesLightweightClaudeCodeWire(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("oauth=%v/%s", oauth, tc.name), func(t *testing.T) {
 				t.Parallel()
-				srv := newInMemoryServer(t)
+				srv := newTestServer(&Server{})
 				cfg := &model.Config{Name: "anthropic-test"}
 				if oauth {
 					cfg.AuthType = model.AuthTypeAnthropicOAuth
@@ -1461,9 +1858,9 @@ func TestAnthropicChannelTestUsesLightweightClaudeCodeWire(t *testing.T) {
 					t.Fatalf("request URI=%s", req.URL.RequestURI())
 				}
 				for name, want := range map[string]string{
-					"User-Agent":                  "claude-cli/" + anthropicEffectiveCLIVersion() + " (external, cli)",
-					"X-Stainless-Package-Version": "0.128.0",
-					"X-Stainless-Runtime-Version": "v26.3.0",
+					"User-Agent":                  "claude-cli/" + anthropicCLIVersion + " (external, cli)",
+					"X-Stainless-Package-Version": anthropicStainlessPackageVersion,
+					"X-Stainless-Runtime-Version": anthropicStainlessRuntimeVersion,
 					"X-Stainless-Timeout":         "600",
 					"Accept-Encoding":             "gzip, deflate, br, zstd",
 					"x-claude-code-request-class": "",
@@ -2040,6 +2437,82 @@ func TestHandleChannelWebsocketProbeRejectsUnsupportedUpstreamWithoutHTTPFallbac
 	}
 }
 
+/**
+ * @brief 直通测试与聊天跳过不兼容 URL 时保留实际请求错误，与 URL 顺序无关。
+ * @param t 测试上下文。
+ */
+func TestChannelAdminUpstreamModePreservesAttemptError(t *testing.T) {
+	for _, endpoint := range []string{"test", "chat"} {
+		for _, order := range []string{"compatible_first", "compatible_last", "incompatible_only"} {
+			t.Run(endpoint+"/"+order, func(t *testing.T) {
+				var paths []string
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					paths = append(paths, r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Content-Encoding", "gzip")
+					_, _ = io.WriteString(w, `{"type":"message","content":[]}`)
+				}))
+				compatible := model.ChannelURL{URL: upstream.URL + "/v1/messages", Exact: true, Protocols: []string{util.ProtocolAnthropic}}
+				incompatible := model.ChannelURL{URL: upstream.URL + "/v1/responses", Exact: true, Protocols: []string{util.ProtocolCodex}}
+				urls := model.ChannelURLs{compatible, incompatible}
+				wantPaths := []string{"/v1/messages"}
+				label := "测试"
+				if endpoint == "chat" {
+					label = "对话"
+				}
+				wantError := "解码 Anthropic " + label + "响应失败: decode gzip body: gzip: invalid header"
+				wantURL := compatible.RuntimeURL()
+				switch order {
+				case "compatible_last":
+					urls = model.ChannelURLs{incompatible, compatible}
+				case "incompatible_only":
+					urls = model.ChannelURLs{incompatible}
+					wantPaths = nil
+					wantError = "URL 不支持当前协议 anthropic"
+					wantURL = incompatible.RuntimeURL()
+				}
+
+				srv := newInMemoryServer(t)
+				ctx := context.Background()
+				cfg, err := srv.store.CreateConfig(ctx, &model.Config{
+					Name: "upstream-errors", URLs: urls, ProtocolTransformMode: model.ProtocolTransformModeUpstream,
+					ModelEntries: []model.ModelEntry{{Model: "claude-sonnet-4-5"}}, Enabled: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := srv.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "sk-test"}}); err != nil {
+					t.Fatal(err)
+				}
+				channelID := strconv.FormatInt(cfg.ID, 10)
+				c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/"+endpoint, map[string]any{
+					"model": "claude-sonnet-4-5", "client_protocol": "anthropic", "content": "hello", "stream": false, "api_key": "sk-test",
+				}))
+				c.Params = gin.Params{{Key: "id", Value: channelID}}
+				if endpoint == "test" {
+					srv.HandleChannelTest(c)
+					result := mustParseAPIResponse[map[string]any](t, w.Body.Bytes()).Data
+					if result["success"] != false || result["error"] != wantError || result["base_url"] != wantURL {
+						t.Errorf("result=%+v, want error=%q base_url=%q", result, wantError, wantURL)
+					}
+					if order != "incompatible_only" && result["status_code"] != float64(http.StatusOK) {
+						t.Errorf("status_code=%v, want upstream status 200", result["status_code"])
+					}
+				} else {
+					srv.HandleChannelChat(c)
+					_, _, _, failures := parseChatFrontendEvents(t, w.Body.String())
+					if !slices.Equal(failures, []string{wantError}) {
+						t.Errorf("errors=%v, want [%s]", failures, wantError)
+					}
+				}
+				if !slices.Equal(paths, wantPaths) {
+					t.Errorf("requested paths=%v, want %v", paths, wantPaths)
+				}
+			})
+		}
+	}
+}
+
 func TestTestChannelAPI_MultiURL5xxDoesNotFallbackOrCooldownURL(t *testing.T) {
 	t.Parallel()
 	failCalls := 0
@@ -2253,6 +2726,10 @@ func TestExecuteChannelTestWithCooldown_RespectsRPMLimitWithoutCooldown(t *testi
 	}
 }
 
+/**
+ * @brief 验证管理探测的显式模型冷却规则使用实际上游模型。
+ * @param t 测试上下文。
+ */
 func TestExecuteChannelTestWithCooldown_ModelCooldownUsesSentModelKey(t *testing.T) {
 	t.Parallel()
 	const sentModel = "model-b"
@@ -2282,6 +2759,10 @@ func TestExecuteChannelTestWithCooldown_ModelCooldownUsesSentModelKey(t *testing
 			{Model: "model-b", RedirectModel: sentModel},
 			{Model: sentModel, RedirectModel: "model-d"},
 		},
+		CooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+			Enabled: true, Name: "Sent upstream model", StatusCodes: []int{http.StatusTooManyRequests},
+			Scope: model.CooldownScopeModel, Mode: model.CooldownModeFixed, CooldownSeconds: 300,
+		}}},
 		Enabled: true,
 	})
 	if err != nil {
@@ -2793,7 +3274,7 @@ func TestHandleChannelTest_CodexOAuthWithoutAPIKey(t *testing.T) {
 			t.Errorf("Accept-Encoding = %q, want none like the official Codex client", got)
 		}
 		if r.Header.Get("User-Agent") != codexUserAgent || r.Header.Get("Originator") != "codex-tui" ||
-			(r.Header.Get("Session_id") == "" && r.Header.Get("Session-Id") == "") {
+			r.Header.Get("Session-Id") == "" {
 			t.Errorf("incomplete Codex OAuth headers: %v", r.Header)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -2844,6 +3325,84 @@ func TestHandleChannelTest_CodexOAuthWithoutAPIKey(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 后台 Codex OAuth 推理测试使用服务端客户端版本，不受旧自定义版本头影响。
+ * @param t Go 测试上下文。
+ */
+func TestHandleChannelTest_CodexOAuthUsesServerClientIdentity(t *testing.T) {
+	t.Parallel()
+	for _, useWebSocket := range []bool{false, true} {
+		t.Run(fmt.Sprintf("websocket=%t", useWebSocket), func(t *testing.T) {
+			upgrader := websocket.Upgrader{}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Version"); got != codexauth.DefaultClientVersion {
+					t.Errorf("Version=%q, want %q", got, codexauth.DefaultClientVersion)
+				}
+				if got := r.Header.Get("User-Agent"); got != codexauth.DefaultUserAgent {
+					t.Errorf("User-Agent=%q, want %q", got, codexauth.DefaultUserAgent)
+				}
+				if got := websocket.IsWebSocketUpgrade(r); got != useWebSocket {
+					t.Errorf("WebSocket upgrade=%t, want %t", got, useWebSocket)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				frames := []string{
+					`{"type":"response.output_text.delta","delta":"hello"}`,
+					`{"type":"response.completed","response":{"id":"resp_identity","status":"completed"}}`,
+				}
+				if useWebSocket {
+					conn, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						t.Errorf("upgrade WebSocket: %v", err)
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					if _, _, err := conn.ReadMessage(); err != nil {
+						t.Errorf("read test request: %v", err)
+						return
+					}
+					for _, frame := range frames {
+						if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+							t.Errorf("write test response: %v", err)
+							return
+						}
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, frame := range frames {
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", frame)
+				}
+			}))
+			defer upstream.Close()
+
+			srv := newInMemoryServer(t)
+			srv.client = upstream.Client()
+			cfg := createCodexOAuthChannelForAdminTest(t, srv, upstream.URL+"/backend-api/codex/responses")
+			cfg.Websockets = useWebSocket
+			cfg.ModelEntries = []model.ModelEntry{{Model: "gpt-6.2-sol"}}
+			cfg.CustomRequestRules = &model.CustomRequestRules{Headers: []model.CustomHeaderRule{
+				{Action: model.RuleActionOverride, Name: "Version", Value: "0.159.2"},
+			}}
+			if _, err := srv.store.UpdateConfig(context.Background(), cfg.ID, cfg); err != nil {
+				t.Fatalf("update channel: %v", err)
+			}
+			channelID := fmt.Sprint(cfg.ID)
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
+				"model": "gpt-6.2-sol", "client_protocol": "codex", "stream": true,
+				"headers": map[string]string{"User-Agent": "codex-tui/0.159.2", "Version": "0.159.2"},
+			}))
+			c.Params = gin.Params{{Key: "id", Value: channelID}}
+			srv.HandleChannelTest(c)
+
+			result := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
+			if success, _ := result.Data["success"].(bool); w.Code != http.StatusOK || !result.Success || !success {
+				t.Fatalf("channel test failed: status=%d result=%+v", w.Code, result)
+			}
+		})
+	}
+}
+
 func TestHandleChannelTest_CodexOAuthWithoutQuotaHeadersLeavesUsageEmpty(t *testing.T) {
 	t.Parallel()
 	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2878,7 +3437,7 @@ func TestHandleChannelTest_CodexOAuthWithoutQuotaHeadersLeavesUsageEmpty(t *test
 
 func TestHandleChannelTest_CodexOAuthPersistsQuotaFromSSE(t *testing.T) {
 	t.Parallel()
-	const rateLimitEvent = `{"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"allowed":true,"limit_reached":false,"primary":{"used_percent":10,"window_minutes":10080,"reset_after_seconds":571277,"reset_at":1786851417},"secondary":null},"code_review_rate_limits":null,"additional_rate_limits":{"GPT-5.3-Codex-Spark":{"allowed":true,"limit_reached":false,"primary":{"used_percent":0,"window_minutes":10080,"reset_after_seconds":604800,"reset_at":1786884940},"secondary":null}},"credits":{"has_credits":false,"unlimited":false,"balance":"0"},"promo":null}`
+	const rateLimitEvent = `{"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"allowed":true,"limit_reached":false,"primary":{"used_percent":10,"window_minutes":10080,"reset_after_seconds":571277,"reset_at":1786851417},"secondary":null},"code_review_rate_limits":null,"additional_rate_limits":{"gpt-reserve":{"allowed":true,"limit_reached":false,"primary":{"used_percent":0,"window_minutes":10080,"reset_after_seconds":604800,"reset_at":1786884940},"secondary":null}},"credits":{"has_credits":false,"unlimited":false,"balance":"0"},"promo":null}`
 	resetAt := time.Now().Add(24 * time.Hour).Unix()
 	currentRateLimitEvent := strings.NewReplacer("1786851417", strconv.FormatInt(resetAt, 10), "1786884940", strconv.FormatInt(resetAt, 10)).Replace(rateLimitEvent)
 	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2931,8 +3490,8 @@ func TestHandleChannelTest_CodexOAuthPersistsQuotaFromSSE(t *testing.T) {
 		if window.Family == oauthcost.FamilyCodex && cost.StandardCostMicroUSD <= 0 {
 			t.Fatalf("first detection cost was lost: %+v", window)
 		}
-		if window.Family == oauthcost.FamilySpark && cost.StandardCostMicroUSD != 0 {
-			t.Fatalf("non-Spark detection charged Spark window: %+v", window)
+		if window.Family == oauthcost.FamilyCodexReserve && cost.StandardCostMicroUSD != 0 {
+			t.Fatalf("main-model detection charged reserve window: %+v", window)
 		}
 	}
 	primary := credential.PassiveUsage.Windows[0]
@@ -2941,7 +3500,7 @@ func TestHandleChannelTest_CodexOAuthPersistsQuotaFromSSE(t *testing.T) {
 		t.Fatalf("persisted Codex primary SSE quota window = %#v", primary)
 	}
 	additional := credential.PassiveUsage.Windows[1]
-	if additional.Scope != "gpt-5.3-codex-spark" || additional.LimitName != "GPT-5.3-Codex-Spark" ||
+	if additional.Scope != "gpt-reserve" || additional.LimitName != "gpt-reserve" ||
 		additional.Kind != "primary" || additional.UsedPercent != 0 ||
 		additional.LimitWindowSeconds != 10080*60 || additional.ResetAt != resetAt {
 		t.Fatalf("persisted Codex additional SSE quota window = %#v", additional)
@@ -2969,7 +3528,7 @@ func TestHandleChannelTest_CodexReserveAliasPreservesQuotaCost(t *testing.T) {
 		{name: "SSE metered limit", active: "gpt-reserve", transport: "sse"},
 		{name: "SSE metered without additional block", active: "gpt-reserve", transport: "sse", noReserveBlock: true},
 		{name: "SSE metered with skewed generic reset", active: "gpt-reserve", transport: "sse", genericResetSkew: 1},
-		{name: "SSE metered by internal codename", active: "codex_bengalfox", transport: "sse"},
+		{name: "SSE metered by unknown identity with named reserve", active: "unknown_limit", transport: "sse"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := time.Now().UTC().Add(-time.Minute)
@@ -3071,6 +3630,10 @@ func TestHandleChannelTest_CodexReserveAliasPreservesQuotaCost(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 管理测试使用 OAuth 凭据，并在出站前中和 Anthropic 测试模板的身份句。
+ * @param t 测试上下文。
+ */
 func TestHandleChannelTest_AntigravityOAuthWithoutAPIKey(t *testing.T) {
 	t.Parallel()
 	var upstreamBody []byte
@@ -3090,7 +3653,7 @@ func TestHandleChannelTest_AntigravityOAuthWithoutAPIKey(t *testing.T) {
 	created := createAntigravityOAuthChannelForAdminTest(t, srv, upstream.URL)
 	channelID := fmt.Sprintf("%d", created.ID)
 	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
-		"model": "gemini-3-flash", "client_protocol": "openai", "stream": false, "content": "hello",
+		"model": "gemini-3-flash", "client_protocol": "anthropic", "stream": false, "content": "hello",
 	}))
 	c.Params = gin.Params{{Key: "id", Value: channelID}}
 	srv.HandleChannelTest(c)
@@ -3108,69 +3671,271 @@ func TestHandleChannelTest_AntigravityOAuthWithoutAPIKey(t *testing.T) {
 	if gjson.GetBytes(upstreamBody, "project").String() != "gravity-admin-project" || gjson.GetBytes(upstreamBody, "request.contents").Array() == nil {
 		t.Fatalf("invalid Antigravity request envelope: %s", upstreamBody)
 	}
+	parts := gjson.GetBytes(upstreamBody, "request.systemInstruction.parts").Array()
+	if len(parts) != 3 || parts[1].Get("text").String() != "You are an AI agent." ||
+		parts[2].Get("text").String() != "Answer the user's questions clearly and help with software engineering tasks." {
+		t.Fatalf("Anthropic test identity not neutralized or instructions changed: %s", upstreamBody)
+	}
 	if got, _ := resp.Data["total_keys"].(float64); got != 0 {
 		t.Fatalf("total_keys=%v, want 0", resp.Data["total_keys"])
 	}
 }
 
-func TestHandleChannelTest_AntigravityNonStreamMalformedFunctionCall(t *testing.T) {
+/**
+ * @brief 验证管理检测用实际出站凭证处理 Antigravity 账号验证错误。
+ * @param t 测试上下文。
+ */
+func TestHandleChannelTest_AntigravityValidationCredentialReplacement(t *testing.T) {
 	t.Parallel()
-	for _, clientProtocol := range []string{"openai", "anthropic", "codex", "gemini"} {
-		t.Run(clientProtocol, func(t *testing.T) {
+	const rejection = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`
+	for _, tc := range []struct {
+		name           string
+		stream         bool
+		inBand         bool
+		replaceAccount bool
+	}{
+		{name: "HTTP access token rotation"},
+		{name: "HTTP account replacement", replaceAccount: true},
+		{name: "HTTP 200 access token rotation", inBand: true},
+		{name: "HTTP 200 account replacement", inBand: true, replaceAccount: true},
+		{name: "SSE access token rotation", stream: true},
+		{name: "SSE account replacement", stream: true, replaceAccount: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"response":{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":5,"totalTokenCount":14}}}`)
-			}))
 			srv := newInMemoryServer(t)
+			var channel *model.Config
+			var renewed string
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer at-gravity-admin" {
+					t.Error("channel test did not use the original access token")
+				}
+				updated, err := srv.store.CompareAndSwapOAuthCredential(r.Context(), channel.ID, channel.GetAuthType(), channel.OAuthCredential, renewed)
+				if err != nil || !updated {
+					t.Errorf("concurrent credential update=%t err=%v", updated, err)
+				}
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: "+rejection+"\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if !tc.inBand {
+					w.WriteHeader(http.StatusForbidden)
+				}
+				_, _ = io.WriteString(w, rejection)
+			}))
+			t.Cleanup(upstream.Close)
 			srv.antigravityClient = upstream.Client()
-			created := createAntigravityOAuthChannelForAdminTest(t, srv, upstream.URL)
-			created.ModelEntries = append(created.ModelEntries, model.ModelEntry{Model: "gemini-other"})
-			ctx := context.Background()
-			if _, err := srv.store.UpdateConfig(ctx, created.ID, created); err != nil {
-				t.Fatal(err)
+			channel = createAntigravityOAuthChannelForAdminTest(t, srv, upstream.URL)
+			renewed = string(setJSONValue([]byte(channel.OAuthCredential), "access_token", "renewed-at"))
+			wantAction := "channel_cooldown_applied"
+			if tc.replaceAccount {
+				renewed = string(setJSONValue([]byte(renewed), "refresh_token", "another-rt"))
+				wantAction = "credential_changed_no_cooldown"
 			}
-			channelID := fmt.Sprintf("%d", created.ID)
+			channelID := fmt.Sprintf("%d", channel.ID)
 			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
-				"model": "gemini-3-flash", "client_protocol": clientProtocol, "stream": false, "content": "hello",
+				"model": "gemini-3-flash", "client_protocol": "gemini", "stream": tc.stream, "content": "hello",
 			}))
 			c.Params = gin.Params{{Key: "id", Value: channelID}}
 			srv.HandleChannelTest(c)
-			if w.Code != http.StatusOK {
-				t.Fatalf("admin status=%d body=%s", w.Code, w.Body.String())
-			}
+
 			resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
-			if success, _ := resp.Data["success"].(bool); success || resp.Data["status_code"] != float64(http.StatusBadGateway) || resp.Data["upstream_status_code"] != float64(http.StatusOK) {
-				t.Fatalf("malformed generation reported as success: %+v", resp.Data)
+			status, _ := getResultInt(resp.Data["status_code"])
+			if !resp.Success || resp.Data["success"] != false || status != http.StatusForbidden ||
+				resp.Data["cooldown_action"] != wantAction || resp.Data["error"] != "Verify your account to continue." {
+				t.Fatalf("channel test result=%+v, want failed validation and %q", resp.Data, wantAction)
 			}
-			if resp.Data["cooldown_action"] != "model_cooldown_applied" || resp.Data["error"] != "Antigravity returned MALFORMED_FUNCTION_CALL" {
-				t.Fatalf("failure classification=%+v", resp.Data)
+			if tc.inBand {
+				upstreamStatus, _ := getResultInt(resp.Data["upstream_status_code"])
+				if upstreamStatus != http.StatusOK || resp.Data["upstream_response_body"] != rejection {
+					t.Fatalf("channel test lost the original HTTP status or response: %+v", resp.Data)
+				}
 			}
-			if gjson.Get(fmt.Sprint(resp.Data["raw_response"]), "error.code").String() != "malformed_function_call" {
-				t.Fatalf("missing structured error: %+v", resp.Data)
-			}
-			if cost, _ := resp.Data["cost_usd"].(float64); cost != 0 {
-				t.Fatalf("failed generation charged %v", cost)
-			}
-			cooldowns, err := srv.store.GetAllModelCooldowns(ctx)
+			current, err := srv.store.GetConfig(t.Context(), channel.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if until := cooldowns[created.ID]["gemini-3-flash"]; !until.After(time.Now()) || len(cooldowns[created.ID]) != 1 {
-				t.Fatalf("model cooldowns=%v", cooldowns[created.ID])
-			}
-			stored, err := srv.store.GetConfig(ctx, created.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if time.Unix(stored.CooldownUntil, 0).After(time.Now()) {
-				t.Fatalf("channel unexpectedly cooled until %d", stored.CooldownUntil)
+			if !current.Enabled || current.OAuthCredential != renewed || (current.CooldownUntil > time.Now().Unix()) == tc.replaceAccount {
+				t.Fatalf("enabled=%t credential changed=%t cooldown=%d", current.Enabled, current.OAuthCredential != renewed, current.CooldownUntil)
 			}
 		})
 	}
 }
 
-func TestHandleChannelTest_AntigravityCapacityUsesProviderFallbackPolicy(t *testing.T) {
+/**
+ * @brief 验证 Antigravity 管理测试处理非流式 2xx 内嵌限流，忽略其传输响应头中的 Retry-After。
+ * @param t 测试上下文。
+ */
+func TestHandleChannelTest_AntigravityInBandRateLimit(t *testing.T) {
+	t.Parallel()
+	const rejection = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Capacity temporarily unavailable"}}`
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1200")
+		_, _ = io.WriteString(w, rejection)
+	}))
+	srv := newInMemoryServer(t)
+	srv.antigravityClient = upstream.Client()
+	channel := createAntigravityOAuthChannelForAdminTest(t, srv, upstream.URL)
+	channelID := fmt.Sprintf("%d", channel.ID)
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
+		"model": "gemini-3-flash", "client_protocol": "gemini", "stream": false, "content": "hello",
+	}))
+	c.Params = gin.Params{{Key: "id", Value: channelID}}
+	start := time.Now()
+	srv.HandleChannelTest(c)
+	resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
+	status, _ := getResultInt(resp.Data["status_code"])
+	upstreamStatus, _ := getResultInt(resp.Data["upstream_status_code"])
+	if !resp.Success || resp.Data["success"] != false || status != http.StatusTooManyRequests || upstreamStatus != http.StatusOK ||
+		resp.Data["error"] != "Capacity temporarily unavailable" || resp.Data["upstream_response_body"] != rejection {
+		t.Fatalf("channel test result=%+v", resp.Data)
+	}
+	cooldowns, err := srv.store.GetAllModelCooldowns(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := cooldowns[channel.ID]["gemini-3-flash"]
+	if until.Before(start) || until.After(start.Add(10*time.Minute)) {
+		t.Fatalf("model cooldown=%v, want normal initial cooldown", until)
+	}
+}
+
+/**
+ * @brief 管理测试按代理语义拒绝 Gemini 零输出异常，保留原生及转换后的部分正文。
+ * @param t 测试上下文。
+ */
+func TestHandleChannelTest_GeminiNonStreamZeroOutput(t *testing.T) {
+	t.Parallel()
+	for _, provider := range []string{"gemini", "antigravity"} {
+		t.Run(provider, func(t *testing.T) {
+			t.Parallel()
+			srv := newInMemoryServer(t)
+			reasons := []string{"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE"}
+			if provider == "antigravity" {
+				reasons = append(reasons, "empty-response")
+			}
+			for _, clientProtocol := range []string{"openai", "anthropic", "codex", "gemini"} {
+				for _, reason := range reasons {
+					for _, text := range []string{"", "partial"} {
+						if reason == "empty-response" && text != "" {
+							continue
+						}
+						t.Run(clientProtocol+"/"+reason+"/"+text, func(t *testing.T) {
+							upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+								w.Header().Set("Content-Type", "application/json")
+								payload := fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"text":%q}]},"finishReason":%q}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":5,"totalTokenCount":14}}`, text, reason)
+								if reason == "empty-response" {
+									payload = "{ \t\r\n }"
+								}
+								if provider == "antigravity" {
+									payload = `{"response":` + payload + `}`
+								}
+								_, _ = io.WriteString(w, payload)
+							}))
+							ctx := t.Context()
+							var created *model.Config
+							if provider == "antigravity" {
+								created = createAntigravityOAuthChannelForAdminTest(t, srv, upstream.URL)
+							} else {
+								var err error
+								created, err = srv.store.CreateConfigWithAPIKeys(ctx, &model.Config{
+									Name: "gemini-admin-test", URLs: model.ChannelURLs{{URL: upstream.URL, Protocols: []string{util.ProtocolGemini}}},
+									ProtocolTransformMode: model.ProtocolTransformModeLocal, ModelEntries: []model.ModelEntry{{Model: "gemini-3-flash"}}, Enabled: true,
+								}, []*model.APIKey{{APIKey: "sk-test-key"}})
+								if err != nil {
+									t.Fatal(err)
+								}
+							}
+							t.Cleanup(func() {
+								if err := srv.store.DeleteConfig(context.Background(), created.ID); err != nil {
+									t.Fatalf("delete channel %d: %v", created.ID, err)
+								}
+								srv.removeDeletedChannelRuntimeState(created)
+							})
+							created.ModelEntries = append(created.ModelEntries, model.ModelEntry{Model: "gemini-other"})
+							if _, err := srv.store.UpdateConfig(ctx, created.ID, created); err != nil {
+								t.Fatal(err)
+							}
+							channelID := fmt.Sprintf("%d", created.ID)
+							c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
+								"model": "gemini-3-flash", "client_protocol": clientProtocol, "stream": false, "content": "hello",
+							}))
+							c.Params = gin.Params{{Key: "id", Value: channelID}}
+							srv.HandleChannelTest(c)
+							if w.Code != http.StatusOK {
+								t.Fatalf("admin status=%d body=%s", w.Code, w.Body.String())
+							}
+							resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
+							success, _ := resp.Data["success"].(bool)
+							cooldowns, err := srv.store.GetAllModelCooldowns(ctx)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if text != "" {
+								incomplete := clientProtocol == "codex" && reason != "UNEXPECTED_TOOL_CALL"
+								if success == incomplete || resp.Data["response_text"] != text || resp.Data["status_code"] != float64(http.StatusOK) {
+									t.Fatalf("partial answer lost: %+v", resp.Data)
+								}
+								if incomplete {
+									apiResponse, _ := resp.Data["api_response"].(map[string]any)
+									if apiResponse["status"] != "incomplete" {
+										t.Fatalf("partial response status changed: %+v", apiResponse)
+									}
+								} else if len(cooldowns[created.ID]) != 0 {
+									t.Fatalf("partial answer caused cooldown: %v", cooldowns[created.ID])
+								}
+								return
+							}
+							if success || resp.Data["status_code"] != float64(http.StatusBadGateway) || resp.Data["upstream_status_code"] != float64(http.StatusOK) {
+								t.Fatalf("zero output reported as success: %+v", resp.Data)
+							}
+							wantError := "Gemini response finished with " + reason
+							if reason == "empty-response" {
+								wantError = "Antigravity returned an empty response object"
+							}
+							if resp.Data["cooldown_action"] != "model_cooldown_applied" || resp.Data["error"] != wantError {
+								t.Fatalf("failure classification=%+v", resp.Data)
+							}
+							if gjson.Get(fmt.Sprint(resp.Data["raw_response"]), "error.code").String() != "gemini_zero_output" {
+								t.Fatalf("missing structured error: %+v", resp.Data)
+							}
+							if cost, _ := resp.Data["cost_usd"].(float64); cost != 0 {
+								t.Fatalf("failed generation charged %v", cost)
+							}
+							if until := cooldowns[created.ID]["gemini-3-flash"]; !until.After(time.Now()) || len(cooldowns[created.ID]) != 1 {
+								t.Fatalf("model cooldowns=%v", cooldowns[created.ID])
+							}
+							stored, err := srv.store.GetConfig(ctx, created.ID)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if time.Unix(stored.CooldownUntil, 0).After(time.Now()) {
+								t.Fatalf("channel unexpectedly cooled until %d", stored.CooldownUntil)
+							}
+						})
+					}
+				}
+			}
+		})
+	}
+}
+
+/**
+ * @brief 模拟已显式配置的 Antigravity 主备地址。
+ */
+const (
+	antigravityAdminPrimaryURL  = "https://antigravity-primary.example"  ///< 容量错误的首选地址。
+	antigravityAdminFallbackURL = "https://antigravity-fallback.example" ///< 管理端可重试的备用地址。
+)
+
+/**
+ * @brief 验证管理测试在自定义上游遇到容量错误时切换到已配置的备用地址。
+ * @param t 测试上下文。
+ */
+func TestHandleChannelTest_AntigravityCapacityUsesCustomFallback(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var baseURLs []string
@@ -3185,12 +3950,10 @@ func TestHandleChannelTest_AntigravityCapacityUsesProviderFallbackPolicy(t *test
 		status := http.StatusOK
 		contentType := "application/json"
 		body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"fallback test answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}}`
-		if baseURL == antigravityDailyBaseURL {
+		if baseURL == antigravityAdminPrimaryURL {
 			status = http.StatusServiceUnavailable
 			body = antigravityCapacityBodyForAdminTest
-		} else if baseURL == antigravityProdBaseURL {
-			t.Fatalf("production Antigravity URL was called: %s", baseURL)
-		} else if baseURL != antigravitySandboxDailyBaseURL {
+		} else if baseURL != antigravityAdminFallbackURL {
 			t.Fatalf("unexpected Antigravity fallback URL: %s", baseURL)
 		}
 		return &http.Response{
@@ -3203,7 +3966,7 @@ func TestHandleChannelTest_AntigravityCapacityUsesProviderFallbackPolicy(t *test
 
 	srv := newInMemoryServer(t)
 	srv.antigravityClient = client
-	created := createAntigravityOAuthChannelForAdminTest(t, srv, antigravityDailyBaseURL)
+	created := createAntigravityOAuthChannelForAdminTest(t, srv, antigravityAdminPrimaryURL, antigravityAdminFallbackURL)
 	channelID := fmt.Sprintf("%d", created.ID)
 	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
 		"model": "gemini-3-flash", "client_protocol": "gemini", "stream": false, "content": "hello",
@@ -3226,7 +3989,7 @@ func TestHandleChannelTest_AntigravityCapacityUsesProviderFallbackPolicy(t *test
 	gotURLs := append([]string(nil), baseURLs...)
 	gotTimes := append([]time.Time(nil), requestTimes...)
 	mu.Unlock()
-	wantURLs := []string{antigravityDailyBaseURL, antigravitySandboxDailyBaseURL}
+	wantURLs := []string{antigravityAdminPrimaryURL, antigravityAdminFallbackURL}
 	if !slices.Equal(gotURLs, wantURLs) {
 		t.Fatalf("Antigravity test URLs=%v, want %v", gotURLs, wantURLs)
 	}
@@ -3235,14 +3998,54 @@ func TestHandleChannelTest_AntigravityCapacityUsesProviderFallbackPolicy(t *test
 	}
 }
 
+/**
+ * @brief 验证默认地址的容量错误仅冷却模型一次，并保留真实 HTTP 状态。
+ * @param t 测试上下文。
+ */
 func TestHandleChannelTest_AntigravityCapacityExhaustionAppliesCooldownOnce(t *testing.T) {
 	t.Parallel()
+	t.Run("HTTP 503", func(t *testing.T) {
+		testHandleChannelAntigravityCapacityExhausted(t, http.StatusServiceUnavailable, "", util.ServerErrorInitialCooldown)
+	})
+	t.Run("HTTP 503 with Retry-After date", func(t *testing.T) {
+		const delay = 45 * time.Second
+		retryAfter := time.Now().UTC().Add(delay).Format(http.TimeFormat)
+		testHandleChannelAntigravityCapacityExhausted(t, http.StatusServiceUnavailable, retryAfter, delay)
+	})
+	t.Run("HTTP 200 with error ignores Retry-After", func(t *testing.T) {
+		testHandleChannelAntigravityCapacityExhausted(t, http.StatusOK, "300", util.ServerErrorInitialCooldown)
+	})
+}
+
+/**
+ * @brief 通过管理测试入口检查 daily 容量失败后的响应状态与模型冷却。
+ * @param t 测试上下文。
+ * @param status 上游 HTTP 状态。
+ * @param retryAfter 上游响应头；为空不发送。
+ * @param wantCooldown 预期冷却时长。
+ */
+func testHandleChannelAntigravityCapacityExhausted(t *testing.T, status int, retryAfter string, wantCooldown time.Duration) {
+	t.Helper()
 	var calls atomic.Int32
 	client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
+		baseURL := req.URL.Scheme + "://" + req.URL.Host
+		if baseURL != antigravityDailyBaseURL {
+			t.Errorf("unexpected Antigravity default URL: %s", baseURL)
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Sandbox Service Lockdown"}}`)),
+				Request:    req,
+			}, nil
+		}
+		headers := http.Header{"Content-Type": []string{"application/json"}}
+		if retryAfter != "" {
+			headers.Set("Retry-After", retryAfter)
+		}
 		return &http.Response{
-			StatusCode: http.StatusServiceUnavailable,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			StatusCode: status,
+			Header:     headers,
 			Body:       io.NopCloser(strings.NewReader(antigravityCapacityBodyForAdminTest)),
 			Request:    req,
 		}, nil
@@ -3262,22 +4065,29 @@ func TestHandleChannelTest_AntigravityCapacityExhaustionAppliesCooldownOnce(t *t
 	if got, _ := resp.Data["status_code"].(float64); got != http.StatusTooManyRequests {
 		t.Fatalf("status_code=%v data=%+v", resp.Data["status_code"], resp.Data)
 	}
-	if got, _ := resp.Data["retry_strategy"].(string); got != "model_capacity_retry_1" {
+	if got, _ := getResultInt(resp.Data["upstream_status_code"]); got != status {
+		t.Fatalf("upstream_status_code=%d, want %d, data=%+v", got, status, resp.Data)
+	}
+	if got, ok := resp.Data["retry_strategy"]; ok {
 		t.Fatalf("retry_strategy=%q data=%+v", got, resp.Data)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("capacity calls=%d, want 2", got)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("capacity calls=%d, want 1", got)
 	}
 	cooldowns, err := srv.store.GetAllModelCooldowns(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	remaining := time.Until(cooldowns[created.ID]["gemini-3-flash"])
-	if remaining < util.ServerErrorInitialCooldown-10*time.Second || remaining > util.ServerErrorInitialCooldown+2*time.Second {
-		t.Fatalf("capacity cooldown remaining=%v, want one %v cooldown", remaining, util.ServerErrorInitialCooldown)
+	if remaining < wantCooldown-10*time.Second || remaining > wantCooldown+2*time.Second {
+		t.Fatalf("capacity cooldown remaining=%v, want one %v cooldown", remaining, wantCooldown)
 	}
 }
 
+/**
+ * @brief 反重力模型不存在时仅冷却模型，明确 model_not_found 也不能直接返回而跳过冷却。
+ * @param t 测试上下文。
+ */
 func TestHandleChannelTest_AntigravityNotFoundCoolsModelNotChannel(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{model.ProtocolTransformModeLocal, model.ProtocolTransformModeAuto, model.ProtocolTransformModeUpstream} {
@@ -3286,6 +4096,10 @@ func TestHandleChannelTest_AntigravityNotFoundCoolsModelNotChannel(t *testing.T)
 			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusNotFound)
+				if mode == model.ProtocolTransformModeAuto {
+					_, _ = io.WriteString(w, `{"error":{"code":"model_not_found","message":"model not found"}}`)
+					return
+				}
 				_, _ = io.WriteString(w, `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`)
 			}))
 			t.Cleanup(upstream.Close)
@@ -3894,93 +4708,54 @@ func TestHandleChannelTest_AllowsDisabledConfiguredModel(t *testing.T) {
 	}
 }
 
-func TestHandleChannelTest_RejectsMissingClientProtocol(t *testing.T) {
+/**
+ * @brief 验证客户端协议缺失或未知时渠道检测返回 400 且不请求上游
+ * @param t 测试上下文
+ */
+func TestHandleChannelTest_RejectsInvalidClientProtocol(t *testing.T) {
 	t.Parallel()
-	var gotPath string
+	for name, payload := range map[string]map[string]any{
+		"missing": {"model": "gpt-4.1"},
+		"unknown": {"model": "gpt-4.1", "client_protocol": "unknown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var upstreamCalls atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls.Add(1)
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-test","choices":[{"message":{"content":"ok"}}]}`))
+			}))
 
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"chatcmpl-test","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
-	}))
-	defer upstream.Close()
+			srv := newInMemoryServer(t)
+			srv.client = upstream.Client()
+			ctx := context.Background()
 
-	srv := newInMemoryServer(t)
-	srv.client = upstream.Client()
-	ctx := context.Background()
+			created, err := srv.store.CreateConfig(ctx, &model.Config{
+				Name:         "invalid-client-protocol",
+				URLs:         model.ChannelURLs{{URL: upstream.URL}},
+				Priority:     1,
+				ModelEntries: []model.ModelEntry{{Model: "gpt-4.1"}},
+				Enabled:      true,
+			})
+			if err != nil {
+				t.Fatalf("CreateConfig failed: %v", err)
+			}
+			if err := srv.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: created.ID, KeyIndex: 0, APIKey: "sk-test-key"}}); err != nil {
+				t.Fatalf("CreateAPIKeysBatch failed: %v", err)
+			}
 
-	created, err := srv.store.CreateConfig(ctx, &model.Config{
-		Name:                  "default-protocol-transform-openai",
-		URLs:                  model.ChannelURLs{{URL: upstream.URL}},
-		Priority:              1,
-		ProtocolTransformMode: model.ProtocolTransformModeUpstream,
-		ModelEntries:          []model.ModelEntry{{Model: "gpt-4.1"}},
-		Enabled:               true,
-	})
-	if err != nil {
-		t.Fatalf("CreateConfig failed: %v", err)
-	}
-	if err := srv.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: created.ID, KeyIndex: 0, APIKey: "sk-test-key"}}); err != nil {
-		t.Fatalf("CreateAPIKeysBatch failed: %v", err)
-	}
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/test", created.ID), payload))
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", created.ID)}}
 
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/test", created.ID), map[string]any{
-		"model": "gpt-4.1",
-	}))
-	c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", created.ID)}}
+			srv.HandleChannelTest(c)
 
-	srv.HandleChannelTest(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusBadRequest, w.Body.String())
-	}
-	if gotPath != "" {
-		t.Fatalf("missing client protocol must not reach upstream, path=%q", gotPath)
-	}
-}
-
-func TestHandleChannelTest_RejectsUnknownClientProtocol(t *testing.T) {
-	t.Parallel()
-	failCalls := 0
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		failCalls++
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"chatcmpl-test","choices":[{"message":{"content":"ok"}}]}`))
-	}))
-	defer upstream.Close()
-
-	srv := newInMemoryServer(t)
-	srv.client = upstream.Client()
-	ctx := context.Background()
-
-	created, err := srv.store.CreateConfig(ctx, &model.Config{
-		Name:         "unsupported-protocol-transform-openai",
-		URLs:         model.ChannelURLs{{URL: upstream.URL}},
-		Priority:     1,
-		ModelEntries: []model.ModelEntry{{Model: "gpt-4.1"}},
-		Enabled:      true,
-	})
-	if err != nil {
-		t.Fatalf("CreateConfig failed: %v", err)
-	}
-	if err := srv.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: created.ID, KeyIndex: 0, APIKey: "sk-test-key"}}); err != nil {
-		t.Fatalf("CreateAPIKeysBatch failed: %v", err)
-	}
-
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/test", created.ID), map[string]any{
-		"model":           "gpt-4.1",
-		"client_protocol": "unknown",
-	}))
-	c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", created.ID)}}
-
-	srv.HandleChannelTest(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusBadRequest, w.Body.String())
-	}
-	if failCalls != 0 {
-		t.Fatalf("expected no upstream request, failCalls=%d", failCalls)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusBadRequest, w.Body.String())
+			}
+			if got := upstreamCalls.Load(); got != 0 {
+				t.Fatalf("invalid client protocol must not reach upstream, calls=%d", got)
+			}
+		})
 	}
 }
 
@@ -4295,7 +5070,6 @@ func TestHandleChannelTest_AutoModePrioritizesAutomaticURLBeforeDeclaredConversi
 
 	srv := newInMemoryServer(t)
 	srv.client = automatic.Client()
-	srv.urlSelector = nil
 	ctx := context.Background()
 	created, err := srv.store.CreateConfig(ctx, &model.Config{
 		Name: "channel-test-auto-original-first",
@@ -5138,7 +5912,11 @@ func TestHandleChannelTest_FailedAPI(t *testing.T) {
 	}
 }
 
-func TestHandleChannelTest_HonorsRequestedKeyIndexEvenIfCooled(t *testing.T) {
+/**
+ * @brief 显式索引可测试已冷却或禁用的 Key，成功后不会解除禁用。
+ * @param t 测试上下文。
+ */
+func TestHandleChannelTest_HonorsRequestedKeyIndexEvenIfCooledOrDisabled(t *testing.T) {
 	t.Parallel()
 	mockResp := `{
 		"id": "msg_test",
@@ -5182,44 +5960,53 @@ func TestHandleChannelTest_HonorsRequestedKeyIndexEvenIfCooled(t *testing.T) {
 	}
 
 	channelID := fmt.Sprintf("%d", created.ID)
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
+	request := map[string]any{
 		"model":           "claude-3-5-sonnet",
 		"client_protocol": "anthropic",
 		"key_index":       0,
-	}))
-	c.Params = gin.Params{{Key: "id", Value: channelID}}
+	}
+	testRequestedKey := func(t *testing.T) {
+		t.Helper()
+		gotAuth = ""
+		c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", request))
+		c.Params = gin.Params{{Key: "id", Value: channelID}}
+		srv.HandleChannelTest(c)
 
-	srv.HandleChannelTest(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusOK, w.Body.String())
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusOK, w.Body.String())
+		}
+		resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
+		if resp.Data["success"] != true {
+			t.Fatalf("data.success=false, data=%+v", resp.Data)
+		}
+		if gotAuth != "Bearer sk-cooled" {
+			t.Fatalf("Authorization=%q, want Bearer sk-cooled", gotAuth)
+		}
+		if resp.Data["tested_key_index"] != float64(0) {
+			t.Fatalf("tested_key_index=%v, want 0", resp.Data["tested_key_index"])
+		}
 	}
-	resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
-	if dataSuccess, _ := resp.Data["success"].(bool); !dataSuccess {
-		t.Fatalf("data.success=false, data=%+v", resp.Data)
-	}
-	if gotAuth != "Bearer sk-cooled" {
-		t.Fatalf("Authorization=%q, want Bearer sk-cooled (requested key must be honored even if cooled)", gotAuth)
-	}
-	if gotIndex, _ := resp.Data["tested_key_index"].(float64); gotIndex != 0 {
-		t.Fatalf("tested_key_index=%v, want 0", resp.Data["tested_key_index"])
-	}
+	t.Run("cooled", testRequestedKey)
 	if err := srv.store.SetAPIKeyDisabled(ctx, created.ID, 0, true); err != nil {
 		t.Fatalf("SetAPIKeyDisabled failed: %v", err)
 	}
-	gotAuth = ""
-	c, w = newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", map[string]any{
-		"model": "claude-3-5-sonnet", "client_protocol": "anthropic",
-		"key_index": 0, "api_key": "sk-cooled",
-	}))
-	c.Params = gin.Params{{Key: "id", Value: channelID}}
-	srv.HandleChannelTest(c)
-	resp = mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
-	if w.Code != http.StatusOK || resp.Data["success"] != true || gotAuth != "Bearer sk-cooled" {
-		t.Fatalf("explicit disabled Key test status=%d auth=%q body=%s", w.Code, gotAuth, w.Body.String())
+	t.Run("disabled", testRequestedKey)
+	request["api_key"] = "sk-cooled"
+	t.Run("disabled_with_request_key", testRequestedKey)
+
+	keys, err := srv.store.GetAPIKeys(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetAPIKeys failed: %v", err)
+	}
+	if len(keys) != 2 || keys[0].KeyIndex != 0 || !keys[0].Disabled {
+		t.Fatal("manual test changed the persisted disabled Key")
 	}
 }
 
+/**
+ * @brief 自动选 Key 时跳过禁用项和不匹配测试模型的 Key。
+ * @param t 测试上下文。
+ */
 func TestHandleChannelTest_OmittedKeyIndexSelectsModelCompatibleKey(t *testing.T) {
 	t.Parallel()
 	mockResp := `{
@@ -5248,8 +6035,9 @@ func TestHandleChannelTest_OmittedKeyIndexSelectsModelCompatibleKey(t *testing.T
 		t.Fatalf("CreateConfig: %v", err)
 	}
 	if err := srv.store.CreateAPIKeysBatch(ctx, []*model.APIKey{
-		{ChannelID: created.ID, KeyIndex: 0, APIKey: "sk-gpt", AllowedModels: []string{"gpt-5"}},
+		{ChannelID: created.ID, KeyIndex: 0, APIKey: "sk-gpt", AllowedModels: []string{"gpt-5"}, Priority: 1},
 		{ChannelID: created.ID, KeyIndex: 1, APIKey: "sk-claude", AllowedModels: []string{"claude-haiku-4-5-20251001"}},
+		{ChannelID: created.ID, KeyIndex: 2, APIKey: "sk-disabled", AllowedModels: []string{"claude-haiku-4-5-20251001"}, Priority: 1, Disabled: true},
 	}); err != nil {
 		t.Fatalf("CreateAPIKeysBatch: %v", err)
 	}
@@ -5278,9 +6066,10 @@ func TestHandleChannelTest_OmittedKeyIndexSelectsModelCompatibleKey(t *testing.T
 	}
 }
 
-// TestHandleChannelTest_RejectsUnknownKeyIndex 验证：请求一个不存在的 key_index 时直接报错，
-// 不再静默回退到其他可用 Key（既往会调用 SelectAvailableKey）。配合 HonorsRequestedKeyIndexEvenIfCooled
-// 共同保证"显式 key_index 即真"语义。
+/**
+ * @brief 指定不存在的 key_index 时返回失败，禁止改测其他 Key。
+ * @param t 测试上下文。
+ */
 func TestHandleChannelTest_RejectsUnknownKeyIndex(t *testing.T) {
 	t.Parallel()
 	srv := newInMemoryServer(t)
@@ -5713,67 +6502,67 @@ func TestHandleChannelTest_CodexJSONFailedResponseShouldBeFailure(t *testing.T) 
 	}
 }
 
-func TestHandleChannelTest_StringAPIErrorShouldExposeUpstreamMessage(t *testing.T) {
+/**
+ * @brief 验证普通渠道管理探测保留上游限流状态和正文，并仅冷却被测 Key。
+ * @param t 测试上下文。
+ */
+func TestHandleChannelTest_RateLimitPreservesUpstreamMessageAndCoolsKey(t *testing.T) {
 	t.Parallel()
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{
-			"error":"由于负载过高，为了尽量保证用户体验，本站已开启限流，当前用户本周无法使用，请下周重试",
-			"type":"error"
-		}`))
-	}))
-	defer upstream.Close()
+	const stringError = "由于负载过高，为了尽量保证用户体验，本站已开启限流，当前用户本周无法使用，请下周重试"
+	for _, tc := range []struct {
+		name, body, message string
+		status              int
+	}{
+		{name: "HTTP 429 string error", status: http.StatusTooManyRequests,
+			body: `{"error":"` + stringError + `","type":"error"}`, message: stringError},
+		{name: "HTTP 200 with embedded 429", status: http.StatusOK,
+			body: `{"error":{"status":429,"type":"rate_limit_error","message":"Too many requests"}}`, message: "Too many requests"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			srv := newInMemoryServer(t)
+			srv.client = upstream.Client()
+			ctx := t.Context()
+			cfg, err := srv.store.CreateConfig(ctx, &model.Config{
+				Name: "test-rate-limit", URLs: model.ChannelURLs{{URL: upstream.URL}}, Enabled: true,
+				ModelEntries: []model.ModelEntry{{Model: "gpt-5.4"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+				{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "sk-tested-key"},
+				{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "sk-spare-key"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			id := fmt.Sprint(cfg.ID)
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+id+"/test", map[string]any{
+				"model": "gpt-5.4", "client_protocol": "openai", "key_index": 0,
+			}))
+			c.Params = gin.Params{{Key: "id", Value: id}}
+			srv.HandleChannelTest(c)
 
-	srv := newInMemoryServer(t)
-	srv.client = upstream.Client()
-
-	ctx := context.Background()
-	cfg := &model.Config{
-		Name:         "test-string-api-error",
-		URLs:         model.ChannelURLs{{URL: upstream.URL}},
-		Priority:     1,
-		ModelEntries: []model.ModelEntry{{Model: "gpt-5.4"}},
-		Enabled:      true,
-	}
-	created, err := srv.store.CreateConfig(ctx, cfg)
-	if err != nil {
-		t.Fatalf("创建测试渠道失败: %v", err)
-	}
-
-	err = srv.store.CreateAPIKeysBatch(ctx, []*model.APIKey{
-		{ChannelID: created.ID, KeyIndex: 0, APIKey: "sk-test-key"},
-	})
-	if err != nil {
-		t.Fatalf("添加 API key 失败: %v", err)
-	}
-
-	channelID := fmt.Sprintf("%d", created.ID)
-	reqBody := map[string]any{
-		"model":           "gpt-5.4",
-		"client_protocol": "openai",
-		"stream":          false,
-	}
-
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+channelID+"/test", reqBody))
-	c.Params = gin.Params{{Key: "id", Value: channelID}}
-
-	srv.HandleChannelTest(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("期望 200, 实际 %d, 响应: %s", w.Code, w.Body.String())
-	}
-
-	resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
-	dataSuccess, _ := resp.Data["success"].(bool)
-	if dataSuccess {
-		t.Fatalf("data.success 应为 false, data=%+v", resp.Data)
-	}
-
-	errorMsg, _ := resp.Data["error"].(string)
-	expected := "由于负载过高，为了尽量保证用户体验，本站已开启限流，当前用户本周无法使用，请下周重试"
-	if errorMsg != expected {
-		t.Fatalf("应返回上游字符串错误信息，实际: %q, data=%+v", errorMsg, resp.Data)
+			resp := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
+			status, _ := getResultInt(resp.Data["status_code"])
+			if w.Code != http.StatusOK || !resp.Success || resp.Data["success"] != false || status != tc.status ||
+				resp.Data["error"] != tc.message || resp.Data["cooldown_action"] != "key_cooldown_applied" {
+				t.Fatalf("channel test status=%d data=%+v", w.Code, resp.Data)
+			}
+			keyCooldowns, err := srv.store.GetAllKeyCooldowns(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys := keyCooldowns[cfg.ID]
+			if remaining := time.Until(keys[0]); len(keys) != 1 || remaining < 58*time.Second || remaining > 61*time.Second {
+				t.Fatalf("key cooldowns=%v, want only first Key cooled for one minute", keys)
+			}
+		})
 	}
 }
 
@@ -5861,6 +6650,15 @@ func TestHandleChannelTest_HTMLBlockPageShouldBeFailure(t *testing.T) {
 
 func TestShouldFallbackToNextURL_StructuredSoftErrors(t *testing.T) {
 	t.Parallel()
+	t.Run("API key rate limit keeps URL available", func(t *testing.T) {
+		result := map[string]any{
+			"status_code":      http.StatusTooManyRequests,
+			"response_headers": map[string]string{"Retry-After": "3600"},
+		}
+		if retry, cool := shouldFallbackToNextURL(&model.Config{}, result); retry || cool {
+			t.Fatalf("retry URL=%v, cool URL=%v after Key rate limit", retry, cool)
+		}
+	})
 	t.Run("key_level_soft_error_should_not_fallback_or_cooldown_url", func(t *testing.T) {
 		result := map[string]any{
 			"success":     false,
@@ -5876,7 +6674,7 @@ func TestShouldFallbackToNextURL_StructuredSoftErrors(t *testing.T) {
 			},
 		}
 
-		continueFallback, shouldCooldown := shouldFallbackToNextURL(result)
+		continueFallback, shouldCooldown := shouldFallbackToNextURL(&model.Config{}, result)
 		if continueFallback || shouldCooldown {
 			t.Fatalf("Key级软错误不应继续切URL或冷却URL，got fallback=%v cooldown=%v", continueFallback, shouldCooldown)
 		}
@@ -5895,7 +6693,7 @@ func TestShouldFallbackToNextURL_StructuredSoftErrors(t *testing.T) {
 			},
 		}
 
-		continueFallback, shouldCooldown := shouldFallbackToNextURL(result)
+		continueFallback, shouldCooldown := shouldFallbackToNextURL(&model.Config{}, result)
 		if !continueFallback || !shouldCooldown {
 			t.Fatalf("渠道级软错误应继续切URL并冷却当前URL，got fallback=%v cooldown=%v", continueFallback, shouldCooldown)
 		}
@@ -6059,6 +6857,87 @@ func TestHandleChannelImageGeneration_ForwardsImagesWireContract(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证图片测试结果采用实际格式且格式不符不重复生成
+ * @param t 测试生命周期
+ */
+func TestHandleChannelImageGeneration_ReportsActualFormat(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, image, reported, want string
+	}{
+		{"detected", `{"b64_json":"iVBORw0KGgoAAAANSUhEUg=="}`, "", "png"},
+		{"detected_over_reported", `{"b64_json":"iVBORw0KGgoAAAANSUhEUg==","output_format":"jpeg"}`, "jpeg", "png"},
+		{"per_image", `{"url":"https://example.com/image","output_format":"webp"}`, "", "webp"},
+		{"top_level", `{"url":"https://example.com/image"}`, "png", "png"},
+		{"unknown", `{"url":"https://example.com/image"}`, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var request map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+				}
+				if request["output_format"] != "jpeg" {
+					t.Errorf("requested format=%v, want jpeg", request["output_format"])
+				}
+				response := map[string]any{
+					"data":  []json.RawMessage{json.RawMessage(tc.image)},
+					"usage": map[string]int{"input_tokens": 4, "output_tokens": 7},
+				}
+				if tc.reported != "" {
+					response["output_format"] = tc.reported
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(response); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer upstream.Close()
+			srv := newInMemoryServer(t)
+			srv.client = upstream.Client()
+			created, err := srv.store.CreateConfig(context.Background(), &model.Config{
+				Name: "actual-image-format", Enabled: true,
+				URLs:                  model.ChannelURLs{{URL: upstream.URL, Protocols: []string{util.ProtocolOpenAI}}},
+				ProtocolTransformMode: model.ProtocolTransformModeUpstream,
+				ModelEntries:          []model.ModelEntry{{Model: "gpt-image-2"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.store.CreateAPIKeysBatch(context.Background(), []*model.APIKey{{ChannelID: created.ID, APIKey: "sk-image-test"}}); err != nil {
+				t.Fatal(err)
+			}
+			req := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/images/generations", created.ID), map[string]any{
+				"generation_api": imageGenerationAPIImages, "model": "gpt-image-2",
+				"prompt": "A white cat", "output_format": "jpeg",
+			})
+			c, w := newTestContext(t, req)
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", created.ID)}}
+			srv.HandleChannelImageGeneration(c)
+			response := mustParseAPIResponse[map[string]any](t, w.Body.Bytes()).Data
+			if w.Code != http.StatusOK || response["success"] != true || calls.Load() != 1 {
+				t.Fatalf("status=%d calls=%d result=%v", w.Code, calls.Load(), response)
+			}
+			if got, _ := response["output_format"].(string); got != tc.want {
+				t.Errorf("output_format=%q, want %q", got, tc.want)
+			}
+			if tc.want == "" {
+				if _, exists := response["output_format"]; exists {
+					t.Error("unknown format must not be inferred from the requested format")
+				}
+			}
+			usage, _ := response["usage"].(map[string]any)
+			if usage["input_tokens"] != float64(4) || usage["output_tokens"] != float64(7) {
+				t.Errorf("usage=%v", usage)
+			}
+		})
+	}
+}
+
 func TestHandleChannelImageGeneration_RejectsUnsupportedOAuthChannel(t *testing.T) {
 	t.Parallel()
 	var upstreamCalls atomic.Int32
@@ -6181,7 +7060,11 @@ func TestHandleChannelImageGeneration_CodexOAuthUsesDirectImagesAPI(t *testing.T
 	}
 }
 
-func TestHandleChannelImageGeneration_CodexImage25(t *testing.T) {
+/**
+ * @brief 验证 Codex 图像模型的原生 Images 路由和上游错误回传
+ * @param t 测试上下文
+ */
+func TestHandleChannelImageGeneration_CodexImage25And26(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		model  string
@@ -6190,7 +7073,11 @@ func TestHandleChannelImageGeneration_CodexImage25(t *testing.T) {
 		{model: "gpt-image-2.5"},
 		{model: "gpt-image-2.5-flare"},
 		{model: "gpt-image-2.5-sunburst"},
+		{model: "gpt-image-2.6"},
+		{model: "gpt-image-2.6-flare"},
+		{model: "gpt-image-2.6-sunburst"},
 		{model: "gpt-image-2.5-flare", failed: true},
+		{model: "gpt-image-2.6-flare", failed: true},
 	} {
 		imageModel := tc.model
 		t.Run(fmt.Sprintf("%s/failed=%t", imageModel, tc.failed), func(t *testing.T) {
@@ -6443,6 +7330,10 @@ func TestHandleChannelImageGeneration_RejectsUnsupportedInterfaceOptions(t *test
 	})
 }
 
+/**
+ * @brief 验证 xAI OAuth 原生 Images 请求及尺寸映射
+ * @param t 测试上下文
+ */
 func TestHandleChannelImageGeneration_XAIOAuthUsesNativeImagesAPI(t *testing.T) {
 	t.Parallel()
 	var gotMethod string
@@ -6506,19 +7397,25 @@ func TestHandleChannelImageGeneration_XAIOAuthUsesNativeImagesAPI(t *testing.T) 
 		t.Fatalf("CreateConfig failed: %v", err)
 	}
 
-	req := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/images/generations", created.ID), map[string]any{
-		"generation_api": imageGenerationAPIImages,
-		"model":          "XAI/Grok-Imagine-Image-Quality",
-		"prompt":         "A white cat",
-		"size":           "3:2@1k",
-	})
-	c, w := newTestContext(t, req)
-	c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", created.ID)}}
-	srv.HandleChannelImageGeneration(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusOK, w.Body.String())
+	requestImage := func(t *testing.T, size string) *httptest.ResponseRecorder {
+		t.Helper()
+		gotBody = nil
+		req := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/images/generations", created.ID), map[string]any{
+			"generation_api": imageGenerationAPIImages,
+			"model":          "XAI/Grok-Imagine-Image-Quality",
+			"prompt":         "A white cat",
+			"size":           size,
+		})
+		c, w := newTestContext(t, req)
+		c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", created.ID)}}
+		srv.HandleChannelImageGeneration(c)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusOK, w.Body.String())
+		}
+		return w
 	}
+
+	w := requestImage(t, "3:2@1k")
 	if gotMethod != http.MethodPost || gotPath != "/v1/images/generations" {
 		t.Fatalf("upstream request=%s %s", gotMethod, gotPath)
 	}
@@ -6562,6 +7459,20 @@ func TestHandleChannelImageGeneration_XAIOAuthUsesNativeImagesAPI(t *testing.T) 
 	image, _ := images[0].(map[string]any)
 	if image["mime_type"] != "image/png" {
 		t.Fatalf("xAI response must report the detected MIME type: %v", response.Data)
+	}
+
+	for _, tc := range []struct {
+		size, aspectRatio string
+	}{
+		{size: "1920x1080", aspectRatio: "16:9"},
+		{size: "1080x1920", aspectRatio: "9:16"},
+	} {
+		t.Run(tc.size, func(t *testing.T) {
+			requestImage(t, tc.size)
+			if gotBody["aspect_ratio"] != tc.aspectRatio || gotBody["resolution"] != "2k" {
+				t.Fatalf("xAI Images body=%v, want %s at 2k", gotBody, tc.aspectRatio)
+			}
+		})
 	}
 }
 
@@ -6764,7 +7675,6 @@ func TestHandleChannelImageGeneration_ClientCancellationDoesNotCooldown(t *testi
 
 	srv := newInMemoryServer(t)
 	srv.client = upstream.Client()
-	srv.urlSelector = nil
 	ctx := context.Background()
 	created, err := srv.store.CreateConfig(ctx, &model.Config{
 		Name: "cancelled-openai-images-admin-test",
@@ -6786,6 +7696,8 @@ func TestHandleChannelImageGeneration_ClientCancellationDoesNotCooldown(t *testi
 	}); err != nil {
 		t.Fatalf("CreateAPIKeysBatch failed: %v", err)
 	}
+	// 已探索的备用 URL 排在未探索的主 URL 之后，保证首跳命中主 URL。
+	srv.urlSelector.RecordLatency(created.ID, fallback.URL, time.Millisecond)
 
 	requestContext, cancel := context.WithCancel(context.Background())
 	req := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/images/generations", created.ID), map[string]any{
@@ -6843,7 +7755,6 @@ func TestHandleChannelImageGeneration_ClassifiesHTTP200StructuredError(t *testin
 
 	srv := newInMemoryServer(t)
 	srv.client = upstream.Client()
-	srv.urlSelector = nil
 	ctx := context.Background()
 	created, err := srv.store.CreateConfig(ctx, &model.Config{
 		Name: "soft-error-openai-images-admin-test",
@@ -6865,6 +7776,8 @@ func TestHandleChannelImageGeneration_ClassifiesHTTP200StructuredError(t *testin
 	}); err != nil {
 		t.Fatalf("CreateAPIKeysBatch failed: %v", err)
 	}
+	// 已探索的备用 URL 排在未探索的主 URL 之后，保证首跳命中主 URL。
+	srv.urlSelector.RecordLatency(created.ID, fallback.URL, time.Millisecond)
 
 	req := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/images/generations", created.ID), map[string]any{
 		"generation_api": imageGenerationAPIImages,
@@ -6957,7 +7870,7 @@ func TestDownstreamEndpointPath(t *testing.T) {
 // 管理测试与代理链路必须发出同一套上游契约，思考后缀在两边都要落进请求体。
 func TestBuildTestUpstreamRequestPlanAppliesThinkingSuffix(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 	cfg := &model.Config{
 		ID: 11, Name: "codex-test", AuthType: model.AuthTypeAPIKey,
 		URLs:         model.ChannelURLs{{URL: "https://upstream.example.com", Protocols: []string{util.ProtocolCodex}}},
@@ -6982,7 +7895,7 @@ func TestBuildTestUpstreamRequestPlanAppliesThinkingSuffix(t *testing.T) {
 // 跨协议转到 Codex 时，patch 不能用模板默认 medium 盖掉后缀。
 func TestBuildTestUpstreamRequestPlanKeepsThinkingSuffixAcrossCodexTransform(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 	cfg := &model.Config{
 		ID: 12, Name: "codex-transform-test", AuthType: model.AuthTypeAPIKey,
 		URLs:         model.ChannelURLs{{URL: "https://upstream.example.com", Protocols: []string{util.ProtocolCodex}}},
@@ -7004,100 +7917,114 @@ func TestBuildTestUpstreamRequestPlanKeepsThinkingSuffixAcrossCodexTransform(t *
 	}
 }
 
-func TestBuildTestUpstreamRequestPlanZedHaikuDoesNotInheritCodexThinkingBudget(t *testing.T) {
-	t.Parallel()
-	srv := newInMemoryServer(t)
-	cfg := &model.Config{
-		ID: 1485, Name: "zed-haiku", AuthType: model.AuthTypeZedOAuth,
-		URLs:                  model.ChannelURLs{{URL: "https://cloud.zed.dev/completions#", Exact: true, Protocols: []string{util.ProtocolCodex}}},
-		ProtocolTransformMode: model.ProtocolTransformModeLocal,
-		ModelEntries:          []model.ModelEntry{{Model: "claude-haiku-4-5"}},
-	}
-	testReq := &testutil.TestChannelRequest{
-		Model: "claude-haiku-4-5", Content: "2025 年 1 月 20 日发生了什么大事？不允许联网", ClientProtocol: util.ProtocolOpenAI,
-	}
-
-	_, plan, err := srv.buildTestUpstreamRequestPlan(
-		context.Background(), cfg, "zed-jwt", testReq, testReq.Model,
-		util.ProtocolOpenAI, util.ProtocolCodex, "https://cloud.zed.dev/completions#",
-	)
-	if err != nil {
-		t.Fatalf("buildTestUpstreamRequestPlan: %v", err)
-	}
-	provider := gjson.GetBytes(plan.requestBody, "provider_request")
-	if gjson.GetBytes(plan.requestBody, "provider").String() != "anthropic" {
-		t.Fatalf("provider=%s body=%s", gjson.GetBytes(plan.requestBody, "provider").Raw, plan.requestBody)
-	}
-	system := provider.Get("system").Raw
-	if strings.Contains(system, "You are Codex") {
-		t.Fatalf("Zed Anthropic test inherited Codex tester instructions: %s", plan.requestBody)
-	}
-	if thinking := provider.Get("thinking"); thinking.Exists() {
-		t.Fatalf("openai client test must not inherit Codex template thinking: %s", provider.Raw)
-	}
-}
-
-func TestBuildTestUpstreamRequestPlanZedPreservesThinkingBodyRule(t *testing.T) {
-	t.Parallel()
-	srv := newInMemoryServer(t)
-	cfg := &model.Config{
-		ID: 1487, Name: "zed-haiku-body-rule", AuthType: model.AuthTypeZedOAuth,
-		URLs:                  model.ChannelURLs{{URL: "https://cloud.zed.dev/completions#", Exact: true, Protocols: []string{util.ProtocolCodex}}},
-		ProtocolTransformMode: model.ProtocolTransformModeLocal,
-		ModelEntries:          []model.ModelEntry{{Model: "claude-haiku-4-5"}},
-		CustomRequestRules: &model.CustomRequestRules{Body: []model.CustomBodyRule{{
-			Action: model.RuleActionOverride, Path: "reasoning.effort", Value: json.RawMessage(`"high"`),
-		}}},
-	}
-	testReq := &testutil.TestChannelRequest{
-		Model: "claude-haiku-4-5", Content: "hello", ClientProtocol: util.ProtocolOpenAI,
-	}
-
-	_, plan, err := srv.buildTestUpstreamRequestPlan(
-		context.Background(), cfg, "zed-jwt", testReq, testReq.Model,
-		util.ProtocolOpenAI, util.ProtocolCodex, "https://cloud.zed.dev/completions#",
-	)
-	if err != nil {
-		t.Fatalf("buildTestUpstreamRequestPlan: %v", err)
-	}
-	thinking := gjson.GetBytes(plan.requestBody, "provider_request.thinking")
-	if thinking.Get("type").String() != "enabled" || thinking.Get("budget_tokens").Int() <= 0 {
-		t.Fatalf("body rule thinking was dropped: %s", plan.requestBody)
+/**
+ * @brief 验证管理测试与普通代理一致，按实际 Claude 模型选择手动或自适应思考。
+ * @param t 测试上下文。
+ */
+func TestBuildTestUpstreamRequestPlanUsesClaudeThinkingCapabilities(t *testing.T) {
+	srv := newTestServer(&Server{})
+	for _, tc := range []struct {
+		client, model, suffix, option, mode, effort string
+		budget                                      int64
+	}{
+		{client: util.ProtocolAnthropic, model: "claude-sonnet-4-5", suffix: "high", mode: "enabled", budget: 4095},
+		{client: util.ProtocolAnthropic, model: "claude-sonnet-4-5", option: "high", mode: "enabled", budget: 4095},
+		{client: util.ProtocolAnthropic, model: "claude-sonnet-4-5", suffix: "auto"},
+		{client: util.ProtocolAnthropic, model: "claude-opus-4-7", suffix: "xhigh", mode: "adaptive", effort: "xhigh"},
+		{client: util.ProtocolAnthropic, model: "claude-opus-4-7", option: "xhigh", mode: "adaptive", effort: "xhigh"},
+		{client: util.ProtocolGemini, model: "claude-opus-4-7", suffix: "xhigh", mode: "adaptive", effort: "xhigh"},
+		{client: util.ProtocolGemini, model: "claude-opus-4-7", option: "xhigh", mode: "adaptive", effort: "xhigh"},
+	} {
+		t.Run(tc.client+"/"+tc.model+"/suffix="+tc.suffix+"/option="+tc.option, func(t *testing.T) {
+			cfg := &model.Config{Name: "claude", AuthType: model.AuthTypeAPIKey}
+			testReq := &testutil.TestChannelRequest{
+				Model: tc.model, ClientProtocol: tc.client, Content: "hello", MaxTokens: 4096, ThinkingEffort: tc.option,
+			}
+			requestedModel := "latest"
+			if tc.suffix != "" {
+				requestedModel += "(" + tc.suffix + ")"
+			}
+			built, plan, err := srv.buildTestUpstreamRequestPlan(context.Background(), cfg, "sk-test", testReq,
+				requestedModel, tc.client, util.ProtocolAnthropic, "https://api.anthropic.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, cancel, err := srv.newTestUpstreamRequest(context.Background(), built, testReq, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := gjson.ParseBytes(body)
+			if wire.Get("thinking.type").Str != tc.mode || wire.Get("thinking.budget_tokens").Int() != tc.budget ||
+				wire.Get("output_config.effort").Str != tc.effort {
+				t.Fatalf("wrong Claude thinking mode or effort: %s", body)
+			}
+		})
 	}
 }
 
-func TestBuildTestUpstreamRequestPlanZedHaikuKeepsExplicitThinkingSuffix(t *testing.T) {
-	t.Parallel()
-	srv := newInMemoryServer(t)
-	cfg := &model.Config{
-		ID: 1486, Name: "zed-haiku-suffix", AuthType: model.AuthTypeZedOAuth,
-		URLs:                  model.ChannelURLs{{URL: "https://cloud.zed.dev/completions#", Exact: true, Protocols: []string{util.ProtocolCodex}}},
-		ProtocolTransformMode: model.ProtocolTransformModeLocal,
-		ModelEntries:          []model.ModelEntry{{Model: "claude-haiku-4-5"}},
+/**
+ * @brief 验证管理检测在跨协议转换后保留按实际 5.2/5.6 模型应用的 xhigh/max 后缀。
+ * @param t 当前测试上下文。
+ */
+func TestBuildTestUpstreamRequestPlanAdaptiveOnlyPreservesThinkingSuffix(t *testing.T) {
+	srv := newTestServer(&Server{})
+	for _, modelName := range []string{"claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6", "claude-sonnet-5-6"} {
+		for _, client := range []string{util.ProtocolOpenAI, util.ProtocolCodex} {
+			for _, effort := range []string{"xhigh", "max"} {
+				t.Run(modelName+"/"+client+"/"+effort, func(t *testing.T) {
+					cfg := &model.Config{ID: 12, Name: "claude52", AuthType: model.AuthTypeAPIKey,
+						URLs:         model.ChannelURLs{{URL: "https://upstream.example.com", Protocols: []string{util.ProtocolAnthropic}}},
+						ModelEntries: []model.ModelEntry{{Model: "gpt-5.5", RedirectModel: modelName}}}
+					testReq := &testutil.TestChannelRequest{Model: modelName, Content: "hello", ClientProtocol: client}
+					_, plan, err := srv.buildTestUpstreamRequestPlan(context.Background(), cfg, "sk-test", testReq,
+						"gpt-5.5("+effort+")", client, util.ProtocolAnthropic, "https://upstream.example.com")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := gjson.GetBytes(plan.requestBody, "output_config.effort").String(); got != effort {
+						t.Fatalf("effort=%q, want %q: %s", got, effort, plan.requestBody)
+					}
+					if gjson.GetBytes(plan.requestBody, "thinking.type").String() != "adaptive" || gjson.GetBytes(plan.requestBody, "thinking.budget_tokens").Exists() {
+						t.Fatalf("unsupported manual thinking survived: %s", plan.requestBody)
+					}
+				})
+			}
+		}
 	}
-	testReq := &testutil.TestChannelRequest{
-		Model: "claude-haiku-4-5", Content: "hello", ClientProtocol: util.ProtocolOpenAI,
-	}
+}
 
-	_, plan, err := srv.buildTestUpstreamRequestPlan(
-		context.Background(), cfg, "zed-jwt", testReq, "claude-haiku-4-5(medium)",
-		util.ProtocolOpenAI, util.ProtocolCodex, "https://cloud.zed.dev/completions#",
-	)
-	if err != nil {
-		t.Fatalf("buildTestUpstreamRequestPlan: %v", err)
-	}
-	provider := gjson.GetBytes(plan.requestBody, "provider_request")
-	budget := provider.Get("thinking.budget_tokens").Int()
-	maxTokens := provider.Get("max_tokens").Int()
-	if provider.Get("thinking.type").String() != "enabled" || budget <= 0 {
-		t.Fatalf("explicit thinking suffix missing: %s", provider.Raw)
-	}
-	if maxTokens <= budget {
-		t.Fatalf("max_tokens=%d must be greater than thinking.budget_tokens=%d; body=%s", maxTokens, budget, provider.Raw)
-	}
-	// budget+1 曾经满足 > 检查但只留 1 token 可见输出——收紧到有意义的预算。
-	if visible := maxTokens - budget; visible < 1024 {
-		t.Fatalf("visible output budget=%d is too small (max_tokens=%d budget=%d)", visible, maxTokens, budget)
+/**
+ * @brief 验证管理测试转到 Sonnet/Haiku 5.5 后保留 none 后缀的最低思考模式。
+ * @param t 当前测试上下文。
+ */
+func TestBuildTestUpstreamRequestPlanClaude55MinimumThinking(t *testing.T) {
+	srv := newTestServer(&Server{})
+	for _, modelName := range []string{"claude-sonnet-5-5", "claude-haiku-5-5"} {
+		for _, client := range []string{util.ProtocolAnthropic, util.ProtocolOpenAI, util.ProtocolCodex} {
+			t.Run(modelName+"/"+client, func(t *testing.T) {
+				cfg := &model.Config{ID: 12, Name: "claude55", AuthType: model.AuthTypeAPIKey,
+					URLs:         model.ChannelURLs{{URL: "https://upstream.example.com", Protocols: []string{util.ProtocolAnthropic}}},
+					ModelEntries: []model.ModelEntry{{Model: "gpt-5.5", RedirectModel: modelName}}}
+				testReq := &testutil.TestChannelRequest{Model: modelName, Content: "hello", ClientProtocol: client}
+				_, plan, err := srv.buildTestUpstreamRequestPlan(context.Background(), cfg, "sk-test", testReq,
+					"gpt-5.5(none)", client, util.ProtocolAnthropic, "https://upstream.example.com")
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantMode := "disabled"
+				if modelName == "claude-sonnet-5-5" {
+					wantMode = "between_tools"
+				}
+				if gjson.GetBytes(plan.requestBody, "thinking.type").String() != wantMode || gjson.GetBytes(plan.requestBody, "thinking.budget_tokens").Exists() {
+					t.Fatalf("minimum thinking mode lost: %s", plan.requestBody)
+				}
+			})
+		}
 	}
 }
 
@@ -7113,6 +8040,620 @@ func TestChannelTestLogIdentityStripsThinkingSuffix(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 管理检测的本地体验拒绝不占 RPM，后台等待容量时后续付费检测仍可立即发送。
+ * @param t 测试上下文。
+ */
+func TestAdminZAIPlanRPMBoundary(t *testing.T) {
+	for _, exact := range []bool{false, true} {
+		for _, wait := range []bool{false, true} {
+			t.Run(fmt.Sprintf("wait=%v/exact=%t", wait, exact), func(t *testing.T) {
+				srv := newInMemoryServer(t)
+				var clockOffset atomic.Int64
+				srv.channelRPMLimiter = newRPMLimiter(func() time.Time {
+					return time.Now().Add(time.Duration(clockOffset.Load()))
+				})
+				var inference atomic.Int32
+				srv.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+					var body string
+					switch r.URL.Path {
+					case "/api/biz/subscription/list":
+						body = `{"code":0,"data":[{"status":"VALID"}]}`
+					case "/api/v1/zcode-plan/billing/balance":
+						body = `{"code":0,"data":{"plans":[],"balances":[]}}`
+					case "/v1/messages", "/relay/messages":
+						inference.Add(1)
+						body = `{"id":"paid","type":"message","role":"assistant","model":"GLM-5.3","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+					default:
+						t.Errorf("unexpected endpoint: %s", r.URL.Path)
+						return nil, fmt.Errorf("unexpected endpoint: %s", r.URL.Path)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				target := "https://paid.test"
+				if exact {
+					target += "/relay/messages"
+				}
+				cfg, err := srv.store.CreateConfig(ctx, &model.Config{
+					Name: "trial rpm", AuthType: model.AuthTypeZAIOAuth,
+					OAuthCredential: `{"api_key":"key.secret","jwt_token":"jwt"}`, Enabled: true,
+					RPMLimit: 1, MaxConcurrency: 1,
+					URLs:         model.ChannelURLs{{URL: target, Exact: exact, Protocols: []string{"anthropic"}}},
+					ModelEntries: []model.ModelEntry{{Model: "GLM-5.3"}, {Model: "GLM-5.3-Trial"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				request := &testutil.TestChannelRequest{Model: "GLM-5.3-Trial", Content: "hello", ClientProtocol: "anthropic", WaitForCapacity: wait}
+				first := srv.executeChannelTestWithCooldown(ctx, cfg, cooldown.NoKeyIndex, "key.secret", request, true)
+				status, _ := getResultInt(first["status_code"])
+				if first["success"] != false || status != http.StatusBadRequest || inference.Load() != 0 {
+					t.Fatalf("local trial rejection: result=%+v calls=%d", first, inference.Load())
+				}
+				request.Model = "GLM-5.3"
+				second := srv.executeChannelTestWithCooldown(ctx, cfg, cooldown.NoKeyIndex, "key.secret", request, true)
+				if second["success"] != true || inference.Load() != 1 {
+					t.Fatalf("local rejection blocked paid test: result=%+v calls=%d", second, inference.Load())
+				}
+				if wait {
+					// 排队约 150ms 后 RPM 窗口到期，超过 50ms 的协议超时仍应能成功发送。
+					clockOffset.Store(int64(time.Minute - 150*time.Millisecond))
+					srv.protocolTimeouts = map[string]protocolTimeoutConfig{"anthropic": {NonStreamTimeout: 50 * time.Millisecond}}
+					third := srv.executeChannelTestWithCooldown(ctx, cfg, cooldown.NoKeyIndex, "key.secret", request, true)
+					if third["success"] != true || inference.Load() != 2 {
+						t.Fatalf("capacity wait consumed upstream timeout: result=%+v calls=%d", third, inference.Load())
+					}
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 后台体验检测在响应头后超时时停止回放，付费请求仍可使用已释放的并发槽。
+ * @param t 测试上下文。
+ */
+func TestAdminZAIPlanResponseTimeoutDoesNotReplayPaid(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var trialCalls, paidCalls atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/biz/subscription/list":
+					_, _ = io.WriteString(w, `{"code":0,"data":[{"status":"VALID"}]}`)
+				case "/api/v1/zcode-plan/billing/balance":
+					_, _ = io.WriteString(w, `{"code":0,"data":{"plans":[{"plan_id":"trial","status":"active"}],"balances":[{"plan_id":"trial","show_name":"GLM-5.3","remaining_units":10}]}}`)
+				case "/api/v1/zcode-plan/anthropic/v1/messages":
+					trialCalls.Add(1)
+					w.WriteHeader(status)
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				case "/v1/messages":
+					paidCalls.Add(1)
+					_, _ = io.WriteString(w, `{"id":"paid","type":"message","role":"assistant","model":"GLM-5.3","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+				default:
+					t.Errorf("unexpected endpoint: %s", r.URL.Path)
+				}
+			}))
+			env := setupProxyTestEnv(t, []testChannel{{name: "response timeout", upstreamProtocol: "anthropic", models: "GLM-5.3", authType: model.AuthTypeZAIOAuth, oauthCredential: `{"api_key":"key.secret","jwt_token":"jwt"}`}}, map[int]string{0: upstream.URL})
+			env.server.zaiService.OAuthBaseURL = upstream.URL + "/api/v1"
+			env.server.zaiService.BizBaseURL = upstream.URL
+			env.server.protocolTimeouts = map[string]protocolTimeoutConfig{"anthropic": {NonStreamTimeout: 50 * time.Millisecond}}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			configs, err := env.store.ListConfigs(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := configs[0]
+			cfg.MaxConcurrency = 1
+			request := &testutil.TestChannelRequest{Model: "GLM-5.3", Content: "hello", ClientProtocol: "anthropic", WaitForCapacity: true}
+			first := env.server.executeChannelTestWithCooldown(ctx, cfg, cooldown.NoKeyIndex, "key.secret", request, false)
+			gotStatus, _ := getResultInt(first["status_code"])
+			if first["success"] != false || gotStatus != http.StatusGatewayTimeout || trialCalls.Load() != 1 || paidCalls.Load() != 0 {
+				t.Fatalf("timed-out trial replayed: result=%+v trial=%d paid=%d", first, trialCalls.Load(), paidCalls.Load())
+			}
+			cfg.OAuthCredential = `{"api_key":"key.secret"}`
+			second := env.server.executeChannelTestWithCooldown(ctx, cfg, cooldown.NoKeyIndex, "key.secret", request, false)
+			if second["success"] != true || paidCalls.Load() != 1 {
+				t.Fatalf("timed-out response leaked capacity: result=%+v paid=%d", second, paidCalls.Load())
+			}
+		})
+	}
+}
+
+/**
+ * @brief 普通检测共享原预算，容量等待批任务在取得容量后发送，各次尝试使用独立预算。
+ * @param t 测试上下文。
+ */
+func TestAdminZAIBusyTimeoutOwnership(t *testing.T) {
+	for _, wait := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wait=%t", wait), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env, configs := newZAIStartHarness(t)
+				cfg := configs[0]
+				cfg.MaxConcurrency = 1
+				env.server.protocolTimeouts = map[string]protocolTimeoutConfig{"anthropic": {NonStreamTimeout: 250 * time.Millisecond}}
+				control := env.server.client
+				var calls atomic.Int32
+				var capacityReleased atomic.Bool
+				env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if !strings.HasSuffix(req.URL.Path, "/messages") {
+						return control.Do(req)
+					}
+					n := calls.Add(1)
+					// 从真实发送边界验证容量等待，不依赖内部计时 context 的表示。
+					if wait && !capacityReleased.Load() {
+						t.Error("request sent before capacity was released")
+					}
+					if n == 1 {
+						return zaiStartTestResponse(req, 429, `{"code":3009,"msg":"busy"}`), nil
+					}
+					return zaiStartTestResponse(req, 200, `{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`), nil
+				})}
+				if wait {
+					release, err := env.server.reserveUpstreamRequest(cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer release()
+					timer := time.AfterFunc(80*time.Millisecond, func() { capacityReleased.Store(true); release() })
+					defer timer.Stop()
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				request := &testutil.TestChannelRequest{Model: "GLM-5.3-Flash-Trial", Content: "hello", ClientProtocol: "anthropic", WaitForCapacity: wait}
+				result := env.server.executeChannelTestWithCooldown(ctx, cfg, cooldown.NoKeyIndex, "key-a.secret", request, false)
+				if wait {
+					if result["success"] != true || calls.Load() != 2 {
+						t.Fatalf("independent timer success=%v calls=%d error=%v", result["success"], calls.Load(), result["error"])
+					}
+				} else if result["success"] != false || calls.Load() != 1 {
+					t.Fatalf("shared budget success=%v calls=%d", result["success"], calls.Load())
+				}
+			})
+		})
+	}
+}
+
+/**
+ * @brief 付费管理入口在最终化后仍请求明文响应，并返回脱敏的实际出站头。
+ * @param t 测试上下文。
+ */
+func TestAdminZAIPaidFinalHeaders(t *testing.T) {
+	for _, entry := range []string{"test", "wait", "chat"} {
+		t.Run(entry, func(t *testing.T) {
+			srv := newInMemoryServer(t)
+			cfg, err := srv.store.CreateConfig(context.Background(), &model.Config{
+				Name: "paid headers", AuthType: model.AuthTypeZAIOAuth, OAuthCredential: `{"api_key":"key.secret"}`, Enabled: true,
+				URLs:               model.ChannelURLs{{URL: "https://paid.invalid", Protocols: []string{"anthropic"}}},
+				ModelEntries:       []model.ModelEntry{{Model: "GLM-5.3"}},
+				CustomRequestRules: &model.CustomRequestRules{Headers: []model.CustomHeaderRule{{Action: model.RuleActionOverride, Name: "Accept-Encoding", Value: "gzip"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var actual http.Header
+			srv.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				actual = req.Header.Clone()
+				body := []byte(`{"id":"m","type":"message","role":"assistant","model":"GLM-5.3","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+				headers := http.Header{"Content-Type": {"application/json"}}
+				// 按协商结果返回合法压缩响应，复现旧请求头被覆盖后的解析失败。
+				if strings.Contains(anthropicHeaderValue(actual, "Accept-Encoding"), "gzip") {
+					var compressed bytes.Buffer
+					writer := gzip.NewWriter(&compressed)
+					if _, err := writer.Write(body); err != nil {
+						t.Fatal(err)
+					}
+					if err := writer.Close(); err != nil {
+						t.Fatal(err)
+					}
+					body = compressed.Bytes()
+					headers.Set("Content-Encoding", "gzip")
+				}
+				return &http.Response{StatusCode: 200, Header: headers, Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
+			})}
+			if entry == "chat" {
+				req := newRequest(http.MethodPost, "/admin/channels/"+strconv.FormatInt(cfg.ID, 10)+"/chat", strings.NewReader(`{"model":"GLM-5.3","content":"hello","client_protocol":"anthropic"}`))
+				req.Header.Set("Content-Type", "application/json")
+				c, response := newTestContext(t, req)
+				c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(cfg.ID, 10)}}
+				srv.HandleChannelChat(c)
+				var content strings.Builder
+				for body := response.Body.Bytes(); len(body) > 0; {
+					end := firstSSEEventEnd(body)
+					if end < 0 {
+						t.Fatalf("incomplete chat event: %s", body)
+					}
+					_, data := parseSSEEventChunk(body[:end])
+					if message := gjson.GetBytes(data, "error"); message.Exists() {
+						t.Fatalf("chat error: %s", data)
+					}
+					content.WriteString(gjson.GetBytes(data, "delta").String())
+					body = body[end:]
+				}
+				if content.String() != "ok" {
+					t.Fatalf("chat content=%q response=%s", content.String(), response.Body.String())
+				}
+			} else {
+				result := srv.executeChannelTestWithCooldown(context.Background(), cfg, cooldown.NoKeyIndex, "key.secret", &testutil.TestChannelRequest{
+					Model: "GLM-5.3", Content: "hello", ClientProtocol: "anthropic", WaitForCapacity: entry == "wait",
+				}, false)
+				if result["success"] != true {
+					t.Fatalf("paid detection failed: %v", result)
+				}
+				if want := maskSensitiveHeaderMap(flattenHeader(actual)); !reflect.DeepEqual(result["upstream_request_headers"], want) {
+					t.Fatalf("reported headers=%v want=%v", result["upstream_request_headers"], want)
+				}
+			}
+			if got := anthropicHeaderValue(actual, "Accept-Encoding"); got != "identity" {
+				t.Fatalf("paid admin encoding=%q", got)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 体验检测同样返回最终套餐的实际请求头，包含生成的请求与会话标识。
+ * @param t 测试上下文。
+ */
+func TestAdminZAITrialFinalHeaders(t *testing.T) {
+	for _, wait := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wait=%t", wait), func(t *testing.T) {
+			env, configs := newZAIStartHarness(t)
+			control := env.server.client
+			var actual http.Header
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, "/messages") {
+					return control.Do(req)
+				}
+				actual = req.Header.Clone()
+				return zaiStartTestResponse(req, 200, `{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`), nil
+			})}
+			result := env.server.executeChannelTestWithCooldown(context.Background(), configs[0], cooldown.NoKeyIndex, "key-a.secret", &testutil.TestChannelRequest{
+				Model: "GLM-5.3-Flash-Trial", Content: "hello", ClientProtocol: "anthropic", WaitForCapacity: wait,
+			}, false)
+			if result["success"] != true || actual == nil {
+				t.Fatalf("trial detection failed: %v", result)
+			}
+			if want := maskSensitiveHeaderMap(flattenHeader(actual)); !reflect.DeepEqual(result["upstream_request_headers"], want) {
+				t.Fatalf("reported headers=%v want=%v", result["upstream_request_headers"], want)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 管理检测与聊天按故障范围冷却 Trial，不重派生付费 Key 或重试付费 URL。
+ * @param t 测试上下文。
+ */
+func TestAdminZAITrialFailureIsolation(t *testing.T) {
+	t.Parallel()
+	for _, chat := range []bool{false, true} {
+		for _, outcome := range []string{"unauthorized", "forbidden", "server", "busy", "soft_quota", "network", "read", "read_probe", "read_quota", "cancel", "method", "notfound", "pending", "upstream_plan_error", "long_prompt", "bad_image"} {
+			run := func(t *testing.T) {
+				srv := newInMemoryServer(t)
+				// 明确 busy 最多三次；付费 Key 与 URL 不参与 Trial 重试。
+				if outcome == "long_prompt" || outcome == "bad_image" {
+					srv.globalCooldownDetectionRules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+						Enabled: true, Name: "broad client error", StatusCodes: []int{400},
+						Scope: model.CooldownScopeModel, Mode: model.CooldownModeFixed, CooldownSeconds: 120,
+					}}}
+				}
+				var trialCalls, unexpected atomic.Int32
+				srv.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+					body := `{"code":0,"data":{"plans":[{"plan_id":"trial","status":"active"}],"balances":[{"plan_id":"trial","show_name":"GLM-5.3","remaining_units":10}]}}`
+					status := 200
+					switch r.URL.Path {
+					case "/api/v1/zcode-plan/billing/balance":
+						if outcome == "pending" {
+							body = `{"code":0,"data":{"plans":[{"plan_id":"trial","status":"active","starts_at":4102444800,"entitlements":[{"show_name":"GLM-5.3","effective_at":4102444800}]}],"balances":[]}}`
+						}
+					case "/api/v1/zcode-plan/anthropic/v1/messages":
+						trialCalls.Add(1)
+						if outcome == "network" {
+							return nil, errors.New("connection refused")
+						}
+						if outcome == "read" || outcome == "read_probe" || outcome == "read_quota" || outcome == "cancel" {
+							readErr := io.ErrUnexpectedEOF
+							prefix := strings.Repeat(" ", 8192)
+							if outcome == "read_probe" || outcome == "read_quota" {
+								// 在探测窗口内截断额度错误，验证网络错误优先于额度分类。
+								prefix = `{"code":1113`
+								if outcome == "read_quota" {
+									status = http.StatusTooManyRequests
+								}
+							}
+							if outcome == "cancel" {
+								readErr = context.Canceled
+							}
+							return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(readErr))), Request: r}, nil
+						}
+						status, body = 401, `{"type":"error","error":{"type":"authentication_error","message":"invalid trial JWT"}}`
+						switch outcome {
+						case "forbidden":
+							status = http.StatusForbidden
+						case "server":
+							status = http.StatusInternalServerError
+						case "busy":
+							status, body = 429, `{"code":3008,"msg":"concurrency limit exceeded"}`
+						case "soft_quota":
+							status, body = 200, `{"code":1113,"msg":"no resource package"}`
+						case "method":
+							status = http.StatusMethodNotAllowed
+						case "notfound":
+							status = http.StatusNotFound
+						case "upstream_plan_error":
+							status, body = 429, `{"type":"error","error":{"type":"zcode_trial_error","message":"quota exhausted"}}`
+						case "long_prompt":
+							status, body = 400, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}`
+						case "bad_image":
+							status, body = 400, `{"type":"error","error":{"type":"invalid_request_error","param":"messages.1.content.0","message":"messages.1.content.0: Could not process image"}}`
+						}
+					default:
+						unexpected.Add(1)
+						status, body = 500, `{"error":"unexpected paid request"}`
+					}
+					return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})}
+				cfg, err := srv.store.CreateConfig(context.Background(), &model.Config{Name: "trial admin", AuthType: model.AuthTypeZAIOAuth, OAuthCredential: `{"jwt_token":"jwt"}`, Enabled: true, URLs: model.ChannelURLs{{URL: "https://paid-one.test", Protocols: []string{"anthropic"}}, {URL: "https://paid-two.test", Protocols: []string{"anthropic"}}}, ModelEntries: []model.ModelEntry{{Model: "GLM-5.3"}, {Model: "GLM-5.3-Trial"}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := "/admin/channels/" + strconv.FormatInt(cfg.ID, 10) + "/test"
+				if chat {
+					path = "/admin/channels/" + strconv.FormatInt(cfg.ID, 10) + "/chat"
+				}
+				req := newRequest(http.MethodPost, path, strings.NewReader(`{"model":"GLM-5.3","content":"hello","client_protocol":"anthropic"}`))
+				req.Header.Set("Content-Type", "application/json")
+				c, response := newTestContext(t, req)
+				c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(cfg.ID, 10)}}
+				if chat {
+					srv.HandleChannelChat(c)
+				} else {
+					srv.HandleChannelTest(c)
+				}
+				wantCalls := int32(1)
+				switch outcome {
+				case "pending":
+					wantCalls = 0
+				case "busy":
+					wantCalls = 3
+				}
+				if trialCalls.Load() != wantCalls || unexpected.Load() != 0 {
+					t.Fatalf("trial=%d unexpected=%d response=%s", trialCalls.Load(), unexpected.Load(), response.Body.String())
+				}
+				if outcome == "bad_image" {
+					var message string
+					if chat {
+						body := response.Body.Bytes()
+						for len(body) > 0 {
+							end := firstSSEEventEnd(body)
+							if end < 0 {
+								t.Fatalf("incomplete chat event: %s", body)
+							}
+							_, data := parseSSEEventChunk(body[:end])
+							if value := gjson.GetBytes(data, "error"); value.Type == gjson.String {
+								message = value.String()
+							}
+							body = body[end:]
+						}
+					} else {
+						result := mustParseAPIResponse[map[string]any](t, response.Body.Bytes()).Data
+						message, _ = result["error"].(string)
+					}
+					if message != "messages.0.content.0: Could not process image" {
+						t.Fatalf("admin error position not restored: %q", message)
+					}
+				}
+				cooldowns, err := srv.store.GetAllModelCooldowns(context.Background())
+				if err != nil || cooldowns[cfg.ID]["GLM-5.3-Trial"].After(time.Now()) != (outcome != "unauthorized" && outcome != "forbidden" && outcome != "method" && outcome != "notfound" && outcome != "cancel" && outcome != "pending" && outcome != "long_prompt" && outcome != "bad_image") || cooldowns[cfg.ID]["GLM-5.3"].After(time.Now()) {
+					t.Fatalf("wrong model cooldowns: %+v err=%v response=%s", cooldowns, err, response.Body.String())
+				}
+				current, err := srv.store.GetConfig(context.Background(), cfg.ID)
+				if err != nil || current.CooldownUntil != 0 || !current.Enabled {
+					t.Fatalf("trial failure affected account: %+v %v", current, err)
+				}
+			}
+			t.Run(fmt.Sprintf("chat=%v/%s", chat, outcome), func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, run)
+			})
+		}
+	}
+}
+
+/**
+ * @brief 管理检测和聊天的终态失败不重放已输出的流，备用账号可在排空后接替。
+ * @param t 测试上下文。
+ */
+func TestAdminZAIStartFinalFailureRetiresAccount(t *testing.T) {
+	t.Parallel()
+	const success = `{"id":"m","type":"message","role":"assistant","model":"GLM-5.3-Flash","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	const prefix = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"GLM-5.3-Flash\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+	for _, endpoint := range []string{"test", "chat"} {
+		for _, tc := range []struct {
+			name    string ///< 终态故障或例外场景。
+			body    string ///< 首个业务事件之后的完整流。
+			readErr error  ///< 业务输出后的读取故障；nil 表示正常 EOF。
+			cooling bool   ///< 是否应产生当前体验模型冷却。
+		}{
+			{"late-sse-error", prefix + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"backend failed after output\"}}\n\n", nil, true},
+			{"read-error", prefix, io.ErrUnexpectedEOF, true},
+			{"late-concurrency-error", prefix + "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"3008\",\"message\":\"concurrency limit exceeded\"}}\n\n", nil, true},
+			{"client-canceled", prefix, context.Canceled, false},
+		} {
+			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				env, configs := newZAIStartHarness(t)
+				controlClient := env.server.client
+				var fail atomic.Bool
+				var calls [3]atomic.Int32
+				env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if !strings.HasSuffix(req.URL.Path, "/messages") {
+						return controlClient.Do(req)
+					}
+					account := anthropicHeaderValue(req.Header, "Authorization")
+					index := slices.Index([]string{"Bearer jwt-a", "Bearer jwt-b", "Bearer jwt-c"}, account)
+					if index < 0 {
+						return nil, fmt.Errorf("unexpected inference account: %s", account)
+					}
+					calls[index].Add(1)
+					if fail.Load() && index < 2 {
+						resp := zaiStartTestResponse(req, http.StatusOK, tc.body)
+						resp.Header.Set("Content-Type", "text/event-stream")
+						if tc.readErr != nil {
+							resp.Body = io.NopCloser(io.MultiReader(strings.NewReader(tc.body), iotest.ErrReader(tc.readErr)))
+						}
+						return resp, nil
+					}
+					return zaiStartTestResponse(req, http.StatusOK, success), nil
+				})}
+				router := gin.New()
+				router.POST("/admin/channels/:id/test", env.server.HandleChannelTest)
+				router.POST("/admin/channels/:id/chat", env.server.HandleChannelChat)
+				request := func(index int, stream bool) *httptest.ResponseRecorder {
+					req := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/%s", configs[index].ID, endpoint), map[string]any{
+						"model": "GLM-5.3-Flash-Trial", "stream": stream, "content": "hello", "client_protocol": "anthropic",
+					})
+					response := httptest.NewRecorder()
+					router.ServeHTTP(response, req)
+					return response
+				}
+				for _, index := range []int{0, 1} {
+					if response := request(index, false); response.Code != http.StatusOK || calls[index].Load() != 1 {
+						t.Fatalf("warm account %d: calls=%d status=%d body=%s", index, calls[index].Load(), response.Code, response.Body.String())
+					}
+				}
+				fail.Store(true)
+				for _, index := range []int{0, 1} {
+					response := request(index, true)
+					if calls[index].Load() != 2 {
+						t.Fatalf("failure did not reach account %d: calls=%d body=%s", index, calls[index].Load(), response.Body.String())
+					}
+					if endpoint == "test" {
+						result := mustParseAPIResponse[map[string]any](t, response.Body.Bytes()).Data
+						if result["success"] != false {
+							t.Fatalf("failed stream reported success: %v", result)
+						}
+					} else {
+						var text string
+						for event := range strings.SplitSeq(response.Body.String(), "\n\n") {
+							_, data := parseSSEEventChunk([]byte(event + "\n\n"))
+							text += gjson.GetBytes(data, "delta").String()
+						}
+						if text != "partial" {
+							t.Fatalf("chat did not deliver text before failure: %q", text)
+						}
+					}
+				}
+				response := request(2, false)
+				wantCalls := int32(1)
+				if calls[2].Load() != wantCalls {
+					t.Fatalf("reserve calls=%d want=%d status=%d body=%s", calls[2].Load(), wantCalls, response.Code, response.Body.String())
+				}
+				cooldowns, err := env.store.GetAllModelCooldowns(context.Background())
+				if err != nil || cooldowns[configs[0].ID]["GLM-5.3-Flash-Trial"].After(time.Now()) != tc.cooling || cooldowns[configs[0].ID]["GLM-5.3-Flash"].After(time.Now()) {
+					t.Fatalf("wrong Trial failure scope: %v %v", cooldowns, err)
+				}
+				channelCooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+				if err != nil || len(channelCooldowns) != 0 {
+					t.Fatalf("Trial failure changed paid channel cooldowns: %v %v", channelCooldowns, err)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 管理测试和聊天按 ZAI 实际出站模型计费，Trial 别名价格不覆盖实际模型，渠道价格仍优先。
+ * @param t 测试上下文。
+ */
+func TestAdminZAIWireModelBilling(t *testing.T) {
+	for _, chat := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			for _, customPrice := range []bool{false, true} {
+				t.Run(fmt.Sprintf("chat=%v/stream=%v/channel_price=%v", chat, stream, customPrice), func(t *testing.T) {
+					srv := newInMemoryServer(t)
+					// 刻意给选路别名不同价格，避免模糊价格匹配掩盖实际模型丢失。
+					if err := util.InstallCustomModelPricingJSON(`{"glm-4.7":{"input_price":1,"output_price":2},"glm-4.7-Trial":{"input_price":99,"output_price":99}}`); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = util.InstallCustomModelPricing(nil) })
+					var sent atomic.Int32
+					srv.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+						contentType := "application/json"
+						body := `{"code":0,"data":{"plans":[{"plan_id":"trial","status":"active"}],"balances":[{"plan_id":"trial","show_name":"glm-4.7","remaining_units":10}]}}`
+						switch r.URL.Path {
+						case "/api/v1/zcode-plan/billing/balance":
+						case "/api/v1/zcode-plan/anthropic/v1/messages":
+							sent.Add(1)
+							var request struct {
+								Model string `json:"model"` ///< 实际出站模型，不能含 Trial 选路后缀。
+							}
+							if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Model != "GLM-4.7" {
+								t.Errorf("wire model=%q err=%v", request.Model, err)
+							}
+							body = `{"id":"m","type":"message","role":"assistant","model":"glm-4.7","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1000,"output_tokens":200}}`
+							if stream {
+								contentType = "text/event-stream"
+								body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"glm-4.7\",\"content\":[],\"usage\":{\"input_tokens\":1000,\"output_tokens\":0}}}\n\n" +
+									"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
+									"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":200}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+							}
+						default:
+							return nil, fmt.Errorf("unexpected request: %s", r.URL.Path)
+						}
+						return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+					})}
+					entry := model.ModelEntry{Model: "glm-4.7-Trial"}
+					wantCost := float64(1000+200*2) / 1e6
+					if customPrice {
+						entry.Pricing = channelPrice(3, 4)
+						wantCost = float64(1000*3+200*4) / 1e6
+					}
+					cfg, err := srv.store.CreateConfig(context.Background(), &model.Config{
+						Name: "trial billing", AuthType: model.AuthTypeZAIOAuth, OAuthCredential: `{"jwt_token":"jwt"}`, Enabled: true,
+						URLs: model.ChannelURLs{{URL: "https://paid.test", Protocols: []string{"anthropic"}}}, ModelEntries: []model.ModelEntry{entry},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					endpoint := "test"
+					if chat {
+						endpoint = "chat"
+					}
+					req := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/%s", cfg.ID, endpoint), map[string]any{
+						"model": entry.Model, "content": "hello", "client_protocol": "anthropic", "stream": stream,
+					})
+					c, response := newTestContext(t, req)
+					c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(cfg.ID, 10)}}
+					if chat {
+						srv.HandleChannelChat(c)
+					} else {
+						srv.HandleChannelTest(c)
+					}
+					if response.Code != http.StatusOK || sent.Load() != 1 {
+						t.Fatalf("status=%d sent=%d body=%s", response.Code, sent.Load(), response.Body.String())
+					}
+					logs, err := srv.store.ListLogs(context.Background(), time.Time{}, 10, 0, &model.LogFilter{LogSource: model.LogSourceAll})
+					if err != nil || len(logs) != 1 {
+						t.Fatalf("logs=%+v err=%v", logs, err)
+					}
+					if logs[0].InputTokens != 1000 || logs[0].OutputTokens != 200 || math.Abs(logs[0].Cost-wantCost) > 1e-12 {
+						t.Fatalf("log=%+v, want tokens=1000/200 cost=%v", logs[0], wantCost)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestAdminTestZAICodingPlanEmitsZCodeWireContract(t *testing.T) {
 	t.Parallel()
 	srv := newInMemoryServer(t)
@@ -7123,7 +8664,7 @@ func TestAdminTestZAICodingPlanEmitsZCodeWireContract(t *testing.T) {
 	}
 
 	cfgForBuild, plan, err := srv.buildTestUpstreamRequestPlan(
-		context.Background(), cfg, "key-id.secret", testReq, testReq.Model, util.ProtocolAnthropic, util.ProtocolAnthropic, zaiauth.CodingPlanProxyBaseURL,
+		context.Background(), cfg, "key-id.secret", testReq, testReq.Model, util.ProtocolAnthropic, util.ProtocolAnthropic, zaiauth.CodingPlanAPIBaseURL,
 	)
 	if err != nil {
 		t.Fatalf("buildTestUpstreamRequestPlan: %v", err)
@@ -7131,16 +8672,28 @@ func TestAdminTestZAICodingPlanEmitsZCodeWireContract(t *testing.T) {
 	if plan.endpointPath != "/v1/messages" {
 		t.Fatalf("endpointPath = %q, want /v1/messages after stripping the ZCode base path", plan.endpointPath)
 	}
-	identity := decodeZAIRequestIdentity(t, plan.requestBody)
-	if identity.DeviceID != cfg.ZAIDeviceID {
-		t.Fatalf("metadata.user_id device = %q, want ZCode fingerprint %q", identity.DeviceID, cfg.ZAIDeviceID)
-	}
-
 	req, cancel, err := srv.newTestUpstreamRequest(context.Background(), cfgForBuild, testReq, plan)
 	if err != nil {
 		t.Fatalf("newTestUpstreamRequest: %v", err)
 	}
 	defer cancel()
+	// 验证真正发送的 wire，套餐选择前的候选不承诺付费身份。
+	resp, err := srv.doUpstreamRequestWithSender(cfgForBuild, req, func(outbound *http.Request) (*http.Response, error) {
+		req = outbound
+		body, readErr := zaiRequestBody(outbound)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		identity := decodeZAIRequestIdentity(t, body)
+		if identity.DeviceID != cfg.ZAIDeviceID {
+			t.Fatalf("device = %q", identity.DeviceID)
+		}
+		return zaiStartTestResponse(outbound, 200, `{}`), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
 
 	if got := headerValueFold(req.Header, "x-api-key"); got != "key-id.secret" {
 		t.Fatalf("x-api-key = %q", got)
@@ -7151,8 +8704,8 @@ func TestAdminTestZAICodingPlanEmitsZCodeWireContract(t *testing.T) {
 	if got := headerValueFold(req.Header, "x-session-id"); got == "" {
 		t.Fatal("x-session-id missing")
 	}
-	if got := headerValueFold(req.Header, "Authorization"); got != "" {
-		t.Fatalf("Authorization = %q, ZCode authenticates with x-api-key only", got)
+	if got := headerValueFold(req.Header, "Authorization"); got != "Bearer key-id.secret" {
+		t.Fatalf("Authorization = %q, want the channel's paid Key", got)
 	}
 }
 
@@ -7315,6 +8868,9 @@ func TestAdminTestCursorOAuthUsesSDKBridgeInsteadOfHTTP(t *testing.T) {
 	if runner.model != "grok-4.6" {
 		t.Fatalf("SDK model=%q, want exact catalog ID", runner.model)
 	}
+	if runner.request.SessionScope != (cursorauth.SessionScope{ChannelID: cfg.ID}) {
+		t.Fatal("Cursor admin test must run without a caller token identity")
+	}
 	if !strings.Contains(runner.prompt, "2025 年 1 月 20 日发生了什么大事？") {
 		t.Fatalf("prompt=%q", runner.prompt)
 	}
@@ -7375,6 +8931,204 @@ func TestAdminTestCursorOAuthBillsChannelModelPricing(t *testing.T) {
 				t.Fatalf("stream=%v cost_usd=%v, want %v; result=%+v", stream, result["cost_usd"], want, result)
 			}
 		})
+	}
+}
+
+/**
+ * @brief 管理测试保留 Cursor 流的终态错误，只在允许持久化时按 SDK 指定期限冷却。
+ * @param t 测试上下文。
+ */
+func TestCursorAdminStreamFailure(t *testing.T) {
+	t.Parallel()
+	const wait = 30 * time.Second
+	for _, tc := range []struct {
+		name           string
+		code           sdkv1.SdkErrorCode
+		message        string
+		status         int
+		kind           string
+		persist        bool
+		cooldownAction string
+	}{
+		{"rate limited", sdkv1.SdkErrorCode_SDK_ERROR_CODE_RATE_LIMIT_EXCEEDED, "SDK rejected request", 429, "rate_limit_error", true, "model_cooldown_applied"},
+		{"transient test", sdkv1.SdkErrorCode_SDK_ERROR_CODE_RATE_LIMIT_EXCEEDED, "SDK rejected request", 429, "rate_limit_error", false, "request_key_no_cooldown"},
+		{"invalid model", sdkv1.SdkErrorCode_SDK_ERROR_CODE_INVALID_MODEL, "SDK rejected request", 400, "invalid_request_error", true, "client_error_no_cooldown"},
+		{"account plan", sdkv1.SdkErrorCode_SDK_ERROR_CODE_PLAN_REQUIRED, "plan required", 403, "permission_error", true, "protocol_capability_missing_no_cooldown"},
+		{"context overflow", sdkv1.SdkErrorCode_SDK_ERROR_CODE_VALIDATION_ERROR, "Maximum context length exceeded", 400, "invalid_request_error", true, "client_error_no_cooldown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newInMemoryServer(t)
+			cfg := createCursorOAuthChannelForAdminTest(t, srv, "https://unused.example.com")
+			srv.cursorRunner = cursorUsageEventsRunner{{Delta: "partial"}, {Done: true, Err: &cursorauth.BridgeError{SDKCode: tc.code, RetryAfter: wait, Message: tc.message}}}
+			start := time.Now()
+			result := srv.executeChannelTestWithCooldown(t.Context(), cfg, cooldown.NoKeyIndex, "", &testutil.TestChannelRequest{Model: "grok-4.6", ClientProtocol: util.ProtocolAnthropic, Content: "hello", Stream: true}, tc.persist)
+			if result["success"] != false || result["status_code"] != tc.status || result["response_committed"] != true ||
+				result["cooldown_action"] != tc.cooldownAction {
+				t.Fatalf("result=%v", result)
+			}
+			raw, _ := result["raw_response"].(string)
+			var got string
+			for block := range strings.SplitSeq(raw, "\n\n") {
+				event, data := parseSSEEventChunk([]byte(block))
+				if event == "error" && gjson.GetBytes(data, "type").String() == "error" {
+					got = gjson.GetBytes(data, "error.type").String()
+				}
+			}
+			if got != tc.kind {
+				t.Fatalf("error type=%q, stream=%q", got, raw)
+			}
+			stored, err := srv.store.GetAllModelCooldowns(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			until := stored[cfg.ID]["grok-4.6"]
+			if tc.persist && tc.status == 429 {
+				if until.Before(start.Add(wait)) || until.After(time.Now().Add(wait+time.Second)) {
+					t.Fatalf("unexpected cooldown %v, result=%v", until, result)
+				}
+			} else if !until.IsZero() {
+				t.Fatalf("unexpected cooldown %v", until)
+			}
+			channels, err := srv.store.GetAllChannelCooldowns(t.Context())
+			if err != nil || len(channels) != 0 {
+				t.Fatalf("unexpected channel cooldowns=%v err=%v", channels, err)
+			}
+		})
+	}
+}
+
+/**
+ * @brief Cursor 管理 HTTP 入口只按真实消费计费，响应上下文和估算独立展示。
+ * @param t 测试上下文。
+ */
+func TestCursorAdminEndpointsOnlyBillActualUsage(t *testing.T) {
+	t.Parallel()
+	for _, endpoint := range []struct {
+		name   string
+		chat   bool
+		stream bool
+	}{
+		{name: "json"},
+		{name: "stream", stream: true},
+		{name: "chat", chat: true, stream: true},
+	} {
+		for _, tc := range []struct {
+			name          string
+			events        cursorUsageEventsRunner
+			startErr      error
+			wantInput     int
+			wantOutput    int
+			wantEstimated bool
+			wantContext   bool
+		}{
+			{
+				name: "estimate is display only", wantEstimated: true,
+				events: cursorUsageEventsRunner{{Text: "estimated answer", Done: true}},
+			},
+			{
+				name: "terminal residual is billed without replacing context", wantInput: 1100, wantOutput: 220, wantContext: true,
+				events: cursorUsageEventsRunner{
+					{Usage: &cursorauth.Usage{InputTokens: 1000, OutputTokens: 200}},
+					{Text: "actual answer", Done: true, Usage: &cursorauth.Usage{InputTokens: 100, OutputTokens: 20}},
+				},
+			},
+			{
+				name: "distinct low-tier increments stay below the context threshold", wantInput: 300_000, wantOutput: 2_000,
+				events: cursorUsageEventsRunner{
+					{Usage: &cursorauth.Usage{InputTokens: 150_000, OutputTokens: 1_000}},
+					{Text: "actual answer", Done: true, Usage: &cursorauth.Usage{InputTokens: 150_000, OutputTokens: 1_000}},
+				},
+			},
+			{
+				name: "interrupted stream retains real consumption", wantInput: 1000, wantOutput: 200,
+				events: cursorUsageEventsRunner{
+					{Delta: "partial", Text: "partial"},
+					{Usage: &cursorauth.Usage{InputTokens: 1000, OutputTokens: 200}},
+					{Done: true, Err: errors.New("Cursor stream interrupted")},
+				},
+			},
+			{name: "send failure has no estimate or charge", startErr: cursorauth.ErrAgentMissing},
+		} {
+			t.Run(endpoint.name+"/"+tc.name, func(t *testing.T) {
+				srv := newInMemoryServer(t)
+				cfg := createCursorOAuthChannelForAdminTest(t, srv, "https://unused.example.com")
+				cfg.ModelEntries[0].Pricing = channelPrice(1, 2)
+				cfg.ModelEntries[0].Pricing.InputPriceHigh = new(3.0)
+				cfg.ModelEntries[0].Pricing.OutputPriceHigh = new(4.0)
+				if _, err := srv.store.UpdateConfig(context.Background(), cfg.ID, cfg); err != nil {
+					t.Fatal(err)
+				}
+				srv.cursorRunner = tc.events
+				if tc.startErr != nil {
+					srv.cursorRunner = &fakeCursorRunner{err: tc.startErr}
+				}
+				request := newJSONRequest(t, http.MethodPost, fmt.Sprintf("/admin/channels/%d/test", cfg.ID), map[string]any{
+					"model": "grok-4.6", "client_protocol": "anthropic", "content": "hello", "stream": endpoint.stream,
+				})
+				c, recorder := newTestContext(t, request)
+				c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", cfg.ID)}}
+				if endpoint.chat {
+					srv.HandleChannelChat(c)
+				} else {
+					srv.HandleChannelTest(c)
+				}
+				if recorder.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+				}
+				var display map[string]any
+				if endpoint.chat {
+					for block := range strings.SplitSeq(recorder.Body.String(), "\n\n") {
+						payload := strings.TrimSpace(strings.TrimPrefix(block, "data:"))
+						if payload == "" || payload == "[DONE]" {
+							continue
+						}
+						var event map[string]any
+						if err := json.Unmarshal([]byte(payload), &event); err != nil {
+							t.Fatal(err)
+						}
+						if summary, ok := event["summary"].(map[string]any); ok {
+							display = summary
+						}
+					}
+				} else {
+					display = mustParseAPIResponse[map[string]any](t, recorder.Body.Bytes()).Data
+				}
+				wantCost := float64(tc.wantInput+2*tc.wantOutput) / 1e6
+				if cost := getResultFloat64OrDefault(display, "cost_usd", 0); math.Abs(cost-wantCost) > 1e-12 {
+					t.Fatalf("display cost=%v, want %v; display=%v", cost, wantCost, display)
+				}
+				if tc.wantContext {
+					if endpoint.chat {
+						if getResultIntOrDefault(display, "input_tokens", 0) != 1000 || getResultIntOrDefault(display, "output_tokens", 0) != 200 {
+							t.Fatalf("chat context=%v, want current turn 1000/200", display)
+						}
+					} else if !endpoint.stream {
+						contextUsage, ok := getNestedMap(display, "api_response", "usage")
+						if !ok || getMapIntOrDefault(contextUsage, "input_tokens", 0) != 1000 || getMapIntOrDefault(contextUsage, "output_tokens", 0) != 200 {
+							t.Fatalf("client response context=%v, want current turn 1000/200", display)
+						}
+					}
+				}
+				logs, err := srv.store.ListLogs(context.Background(), time.Time{}, 10, 0, &model.LogFilter{LogSource: model.LogSourceAll})
+				if err != nil || len(logs) != 1 {
+					t.Fatalf("logs=%+v err=%v, want one manual log", logs, err)
+				}
+				entry := logs[0]
+				if entry.InputTokens != tc.wantInput || entry.OutputTokens != tc.wantOutput || math.Abs(entry.Cost-wantCost) > 1e-12 {
+					t.Fatalf("log=%+v, want actual tokens=%d/%d cost=%v", entry, tc.wantInput, tc.wantOutput, wantCost)
+				}
+				if (entry.CostBreakdown != nil) != (wantCost > 0) ||
+					(entry.CostBreakdown != nil && math.Abs(entry.CostBreakdown.Total-wantCost) > 1e-12) {
+					t.Fatalf("cost breakdown=%+v, want snapshot=%v cost=%v", entry.CostBreakdown, wantCost > 0, wantCost)
+				}
+				if (entry.UsageEstimate != nil) != tc.wantEstimated {
+					t.Fatalf("usage_estimate=%+v, want present=%v", entry.UsageEstimate, tc.wantEstimated)
+				}
+				if tc.wantEstimated && (entry.UsageEstimate.InputTokens <= 0 || entry.UsageEstimate.OutputTokens <= 0) {
+					t.Fatalf("usage_estimate=%+v, want input/output display estimates", entry.UsageEstimate)
+				}
+			})
+		}
 	}
 }
 
@@ -7472,6 +9226,10 @@ func TestAdminTestCursorRequiresUserAPIKey(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 手动测试已保存的 Key 仍须遵守模型范围，即使该 Key 已禁用。
+ * @param t 测试上下文。
+ */
 func TestPrepareChannelTestAuthEnforcesPersistedKeyModelScope(t *testing.T) {
 	t.Parallel()
 
@@ -7481,16 +9239,18 @@ func TestPrepareChannelTestAuthEnforcesPersistedKeyModelScope(t *testing.T) {
 		ModelEntries: []model.ModelEntry{{Model: "gpt-5"}, {Model: "qwen3"}},
 	}
 	keys := []*model.APIKey{
-		{KeyIndex: 0, APIKey: "sk-gpt", AllowedModels: []string{"gpt-5"}},
+		{KeyIndex: 0, APIKey: "sk-gpt", AllowedModels: []string{"gpt-5"}, Disabled: true},
 		{KeyIndex: 1, APIKey: "sk-qwen", AllowedModels: []string{"qwen3"}},
 	}
 	key0 := 0
 	key1 := 1
 
-	if _, _, err := srv.prepareChannelTestAuth(
-		context.Background(), cfg, keys, "qwen3", "openai", &key0, "sk-gpt", oauthCredentialUseCurrent,
-	); err == nil || !strings.Contains(err.Error(), "不允许模型") {
-		t.Fatalf("explicit incompatible key error=%v", err)
+	for _, requestKey := range []string{"", "sk-gpt"} {
+		if _, _, err := srv.prepareChannelTestAuth(
+			context.Background(), cfg, keys, "qwen3", "openai", &key0, requestKey, oauthCredentialUseCurrent,
+		); err == nil || !strings.Contains(err.Error(), "不允许模型") {
+			t.Fatalf("explicit incompatible key (request key=%q) error=%v", requestKey, err)
+		}
 	}
 
 	_, selected, err := srv.prepareChannelTestAuth(
@@ -7656,6 +9416,153 @@ func TestHandleChannelTestSystemOneChallengeKeepsClassification(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证原生判定管理测试区分有效失败状态、上游 HTTP 状态及实际冷却。
+ * @param t 测试上下文。
+ */
+func TestHandleChannelTestSystemOneEffectiveFailureStatus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body, contentType, action string
+		retryAfter                      string
+		upstreamStatus, status          int
+		wantChannelCooldown             bool
+		wantKeyCooldown                 bool
+		wantKeyDuration                 time.Duration
+	}{
+		{
+			name: "invalid answer", body: `{"answers":{"effort":{"type":"choice","choice":"unknown"}},"usage":{"input_tokens":10,"output_tokens":2}}`,
+			upstreamStatus: http.StatusOK, status: http.StatusBadGateway, action: "invalid_response_no_cooldown",
+		},
+		{
+			name: "recognised rate limit", body: `{"error":{"type":"rate_limit_error","message":"Too many requests"}}`,
+			upstreamStatus: http.StatusOK, status: http.StatusTooManyRequests, action: "key_cooldown_applied",
+			wantKeyCooldown: true, wantKeyDuration: time.Minute,
+		},
+		{
+			name: "HTTP rate limit with Retry-After", body: `{"error":{"type":"rate_limit_error","message":"Too many requests"}}`,
+			retryAfter: "77", upstreamStatus: http.StatusTooManyRequests, status: http.StatusTooManyRequests,
+			action: "key_cooldown_applied", wantKeyCooldown: true, wantKeyDuration: 77 * time.Second,
+		},
+		{
+			name: "configured JSON response", body: `{"message":"Service temporarily unavailable"}`,
+			upstreamStatus: http.StatusOK, status: util.StatusSSEError, action: "channel_cooldown_applied", wantChannelCooldown: true,
+		},
+		{
+			name: "configured plaintext response", body: "Service temporarily unavailable", contentType: "text/plain",
+			upstreamStatus: http.StatusOK, status: util.StatusSSEError, action: "channel_cooldown_applied", wantChannelCooldown: true,
+		},
+		{
+			name: "raw payment failure", body: `{"error":"Unrecognised payment failure"}`,
+			upstreamStatus: http.StatusPaymentRequired, status: http.StatusPaymentRequired, action: "key_cooldown_applied", wantKeyCooldown: true,
+		},
+		{
+			name: "raw authentication failure", body: `{"error":"Unrecognised authentication failure"}`,
+			upstreamStatus: http.StatusUnauthorized, status: http.StatusUnauthorized, action: "key_cooldown_applied", wantKeyCooldown: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				contentType := tc.contentType
+				if contentType == "" {
+					contentType = "application/json"
+				}
+				w.Header().Set("Content-Type", contentType)
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.upstreamStatus)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			server := newInMemoryServer(t)
+			ctx := context.Background()
+			cfg, err := server.store.CreateConfig(ctx, &model.Config{
+				Name: "judge", Enabled: true, AuthType: model.AuthTypeSystemOne,
+				URLs: model.ChannelURLs{{URL: upstream.URL}}, ModelEntries: []model.ModelEntry{{Model: "judge"}, {Model: "other-judge"}},
+				CooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "Unavailable", StatusCodes: []int{http.StatusOK}, MessagePattern: "Service temporarily unavailable",
+					Scope: model.CooldownScopeChannel, Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+				}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := server.store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+				{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "sk-first"}, {ChannelID: cfg.ID, KeyIndex: 1, APIKey: "sk-second"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			result := server.executeChannelTestWithCooldown(ctx, cfg, 0, "sk-first", &testutil.TestChannelRequest{Model: "judge", Content: "task"}, true)
+			if result["status_code"] != tc.status || result["success"] != false || result["cooldown_action"] != tc.action ||
+				result["raw_response"] != tc.body {
+				t.Fatalf("native failure: %+v", result)
+			}
+			if tc.status != tc.upstreamStatus && result["upstream_status_code"] != tc.upstreamStatus {
+				t.Fatalf("native upstream status lost: %+v", result)
+			}
+			stored, err := server.store.GetConfig(ctx, cfg.ID)
+			if err != nil || stored.IsCoolingDown(time.Now()) != tc.wantChannelCooldown {
+				t.Fatalf("channel cooldown differs: config=%+v err=%v", stored, err)
+			}
+			keys, err := server.store.GetAPIKeys(ctx, cfg.ID)
+			if err != nil || len(keys) != 2 || keys[0].IsCoolingDown(time.Now()) != tc.wantKeyCooldown || keys[1].IsCoolingDown(time.Now()) {
+				t.Fatalf("key cooldown differs: keys=%+v err=%v", keys, err)
+			}
+			if remaining := time.Until(time.Unix(keys[0].CooldownUntil, 0)); tc.wantKeyDuration > 0 &&
+				(remaining < tc.wantKeyDuration-2*time.Second || remaining > tc.wantKeyDuration+time.Second) {
+				t.Fatalf("key cooldown remaining=%s, want about %s", remaining, tc.wantKeyDuration)
+			}
+			cooldowns, err := server.store.GetAllModelCooldowns(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cooldowns[cfg.ID]) != 0 {
+				t.Fatalf("model cooldowns=%v, want none", cooldowns[cfg.ID])
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证明文补发被本地限制时仍可诊断前一次已发出的压缩请求。
+ * @param t 测试上下文。
+ */
+func TestSystemOneChannelTestCompressionFallbackLocalLimitPreservesResponse(t *testing.T) {
+	t.Parallel()
+	const rejection = `{"error":"unsupported content encoding"}`
+	var calls atomic.Int32
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if got := r.Header.Get("Content-Encoding"); got != "zstd" {
+			t.Errorf("Content-Encoding=%q, want zstd", got)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-ID", "compression-rejected")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_, _ = io.WriteString(w, rejection)
+	}))
+	server := newInMemoryServer(t)
+	ctx := context.Background()
+	cfg, err := server.store.CreateConfig(ctx, &model.Config{
+		Name: "judge", Enabled: true, AuthType: model.AuthTypeSystemOne, RPMLimit: 1,
+		URLs: model.ChannelURLs{{URL: upstream.URL}}, ModelEntries: []model.ModelEntry{{Model: "judge"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := server.executeChannelTestWithCooldown(ctx, cfg, 0, "sk-first", &testutil.TestChannelRequest{
+		Model: "judge", Content: strings.Repeat("task data ", 1000),
+	}, true)
+	headers, _ := result["response_headers"].(map[string]string)
+	if calls.Load() != 1 || result["status_code"] != http.StatusTooManyRequests ||
+		result["cooldown_action"] != "rpm_limited_no_cooldown" || result["upstream_status_code"] != http.StatusUnsupportedMediaType ||
+		result["raw_response"] != rejection || headers["X-Request-Id"] != "compression-rejected" {
+		t.Fatalf("native local limit lost upstream response: calls=%d result=%+v", calls.Load(), result)
+	}
+}
+
 func TestSystemOneChannelTestLocalLimitsDoNotCooldown(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"rpm", "concurrency"} {
@@ -7694,5 +9601,54 @@ func TestSystemOneChannelTestLocalLimitsDoNotCooldown(t *testing.T) {
 				t.Fatalf("local limit status = %d", status)
 			}
 		})
+	}
+}
+
+func TestAnthropicOAuthChannelTestUsesAccountPlatformAndBaselineSoftware(t *testing.T) {
+	srv := newTestServer(&Server{})
+	credential, err := anthropicauth.ParseCredential([]byte(anthropicProxyTestCredential(t, "test-token")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential.Fingerprint = &anthropicauth.Fingerprint{
+		UserAgent: "claude-cli/2.9.999 (external, cli)", StainlessPackageVersion: "0.01.0",
+		StainlessRuntimeVersion: "v18.0.0", StainlessOS: "Linux", StainlessArch: "x64",
+	}
+	payload, err := credential.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &model.Config{Name: "admin-platform", AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: payload,
+		CustomRequestRules: &model.CustomRequestRules{Headers: []model.CustomHeaderRule{
+			{Action: model.RuleActionOverride, Name: "User-Agent", Value: "claude-cli/2.1.900 (external, cli)"},
+			{Action: model.RuleActionOverride, Name: "X-Stainless-Package-Version", Value: "0.900.0"},
+			{Action: model.RuleActionOverride, Name: "X-Stainless-OS", Value: "Windows"},
+		}},
+	}
+	testReq := &testutil.TestChannelRequest{Model: "claude-sonnet-4-6", ClientProtocol: util.ProtocolAnthropic, Content: "hello",
+		Headers: map[string]string{
+			"User-Agent": "claude-cli/2.1.901 (external, cli)", "X-Stainless-Package-Version": "0.901.0",
+			"X-Stainless-Runtime-Version": "v28.0.0", "X-Stainless-Runtime": "node", "X-Stainless-Lang": "js",
+		},
+	}
+	built, plan, err := srv.buildTestUpstreamRequestPlan(context.Background(), cfg, "test-token", testReq,
+		testReq.Model, util.ProtocolAnthropic, util.ProtocolAnthropic, "https://api.anthropic.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, cancel, err := srv.newTestUpstreamRequest(context.Background(), built, testReq, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	defer func() { _ = request.Body.Close() }()
+	for name, want := range map[string]string{
+		"User-Agent": "claude-cli/" + anthropicCLIVersion + " (external, cli)", "X-Stainless-Package-Version": anthropicStainlessPackageVersion,
+		"X-Stainless-Runtime-Version": anthropicStainlessRuntimeVersion, "X-Stainless-Runtime": "node", "X-Stainless-Lang": "js",
+		"X-Stainless-OS": "Linux", "X-Stainless-Arch": "x64",
+	} {
+		if got := headerValueFold(request.Header, name); got != want {
+			t.Errorf("%s=%q, want %q", name, got, want)
+		}
 	}
 }

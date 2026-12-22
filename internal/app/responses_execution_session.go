@@ -77,17 +77,18 @@ func (e *responsesExecutionLimitError) Unwrap() error {
 // responsesExecutionSession owns conversation state. Neither transcript nor
 // upstream transport belongs to a particular downstream TCP/WebSocket connection.
 type responsesExecutionSession struct {
-	turn               chan struct{}
-	transcript         *responsesWebsocketSession
-	upstream           *codexUpstreamWebsocketSession
-	routeMu            sync.RWMutex
-	preferredChannelID int64
-	modelRows          map[sessionModelGroup]modelRoutingSelection
-	lastActualModel    string
-	lastAccess         time.Time
-	active             int
-	storeKey           string
-	transient          bool
+	turn                 chan struct{}
+	transcript           *responsesWebsocketSession
+	cursorHTTPToolReplay *cursorResponsesHTTPToolReplay ///< 受 turn 保护，与 transcript 一起更新。
+	upstream             *codexUpstreamWebsocketSession
+	routeMu              sync.RWMutex
+	preferredChannelID   int64
+	modelRows            map[sessionModelGroup]modelRoutingSelection
+	lastActualModel      string
+	lastAccess           time.Time
+	active               int
+	storeKey             string
+	transient            bool
 
 	subjectFingerprint string
 	sessionFingerprint string
@@ -101,9 +102,6 @@ type sessionModelGroup struct {
 }
 
 func (s *responsesExecutionSession) boundModelRow(channelID int64, name string) (modelRoutingSelection, bool) {
-	if s == nil {
-		return modelRoutingSelection{}, false
-	}
 	s.routeMu.RLock()
 	defer s.routeMu.RUnlock()
 	selected, ok := s.modelRows[sessionModelGroup{channelID: channelID, name: name}]
@@ -111,7 +109,7 @@ func (s *responsesExecutionSession) boundModelRow(channelID int64, name string) 
 }
 
 func (s *responsesExecutionSession) rememberModelRow(channelID int64, selected modelRoutingSelection) {
-	if s == nil || selected.wildcard {
+	if selected.wildcard {
 		return
 	}
 	s.routeMu.Lock()
@@ -123,16 +121,13 @@ func (s *responsesExecutionSession) rememberModelRow(channelID int64, selected m
 }
 
 func (s *responsesExecutionSession) forgetModelRow(channelID int64, name string) {
-	if s == nil {
-		return
-	}
 	s.routeMu.Lock()
 	delete(s.modelRows, sessionModelGroup{channelID: channelID, name: name})
 	s.routeMu.Unlock()
 }
 
 func (s *responsesExecutionSession) noteActualModel(actual string) {
-	if s == nil || actual == "" {
+	if actual == "" {
 		return
 	}
 	s.routeMu.Lock()
@@ -196,7 +191,7 @@ func (s *responsesExecutionSession) routeChannelSnapshot() (int64, bool) {
 }
 
 func (s *responsesExecutionSession) rememberPreferredChannel(channelID int64) {
-	if s == nil || channelID <= 0 {
+	if channelID <= 0 {
 		return
 	}
 	s.routeMu.Lock()
@@ -265,9 +260,6 @@ func newResponsesExecutionSessionStore(
 	maxBodyBytes int64,
 	upstreamConnectionMaxAge time.Duration,
 ) *responsesExecutionSessionStore {
-	if maxBodyBytes <= 0 {
-		maxBodyBytes = normalizeMaxBodyBytes(maxBodyBytes)
-	}
 	return &responsesExecutionSessionStore{
 		sessions:                 make(map[string]*responsesExecutionSession),
 		configService:            cfg,
@@ -283,12 +275,9 @@ func (s *responsesExecutionSessionStore) sessionTTL() time.Duration {
 	if s.ttlOverride > 0 {
 		return s.ttlOverride
 	}
-	minutes := defaultResponsesExecutionSessionTTL
-	if s.configService != nil {
-		minutes = s.configService.GetInt(responsesWebsocketSessionTTLSetting, defaultResponsesExecutionSessionTTL)
-		if minutes <= 0 {
-			minutes = defaultResponsesExecutionSessionTTL
-		}
+	minutes := s.configService.GetInt(responsesWebsocketSessionTTLSetting, defaultResponsesExecutionSessionTTL)
+	if minutes <= 0 {
+		minutes = defaultResponsesExecutionSessionTTL
 	}
 	ttl, valid := settingDurationFromInt64(int64(minutes), time.Minute)
 	if !valid || ttl == 0 {
@@ -298,37 +287,45 @@ func (s *responsesExecutionSessionStore) sessionTTL() time.Duration {
 }
 
 func (s *responsesExecutionSessionStore) maxSessionsLimit() int {
-	if s.configService != nil {
-		n := s.configService.GetInt(responsesWebsocketMaxSessionsSetting, s.maxSessions)
-		if n > 0 {
-			return n
-		}
+	if n := s.configService.GetInt(responsesWebsocketMaxSessionsSetting, s.maxSessions); n > 0 {
+		return n
 	}
 	return s.maxSessions
 }
 
 func (s *responsesExecutionSessionStore) transcriptBudgetLimit() int64 {
 	limit := s.maxTranscriptBytes
-	if s.configService != nil {
-		n := s.configService.GetInt(responsesWebsocketMaxTranscriptBytesSetting, int(limit))
-		if n > 0 {
-			return int64(n)
-		}
+	if n := s.configService.GetInt(responsesWebsocketMaxTranscriptBytesSetting, int(limit)); n > 0 {
+		return int64(n)
 	}
 	return limit
 }
 
+/**
+ * @brief 提交执行会话终态，在共享预算内保留可重放的 Cursor HTTP 工具响应。
+ * @param session 当前执行会话。
+ * @param request 下一轮续接所需的完整请求。
+ * @param result 当前轮终态及可选 HTTP 重放响应。
+ * @note 调用方持有该会话的回合占用，直到终态和重放记录一起提交。
+ */
 func (s *responsesExecutionSessionStore) commit(
 	session *responsesExecutionSession,
 	request []byte,
 	result responsesWebsocketTurnResult,
 ) {
-	if session == nil {
-		return
-	}
 	session.commit(request, result)
 
 	s.mu.Lock()
+	replay := result.cursorHTTPToolReplay
+	if replay != nil && len(replay.body) > 0 {
+		size := int64(cap(replay.body))
+		if s.transcriptBytesLocked()+size <= s.transcriptBudgetLimit() {
+			session.transcriptBytes.Add(size)
+		} else {
+			replay.body = nil
+		}
+	}
+	session.cursorHTTPToolReplay = replay
 	evicted, _ := s.trimTranscriptBudgetLocked()
 	s.mu.Unlock()
 	closeResponsesExecutionSessions(evicted)
@@ -380,17 +377,6 @@ func logResponsesExecutionSessionEvent(
 	)
 }
 
-func logResponsesExecutionSessionRemovals(reason string, sessions []*responsesExecutionSession) {
-	for _, session := range sessions {
-		logResponsesExecutionSessionEvent(
-			reason,
-			session.subjectFingerprint,
-			session.sessionFingerprint,
-			responsesExecutionFingerprint(session.transcript.lastResponseID),
-		)
-	}
-}
-
 // acquire returns a private transient session unless the client supplied an
 // explicit stable Session-Id. This prevents unrelated requests sharing a model or IP
 // from ever sharing conversation state.
@@ -426,7 +412,6 @@ func (s *responsesExecutionSessionStore) acquire(subject, sessionID string) (*re
 			unit:    "bytes",
 		}
 		s.mu.Unlock()
-		logResponsesExecutionSessionRemovals("ttl_expired", expired)
 		closeResponsesExecutionSessions(append(expired, evicted...))
 		logResponsesExecutionSessionEvent(
 			"capacity_budget",
@@ -438,7 +423,7 @@ func (s *responsesExecutionSessionStore) acquire(subject, sessionID string) (*re
 	}
 	if session == nil {
 		if limit := s.maxSessionsLimit(); limit > 0 && len(s.sessions) >= limit {
-			victim := s.evictIdleLocked(true)
+			victim := s.evictIdleLocked()
 			if victim == nil {
 				s.capacityRejected++
 				limitErr := &responsesExecutionLimitError{
@@ -449,7 +434,6 @@ func (s *responsesExecutionSessionStore) acquire(subject, sessionID string) (*re
 					unit:    "sessions",
 				}
 				s.mu.Unlock()
-				logResponsesExecutionSessionRemovals("ttl_expired", expired)
 				closeResponsesExecutionSessions(append(expired, evicted...))
 				logResponsesExecutionSessionEvent(
 					"capacity_session",
@@ -480,7 +464,6 @@ func (s *responsesExecutionSessionStore) acquire(subject, sessionID string) (*re
 	session.active++
 	session.lastAccess = now
 	s.mu.Unlock()
-	logResponsesExecutionSessionRemovals("ttl_expired", expired)
 	closeResponsesExecutionSessions(append(expired, evicted...))
 
 	var once sync.Once
@@ -591,12 +574,16 @@ func (s *responsesExecutionSessionStore) stats() responsesExecutionSessionStoreS
 	return stats
 }
 
-// evictIdleLocked removes and returns the least-recently-used eligible idle
-// session. skipStable protects TTL-bound protocol state from resource pressure.
-func (s *responsesExecutionSessionStore) evictIdleLocked(skipStable bool) *responsesExecutionSession {
+/**
+ * @brief 移除最久未使用的空闲临时会话。
+ * @details 稳定会话持有受 TTL 约束的协议状态，资源紧张时也不淘汰。
+ * @return 被移除的会话；没有可淘汰的会话时为 nil。
+ * @note 调用方须持有会话存储锁。
+ */
+func (s *responsesExecutionSessionStore) evictIdleLocked() *responsesExecutionSession {
 	var victim *responsesExecutionSession
 	for _, session := range s.sessions {
-		if session.active != 0 || (skipStable && !session.transient) {
+		if session.active != 0 || !session.transient {
 			continue
 		}
 		if victim == nil || session.lastAccess.Before(victim.lastAccess) {
@@ -615,7 +602,7 @@ func (s *responsesExecutionSessionStore) trimTranscriptBudgetLocked() ([]*respon
 	used := s.transcriptBytesLocked()
 	var evicted []*responsesExecutionSession
 	for used > limit {
-		victim := s.evictIdleLocked(true)
+		victim := s.evictIdleLocked()
 		if victim == nil {
 			return evicted, true
 		}
@@ -661,7 +648,6 @@ func (s *responsesExecutionSessionStore) cleanup(now time.Time) {
 	s.closeDetachedTransportsLocked(now)
 	evicted, _ := s.trimTranscriptBudgetLocked()
 	s.mu.Unlock()
-	logResponsesExecutionSessionRemovals("ttl_expired", expired)
 	closeResponsesExecutionSessions(append(expired, evicted...))
 }
 
@@ -691,9 +677,7 @@ func (s *Server) responsesExecutionSessionCleanupLoop() {
 		case <-s.shutdownCh:
 			return
 		case now := <-ticker.C:
-			if s.responsesExecutionSessions != nil {
-				s.responsesExecutionSessions.cleanup(now)
-			}
+			s.responsesExecutionSessions.cleanup(now)
 		}
 	}
 }

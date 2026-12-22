@@ -16,6 +16,12 @@ import (
 
 const minuteMs int64 = 60_000 // 用于 minute_bucket 计算
 
+/**
+ * @brief 读取真实用量、日志展示元数据和计费明细快照
+ * @param scanner 按 logListQuery 列顺序提供数据的扫描器
+ * @return 日志条目；扫描或 JSON 解码失败时返回 nil
+ * @return 数据库扫描或展示元数据 JSON 解码失败时返回错误，否则返回 nil
+ */
 func scanLogEntry(scanner interface {
 	Scan(...any) error
 }) (*model.LogEntry, error) {
@@ -37,20 +43,38 @@ func scanLogEntry(scanner interface {
 	var serviceTier sql.NullString
 	var thinkingEffort sql.NullString
 	var reasoningDecision sql.NullString
-	var inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheCreationTokens, cache5mTokens, cache1hTokens sql.NullInt64
+	var privacyMasked sql.NullString
+	var usageEstimate sql.NullString
+	var costBreakdown sql.NullString
+	var inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheCreationTokens, cache5mTokens, cache1hTokens, cache30mTokens, cache12hTokens sql.NullInt64
 	var cost sql.NullFloat64
 	var costMultiplier sql.NullFloat64
 	var codexHasCredits int
 
 	if err := scanner.Scan(&e.ID, &timeMs, &e.Model, &actualModel, &responseModel, &logSource, &e.ChannelID,
 		&e.StatusCode, &e.Message, &duration, &isStreamingInt, &upstreamWebsocketInt, &firstByteTime, &apiKeyUsed, &apiKeyHash, &e.AuthTokenID, &clientProtocol, &upstreamProtocol, &clientIP, &baseURL, &serviceTier, &thinkingEffort,
-		&inputTokens, &outputTokens, &reasoningTokens, &cacheReadTokens, &cacheCreationTokens, &cache5mTokens, &cache1hTokens, &cost, &costMultiplier, &codexHasCredits, &reasoningDecision); err != nil {
+		&inputTokens, &outputTokens, &reasoningTokens, &cacheReadTokens, &cacheCreationTokens, &cache5mTokens, &cache1hTokens, &cache30mTokens, &cache12hTokens, &cost, &costMultiplier, &codexHasCredits, &reasoningDecision, &privacyMasked, &e.PrivacyMaskNS, &usageEstimate, &costBreakdown); err != nil {
 		return nil, err
 	}
 
 	if reasoningDecision.Valid && reasoningDecision.String != "" {
 		if err := json.Unmarshal([]byte(reasoningDecision.String), &e.ReasoningDecision); err != nil {
 			return nil, fmt.Errorf("decode log reasoning_decision: %w", err)
+		}
+	}
+	if privacyMasked.Valid && privacyMasked.String != "" {
+		if err := json.Unmarshal([]byte(privacyMasked.String), &e.PrivacyMasked); err != nil {
+			return nil, fmt.Errorf("decode log privacy_masked: %w", err)
+		}
+	}
+	if usageEstimate.Valid && usageEstimate.String != "" {
+		if err := json.Unmarshal([]byte(usageEstimate.String), &e.UsageEstimate); err != nil {
+			return nil, fmt.Errorf("decode log usage_estimate: %w", err)
+		}
+	}
+	if costBreakdown.Valid {
+		if err := json.Unmarshal([]byte(costBreakdown.String), &e.CostBreakdown); err != nil {
+			return nil, fmt.Errorf("decode log cost_breakdown: %w", err)
 		}
 	}
 	e.CodexHasCredits = codexHasCredits != 0
@@ -115,6 +139,12 @@ func scanLogEntry(scanner interface {
 	}
 	if cache1hTokens.Valid {
 		e.Cache1hInputTokens = int(cache1hTokens.Int64)
+	}
+	if cache30mTokens.Valid {
+		e.Cache30mInputTokens = int(cache30mTokens.Int64)
+	}
+	if cache12hTokens.Valid {
+		e.Cache12hInputTokens = int(cache12hTokens.Int64)
 	}
 	if cost.Valid {
 		e.Cost = cost.Float64
@@ -192,6 +222,14 @@ func (s *SQLStore) AddLogReplica(ctx context.Context, e *model.LogEntry) error {
 	return err
 }
 
+/**
+ * @brief 在同一事务写入单条日志及其额度变更。
+ * @param ctx 写库上下文。
+ * @param e 待写入的日志；nil 跳过写入。
+ * @param updateOAuthQuotaCost 是否对权威库应用 OAuth 额度变更。
+ * @return 已提交的额度变更；跳过或失败时为空。
+ * @return 日志编码或事务失败时返回错误，否则返回 nil。
+ */
 func (s *SQLStore) addLog(ctx context.Context, e *model.LogEntry, updateOAuthQuotaCost bool) (OAuthQuotaLogEffects, error) {
 	if e == nil {
 		return OAuthQuotaLogEffects{}, nil
@@ -211,8 +249,14 @@ func (s *SQLStore) addLog(ctx context.Context, e *model.LogEntry, updateOAuthQuo
 		if err := insertLogsWithDebug(ctx, s, tx, []*model.LogEntry{e}); err != nil {
 			return OAuthQuotaLogEffects{}, err
 		}
-	} else if _, err := s.execTx(ctx, tx, logsInsertColumns+logRowPlaceholders, logRowArgs(e)...); err != nil {
-		return OAuthQuotaLogEffects{}, err
+	} else {
+		args, err := logRowArgs(e)
+		if err != nil {
+			return OAuthQuotaLogEffects{}, err
+		}
+		if _, err := s.execTx(ctx, tx, logsInsertColumns+logRowPlaceholders, args...); err != nil {
+			return OAuthQuotaLogEffects{}, err
+		}
 	}
 	var effects OAuthQuotaLogEffects
 	if updateOAuthQuotaCost {
@@ -227,12 +271,21 @@ func (s *SQLStore) addLog(ctx context.Context, e *model.LogEntry, updateOAuthQuo
 	return effects, nil
 }
 
+/**
+ * @brief 日志写入列，计费明细快照和估算 JSON 独立保存
+ */
 const logsInsertColumns = `INSERT INTO logs(time, minute_bucket, model, actual_model, response_model, log_source, channel_id, status_code, message, duration, is_streaming, upstream_websocket, first_byte_time, api_key_used, api_key_hash, auth_token_id, client_protocol, upstream_protocol, client_ip, base_url, service_tier, thinking_effort,
-				input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_5m_input_tokens, cache_1h_input_tokens, cost, cost_multiplier, codex_has_credits, reasoning_decision) VALUES `
+				input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_5m_input_tokens, cache_1h_input_tokens, cache_30m_input_tokens, cache_12h_input_tokens, cost, cost_multiplier, codex_has_credits, reasoning_decision, privacy_masked, privacy_mask_ns, usage_estimate, cost_breakdown) VALUES `
 
-const logRowPlaceholders = `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+/**
+ * @brief 单条日志写入占位符，与日志写入列顺序一致
+ */
+const logRowPlaceholders = `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-const logRowParams = 33
+/**
+ * @brief 单条日志写入参数数量
+ */
+const logRowParams = 39
 
 // BatchAddLogs 批量写入日志（单事务，多值 INSERT 提升刷盘吞吐）
 // 设计：
@@ -323,9 +376,16 @@ func (s *SQLStore) filterDeletedChannelLogs(logs []*model.LogEntry) []*model.Log
 	return out
 }
 
-// batchInsertPlainLogs 多值 INSERT 写入无 debug 数据的日志，按 batchSize 分块。
+/**
+ * @brief 用分块多值 INSERT 写入无调试数据的日志。
+ * @param ctx 写库上下文。
+ * @param s 目标存储，决定 SQL 方言。
+ * @param tx 调用方持有的写事务。
+ * @param logs 已过滤的待写入日志。
+ * @return 日志编码或写入失败时返回错误，否则返回 nil。
+ */
 func batchInsertPlainLogs(ctx context.Context, s *SQLStore, tx *sql.Tx, logs []*model.LogEntry) error {
-	// 单批最多 100 行（2500 占位符），兼容 SQLite 32766/MySQL 65535 上限。
+	// 单批最多 100 行，兼容 SQLite 32766/MySQL 65535 占位符上限。
 	const batchSize = 100
 	for offset := 0; offset < len(logs); offset += batchSize {
 		end := min(offset+batchSize, len(logs))
@@ -340,7 +400,11 @@ func batchInsertPlainLogs(ctx context.Context, s *SQLStore, tx *sql.Tx, logs []*
 				b.WriteByte(',')
 			}
 			b.WriteString(logRowPlaceholders)
-			args = append(args, logRowArgs(e)...)
+			rowArgs, err := logRowArgs(e)
+			if err != nil {
+				return err
+			}
+			args = append(args, rowArgs...)
 		}
 		if _, err := s.execTx(ctx, tx, b.String(), args...); err != nil {
 			return err
@@ -349,27 +413,37 @@ func batchInsertPlainLogs(ctx context.Context, s *SQLStore, tx *sql.Tx, logs []*
 	return nil
 }
 
-// insertLogsWithDebug 逐条插入需要关联 debug_logs 的日志。
-// Postgres 无 LastInsertId，走 RETURNING id。
+/**
+ * @brief 逐条插入日志，并将调试数据关联到各自的日志 ID。
+ * @param ctx 写库上下文。
+ * @param s 目标存储，PostgreSQL 通过 RETURNING 获取日志 ID。
+ * @param tx 调用方持有的写事务。
+ * @param logs 含调试数据的日志。
+ * @return 日志编码或写入失败时返回错误，否则返回 nil。
+ */
 func insertLogsWithDebug(ctx context.Context, s *SQLStore, tx *sql.Tx, logs []*model.LogEntry) error {
 	insertSQL := logsInsertColumns + logRowPlaceholders
 	if s.IsPostgres() {
 		insertSQL += " RETURNING id"
 		for _, e := range logs {
+			args, err := logRowArgs(e)
+			if err != nil {
+				return err
+			}
 			var logID int64
-			if err := s.queryRowTx(ctx, tx, insertSQL, logRowArgs(e)...).Scan(&logID); err != nil {
+			if err := s.queryRowTx(ctx, tx, insertSQL, args...).Scan(&logID); err != nil {
 				return err
 			}
 			if _, err := s.execTx(ctx, tx, `
 				INSERT INTO debug_logs (log_id, created_at, req_method, req_url, req_headers, req_body, resp_status, resp_headers, resp_body, upstream_error,
 					protocol_transformed, original_req_url, original_req_headers, original_req_body,
-					translated_resp_status, translated_resp_headers, translated_resp_body)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					translated_resp_status, translated_resp_headers, translated_resp_body, session_req_body)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				logID, e.DebugData.CreatedAt, e.DebugData.ReqMethod, e.DebugData.ReqURL,
 				e.DebugData.ReqHeaders, e.DebugData.ReqBody, e.DebugData.RespStatus,
 				e.DebugData.RespHeaders, e.DebugData.RespBody, e.DebugData.UpstreamError, e.DebugData.ProtocolTransformed,
 				e.DebugData.OriginalReqURL, e.DebugData.OriginalReqHeaders, e.DebugData.OriginalReqBody,
-				e.DebugData.TranslatedRespStatus, e.DebugData.TranslatedRespHeaders, e.DebugData.TranslatedRespBody,
+				e.DebugData.TranslatedRespStatus, e.DebugData.TranslatedRespHeaders, e.DebugData.TranslatedRespBody, e.DebugData.SessionReqBody,
 			); err != nil {
 				return err
 			}
@@ -384,7 +458,11 @@ func insertLogsWithDebug(ctx context.Context, s *SQLStore, tx *sql.Tx, logs []*m
 	defer func() { _ = stmt.Close() }()
 
 	for _, e := range logs {
-		result, err := stmt.ExecContext(ctx, logRowArgs(e)...)
+		args, err := logRowArgs(e)
+		if err != nil {
+			return err
+		}
+		result, err := stmt.ExecContext(ctx, args...)
 		if err != nil {
 			return err
 		}
@@ -392,13 +470,13 @@ func insertLogsWithDebug(ctx context.Context, s *SQLStore, tx *sql.Tx, logs []*m
 		if _, err := s.execTx(ctx, tx, `
 			INSERT INTO debug_logs (log_id, created_at, req_method, req_url, req_headers, req_body, resp_status, resp_headers, resp_body, upstream_error,
 				protocol_transformed, original_req_url, original_req_headers, original_req_body,
-				translated_resp_status, translated_resp_headers, translated_resp_body)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				translated_resp_status, translated_resp_headers, translated_resp_body, session_req_body)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			logID, e.DebugData.CreatedAt, e.DebugData.ReqMethod, e.DebugData.ReqURL,
 			e.DebugData.ReqHeaders, e.DebugData.ReqBody, e.DebugData.RespStatus,
 			e.DebugData.RespHeaders, e.DebugData.RespBody, e.DebugData.UpstreamError, e.DebugData.ProtocolTransformed,
 			e.DebugData.OriginalReqURL, e.DebugData.OriginalReqHeaders, e.DebugData.OriginalReqBody,
-			e.DebugData.TranslatedRespStatus, e.DebugData.TranslatedRespHeaders, e.DebugData.TranslatedRespBody,
+			e.DebugData.TranslatedRespStatus, e.DebugData.TranslatedRespHeaders, e.DebugData.TranslatedRespBody, e.DebugData.SessionReqBody,
 		); err != nil {
 			return err
 		}
@@ -406,8 +484,13 @@ func insertLogsWithDebug(ctx context.Context, s *SQLStore, tx *sql.Tx, logs []*m
 	return nil
 }
 
-// logRowArgs 构造单条日志的 INSERT 参数列表（顺序与 logRowPlaceholders 严格对齐）。
-func logRowArgs(e *model.LogEntry) []any {
+/**
+ * @brief 构造日志写入参数，展示估算不改写真实用量或费用
+ * @param e 待写入的日志
+ * @return 与日志写入列顺序一致的参数列表；编码失败时返回 nil
+ * @return 计费明细无法编码为 JSON 时返回错误，否则返回 nil
+ */
+func logRowArgs(e *model.LogEntry) ([]any, error) {
 	t := e.Time.Time
 	if t.IsZero() {
 		t = time.Now()
@@ -426,6 +509,24 @@ func logRowArgs(e *model.LogEntry) []any {
 		encoded, _ := json.Marshal(e.ReasoningDecision)
 		decisionJSON = string(encoded)
 	}
+	var privacyJSON any
+	if e.PrivacyMasked != nil {
+		encoded, _ := json.Marshal(e.PrivacyMasked)
+		privacyJSON = string(encoded)
+	}
+	var estimateJSON any
+	if e.UsageEstimate != nil {
+		encoded, _ := json.Marshal(e.UsageEstimate)
+		estimateJSON = string(encoded)
+	}
+	var breakdownJSON any
+	if e.CostBreakdown != nil {
+		encoded, err := json.Marshal(e.CostBreakdown)
+		if err != nil {
+			return nil, fmt.Errorf("encode log cost_breakdown: %w", err)
+		}
+		breakdownJSON = string(encoded)
+	}
 	return []any{
 		timeMs, minuteBucket, e.Model, e.ActualModel, e.ResponseModel,
 		model.NormalizeStoredLogSource(e.LogSource),
@@ -433,24 +534,29 @@ func logRowArgs(e *model.LogEntry) []any {
 		e.IsStreaming, e.UpstreamWebsocket, e.FirstByteTime, maskedKey, apiKeyHash,
 		e.AuthTokenID, e.ClientProtocol, e.UpstreamProtocol, e.ClientIP, e.BaseURL, e.ServiceTier, e.ThinkingEffort,
 		e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.CacheReadInputTokens, e.CacheCreationInputTokens,
-		e.Cache5mInputTokens, e.Cache1hInputTokens, e.Cost,
+		e.Cache5mInputTokens, e.Cache1hInputTokens, e.Cache30mInputTokens, e.Cache12hInputTokens, e.Cost,
 		normalizeCostMultiplier(e.CostMultiplier),
-		e.CodexHasCredits, decisionJSON,
-	}
+		e.CodexHasCredits, decisionJSON, privacyJSON, e.PrivacyMaskNS, estimateJSON, breakdownJSON,
+	}, nil
 }
 
+/**
+ * @brief 日志列表投影，包含独立的估算用量及计费明细快照
+ */
 const logListQuery = `SELECT id, time, model, actual_model, response_model, log_source, channel_id, status_code, message, duration, is_streaming, upstream_websocket, first_byte_time, api_key_used, api_key_hash, auth_token_id, client_protocol, upstream_protocol, client_ip, base_url, service_tier, thinking_effort,
-	input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_5m_input_tokens, cache_1h_input_tokens, cost, cost_multiplier, codex_has_credits, reasoning_decision
+	input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_5m_input_tokens, cache_1h_input_tokens, cache_30m_input_tokens, cache_12h_input_tokens, cost, cost_multiplier, codex_has_credits, reasoning_decision, privacy_masked, privacy_mask_ns, usage_estimate, cost_breakdown
 	FROM logs`
 
 // ListLogs 查询日志列表
 func (s *SQLStore) ListLogs(ctx context.Context, since time.Time, limit, offset int, filter *model.LogFilter) ([]*model.LogEntry, error) {
+	s = s.analytics
 	qb := NewQueryBuilder(logListQuery+s.logsRangeIndexHint(logsTimeRangeIndex, filter)).Where("time >= ?", since.UnixMilli())
 	return s.listLogs(ctx, qb, limit, offset, filter)
 }
 
 // ListLogsRange 查询指定时间范围内的日志（支持精确日期范围如"昨日"）
 func (s *SQLStore) ListLogsRange(ctx context.Context, since, until time.Time, limit, offset int, filter *model.LogFilter) ([]*model.LogEntry, error) {
+	s = s.analytics
 	qb := NewQueryBuilder(logListQuery+s.logsRangeIndexHint(logsTimeRangeIndex, filter)).
 		Where("time >= ?", since.UnixMilli()).
 		Where("time <= ?", until.UnixMilli())
@@ -502,36 +608,9 @@ func (s *SQLStore) listLogs(ctx context.Context, qb *QueryBuilder, limit, offset
 	return out, nil
 }
 
-// CountLogs 返回符合条件的日志总数（用于分页）
-func (s *SQLStore) CountLogs(ctx context.Context, since time.Time, filter *model.LogFilter) (int, error) {
-	qb := NewQueryBuilder("SELECT COUNT(*) FROM logs"+s.logsRangeIndexHint(logsTimeRangeIndex, filter)).Where("time >= ?", since.UnixMilli())
-	return s.countLogs(ctx, qb, filter)
-}
-
-// CountLogsRange 返回指定时间范围内符合条件的日志总数
-func (s *SQLStore) CountLogsRange(ctx context.Context, since, until time.Time, filter *model.LogFilter) (int, error) {
-	qb := NewQueryBuilder("SELECT COUNT(*) FROM logs"+s.logsRangeIndexHint(logsTimeRangeIndex, filter)).
-		Where("time >= ?", since.UnixMilli()).
-		Where("time <= ?", until.UnixMilli())
-	return s.countLogs(ctx, qb, filter)
-}
-
-func (s *SQLStore) countLogs(ctx context.Context, qb *QueryBuilder, filter *model.LogFilter) (int, error) {
-	if isEmpty, err := s.applyChannelFilter(ctx, qb, filter); err != nil {
-		return 0, err
-	} else if isEmpty {
-		return 0, nil
-	}
-	qb.ApplyFilter(filter)
-
-	query, args := qb.Build()
-	var count int
-	err := s.QueryRowContext(ctx, query, args...).Scan(&count)
-	return count, err
-}
-
 // GetTodayChannelURLStats 聚合当日全部渠道的 URL 级日志统计，用于启动时回填 URLSelector 内存态。
 func (s *SQLStore) GetTodayChannelURLStats(ctx context.Context, dayStart time.Time) ([]model.ChannelURLLogStat, error) {
+	s = s.analytics
 	sinceMs := dayStart.UnixMilli()
 
 	const query = `
@@ -587,6 +666,7 @@ func (s *SQLStore) GetTodayChannelURLStats(ctx context.Context, dayStart time.Ti
 // - list 和 count 并行执行
 // - fillLogChannelNames 只执行一次
 func (s *SQLStore) ListLogsRangeWithCount(ctx context.Context, since, until time.Time, limit, offset int, filter *model.LogFilter) ([]*model.LogEntry, int, error) {
+	s = s.analytics
 	sinceMs := since.UnixMilli()
 	untilMs := until.UnixMilli()
 

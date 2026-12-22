@@ -46,12 +46,14 @@
 
     // 模型限制相关状态（2026-01新增）
     let editAllowedModels = [];              // 编辑模态框中当前的模型限制列表
+    let editModelRestrictionMode = 'allow';
     let allChannels = [];                    // 渠道数据缓存
     let availableModelsCache = [];           // 可用模型缓存
     let protocolDisplayNameMap = new Map(); // 协议显示名缓存
     let protocolDisplayNamesPromise = null; // 协议显示名加载中的 Promise
     let selectedModelsForAdd = new Set();    // 模型选择对话框中已选的模型
-    let currentVisibleModels = [];            // 当前可见的模型列表（用于全选功能）
+    let currentVisibleModels = [];
+    let lastClickedModel = null;
     let editAllowedChannelIDs = [];           // 编辑模态框中当前的渠道限制列表
     let editChannelRestrictionMode = 'allow'; // allow|deny
     let currentAllowedChannelFilter = '';
@@ -112,9 +114,15 @@
       });
     }
 
-    const CREATE_FORM_FIELDS = ['tokenDescription', 'tokenExpiry', 'customExpiry', 'tokenDailyCostLimitUSD',
+    /**
+     * @brief 创建表单中应纳入未保存更改提示的字段
+     */
+    const CREATE_FORM_FIELDS = ['tokenDescription', 'tokenExpiry', 'customExpiry', 'tokenPrivacyMode', 'tokenDailyCostLimitUSD',
       'tokenMonthlyCostLimitUSD', 'tokenCostLimitUSD', 'tokenMaxConcurrency', 'tokenRPMLimit', 'tokenActive'];
-    const EDIT_FORM_FIELDS = ['editTokenDescription', 'editTokenExpiry', 'editCustomExpiry', 'editDailyCostLimitUSD',
+    /**
+     * @brief 编辑表单中应纳入未保存更改提示的基础字段
+     */
+    const EDIT_FORM_FIELDS = ['editTokenDescription', 'editTokenExpiry', 'editCustomExpiry', 'editTokenPrivacyMode', 'editDailyCostLimitUSD',
       'editMonthlyCostLimitUSD', 'editCostLimitUSD', 'editMaxConcurrency', 'editRPMLimit', 'editTokenActive'];
 
     function snapshotCreateForm() {
@@ -125,6 +133,7 @@
       return JSON.stringify([
         snapshotFields(EDIT_FORM_FIELDS),
         editAllowedModels,
+        editModelRestrictionMode,
         editAllowedChannelIDs,
         editChannelRestrictionMode
       ]);
@@ -248,9 +257,12 @@
           'copy-edit-token': () => copyTokenToClipboard(document.getElementById('editTokenValue').value),
           'switch-restriction-tab': (actionTarget) => setRestrictionTab(actionTarget.dataset.tab),
           'set-channel-restriction-mode': (actionTarget) => {
-            editChannelRestrictionMode = normalizeChannelRestrictionMode(actionTarget.dataset.mode);
-            updateChannelRestrictionModeUI();
+            editChannelRestrictionMode = normalizeRestrictionMode(actionTarget.dataset.mode);
             renderAllowedChannels();
+          },
+          'set-model-restriction-mode': (actionTarget) => {
+            editModelRestrictionMode = normalizeRestrictionMode(actionTarget.dataset.mode);
+            renderAllowedModels();
           },
           'clear-allowed-channels': () => {
             editAllowedChannelIDs = [];
@@ -267,6 +279,9 @@
           'confirm-channel-selection': () => confirmChannelSelection(),
           'close-model-select-modal': () => closeModelSelectModal(),
           'confirm-model-selection': () => confirmModelSelection(),
+          'toggle-model-for-add': (checkbox, event) => {
+            toggleModelForAdd(checkbox.dataset.model, checkbox.checked, event.shiftKey);
+          },
           'close-model-import-modal': () => closeModelImportModal(),
           'confirm-model-import': () => confirmModelImport(),
           'remove-allowed-model': (actionTarget) => {
@@ -400,6 +415,9 @@
       statusSelect.dispatchEvent(new Event('change', { bubbles: true }));
       document.getElementById('tokensSearchInput').value = '';
       applyTokenFilters();
+      const rangeSelect = document.getElementById('tokensRange');
+      rangeSelect.value = 'today';
+      rangeSelect.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
     function renderTokens() {
@@ -430,7 +448,7 @@
             <th class="tokens-col-num" title="${t('tokens.table.rpmTitle')}">${t('tokens.table.rpm')}</th>
             <th class="tokens-col-num">${t('tokens.table.tokenUsage')}</th>
             <th class="tokens-col-num" title="${t('tokens.table.latencyTitle')}">${t('tokens.table.latency')}</th>
-            <th class="tokens-col-num" title="${t('tokens.table.speedTitle')}">${t('tokens.table.speed')}</th>
+            <th class="tokens-col-num" title="${t('common.speedTitle')}">${t('tokens.table.speed')}</th>
             <th class="tokens-col-cost">${t('tokens.table.costLimit')}</th>
             <th class="tokens-col-num tokens-col-concurrency">${t('tokens.table.concurrency')}</th>
             <th>${t('tokens.table.lastUsed')}</th>
@@ -464,6 +482,11 @@
       return token.length > 8 ? token.substring(0, 4) + '****' + token.slice(-4) : token;
     }
 
+    /**
+     * @brief 将令牌的状态、设置和统计渲染到列表中
+     * @param token 管理 API 返回的令牌记录，未提供隐私模式时跟随全局
+     * @return 令牌列表行
+     */
     function createTokenRow(token) {
       const locale = window.i18n?.getLocale?.() || 'en';
       const status = getTokenStatus(token);
@@ -475,6 +498,7 @@
       const failureCount = token.failure_count || 0;
       const hasLatency = Boolean(token.stream_count || token.duration_count);
       const speedHtml = buildSpeedHtml(token);
+      const privacyModeKey = PRIVACY_MODE_LABELS.get(token.privacy_mode) ?? 'tokens.privacyModeInherit';
 
       return TemplateEngine.render('tpl-token-row', {
         id: token.id,
@@ -485,6 +509,8 @@
         statusClass: status.class,
         statusText: status.text,
         expiryText,
+        privacyModeLabel: t('tokens.privacyModeLabel'),
+        privacyModeText: t(privacyModeKey),
         createdTitle: t('tokens.createdAt', { time: createdAt }),
         callsHtml: buildCallsHtml(successCount, failureCount),
         rpmHtml: buildRpmHtml(token),
@@ -508,6 +534,14 @@
         mobileLabelLastUsed: t('tokens.table.lastUsed')
       });
     }
+
+    /**
+     * @brief 每个令牌可独立设置的隐私脱敏覆盖值对应的翻译键
+     */
+    const PRIVACY_MODE_LABELS = new Map([
+      ['on', 'tokens.privacyModeOn'],
+      ['off', 'tokens.privacyModeOff']
+    ]);
 
     const MUTED_DASH_HTML = '<span class="token-value-muted">-</span>';
 
@@ -791,9 +825,13 @@
       return { class: 'active', text: t('tokens.status.active') };
     }
 
+    /**
+     * @brief 以默认值打开创建表单，包括跟随全局隐私设置
+     */
     function showCreateModal() {
       document.getElementById('tokenDescription').value = '';
       document.getElementById('tokenExpiry').value = 'never';
+      document.getElementById('tokenPrivacyMode').value = '';
       ['tokenDailyCostLimitUSD', 'tokenMonthlyCostLimitUSD', 'tokenCostLimitUSD', 'tokenMaxConcurrency', 'tokenRPMLimit'].forEach((id) => {
         document.getElementById(id).value = '';
       });
@@ -839,6 +877,9 @@
       return { daily, monthly, total, maxConcurrency, rpmPayload };
     }
 
+    /**
+     * @brief 提交令牌设置并在创建成功后显示新令牌
+     */
     async function createToken() {
       clearInvalidFields('createModal');
       const description = document.getElementById('tokenDescription').value.trim();
@@ -883,6 +924,7 @@
             description,
             expires_at: expiresAt,
             is_active: isActive,
+            privacy_mode: document.getElementById('tokenPrivacyMode').value,
             cost_daily_limit_usd: limits.daily,
             cost_monthly_limit_usd: limits.monthly,
             cost_limit_usd: limits.total,
@@ -960,6 +1002,10 @@
       document.getElementById('newTokenValue').value = '';
     }
 
+    /**
+     * @brief 以已保存的设置打开令牌编辑表单
+     * @param id 列表中令牌的 ID
+     */
     function editToken(id) {
       const token = allTokens.find(t => t.id === id);
       if (!token) return;
@@ -968,6 +1014,7 @@
       document.getElementById('editTokenValue').value = token.token || '';
       document.getElementById('editTokenDescription').value = token.description;
       document.getElementById('editTokenActive').checked = token.is_active;
+      document.getElementById('editTokenPrivacyMode').value = token.privacy_mode ?? '';
       renderEditStatusPill();
       const expiryTypeInput = document.getElementById('editTokenExpiry');
       const customExpiryInput = document.getElementById('editCustomExpiry');
@@ -987,16 +1034,16 @@
 
       // 初始化模型限制状态（2026-01新增）
       editAllowedModels = (token.allowed_models || []).slice();
+      editModelRestrictionMode = normalizeRestrictionMode(token.model_restriction_mode);
       currentAllowedModelFilter = '';
       document.getElementById('allowedModelFilterInput').value = '';
       renderAllowedModels();
 
       // 初始化渠道限制状态（2026-04新增）
       editAllowedChannelIDs = (token.allowed_channel_ids || []).slice();
-      editChannelRestrictionMode = normalizeChannelRestrictionMode(token.channel_restriction_mode);
+      editChannelRestrictionMode = normalizeRestrictionMode(token.channel_restriction_mode);
       currentAllowedChannelFilter = '';
       document.getElementById('allowedChannelFilterInput').value = '';
-      updateChannelRestrictionModeUI();
       renderAllowedChannels();
       if (allChannels.length === 0) {
         loadChannelsData().then(() => renderAllowedChannels());
@@ -1039,14 +1086,17 @@
       initialEditExpiryState = { type: 'never', value: '' };
       // 清理模型/渠道限制状态
       editAllowedModels = [];
+      editModelRestrictionMode = 'allow';
       currentAllowedModelFilter = '';
       editAllowedChannelIDs = [];
       editChannelRestrictionMode = 'allow';
       currentAllowedChannelFilter = '';
-      updateChannelRestrictionModeUI();
     }
 
 
+    /**
+     * @brief 保存令牌设置，空隐私模式清除对全局设置的覆盖
+     */
     async function updateToken() {
       clearInvalidFields('editModal');
       const id = document.getElementById('editTokenId').value;
@@ -1093,10 +1143,12 @@
           body: JSON.stringify({
             description,
             is_active: isActive,
+            privacy_mode: document.getElementById('editTokenPrivacyMode').value,
             ...expiryUpdate,
             allowed_channel_ids: editAllowedChannelIDs,
-            channel_restriction_mode: normalizeChannelRestrictionMode(editChannelRestrictionMode),
-            allowed_models: editAllowedModels,  // 2026-01新增：模型限制
+            channel_restriction_mode: editChannelRestrictionMode,
+            allowed_models: editAllowedModels,
+            model_restriction_mode: editModelRestrictionMode,
             cost_daily_limit_usd: limits.daily,
             cost_monthly_limit_usd: limits.monthly,
             cost_limit_usd: limits.total,               // 总限额
@@ -1155,25 +1207,51 @@
     }
 
     /**
-     * 从渠道数据聚合所有模型（去重+排序）
+     * @brief 可加入令牌限制的渠道
+     * @return 已启用的渠道；禁用渠道不出现在选择列表，已保存的限制仍按 allChannels 显示名称
+     */
+    function getSelectableChannels() {
+      return allChannels.filter(ch => ch.enabled);
+    }
+
+    /**
+     * @brief 把渠道中未停用的模型名加入集合
+     * @param modelSet 收集模型名的集合，会被原地修改
+     * @param channel 已启用的渠道
+     */
+    function addEnabledChannelModels(modelSet, channel) {
+      (channel.models || []).forEach(m => {
+        if (m.model && !m.disabled) modelSet.add(m.model);
+      });
+    }
+
+    /**
+     * @brief 从已启用渠道聚合可选模型
+     * @return 去重并排序的模型名；禁用渠道和停用模型不计入
      */
     function getAvailableModels() {
       const modelSet = new Set();
-      allChannels.forEach(ch => {
-        (ch.models || []).forEach(m => {
-          if (m.model) modelSet.add(m.model);
-        });
-      });
+      getSelectableChannels().forEach(ch => addEnabledChannelModels(modelSet, ch));
       return Array.from(modelSet).sort();
     }
 
-    function normalizeChannelRestrictionMode(mode) {
+    /**
+     * @brief 读取令牌限制模式，兼容未保存模式的旧令牌
+     * @param mode 模型或渠道限制模式
+     * @return deny 表示黑名单，其余值视为白名单
+     */
+    function normalizeRestrictionMode(mode) {
       return String(mode || '').toLowerCase() === 'deny' ? 'deny' : 'allow';
     }
 
-    function updateChannelRestrictionModeUI() {
-      document.querySelectorAll('[data-action="set-channel-restriction-mode"]').forEach((btn) => {
-        const selected = btn.dataset.mode === editChannelRestrictionMode;
+    /**
+     * @brief 同步限制模式切换按钮的显示和无障碍状态
+     * @param action 渠道或模型切换按钮的动作名
+     * @param mode 当前限制模式
+     */
+    function updateRestrictionModeUI(action, mode) {
+      document.querySelectorAll(`[data-action="${action}"]`).forEach((btn) => {
+        const selected = btn.dataset.mode === mode;
         btn.classList.toggle('active', selected);
         btn.setAttribute('aria-pressed', String(selected));
       });
@@ -1188,7 +1266,7 @@
       const restrictedChannelIDs = new Set(editAllowedChannelIDs);
       const deny = editChannelRestrictionMode === 'deny';
       const modelSet = new Set();
-      allChannels.forEach(ch => {
+      getSelectableChannels().forEach(ch => {
         const id = normalizeChannelID(ch.id);
         const inList = restrictedChannelIDs.has(id);
         if (deny) {
@@ -1196,9 +1274,7 @@
         } else if (!inList) {
           return;
         }
-        (ch.models || []).forEach(m => {
-          if (m.model) modelSet.add(m.model);
-        });
+        addEnabledChannelModels(modelSet, ch);
       });
       return Array.from(modelSet).sort();
     }
@@ -1290,6 +1366,7 @@
       const list = document.getElementById('allowedChannelsList');
       if (!list) return;
 
+      updateRestrictionModeUI('set-channel-restriction-mode', editChannelRestrictionMode);
       const deny = editChannelRestrictionMode === 'deny';
       const count = editAllowedChannelIDs.length;
       updateRestrictionPane({
@@ -1427,7 +1504,8 @@
       if (!container) return;
 
       const existingChannelIDs = new Set(editAllowedChannelIDs);
-      const availableChannels = allChannels.filter(ch => !existingChannelIDs.has(normalizeChannelID(ch.id)));
+      const selectableChannels = getSelectableChannels();
+      const availableChannels = selectableChannels.filter(ch => !existingChannelIDs.has(normalizeChannelID(ch.id)));
       let channels = availableChannels;
 
       if (searchText) {
@@ -1441,7 +1519,7 @@
         const hasFilter = Boolean(searchText);
         const message = hasFilter
           ? t('tokens.noMatchingChannel')
-          : allChannels.length === 0
+          : selectableChannels.length === 0
             ? t('tokens.noChannelsConfigured')
             : t('tokens.allChannelsAdded');
         container.innerHTML = `<div class="available-channels-empty">${message}</div>`;
@@ -1547,12 +1625,14 @@
     }
 
     /**
-     * 渲染模型限制列表
+     * @brief 渲染当前模型名单及其访问语义
      */
     function renderAllowedModels() {
       const list = document.getElementById('allowedModelsList');
       if (!list) return;
 
+      updateRestrictionModeUI('set-model-restriction-mode', editModelRestrictionMode);
+      const deny = editModelRestrictionMode === 'deny';
       const count = editAllowedModels.length;
       updateRestrictionPane({
         countId: 'editAllowedModelsCount',
@@ -1560,12 +1640,12 @@
         clearId: 'clearAllowedModelsBtn',
         filterId: 'allowedModelFilterInput',
         count,
-        hint: t('tokens.modelHint', { count })
+        hint: t(deny ? 'tokens.modelHintDeny' : 'tokens.modelHint', { count })
       });
 
       if (count === 0) {
         list.innerHTML = buildRestrictionEmptyHtml(
-          t('tokens.modelEmpty'),
+          t(deny ? 'tokens.modelEmptyDeny' : 'tokens.modelEmpty'),
           `<button type="button" class="btn btn-secondary btn-sm" data-action="show-model-import-modal">${escapeHtml(t('tokens.manualInput'))}</button>` +
           `<button type="button" class="btn btn-primary btn-sm" data-action="show-model-select-modal">${escapeHtml(t('tokens.selectFromList'))}</button>`
         );
@@ -1580,7 +1660,8 @@
 
       list.innerHTML = visibleModelEntries.map(({ model, index }) => buildChipHtml({
         label: model,
-        removeAttrs: `data-action="remove-allowed-model" data-index="${index}"`
+        removeAttrs: `data-action="remove-allowed-model" data-index="${index}"`,
+        deny
       })).join('');
     }
 
@@ -1612,12 +1693,14 @@
     function closeModelSelectModal() {
       hideModal('modelSelectModal');
       selectedModelsForAdd.clear();
+      lastClickedModel = null;
     }
 
     /**
      * 搜索过滤可用模型
      */
     function filterAvailableModels(searchText) {
+      lastClickedModel = null;
       renderAvailableModels(searchText);
     }
 
@@ -1628,7 +1711,6 @@
       const container = document.getElementById('availableModelsContainer');
       const countSpan = document.getElementById('selectedModelsCount');
       const selectAllContainer = document.getElementById('selectAllContainer');
-      const selectAllCheckbox = document.getElementById('selectAllModelsCheckbox');
       const visibleModelsCount = document.getElementById('visibleModelsCount');
       if (!container) return;
 
@@ -1638,8 +1720,8 @@
       let models = sourceModels.filter(m => !existingModels.has(m.toLowerCase()));
 
       // 搜索过滤
-      if (searchText) {
-        const search = searchText.toLowerCase();
+      const search = normalizeRestrictionFilter(searchText);
+      if (search) {
         models = models.filter(m => m.toLowerCase().includes(search));
       }
 
@@ -1649,10 +1731,9 @@
       // 更新选中计数
       if (countSpan) countSpan.textContent = selectedModelsForAdd.size;
 
-      
       if (models.length === 0) {
         const isEmptyCache = sourceModels.length === 0;
-        const message = searchText
+        const message = search
           ? t('tokens.noMatchingModel')
           : isEmptyCache
             ? t('tokens.channelNoModel')
@@ -1676,48 +1757,62 @@
       container.classList.add('available-models-container--stacked');
       container.classList.remove('available-models-container--standalone');
 
-      // 更新全选复选框状态
-      if (selectAllCheckbox) {
-        const allSelected = models.every(m => selectedModelsForAdd.has(m));
-        selectAllCheckbox.checked = allSelected;
-        selectAllCheckbox.indeterminate = !allSelected && models.some(m => selectedModelsForAdd.has(m));
-      }
+      updateSelectAllCheckboxState();
       if (visibleModelsCount) {
-        
         visibleModelsCount.textContent = t('tokens.visibleModelsCount', { count: models.length });
       }
 
       container.innerHTML = models.map(model => `
-        <label class="model-option-item" data-model="${escapeHtml(model)}">
+        <label class="model-option-item">
           <input type="checkbox" class="model-option-checkbox" data-model="${escapeHtml(model)}"
+            data-action="toggle-model-for-add"
             ${selectedModelsForAdd.has(model) ? 'checked' : ''}>
           <span class="model-option-label">${escapeHtml(model)}</span>
         </label>
       `).join('');
-
-      // Event delegation: attach once on container
-      if (!container.dataset.delegated) {
-        container.addEventListener('change', (e) => {
-          const checkbox = e.target.closest('.model-option-checkbox');
-          if (checkbox) {
-            toggleModelForAdd(checkbox.dataset.model || '', checkbox.checked);
-          }
-        });
-        container.dataset.delegated = '1';
-      }
     }
 
     /**
-     * 切换待添加模型的选中状态
+     * @brief 按当前搜索结果顺序切换单个模型或 Shift 选区
+     * @param model 点击的模型
+     * @param checked 是否选中
+     * @param extendRange 是否按住 Shift
      */
-    function toggleModelForAdd(model, checked) {
-      if (checked) {
-        selectedModelsForAdd.add(model);
-      } else {
-        selectedModelsForAdd.delete(model);
+    function toggleModelForAdd(model, checked, extendRange) {
+      const anchor = extendRange ? currentVisibleModels.indexOf(lastClickedModel) : -1;
+      lastClickedModel = model;
+      if (anchor < 0) {
+        setModelSelection([model], checked);
+        return;
       }
+
+      const index = currentVisibleModels.indexOf(model);
+      const range = currentVisibleModels.slice(Math.min(anchor, index), Math.max(anchor, index) + 1);
+      setModelSelection(range, checked);
+      syncVisibleModelCheckboxes();
+    }
+
+    /**
+     * @brief 更新待添加模型集合及其计数
+     * @param models 要选中或取消的模型
+     * @param checked 是否选中
+     */
+    function setModelSelection(models, checked) {
+      models.forEach(model => {
+        if (checked) selectedModelsForAdd.add(model);
+        else selectedModelsForAdd.delete(model);
+      });
       document.getElementById('selectedModelsCount').textContent = selectedModelsForAdd.size;
       updateSelectAllCheckboxState();
+    }
+
+    /**
+     * @brief 同步批量选择后的复选框，保留焦点和列表滚动位置
+     */
+    function syncVisibleModelCheckboxes() {
+      document.querySelectorAll('#availableModelsContainer .model-option-checkbox').forEach(checkbox => {
+        checkbox.checked = selectedModelsForAdd.has(checkbox.dataset.model);
+      });
     }
 
     /**
@@ -1733,20 +1828,13 @@
     }
 
     /**
-     * 全选/取消全选当前可见模型
+     * @brief 全选或取消当前搜索结果，保留隐藏模型的选中状态
+     * @param checked 是否选中
      */
     function toggleSelectAllModels(checked) {
-      currentVisibleModels.forEach(model => {
-        if (checked) {
-          selectedModelsForAdd.add(model);
-        } else {
-          selectedModelsForAdd.delete(model);
-        }
-      });
-      document.getElementById('selectedModelsCount').textContent = selectedModelsForAdd.size;
-      // 重新渲染以更新复选框状态
-      const searchText = document.getElementById('modelSearchInput')?.value || '';
-      renderAvailableModels(searchText);
+      lastClickedModel = null;
+      setModelSelection(currentVisibleModels, checked);
+      syncVisibleModelCheckboxes();
     }
 
     /**

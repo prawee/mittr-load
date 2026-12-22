@@ -2,12 +2,28 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 const confirmMessage = '保存任意设置后,服务会在约 2 秒后自动重启以生效，是否继续';
+const confirmHotMessage = '这些设置保存后立即生效，无需重启服务，是否继续？';
+
+const reasoningTemplateFixtures = ['jev', 'aliyun', 'gemini', 'openai', 'vllm-sr', 'subq'].map((id, index) => ({
+  id, name: ['Jev', 'Aliyun', 'Gemini', 'OpenAI', 'vllm-sr', 'SubQ'][index],
+  model_prefixes: [['jev-'], ['decision-model'], ['gemini-decision'], ['gpt-6-luna'], ['vllm-sr/d3'], ['subq-snap-1.3']][index],
+  prompt: {
+    instructions: `${id} instructions`,
+    criteria: Object.fromEntries(['low', 'medium', 'high', 'xhigh', 'max'].map(level => [level, `${id} ${level}`])),
+    ...(['jev', 'vllm-sr', 'subq'].includes(id) ? { depth: {
+      instructions: `${id} depth instructions`,
+      criteria: Object.fromEntries(['high', 'xhigh', 'max'].map(level => [level, `${id} depth ${level}`]))
+    } } : {})
+  }
+}));
 
 function flushAsyncWork() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-async function loadSettingsPage(t, settings, inputValues, { filterModels = [], channels = [], reasoningLoadError = null, initialLoadError = null, extraElements = {} } = {}) {
+async function loadSettingsPage(t, settings, inputValues, { filterModels = [], reasoningBusinessModels = [], reasoningDecisionModels = [],
+  reasoningPromptLoadError = null, reasoningTemplates = reasoningTemplateFixtures, reasoningModelTemplates = { judge: ['jev'], 'other-judge': ['jev'] },
+  initialLoadError = null, extraElements = {} } = {}) {
   const clickListeners = [];
   const bodyListeners = new Map();
   const multimodalModalListeners = new Map();
@@ -197,7 +213,7 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
   const radioGroups = new Map();
   const elements = new Map([
     ['save-all-btn', saveButton],
-    ['settings-tbody', settingsBody],
+    ['settings-list', settingsBody],
     ['model-multimodal-fallback-btn', multimodalFallbackButton],
     ['multimodalFallbackModal', multimodalModal],
     ['multimodalFallbackRows', multimodalRowsContainer],
@@ -222,12 +238,15 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
     return {
       id: attribute('id'), type: attribute('type'), value: attribute('value'),
       checked: /\bchecked\b/.test(tag), disabled: /\bdisabled\b/.test(tag),
-      dataset: { reasoningField: attribute('data-reasoning-field') },
+      dataset: { reasoningField: attribute('data-reasoning-field'), reasoningPrompt: attribute('data-reasoning-prompt') },
       hasAttribute: name => new RegExp(`(?:^|\\s)${name}(?:=|\\s|$)`).test(tag),
       setAttribute: (name, value) => attributes.set(name, String(value)),
       removeAttribute: name => attributes.delete(name),
       getAttribute: name => attributes.get(name) ?? null,
       innerHTML: '',
+      get options() {
+        return [...this.innerHTML.matchAll(/<option value="([^"]*)"/g)].map(match => ({ value: match[1] }));
+      },
       insertAdjacentHTML(_position, html) { this.innerHTML += html; },
       focus() { global.document.activeElement = this; }
     };
@@ -252,6 +271,21 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
     set innerHTML(html) {
       reasoningFields = [...html.matchAll(/<(?:input|select)\b([^>]*)>/g)].map(match => reasoningControl(match[1]));
       for (const field of reasoningFields) if (field.id) elements.set(field.id, field);
+      let promptControls = [];
+      elements.set('reasoningPromptEditor', {
+        set innerHTML(promptHTML) {
+          for (const field of promptControls) elements.delete(field.id);
+          reasoningFields = reasoningFields.filter(field => !promptControls.includes(field));
+          promptControls = [...promptHTML.matchAll(/<(?:input|select|button)\b([^>]*)>|<textarea\b([^>]*)>([\s\S]*?)<\/textarea>/g)].map(match => {
+            const field = reasoningControl(match[1] || match[2]);
+            if (match[2]) field.value = match[3];
+            return field;
+          });
+          reasoningFields.push(...promptControls);
+          for (const field of promptControls) if (field.id) elements.set(field.id, field);
+          elements.set('reasoningPromptStatus', { textContent: '' });
+        }
+      });
       elements.set('reasoningAutoEditor', { querySelectorAll: () => [...reasoningFields, ...reasoningModels] });
       elements.set('reasoningBusinessModels', {
         querySelectorAll: () => reasoningModels,
@@ -267,10 +301,123 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
   elements.set('reasoningAutoModal', reasoningModal);
   elements.set('reasoningAutoContent', reasoningContent);
   elements.set('reasoningAutoError', reasoningError);
+  const privacyListeners = new Map();
+  const privacyClasses = new Set();
+  let privacyFields = [];
+  let privacyRuleFields = [];
+  const privacyModeFields = new Map();
+  const privacyContentIds = new Set();
+  const copiedPrivacyRules = [];
+  const privacyButton = {
+    dataset: {}, isConnected: true,
+    addEventListener(type, listener) { if (type === 'click') this.listener = listener; },
+    click() { this.listener?.({ currentTarget: this }); },
+    focus() { global.document.activeElement = this; }
+  };
+  const privacyCloseButton = { focus() { global.document.activeElement = this; } };
+  const privacyApplyButton = { disabled: false, setAttribute() {}, removeAttribute() {} };
+  const privacyModal = {
+    dataset: {}, attributes: new Map(),
+    classList: {
+      add: name => privacyClasses.add(name), remove: name => privacyClasses.delete(name),
+      contains: name => privacyClasses.has(name)
+    },
+    addEventListener: (type, listener) => privacyListeners.set(type, listener),
+    setAttribute(name, value) { this.attributes.set(name, String(value)); },
+    removeAttribute(name) { this.attributes.delete(name); },
+    querySelector: selector => ({ '.close-btn': privacyCloseButton, '.settings-dialog-body': {}, '[data-action="apply-privacy-redaction"]': privacyApplyButton })[selector] || null
+  };
+  const classSet = () => {
+    const classes = new Set();
+    return {
+      add: name => classes.add(name), remove: name => classes.delete(name), contains: name => classes.has(name),
+      toggle: (name, on) => on ? classes.add(name) : classes.delete(name)
+    };
+  };
+  const privacyElement = (id, extra) => ({
+    id, dataset: {}, textContent: '', innerHTML: '', hidden: false, disabled: false, value: '', isConnected: true, attributes: new Map(),
+    classList: classSet(),
+    setAttribute(name, value) { this.attributes.set(name, String(value)); },
+    removeAttribute(name) { this.attributes.delete(name); },
+    getAttribute(name) { return this.attributes.get(name) ?? null; },
+    closest(selector) { return selector === '[data-action]' && this.dataset.action ? this : null; },
+    focus() { global.document.activeElement = this; },
+    ...extra
+  });
+  for (const tab of ['Basic', 'Custom', 'Test']) {
+    const tabID = 'privacyTab' + tab;
+    elements.set(tabID, privacyElement(tabID, {
+      dataset: { action: 'privacy-tab', privacyTab: tab },
+      click() { if (!this.disabled) privacyListeners.get('click')?.({ target: this }); }
+    }));
+  }
+  elements.set('privacyPanelTest', privacyElement('privacyPanelTest', { hidden: true }));
+  for (const id of ['privacyConflict', 'privacyConflictText', 'privacyTestInput', 'privacyTestRun',
+    'privacyTestStatus', 'privacyTestWarnings', 'privacyRedactionWarnings']) {
+    elements.set(id, privacyElement(id));
+  }
+  // 测试结果区按 DOM 构建：最小元素桩只保留文本、子节点与按标签查询，断言读取用户可见的文本。
+  const domElement = tag => ({
+    tagName: tag.toUpperCase(), children: [], ownText: '',
+    get textContent() { return this.children.length ? this.children.map(child => child.textContent).join('') : this.ownText; },
+    set textContent(value) { this.children = []; this.ownText = String(value); },
+    setAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; this.ownText = ''; },
+    querySelectorAll(selector) {
+      return this.children.flatMap(child => [...(child.tagName === selector.toUpperCase() ? [child] : []), ...child.querySelectorAll(selector)]);
+    }
+  });
+  elements.set('privacyTestResult', Object.assign(domElement('div'), { hidden: true }));
+  function privacyControls(html) {
+    return [...html.matchAll(/<(input|button)\b([^>]*)>|<textarea\b([^>]*)>([\s\S]*?)<\/textarea>/g)].map(match => {
+      const tag = match[2] || match[3];
+      const field = reasoningControl(tag);
+      field.name = tag.match(/\sname="([^"]*)"/)?.[1] || '';
+      for (const name of ['privacy-field', 'privacy-rule', 'privacy-index', 'privacy-group']) {
+        const key = name.replace(/-([a-z])/g, (_match, char) => char.toUpperCase());
+        field.dataset[key] = tag.match(new RegExp(`data-${name}="([^"]*)"`))?.[1];
+      }
+      if (match[3] !== undefined) field.value = match[4] || '';
+      return field;
+    });
+  }
+  elements.set('privacy-redaction-btn', privacyButton);
+  elements.set('privacyRedactionModal', privacyModal);
+  elements.set('privacyRedactionContent', {
+    set innerHTML(html) {
+      for (const id of privacyContentIds) elements.delete(id);
+      privacyContentIds.clear();
+      privacyFields = privacyControls(html);
+      privacyRuleFields = [];
+      privacyModeFields.clear();
+      const register = node => {
+        elements.set(node.id, node);
+        privacyContentIds.add(node.id);
+      };
+      for (const field of privacyFields) if (field.id) register(field);
+      for (const [tag, id] of html.matchAll(/<(?:div|span|p|pre|section|tbody)\b[^>]*\sid="([^">]+)"[^>]*>/g)) {
+        const node = privacyElement(id, { hidden: /\shidden(?=[\s>])/.test(tag) });
+        if (id === 'privacyRedactionEditor') {
+          node.querySelectorAll = () => privacyFields.concat(privacyRuleFields, Array.from(privacyModeFields.values()).flat());
+        } else if (id === 'privacyRuleRows') {
+          node.querySelector = () => privacyRuleFields.find(field => field.dataset.privacyRule);
+          Object.defineProperty(node, 'innerHTML', { set(rows) { privacyRuleFields = privacyControls(rows); } });
+        } else if (id.endsWith('Modes')) {
+          Object.defineProperty(node, 'innerHTML', { set(choices) { privacyModeFields.set(id, privacyControls(choices)); } });
+        }
+        register(node);
+      }
+    }
+  });
+  const privacyError = { textContent: '', hidden: true };
+  elements.set('privacyRedactionError', privacyError);
   const definitions = new Map(settings.map((setting) => [setting.key, setting]));
   for (const [key, value] of Object.entries(inputValues)) {
     const row = {
       style: {},
+      dataset: {},
+      classList: classSet(),
       querySelector(selector) {
         if (!selector.endsWith(':checked')) return null;
         return (radioGroups.get(key) || []).find((radio) => radio.checked) || null;
@@ -330,16 +477,28 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
   let nextUpdateError = null;
   let nextUpdateResult = { has_update: false, latest_version: 'v1.0.0' };
   let resolveModelPricingRequest = null;
+  const privacyPreviews = [];
 
   global.window = {
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
     t(key, params = {}) {
       if (key === 'settings.msg.confirmSave') return confirmMessage;
+      if (key === 'settings.msg.confirmSaveHot') return confirmHotMessage;
       if (key === 'settings.msg.invalidValue') return `请检查 ${params.name}：${params.reason}`;
       if (key === 'settings.msg.invalidValues') return `${params.count} 项无效：${params.details}`;
       if (key === 'settings.msg.savedRestart') return `需重启：${params.names}`;
       if (key === 'settings.msg.listSeparator') return '、';
       if (key === 'settings.msg.detailSeparator') return '；';
       if (key === 'settings.validation.oauthURLDuplicatedScheme') return `协议头重复，请改为 ${params.url}。`;
+      if (key === 'settings.privacyRedaction.hitBuiltin') return `内置规则 · ${params.kind}`;
+      if (key === 'settings.privacyRedaction.importReady') return `可追加 ${params.count} 条，已跳过 ${params.duplicates} 条重复规则。`;
+      if (key === 'settings.privacyRedaction.hitWord') return `词表第 ${params.index} 项`;
+      if (key === 'settings.privacyRedaction.hitCustom') return `自定义规则第 ${params.index} 条 · ${params.kind}`;
+      if (key === 'settings.privacyRedaction.blockKind.API_KEY') return 'API 密钥';
+      if (key === 'settings.privacyRedaction.conflicts') return params.kinds;
+      if (key === 'settings.privacyRedaction.testBlockedKinds') return `命中 ${params.kinds}，请求将被拦截。下方显示 ${params.count} 项替换和脱敏预览。`;
+      if (key === 'settings.privacyRedaction.warningTitle') return '隐私脱敏规则提示（仍可应用和保存）：';
+      if (key === 'settings.privacyRedaction.broadPattern') return `自定义规则第 ${params.index} 条匹配范围过宽，可能遮蔽普通文本，请检查。`;
       return key;
     },
     showNotification(message, type) {
@@ -355,13 +514,16 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
     },
     initPageBootstrap(config) {
       bootstrap = config;
-    }
+    },
+    highlightPrivacyPlaceholders() {},
+    async copyToClipboard(text) { copiedPrivacyRules.push(text); }
   };
   const documentListeners = new Map();
   global.document = {
     activeElement: null,
     addEventListener: (type, listener) => documentListeners.set(type, listener),
     documentElement: { lang: 'zh-CN' },
+    createElement: domElement,
     getElementById(id) {
       return elements.get(id) || null;
     },
@@ -394,9 +556,11 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
         resolveModelPricingRequest = resolve;
       });
     }
-    if (url === '/admin/channels' || url === '/admin/channels/filter-options?status=enabled') {
-      if (reasoningLoadError) throw new Error(reasoningLoadError);
-      return url === '/admin/channels' ? channels : { models: filterModels };
+    if (url === '/admin/channels/filter-options?status=enabled') return { models: filterModels };
+    if (url === '/admin/reasoning-auto/prompts') {
+      if (reasoningPromptLoadError) throw new Error(reasoningPromptLoadError);
+      return { templates: reasoningTemplates, model_templates: reasoningModelTemplates,
+        decision_models: reasoningDecisionModels, business_models: reasoningBusinessModels };
     }
     if (!options) {
       if (failNextLoad) {
@@ -405,6 +569,9 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
         throw error;
       }
       return settings;
+    }
+    if (url === '/admin/privacy-redaction/preview') {
+      return new Promise((resolve, reject) => privacyPreviews.push({ body: JSON.parse(options.body), resolve, reject }));
     }
     if (url === '/admin/update/check') {
       if (nextUpdateError) {
@@ -464,6 +631,65 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
     reasoningError,
     reasoningModels: () => reasoningModels,
     reasoningField: id => elements.get(id),
+    privacyModal,
+    privacyError,
+    privacyButton,
+    privacyField: field => privacyFields.find(input => input.dataset.privacyField === field),
+    privacyModes: (kind, group) => [...privacyModeFields.values()].flat()
+      .filter(input => input.dataset.privacyField === `mode.${kind}` && (!group || input.dataset.privacyGroup === group)),
+    openPrivacy() { privacyButton.click(); },
+    privacyApplyButton,
+    // 应用需服务端校验：点击后若发出了校验请求，按服务端接受处理。
+    async applyPrivacy() {
+      const pending = privacyPreviews.length;
+      this.privacyAction('apply-privacy-redaction');
+      privacyPreviews[pending]?.resolve({ masked: '', hits: [] });
+      await flushAsyncWork();
+    },
+    privacyAction(action, index) {
+      const button = { dataset: { action, privacyIndex: String(index) }, closest: () => button };
+      privacyListeners.get('click')?.({ target: button });
+    },
+    selectPrivacyTab(tab) {
+      elements.get('privacyTab' + tab).click();
+    },
+    pressPrivacyTabKey(tab, key) {
+      const event = { key, target: elements.get('privacyTab' + tab), defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; } };
+      privacyListeners.get('keydown')?.(event);
+      return event;
+    },
+    selectPrivacyMode(kind, value, group) {
+      const choices = this.privacyModes(kind, group);
+      const target = choices.find(input => input.value === value);
+      assert.ok(target, `${kind}:${value}`);
+      if (target.disabled) return;
+      for (const input of choices.filter(input => input.name === target.name)) input.checked = input === target;
+      privacyListeners.get('change')?.({ target });
+    },
+    editPrivacyField(field, value) {
+      const target = this.privacyField(field);
+      assert.ok(target, field);
+      if (target.disabled) return;
+      if (target.type === 'checkbox') target.checked = value;
+      else target.value = value;
+      privacyListeners.get(target.type === 'checkbox' ? 'change' : 'input')?.({ target });
+    },
+    editPrivacyInput(id, value) {
+      const target = elements.get(id);
+      target.value = value;
+      privacyListeners.get('input')?.({ target });
+    },
+    copiedPrivacyRules,
+    privacyPreviews,
+    privacyElement: id => elements.get(id),
+    editPrivacyRule(index, field, value) {
+      const target = privacyRuleFields.find(input => input.dataset.privacyIndex === String(index) && input.dataset.privacyRule === field);
+      assert.ok(target, `${index}:${field}`);
+      if (target.disabled) return;
+      target.value = value;
+      privacyListeners.get('input')?.({ target });
+    },
     async openReasoning() {
       reasoningButton.click();
       await flushAsyncWork();
@@ -484,6 +710,13 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
       if (field === 'enabled') target.checked = value;
       else target.value = String(value);
       reasoningListeners.get(field === 'timeout_ms' ? 'input' : 'change')?.({ target });
+    },
+    editReasoningPrompt(path, value) {
+      const target = reasoningFields.find(input => input.dataset.reasoningPrompt === path);
+      assert.ok(target, path);
+      if (target.disabled) return;
+      target.value = value;
+      reasoningListeners.get('input')?.({ target });
     },
     selectReasoningModel(model, checked) {
       const target = reasoningModels.find(input => input.value === model);
@@ -597,7 +830,6 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
     },
     applyMultimodal(rows) {
       multimodalRows = rows;
-      multimodalModal.classList.add('show');
       multimodalApplyButton.click();
     },
     failNextSave(message) {
@@ -621,12 +853,12 @@ async function loadSettingsPage(t, settings, inputValues, { filterModels = [], c
 }
 
 const customPricingFieldsForTest = [
-  'input_price', 'output_price', 'cache_read_price', 'cache_write_price',
-  'input_price_high', 'output_price_high', 'cache_read_price_high', 'cache_write_price_high'
+  'input_price', 'output_price', 'cache_read_price', 'cache_write_price', 'cache_write_12h_price',
+  'input_price_high', 'output_price_high', 'cache_read_price_high', 'cache_write_price_high', 'cache_write_12h_price_high'
 ];
 
 function saveRequests(page) {
-  return page.requests.filter(({ options }) => options?.method === 'POST');
+  return page.requests.filter(({ url }) => url === '/admin/settings/batch');
 }
 
 test('保存设置须经用户确认', async (t) => {
@@ -682,14 +914,17 @@ test('字节型设置以 MiB 数值编辑并以字节保存', async (t) => {
   const transcriptKey = 'responses_ws_max_transcript_bytes';
   const bodyKey = 'max_body_bytes';
   const imageBodyKey = 'max_image_body_bytes';
+  const bodyBudgetKey = 'request_body_memory_budget_bytes';
   const page = await loadSettingsPage(t, [
     { key: transcriptKey, value: '134217728', value_type: 'int', description: '' },
     { key: bodyKey, value: '10485760', value_type: 'int', description: '' },
-    { key: imageBodyKey, value: '20971520', value_type: 'int', description: '' }
+    { key: imageBodyKey, value: '20971520', value_type: 'int', description: '' },
+    { key: bodyBudgetKey, value: '268435456', value_type: 'int', description: '' }
   ], {
     [transcriptKey]: '128',
     [bodyKey]: '10',
-    [imageBodyKey]: '20'
+    [imageBodyKey]: '20',
+    [bodyBudgetKey]: '256'
   });
   page.setAllowSave(true);
 
@@ -703,6 +938,7 @@ test('字节型设置以 MiB 数值编辑并以字节保存', async (t) => {
   page.inputs[transcriptKey].value = '256';
   page.inputs[bodyKey].value = '12';
   page.inputs[imageBodyKey].value = '24';
+  page.inputs[bodyBudgetKey].value = '128.5';
   page.saveButton.click();
   await flushAsyncWork();
 
@@ -711,69 +947,37 @@ test('字节型设置以 MiB 数值编辑并以字节保存', async (t) => {
   assert.deepEqual(JSON.parse(requests[0].options.body), {
     [transcriptKey]: '268435456',
     [bodyKey]: '12582912',
-    [imageBodyKey]: '25165824'
+    [imageBodyKey]: '25165824',
+    [bodyBudgetKey]: '134742016'
   });
   assert.equal(page.inputs[transcriptKey].value, '256');
   assert.equal(page.inputs[bodyKey].value, '12');
   assert.equal(page.inputs[imageBodyKey].value, '24');
+  assert.equal(page.inputs[bodyBudgetKey].value, '128.5');
 });
 
-test('五个 WebSocket 设置允许显式保存 0', async (t) => {
-  const settings = [
-    { key: 'responses_ws_max_sessions', value: '256', value_type: 'int', description: '' },
-    { key: 'responses_ws_session_ttl_minutes', value: '15', value_type: 'int', description: '' },
-    { key: 'responses_ws_max_transcript_bytes', value: '268435456', value_type: 'int', description: '' },
-    { key: 'responses_ws_max_connections', value: '128', value_type: 'int', description: '' },
-    { key: 'responses_ws_max_connections_per_token', value: '64', value_type: 'int', description: '' }
-  ];
-  const page = await loadSettingsPage(t, settings, {
-    responses_ws_max_sessions: '0',
-    responses_ws_session_ttl_minutes: '0',
-    responses_ws_max_transcript_bytes: '0',
-    responses_ws_max_connections: '0',
-    responses_ws_max_connections_per_token: '0'
-  });
-  page.setAllowSave(true);
+test('正字节设置拒绝空输入、零、负数及不足一字节的大小', async (t) => {
+  for (const key of ['max_body_bytes', 'request_body_memory_budget_bytes']) {
+    await t.test(key, async (t) => {
+      const page = await loadSettingsPage(t, [{
+        key,
+        value: '10485760',
+        default_value: '10485760',
+        value_type: 'int',
+        description: ''
+      }], { [key]: '10' });
+      page.setAllowSave(true);
 
-  page.saveButton.click();
-  await flushAsyncWork();
-
-  assert.equal(page.errors.length, 0);
-  const requests = saveRequests(page);
-  assert.equal(requests.length, 1);
-  assert.deepEqual(JSON.parse(requests[0].options.body), {
-    responses_ws_max_sessions: '0',
-    responses_ws_session_ttl_minutes: '0',
-    responses_ws_max_transcript_bytes: '0',
-    responses_ws_max_connections: '0',
-    responses_ws_max_connections_per_token: '0'
-  });
-});
-
-test('空字节输入和舍入为零的正数不会提交', async (t) => {
-  const key = 'max_body_bytes';
-  const page = await loadSettingsPage(t, [{
-    key,
-    value: '10485760',
-    default_value: '10485760',
-    value_type: 'int',
-    description: ''
-  }], { [key]: '10' });
-  page.setAllowSave(true);
-
-  page.inputs[key].value = '';
-  page.saveButton.click();
-  await flushAsyncWork();
-  assert.equal(saveRequests(page).length, 0);
-  assert.equal(page.prompts.length, 0);
-  assert.equal(page.errors.length, 1);
-
-  page.inputs[key].value = '0.0000001';
-  page.saveButton.click();
-  await flushAsyncWork();
-  assert.equal(saveRequests(page).length, 0);
-  assert.equal(page.prompts.length, 0);
-  assert.equal(page.errors.length, 2);
+      for (const [index, value] of ['', '0', '-1', '0.0000001'].entries()) {
+        page.inputs[key].value = value;
+        page.saveButton.click();
+        await flushAsyncWork();
+        assert.equal(saveRequests(page).length, 0);
+        assert.equal(page.prompts.length, 0);
+        assert.equal(page.errors.length, index + 1);
+      }
+    });
+  }
 });
 
 test('WebSocket 恢复默认写入 0，且只在保存所有更改后提交', async (t) => {
@@ -921,6 +1125,7 @@ test('多模态回退映射在对话框内直接保存，无需再点保存所�
     [key]: '{}'
   });
 
+  await page.openMultimodal();
   page.applyMultimodal([{ from: 'gpt-5.6-luna', to: 'gemini-3-pro' }]);
   await flushAsyncWork();
 
@@ -929,7 +1134,7 @@ test('多模态回退映射在对话框内直接保存，无需再点保存所�
   assert.deepEqual(JSON.parse(requests[0].options.body), { [key]: mappings });
   assert.equal(page.prompts.length, 0);
   assert.equal(page.inputs[key].value, mappings);
-  assert.equal(page.multimodalModal.classList.contains('show'), false);
+  assert.equal(page.multimodalModal.attributes.get('aria-hidden'), 'true');
   assert.equal(page.multimodalApplyButton.disabled, false);
   assert.equal(page.multimodalApplyButton.getAttribute('aria-busy'), null);
 
@@ -975,12 +1180,13 @@ test('多模态回退映射保存失败时保留对话框和原持久化值', as
   });
   page.failNextSave('连接中断');
 
+  await page.openMultimodal();
   page.applyMultimodal([{ from: 'gpt-5.6-luna', to: 'gemini-3-pro' }]);
   await flushAsyncWork();
 
   assert.equal(saveRequests(page).length, 1);
   assert.equal(page.inputs[key].value, '{}');
-  assert.equal(page.multimodalModal.classList.contains('show'), true);
+  assert.equal(page.multimodalModal.attributes.get('aria-hidden'), 'false');
   assert.equal(page.multimodalError.hidden, false);
   assert.match(page.multimodalError.textContent, /连接中断/);
   assert.equal(page.multimodalApplyButton.disabled, false);
@@ -1073,16 +1279,19 @@ test('一次保存报告全部无效设置的可读名称并标记每个输入',
   assert.equal(page.inputs.max_concurrency.getAttribute('aria-invalid'), 'true');
 });
 
-test('保存成功后汇总需重启生效的设置', async (t) => {
+test('混合保存时确认并汇总需重启生效的设置', async (t) => {
   const page = await loadSettingsPage(t, [
-    { key: 'max_concurrency', value: '10', value_type: 'int', description: '最大并发请求数' }
-  ], { max_concurrency: '20' });
+    { key: 'max_concurrency', value: '10', value_type: 'int', description: '最大并发请求数' },
+    { key: 'privacy_redaction', value: '{}', value_type: 'json' }
+  ], { max_concurrency: '20', privacy_redaction: '{}' });
+  page.editInput('privacy_redaction', JSON.stringify({ ...privacyDefaults, enabled: true }));
   page.setAllowSave(true);
 
   page.saveButton.click();
   await flushAsyncWork();
 
   assert.equal(saveRequests(page).length, 1);
+  assert.deepEqual(page.prompts, [confirmMessage]);
   assert.deepEqual(page.successes, ['需重启：最大并发请求数']);
 });
 
@@ -1116,9 +1325,9 @@ test('设置加载失败时提供重试入口并重新加载', async (t) => {
   assert.equal(page.requests.filter(({ url }) => url === '/admin/settings').length, loadsBefore + 1);
 });
 
-test('dynamic reasoning setting validates and saves its JSON contract through the restart workflow', async (t) => {
-  const initial = JSON.stringify({ enabled: false, decision_channel_id: 0, decision_model: '', business_models: [], timeout_ms: 2000 });
-  const value = JSON.stringify({ enabled: true, decision_channel_id: 7, decision_model: 'jev-latest', business_models: ['gpt-5'], timeout_ms: 1500 });
+test('dynamic reasoning setting validates and saves its JSON contract without a restart', async (t) => {
+  const initial = JSON.stringify({ enabled: false, decision_model: '', business_models: [], timeout_ms: 2000 });
+  const value = JSON.stringify({ enabled: true, decision_model: 'jev-latest', business_models: ['gpt-5'], timeout_ms: 1500 });
   const page = await loadSettingsPage(t, [{key: 'reasoning_auto', value: initial, value_type: 'string'}], {reasoning_auto: initial});
   page.inputs.reasoning_auto.value = value;
   page.setAllowSave(true);
@@ -1126,7 +1335,8 @@ test('dynamic reasoning setting validates and saves its JSON contract through th
   await flushAsyncWork();
   assert.equal(saveRequests(page).length, 1);
   assert.deepEqual(JSON.parse(JSON.parse(saveRequests(page)[0].options.body).reasoning_auto), JSON.parse(value));
-  assert.equal(page.prompts.length, 1);
+  assert.deepEqual(page.prompts, [confirmHotMessage]);
+  assert.deepEqual(page.successes, ['settings.msg.savedHot']);
   page.inputs.reasoning_auto.value = JSON.stringify({...JSON.parse(value), timeout_ms: 99});
   page.saveButton.click();
   await flushAsyncWork();
@@ -1156,7 +1366,7 @@ test('invalid persisted reasoning JSON leaves settings reload and repair usable'
 
 test('persisted reasoning JSON formatting does not mark the page dirty', async (t) => {
   const persisted = '{ "enabled": false, "timeout_ms": 2000 }';
-  const rendered = JSON.stringify({ enabled: false, decision_channel_id: 0, decision_model: '', business_models: [], timeout_ms: 2000 });
+  const rendered = JSON.stringify({ enabled: false, decision_model: '', business_models: [], timeout_ms: 2000 });
   const page = await loadSettingsPage(t, [{ key: 'reasoning_auto', value: persisted, value_type: 'json' }], { reasoning_auto: rendered });
   assert.equal(page.hasUnsavedChanges(), false);
 });
@@ -1165,7 +1375,7 @@ test('reasoning editor rejects explicit null and incorrect field types', async (
   const initial = JSON.stringify({ enabled: false });
   const page = await loadSettingsPage(t, [{ key: 'reasoning_auto', value: initial, value_type: 'json' }], { reasoning_auto: initial });
   page.setAllowSave(true);
-  for (const [field, invalid] of Object.entries({ enabled: 'false', decision_channel_id: '0', decision_model: 0, business_models: {}, timeout_ms: '2000' })) {
+  for (const [field, invalid] of Object.entries({ enabled: 'false', decision_model: 0, business_models: {}, timeout_ms: '2000' })) {
     for (const value of [null, invalid]) {
       page.editInput('reasoning_auto', JSON.stringify({ enabled: false, [field]: value }));
       page.saveButton.click();
@@ -1195,19 +1405,641 @@ test('reasoning business models reject only parseable thinking suffixes and wild
   assert.deepEqual(JSON.parse(JSON.parse(saveRequests(page)[0].options.body).reasoning_auto), JSON.parse(accepted));
 });
 
-const reasoningDefaults = { enabled: false, decision_channel_id: 0, decision_model: '', business_models: [], timeout_ms: 2000 };
-const reasoningConfigured = { ...reasoningDefaults, enabled: true, decision_channel_id: 7, decision_model: 'judge', business_models: ['gpt-5'], timeout_ms: 1500 };
+const reasoningDefaults = { enabled: false, decision_model: '', business_models: [], timeout_ms: 2000 };
+const privacyDefaults = {
+  enabled: false, secrets: true, personal: false,
+  kinds: { ssn: true, passport: true, iban: true, birthday: true, mac: true, serial: true, home: false, userhost: false, ip: false, bucket: false },
+  words: [], words_any_case: false, words_whole: false, rules: [], allow: [], block_kinds: []
+};
+
+function loadPrivacyPage(t, config = {}) {
+  const value = typeof config === 'string' ? config : JSON.stringify(config);
+  return loadSettingsPage(t, [{ key: 'privacy_redaction', value, value_type: 'json' }], { privacy_redaction: value });
+}
+
+test('privacy defaults are disabled and formatting alone does not create changes', async (t) => {
+  const page = await loadPrivacyPage(t);
+  assert.equal(page.hasUnsavedChanges(), false);
+  page.openPrivacy();
+  assert.equal(page.privacyField('enabled').checked, false);
+  assert.equal(page.privacyField('secrets').checked, true);
+  assert.equal(page.privacyField('personal').checked, false);
+  page.editPrivacyField('personal', true);
+  assert.equal(page.privacyField('kinds.home').checked, false);
+  assert.equal(page.privacyField('kinds.userhost').checked, false);
+  for (const kind of ['SSN', 'PASSPORT', 'IBAN', 'BIRTHDAY', 'MAC', 'SERIAL']) {
+    assert.equal(page.privacyModes(kind).find(input => input.checked)?.value, 'mask', kind);
+  }
+  for (const kind of ['IP', 'BUCKET']) assert.equal(page.privacyModes(kind).find(input => input.checked)?.value, 'off', kind);
+  page.editPrivacyField('personal', false);
+  await page.applyPrivacy();
+  assert.equal(page.hasUnsavedChanges(), false);
+  assert.equal(saveRequests(page).length, 0);
+});
+
+test('privacy rules with an omitted kind retain the server default without creating changes', async (t) => {
+  const page = await loadPrivacyPage(t, { rules: [{ prefix: 'internal-' }] });
+  assert.equal(page.hasUnsavedChanges(), false);
+  page.openPrivacy();
+  assert.equal(page.privacyField('enabled').disabled, false);
+  await page.applyPrivacy();
+  assert.equal(page.hasUnsavedChanges(), false);
+  assert.deepEqual(JSON.parse(page.inputs.privacy_redaction.value).rules, [{ prefix: 'internal-', kind: 'CUSTOM' }]);
+});
+
+test('privacy bulk import previews only new rules and appends them to the draft for JSON export', async (t) => {
+  const existing = { kind: 'CUSTOM', prefix: 'legacy_' };
+  const account = { kind: 'ACCOUNT', regex: '(?P<id>acct-[0-9]+)' };
+  const page = await loadPrivacyPage(t, { rules: [existing] });
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyInput('privacyImportInput', JSON.stringify([{ prefix: 'legacy_' }, { ...account, kind: ' ACCOUNT ' }, account]));
+  page.privacyAction('preview-privacy-import');
+  assert.deepEqual(JSON.parse(page.privacyPreviews[0].body.config), { rules: [account] });
+  assert.equal(page.privacyPreviews[0].body.text, '');
+  assert.equal(page.privacyElement('privacyAppendImport').disabled, true);
+  page.privacyPreviews[0].resolve({ masked: '', hits: [] });
+  await flushAsyncWork();
+  assert.equal(page.privacyElement('privacyImportStatus').textContent, '可追加 1 条，已跳过 2 条重复规则。');
+  assert.deepEqual(JSON.parse(page.privacyElement('privacyImportPreview').textContent), [account]);
+  assert.equal(page.privacyModes('ACCOUNT').length, 0);
+
+  page.privacyAction('append-privacy-import');
+  assert.equal(page.privacyElement('privacyImportPreview').hidden, true);
+  assert.equal(page.privacyModes('ACCOUNT').find(input => input.checked)?.value, 'mask');
+  assert.equal(page.hasUnsavedChanges(), false);
+  page.privacyAction('copy-privacy-rules');
+  assert.deepEqual(JSON.parse(page.copiedPrivacyRules[0]), [existing, account]);
+  await page.applyPrivacy();
+  assert.deepEqual(JSON.parse(page.inputs.privacy_redaction.value).rules, [existing, account]);
+});
+
+test('privacy import handles line rules and rejects local, server and stale validation results', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyInput('privacyImportInput', '[{"prefix": "xx"}]');
+  page.privacyAction('preview-privacy-import');
+  assert.equal(page.privacyPreviews.length, 0);
+  assert.equal(page.privacyElement('privacyAppendImport').disabled, true);
+  page.editPrivacyInput('privacyImportInput', 'ACCOUNT\tregex\t(');
+  page.privacyAction('preview-privacy-import');
+  page.privacyPreviews[0].reject(new Error('invalid RE2 expression'));
+  await flushAsyncWork();
+  assert.equal(page.privacyElement('privacyImportStatus').textContent, 'invalid RE2 expression');
+  assert.equal(page.privacyElement('privacyAppendImport').disabled, true);
+
+  page.editPrivacyInput('privacyImportInput', 'discard_');
+  page.privacyAction('preview-privacy-import');
+  page.editPrivacyInput('privacyImportInput', 'batch_\r\n\r\nACCOUNT\tregex\tacct-[0-9]+ ');
+  page.privacyAction('preview-privacy-import');
+  page.privacyPreviews[1].resolve({ masked: '', hits: [] });
+  await flushAsyncWork();
+  assert.equal(page.privacyElement('privacyPreviewImport').disabled, true);
+  assert.equal(page.privacyElement('privacyAppendImport').disabled, true);
+  const rules = [{ kind: 'CUSTOM', prefix: 'batch_' }, { kind: 'ACCOUNT', regex: 'acct-[0-9]+ ' }];
+  assert.deepEqual(JSON.parse(page.privacyPreviews[2].body.config), { rules });
+  page.privacyPreviews[2].resolve({ masked: '', hits: [] });
+  await flushAsyncWork();
+  page.privacyAction('append-privacy-import');
+  await page.applyPrivacy();
+  assert.deepEqual(JSON.parse(page.inputs.privacy_redaction.value).rules, rules);
+});
+
+test('privacy retains a block selection during custom type edits and restores it when the type returns', async (t) => {
+  const page = await loadPrivacyPage(t, { rules: [{ kind: 'RELAY', prefix: 'relay_' }], block_kinds: ['RELAY'] });
+  page.openPrivacy();
+  page.editPrivacyField('personal', true);
+  page.editPrivacyField('kinds.userhost', true);
+  page.selectPrivacyMode('HOSTNAME', 'block');
+  page.selectPrivacyTab('Custom');
+  assert.equal(page.privacyModes('RELAY').find(input => input.checked)?.value, 'block');
+  page.editPrivacyRule(0, 'kind', 'RELAY_');
+  assert.equal(page.privacyElement('privacyConflict').hidden, false);
+  assert.equal(page.privacyElement('privacyConflictText').textContent, 'RELAY');
+  page.privacyAction('apply-privacy-redaction');
+  assert.equal(page.privacyError.textContent, 'settings.privacyRedaction.invalidBlockKinds');
+  assert.equal(page.privacyPreviews.length, 0);
+  page.editPrivacyRule(0, 'kind', 'RELAY');
+  assert.equal(page.privacyElement('privacyConflict').hidden, true);
+  assert.equal(page.privacyError.hidden, true);
+  await page.applyPrivacy();
+  assert.deepEqual(JSON.parse(page.privacyPreviews[0].body.config).block_kinds, ['HOSTNAME', 'RELAY']);
+  page.setAllowSave(true);
+  page.saveButton.click();
+  await flushAsyncWork();
+  assert.deepEqual(JSON.parse(JSON.parse(saveRequests(page)[0].options.body).privacy_redaction).block_kinds, ['HOSTNAME', 'RELAY']);
+});
+
+test('privacy removes only invalid block selections after their last detection source is disabled', async (t) => {
+  const page = await loadPrivacyPage(t, {
+    personal: true, kinds: { ip: true }, words: ['internal'], rules: [{ kind: 'SECRET', prefix: 'proj-' }],
+    block_kinds: ['API_KEY', 'IP', 'SECRET', 'WORD']
+  });
+  page.openPrivacy();
+  page.editPrivacyField('secrets', false);
+  page.editPrivacyField('personal', false);
+  assert.equal(page.privacyElement('privacySecretsOptions').hidden, true);
+  assert.equal(page.privacyElement('privacyPersonalOptions').hidden, true);
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyField('words', '');
+  assert.equal(page.privacyElement('privacyConflict').hidden, false);
+  page.privacyAction('apply-privacy-redaction');
+  assert.equal(page.privacyError.textContent, 'settings.privacyRedaction.invalidBlockKinds');
+  assert.equal(page.privacyPreviews.length, 0);
+  page.selectPrivacyTab('Test');
+  page.editPrivacyInput('privacyTestInput', 'sample');
+  page.privacyAction('test-privacy-redaction');
+  assert.equal(page.privacyElement('privacyTestStatus').textContent, 'settings.privacyRedaction.invalidBlockKinds');
+  page.privacyAction('clear-privacy-conflicts');
+  assert.equal(page.privacyElement('privacyTestStatus').textContent, '');
+  assert.equal(page.privacyPreviews.length, 0);
+  assert.equal(page.privacyElement('privacyConflict').hidden, true);
+  assert.equal(page.privacyError.hidden, true);
+  await page.applyPrivacy();
+  const config = JSON.parse(page.privacyPreviews[0].body.config);
+  assert.deepEqual(config.block_kinds, ['SECRET']);
+  assert.equal(config.personal, false);
+  assert.equal(config.secrets, false);
+  assert.deepEqual(config.words, []);
+});
+
+test('privacy extension modes enable detection for mask and block and remove blocking when turned off', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  assert.deepEqual(page.privacyModes('SECRET').map(input => input.value), ['mask', 'block']);
+  for (const kind of ['IP', 'EMAIL', 'WORD']) assert.equal(page.privacyModes(kind).length, 0, kind);
+  page.editPrivacyField('personal', true);
+  assert.deepEqual(page.privacyModes('EMAIL').map(input => input.value), ['mask', 'block']);
+  assert.deepEqual(page.privacyModes('IP').map(input => input.value), ['off', 'mask', 'block']);
+  page.selectPrivacyMode('IP', 'mask');
+  page.selectPrivacyMode('BUCKET', 'block');
+  page.selectPrivacyMode('PASSPORT', 'block');
+  page.selectPrivacyMode('PASSPORT', 'off');
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyField('words', 'internal');
+  assert.deepEqual(page.privacyModes('WORD').map(input => input.value), ['mask', 'block']);
+  page.selectPrivacyMode('WORD', 'block');
+  await page.applyPrivacy();
+  const config = JSON.parse(page.privacyPreviews[0].body.config);
+  assert.deepEqual(config.kinds, { ...privacyDefaults.kinds, ip: true, bucket: true, passport: false });
+  assert.deepEqual(config.block_kinds, ['BUCKET', 'WORD']);
+});
+
+test('built-in and custom rules with the same privacy type share their block selection', async (t) => {
+  const page = await loadPrivacyPage(t, { personal: true, kinds: { ip: true }, rules: [{ kind: 'IP', prefix: 'proj-' }] });
+  page.openPrivacy();
+  page.selectPrivacyMode('IP', 'block', 'Device');
+  page.selectPrivacyTab('Custom');
+  assert.equal(page.privacyModes('IP', 'Custom').find(input => input.checked)?.value, 'block');
+  page.selectPrivacyMode('IP', 'mask', 'Custom');
+  page.selectPrivacyTab('Basic');
+  assert.deepEqual(page.privacyModes('IP').filter(input => input.checked).map(input => input.value), ['mask', 'mask']);
+  page.selectPrivacyMode('IP', 'block', 'Device');
+  page.selectPrivacyMode('IP', 'off', 'Device');
+  page.selectPrivacyTab('Custom');
+  assert.equal(page.privacyModes('IP', 'Custom').find(input => input.checked)?.value, 'block');
+  assert.equal(page.privacyElement('privacyConflict').hidden, true);
+  await page.applyPrivacy();
+  const config = JSON.parse(page.privacyPreviews[0].body.config);
+  assert.equal(config.kinds.ip, false);
+  assert.deepEqual(config.block_kinds, ['IP']);
+});
+
+test('privacy import falls back to line prefixes for bracketed text but rejects non-array JSON', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyInput('privacyImportInput', '[ACME]_\n{tenant}_');
+  page.privacyAction('preview-privacy-import');
+  assert.deepEqual(JSON.parse(page.privacyPreviews[0].body.config), { rules: [{ kind: 'CUSTOM', prefix: '[ACME]_' }, { kind: 'CUSTOM', prefix: '{tenant}_' }] });
+  page.editPrivacyInput('privacyImportInput', '{"prefix": "abc_"}');
+  page.privacyAction('preview-privacy-import');
+  assert.equal(page.privacyPreviews.length, 1);
+  assert.equal(page.privacyElement('privacyImportStatus').textContent, 'settings.privacyRedaction.importInvalidFormat');
+});
+
+test('privacy modal applies word lists and rules to the batch save payload with hot reload', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.editPrivacyField('enabled', true);
+  page.editPrivacyField('personal', true);
+  page.selectPrivacyMode('IP', 'mask');
+  page.editPrivacyField('allow', ' allowed@example.com \n');
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyField('words', ' internal-project \n\n user@example.com ');
+  page.editPrivacyField('words_any_case', true);
+  page.editPrivacyField('words_whole', true);
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(0, 'kind', 'INTERNAL_KEY');
+  page.editPrivacyRule(0, 'prefix', 'project-secret-');
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(1, 'kind', 'ACCOUNT');
+  page.editPrivacyRule(1, 'regex', '(?P<account>ACC[0-9]+)');
+  page.privacyAction('add-privacy-rule');
+  page.privacyAction('remove-privacy-rule', 2);
+  assert.equal(page.hasUnsavedChanges(), false);
+  await page.applyPrivacy();
+  assert.equal(page.hasUnsavedChanges(), true);
+  assert.equal(saveRequests(page).length, 0);
+  page.setAllowSave(true);
+  page.saveButton.click();
+  await flushAsyncWork();
+  assert.equal(saveRequests(page).length, 1);
+  assert.deepEqual(page.prompts, [confirmHotMessage]);
+  assert.deepEqual(JSON.parse(JSON.parse(saveRequests(page)[0].options.body).privacy_redaction), {
+    ...privacyDefaults, enabled: true, personal: true, kinds: { ...privacyDefaults.kinds, ip: true },
+    words: ['internal-project', 'user@example.com'], words_any_case: true, words_whole: true,
+    rules: [{ kind: 'INTERNAL_KEY', prefix: 'project-secret-' }, { kind: 'ACCOUNT', regex: '(?P<account>ACC[0-9]+)' }],
+    allow: ['allowed@example.com']
+  });
+  assert.ok(!page.successes.some(message => message.startsWith('需重启：')));
+});
+
+test('privacy cancel and Escape discard draft edits and restore trigger focus', async (t) => {
+  const page = await loadPrivacyPage(t);
+  const original = page.inputs.privacy_redaction.value;
+  for (const cancel of [() => page.privacyAction('close-privacy-redaction'), () => page.pressDocumentKey('Escape')]) {
+    page.openPrivacy();
+    page.editPrivacyField('enabled', true);
+    page.selectPrivacyTab('Custom');
+    page.editPrivacyField('words', 'discard-me');
+    cancel();
+    assert.equal(page.privacyModal.attributes.get('aria-hidden'), 'true');
+    assert.equal(global.document.activeElement, page.privacyButton);
+    assert.equal(page.inputs.privacy_redaction.value, original);
+    assert.equal(page.hasUnsavedChanges(), false);
+    page.openPrivacy();
+    page.selectPrivacyTab('Custom');
+    assert.equal(page.privacyField('words').value, '');
+    page.privacyAction('close-privacy-redaction');
+  }
+});
+
+test('invalid stored privacy remains locked and unchanged until reset is applied', async (t) => {
+  const invalid = '{"enabled":true,"kinds":{"unknown":true}}';
+  const page = await loadPrivacyPage(t, invalid);
+  page.openPrivacy();
+  assert.equal(page.privacyField('enabled').disabled, true);
+  page.editPrivacyField('enabled', false);
+  page.selectPrivacyTab('Custom');
+  page.privacyAction('add-privacy-rule');
+  page.privacyAction('apply-privacy-redaction');
+  assert.equal(page.inputs.privacy_redaction.value, invalid);
+  page.privacyAction('reset-privacy-redaction');
+  assert.equal(page.privacyField('enabled').disabled, false);
+  page.privacyAction('close-privacy-redaction');
+  assert.equal(page.inputs.privacy_redaction.value, invalid);
+  assert.equal(page.hasUnsavedChanges(), false);
+  page.openPrivacy();
+  assert.equal(page.privacyField('enabled').disabled, true);
+  page.privacyAction('reset-privacy-redaction');
+  await page.applyPrivacy();
+  assert.deepEqual(JSON.parse(page.inputs.privacy_redaction.value), privacyDefaults);
+  assert.equal(page.hasUnsavedChanges(), true);
+});
+
+test('saving unrelated settings does not overwrite invalid stored privacy', async (t) => {
+  const invalid = '{invalid';
+  const page = await loadSettingsPage(t, [
+    { key: 'privacy_redaction', value: invalid, value_type: 'json' },
+    { key: 'max_concurrency', value: '10', value_type: 'int' }
+  ], { privacy_redaction: invalid, max_concurrency: '10' });
+  page.setAllowSave(true);
+  page.editInput('max_concurrency', '11');
+  page.saveButton.click();
+  await flushAsyncWork();
+  assert.deepEqual(JSON.parse(saveRequests(page)[0].options.body), { max_concurrency: '11' });
+  assert.equal(page.inputs.privacy_redaction.value, invalid);
+});
+
+test('privacy apply validates the draft with the server and stays open when it is rejected', async (t) => {
+  const page = await loadPrivacyPage(t);
+  const original = page.inputs.privacy_redaction.value;
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(0, 'regex', '(');
+  page.privacyAction('apply-privacy-redaction');
+  page.privacyAction('apply-privacy-redaction');
+  assert.equal(page.privacyPreviews.length, 1);
+  assert.equal(page.privacyApplyButton.disabled, true);
+  const pending = { ...privacyDefaults, rules: [{ kind: 'CUSTOM', regex: '(' }] };
+  assert.equal(page.privacyPreviews[0].body.text, '');
+  assert.deepEqual(JSON.parse(page.privacyPreviews[0].body.config), pending);
+  page.privacyPreviews[0].reject(new Error('privacy rule 1 has an invalid or empty-matching regular expression'));
+  await flushAsyncWork();
+  assert.equal(page.privacyModal.attributes.get('aria-hidden'), 'false');
+  assert.equal(page.privacyError.hidden, false);
+  assert.equal(page.privacyError.textContent, 'privacy rule 1 has an invalid or empty-matching regular expression');
+  assert.equal(page.privacyApplyButton.disabled, false);
+  assert.equal(page.inputs.privacy_redaction.value, original);
+  assert.equal(page.hasUnsavedChanges(), false);
+
+  // 留空的类型按 CUSTOM 处理，与服务端一致。
+  page.editPrivacyRule(0, 'kind', '  ');
+  page.editPrivacyRule(0, 'regex', 'account-[0-9]+');
+  await page.applyPrivacy();
+  assert.equal(page.privacyModal.attributes.get('aria-hidden'), 'true');
+  assert.deepEqual(JSON.parse(page.privacyPreviews[1].body.config).rules, [{ kind: 'CUSTOM', regex: 'account-[0-9]+' }]);
+  assert.equal(page.inputs.privacy_redaction.value, page.privacyPreviews[1].body.config);
+  assert.equal(page.hasUnsavedChanges(), true);
+});
+
+test('privacy apply ignores a server answer that arrives after the dialog was cancelled', async (t) => {
+  const page = await loadPrivacyPage(t);
+  const original = page.inputs.privacy_redaction.value;
+  page.openPrivacy();
+  page.editPrivacyField('enabled', true);
+  page.privacyAction('apply-privacy-redaction');
+  page.privacyAction('close-privacy-redaction');
+  page.privacyPreviews[0].resolve({ masked: '', hits: [] });
+  await flushAsyncWork();
+  assert.equal(page.inputs.privacy_redaction.value, original);
+  assert.equal(page.hasUnsavedChanges(), false);
+});
+
+test('privacy apply shows broad rule warnings from empty-sample validation without blocking save', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(0, 'regex', '[a-z]+');
+  page.privacyAction('apply-privacy-redaction');
+  assert.equal(page.privacyPreviews[0].body.text, '');
+  page.privacyPreviews[0].resolve({ masked: '', hits: [], warnings: [{ rule_index: 0, code: 'broad_pattern' }] });
+  await flushAsyncWork();
+  const warnings = page.privacyElement('privacyRedactionWarnings');
+  assert.equal(warnings.hidden, false);
+  assert.equal(warnings.textContent, '隐私脱敏规则提示（仍可应用和保存）：\n自定义规则第 1 条匹配范围过宽，可能遮蔽普通文本，请检查。');
+  assert.equal(page.privacyError.hidden, true);
+  assert.equal(page.privacyModal.attributes.get('aria-hidden'), 'true');
+  assert.equal(page.hasUnsavedChanges(), true);
+  assert.deepEqual(JSON.parse(page.inputs.privacy_redaction.value).rules, [{ kind: 'CUSTOM', regex: '[a-z]+' }]);
+
+  page.setAllowSave(true);
+  page.saveButton.click();
+  await flushAsyncWork();
+  assert.deepEqual(JSON.parse(JSON.parse(saveRequests(page)[0].options.body).privacy_redaction).rules,
+    [{ kind: 'CUSTOM', regex: '[a-z]+' }]);
+
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyRule(0, 'regex', 'account-[0-9]+');
+  await page.applyPrivacy();
+  assert.equal(warnings.hidden, true);
+  assert.equal(warnings.textContent, '');
+});
+
+test('server save errors preserve the pending privacy configuration for repair', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(0, 'kind', 'CUSTOM');
+  page.editPrivacyRule(0, 'regex', 'account-[a-z]+');
+  await page.applyPrivacy();
+  page.setAllowSave(true);
+  page.failNextSave('database is locked');
+  page.saveButton.click();
+  await flushAsyncWork();
+  assert.equal(saveRequests(page).length, 1);
+  assert.ok(page.errors.some(error => error.includes('database is locked')));
+  assert.equal(page.hasUnsavedChanges(), true);
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyRule(0, 'regex', 'account-[0-9]+');
+  await page.applyPrivacy();
+  page.saveButton.click();
+  await flushAsyncWork();
+  assert.equal(saveRequests(page).length, 2);
+  assert.deepEqual(JSON.parse(JSON.parse(saveRequests(page)[1].options.body).privacy_redaction).rules,
+    [{ kind: 'CUSTOM', regex: 'account-[0-9]+' }]);
+  assert.equal(page.hasUnsavedChanges(), false);
+});
+
+test('privacy rule validation blocks invalid drafts and preserves the pending setting', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  const original = page.inputs.privacy_redaction.value;
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(0, 'kind', 'TOKEN');
+  for (const [prefix, regex] of [['ab', ''], ['x'.repeat(65), ''], ['', 'x'.repeat(301)], ['abc', 'abc'], ['', '']]) {
+    page.editPrivacyRule(0, 'prefix', prefix);
+    page.editPrivacyRule(0, 'regex', regex);
+    page.privacyAction('apply-privacy-redaction');
+    assert.equal(page.inputs.privacy_redaction.value, original);
+    assert.equal(page.privacyError.hidden, false);
+  }
+  page.editPrivacyRule(0, 'prefix', 'valid-prefix');
+  for (const kind of ['lowercase', '1TOKEN', 'X'.repeat(25), 'WITH-HYPHEN']) {
+    page.editPrivacyRule(0, 'kind', kind);
+    page.privacyAction('apply-privacy-redaction');
+    assert.equal(page.inputs.privacy_redaction.value, original);
+  }
+  page.editPrivacyRule(0, 'kind', 'TOKEN');
+  await page.applyPrivacy();
+  assert.deepEqual(JSON.parse(page.inputs.privacy_redaction.value).rules, [{ kind: 'TOKEN', prefix: 'valid-prefix' }]);
+});
+
+test('privacy test tab previews the unapplied draft, reruns it on return and clears the sample on Escape', async (t) => {
+  const page = await loadPrivacyPage(t);
+  const original = page.inputs.privacy_redaction.value;
+  const testShown = () => !page.privacyElement('privacyPanelTest').hidden;
+  page.openPrivacy();
+  assert.equal(page.privacyElement('privacyTabBasic').getAttribute('aria-selected'), 'true');
+  assert.equal(page.pressPrivacyTabKey('Basic', 'ArrowRight').defaultPrevented, true);
+  assert.equal(global.document.activeElement, page.privacyElement('privacyTabCustom'));
+  assert.equal(page.privacyElement('privacyPanelCustom').hidden, false);
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(0, 'kind', 'RELAY');
+  page.editPrivacyRule(0, 'prefix', 'relay_');
+  page.selectPrivacyTab('Test');
+  assert.equal(testShown(), true);
+  assert.equal(page.privacyElement('privacyPanelCustom').hidden, true);
+  assert.equal(page.privacyElement('privacyTabTest').getAttribute('aria-selected'), 'true');
+  assert.equal(page.privacyElement('privacyTestRun').disabled, true);
+  assert.equal(page.privacyPreviews.length, 0);
+
+  page.editPrivacyInput('privacyTestInput', 'key relay_ABCDEF123456');
+  assert.equal(page.privacyElement('privacyTestRun').disabled, false);
+  page.privacyAction('test-privacy-redaction');
+  assert.equal(page.privacyPreviews.length, 1);
+  assert.equal(page.privacyPreviews[0].body.text, 'key relay_ABCDEF123456');
+  assert.deepEqual(JSON.parse(page.privacyPreviews[0].body.config), { ...privacyDefaults, rules: [{ kind: 'RELAY', prefix: 'relay_' }] });
+  const placeholder = '{{CCLOAD_RELAY_0123456789abcdef}}';
+  page.privacyPreviews[0].resolve({ blocked: true, masked: 'key ' + placeholder, hits: [{ kind: 'RELAY', source: 'custom', rule_index: 0, value: 'relay_ABCDEF123456', placeholder }] });
+  await flushAsyncWork();
+  const result = page.privacyElement('privacyTestResult');
+  const resultText = () => result.querySelectorAll('pre').map(output => output.textContent);
+  const resultHits = () => result.querySelectorAll('li').map(item => item.children.map(cell => cell.textContent));
+  assert.equal(result.hidden, false);
+  assert.deepEqual(resultText(), ['key ' + placeholder]);
+  assert.deepEqual(resultHits(), [['自定义规则第 1 条 · RELAY', 'relay_ABCDEF123456']]);
+  assert.equal(page.privacyElement('privacyTestStatus').textContent, 'settings.privacyRedaction.testBlocked');
+
+  // 改样例让旧结果失效；改之前发出的请求晚到也不显示。
+  page.privacyAction('test-privacy-redaction');
+  page.editPrivacyInput('privacyTestInput', 'key other_ABCDEF123456');
+  assert.equal(result.hidden, true);
+  assert.equal(page.privacyElement('privacyTestRun').disabled, false);
+
+  // 切离后清空 DOM，改规则后切回会按新草稿重跑。
+  page.selectPrivacyTab('Custom');
+  assert.equal(testShown(), false);
+  assert.equal(page.privacyModal.attributes.get('aria-hidden'), 'false');
+  assert.equal(page.privacyElement('privacyTestInput').value, '');
+  assert.equal(result.textContent, '');
+  page.editPrivacyRule(0, 'prefix', 'other_');
+  page.selectPrivacyTab('Test');
+  assert.equal(page.privacyElement('privacyTestInput').value, 'key other_ABCDEF123456');
+  assert.equal(page.privacyPreviews.length, 3);
+  assert.deepEqual(JSON.parse(page.privacyPreviews[2].body.config).rules, [{ kind: 'RELAY', prefix: 'other_' }]);
+  page.privacyPreviews[1].resolve({ masked: 'stale', hits: [{ kind: 'RELAY', value: 'stale', placeholder: 'stale' }] });
+  await flushAsyncWork();
+  assert.equal(result.hidden, true);
+  assert.equal(page.privacyElement('privacyTestRun').disabled, true);
+  const otherPlaceholder = '{{CCLOAD_RELAY_fedcba9876543210}}';
+  page.privacyPreviews[2].resolve({ masked: 'key ' + otherPlaceholder, hits: [{ kind: 'RELAY', source: 'custom', rule_index: 0, value: 'other_ABCDEF123456', placeholder: otherPlaceholder }] });
+  await flushAsyncWork();
+  assert.deepEqual(resultHits(), [['自定义规则第 1 条 · RELAY', 'other_ABCDEF123456']]);
+
+  page.selectPrivacyTab('Basic');
+  assert.equal(page.privacyElement('privacyTestInput').value, '');
+  assert.equal(result.textContent, '');
+  page.selectPrivacyTab('Test');
+  assert.equal(page.privacyPreviews[3].body.text, 'key other_ABCDEF123456');
+
+  // Esc 关闭整个编辑器，之后返回的响应也不能恢复样例或结果。
+  page.pressDocumentKey('Escape');
+  page.privacyPreviews[3].resolve({ masked: 'stale', hits: [{ kind: 'RELAY', value: 'stale', placeholder: 'stale' }] });
+  await flushAsyncWork();
+  assert.equal(page.privacyModal.attributes.get('aria-hidden'), 'true');
+  assert.equal(page.privacyElement('privacyTestInput').value, '');
+  assert.equal(result.hidden, true);
+  assert.equal(result.textContent, '');
+  assert.equal(page.inputs.privacy_redaction.value, original);
+  assert.equal(page.hasUnsavedChanges(), false);
+  page.openPrivacy();
+  page.selectPrivacyTab('Test');
+  assert.equal(page.privacyElement('privacyTestInput').value, '');
+  assert.equal(page.privacyPreviews.length, 4);
+});
+
+test('privacy test reports invalid drafts and server errors without sending or saving', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Custom');
+  page.privacyAction('add-privacy-rule');
+  page.editPrivacyRule(0, 'kind', 'lowercase');
+  page.editPrivacyRule(0, 'prefix', 'valid-prefix');
+  page.selectPrivacyTab('Test');
+  page.editPrivacyInput('privacyTestInput', 'sample');
+  page.privacyAction('test-privacy-redaction');
+  const status = page.privacyElement('privacyTestStatus');
+  assert.equal(page.privacyPreviews.length, 0);
+  assert.ok(status.textContent);
+
+  page.selectPrivacyTab('Custom');
+  page.editPrivacyRule(0, 'kind', 'TOKEN');
+  page.selectPrivacyTab('Test');
+  page.privacyPreviews[0].reject(new Error('privacy text exceeds limit'));
+  await flushAsyncWork();
+  assert.ok(status.textContent.includes('privacy text exceeds limit'));
+  assert.equal(page.privacyElement('privacyTestResult').hidden, true);
+  assert.equal(saveRequests(page).length, 0);
+});
+
+test('privacy test distinguishes blocking types from built-in, word list and custom redactions', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Test');
+  page.editPrivacyInput('privacyTestInput', 'key first second');
+  page.privacyAction('test-privacy-redaction');
+  page.privacyPreviews[0].resolve({
+    masked: 'masked',
+    blocked: true,
+    blocked_kinds: ['API_KEY', 'RELAY'],
+    hits: [
+      { kind: 'EMAIL', source: 'builtin', value: 'mail@example.org', placeholder: 'email-placeholder' },
+      { kind: 'WORD', source: 'word', rule_index: 1, value: 'key', placeholder: 'word-placeholder' },
+      { kind: 'TOKEN', source: 'custom', rule_index: 2, value: 'second', placeholder: 'custom-placeholder' }
+    ],
+    warnings: []
+  });
+  await flushAsyncWork();
+  const hits = page.privacyElement('privacyTestResult').querySelectorAll('li');
+  assert.deepEqual(hits.map(item => item.children.map(cell => cell.textContent)), [
+    ['内置规则 · EMAIL', 'mail@example.org'], ['词表第 2 项', 'key'], ['自定义规则第 3 条 · TOKEN', 'second']
+  ]);
+  assert.equal(page.privacyElement('privacyTestStatus').textContent,
+    '命中 API 密钥 (API_KEY)、RELAY，请求将被拦截。下方显示 3 项替换和脱敏预览。');
+  assert.equal(page.privacyElement('privacyTestWarnings').hidden, true);
+});
+
+test('privacy test shows broad rule warnings even without hits and clears them with the sample', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.openPrivacy();
+  page.selectPrivacyTab('Test');
+  page.editPrivacyInput('privacyTestInput', 'sample');
+  page.privacyAction('test-privacy-redaction');
+  page.privacyPreviews[0].resolve({ masked: 'sample', hits: [], warnings: [{ rule_index: 1, code: 'broad_pattern' }] });
+  await flushAsyncWork();
+  const warnings = page.privacyElement('privacyTestWarnings');
+  assert.equal(warnings.hidden, false);
+  assert.equal(warnings.textContent, '隐私脱敏规则提示（仍可应用和保存）：\n自定义规则第 2 条匹配范围过宽，可能遮蔽普通文本，请检查。');
+  assert.equal(page.privacyElement('privacyTestStatus').textContent, 'settings.privacyRedaction.testNoHits');
+  assert.equal(page.privacyElement('privacyTestResult').hidden, true);
+  page.editPrivacyInput('privacyTestInput', 'new sample');
+  assert.equal(warnings.hidden, true);
+  assert.equal(warnings.textContent, '');
+  assert.equal(page.hasUnsavedChanges(), false);
+  assert.equal(saveRequests(page).length, 0);
+});
+
+test('locked privacy settings disable the test tab until reset', async (t) => {
+  const page = await loadPrivacyPage(t, '{"enabled":true,"kinds":{"unknown":true}}');
+  page.openPrivacy();
+  assert.equal(page.privacyElement('privacyTabTest').disabled, true);
+  page.pressPrivacyTabKey('Basic', 'End');
+  assert.equal(global.document.activeElement, page.privacyElement('privacyTabCustom'));
+  assert.equal(page.privacyElement('privacyPanelTest').hidden, true);
+  page.privacyAction('reset-privacy-redaction');
+  assert.equal(page.privacyElement('privacyTabTest').disabled, false);
+  page.selectPrivacyTab('Test');
+  assert.equal(page.privacyElement('privacyPanelTest').hidden, false);
+});
+
+test('privacy save validates list and rule boundaries even when disabled', async (t) => {
+  const page = await loadPrivacyPage(t);
+  page.setAllowSave(true);
+  const invalidConfigs = [
+    { words: Array(257).fill('word') }, { allow: Array(257).fill('allowed') },
+    { words: ['x'.repeat(513)] }, { allow: ['x'.repeat(513)] }, { words: ['two\nlines'] },
+    { rules: Array(33).fill({ kind: 'TOKEN', prefix: 'abc' }) }, { enabled: null }, { kinds: null }
+  ];
+  for (const config of invalidConfigs) {
+    page.editInput('privacy_redaction', JSON.stringify(config));
+    page.saveButton.click();
+    await flushAsyncWork();
+    assert.equal(saveRequests(page).length, 0);
+    assert.equal(page.inputs.privacy_redaction.getAttribute('aria-invalid'), 'true');
+  }
+  page.editInput('privacy_redaction', JSON.stringify({ words: Array(256).fill('😀'.repeat(512)), allow: ['allowed'] }));
+  page.saveButton.click();
+  await flushAsyncWork();
+  assert.equal(saveRequests(page).length, 1);
+});
+
+const reasoningConfigured = { ...reasoningDefaults, enabled: true, decision_model: 'judge', business_models: ['gpt-5'], timeout_ms: 1500 };
 
 async function loadReasoningPage(t, config = reasoningConfigured, options = {}) {
   const value = JSON.stringify(config);
   return loadSettingsPage(t, [{ key: 'reasoning_auto', value, value_type: 'json', default_value: JSON.stringify(reasoningDefaults) }],
     { reasoning_auto: value }, {
-      channels: [
-        { id: 7, enabled: true, auth_type: 'system_one', name: 'Judge', models: ['judge'] },
-        { id: 8, enabled: true, auth_type: 'system_one', name: 'Other', models: ['other-judge'] },
-        { id: 9, enabled: true, auth_type: 'api_key', name: 'Chat', models: ['gpt-5'] }
-      ],
-      filterModels: ['gpt-5', 'claude', 'foo(bar)', 'gpt-5(high)', 'wild-*'], ...options
+      reasoningDecisionModels: ['judge', 'other-judge'],
+      reasoningBusinessModels: ['gpt-5', 'claude', 'foo(bar)', 'gpt-5(high)', 'wild-*'], ...options
     });
 }
 
@@ -1229,6 +2061,36 @@ test('reasoning modal selected-count toggle lists only selected models and combi
   page.reasoningAction('close-reasoning-auto');
   await page.openReasoning();
   assert.deepEqual(page.reasoningModels().map(input => input.value).sort(), ['claude', 'foo(bar)', 'gpt-5']);
+});
+
+test('reasoning request-model candidates come from server business models and retain selected history', async (t) => {
+  const config = { ...reasoningConfigured, business_models: ['retired-judge', 'gpt-5'] };
+  const page = await loadReasoningPage(t, config, { reasoningBusinessModels: ['gpt-5', 'shared'] });
+  await page.openReasoning();
+  assert.deepEqual(page.reasoningModels().map(input => [input.value, input.checked]), [
+    ['gpt-5', true], ['retired-judge', true], ['shared', false]
+  ]);
+  page.selectReasoningModel('retired-judge', false);
+  page.filterReasoningModels('retired');
+  assert.deepEqual(page.reasoningModels().map(input => [input.value, input.checked]), [['retired-judge', false]]);
+  page.filterReasoningModels('');
+  assert.equal(page.reasoningModels().find(input => input.value === 'retired-judge').checked, false);
+  page.selectReasoningModel('retired-judge', true);
+  page.selectReasoningModel('shared', true);
+  page.reasoningAction('apply-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value).business_models, ['gpt-5', 'retired-judge', 'shared']);
+
+  await page.openReasoning();
+  page.selectReasoningModel('retired-judge', false);
+  page.reasoningAction('apply-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value).business_models, ['gpt-5', 'shared']);
+});
+
+test('reasoning request-model candidates are empty when the server lists no business models', async (t) => {
+  const page = await loadReasoningPage(t, reasoningDefaults, { reasoningBusinessModels: [] });
+  await page.openReasoning();
+  assert.deepEqual(page.reasoningModels(), []);
+  assert.equal(page.reasoningField('reasoningModelsEmpty').hidden, false);
 });
 
 test('reasoning modal preserves checked models across filters and applies through save-all', async (t) => {
@@ -1274,30 +2136,40 @@ test('Escape closes the reasoning modal even when focus left the modal', async (
   await page.openReasoning();
   page.editReasoningField('timeout_ms', 3);
   page.pressDocumentKey('Escape', { defaultPrevented: true });
-  assert.equal(page.reasoningModal.classList.contains('show'), true);
+  assert.equal(page.reasoningModal.attributes.get('aria-hidden'), 'false');
   assert.equal(page.pressDocumentKey('Escape').defaultPrevented, true);
-  assert.equal(page.reasoningModal.classList.contains('show'), false);
+  assert.equal(page.reasoningModal.attributes.get('aria-hidden'), 'true');
   assert.equal(page.inputs.reasoning_auto.value, original);
 });
 
-test('reasoning decision channel offers only System One channels', async (t) => {
+test('reasoning decision model is required when enabled and can change across channels', async (t) => {
   const page = await loadReasoningPage(t);
   await page.openReasoning();
-  const values = [...page.reasoningField('reasoningDecisionChannel').innerHTML.matchAll(/<option value="([^"]*)"/g)].map(match => match[1]);
-  assert.deepEqual(values, ['0', '7', '8']);
-});
-
-test('changing reasoning decision channel clears the old decision model', async (t) => {
-  const page = await loadReasoningPage(t);
-  await page.openReasoning();
-  page.editReasoningField('decision_channel_id', 8);
-  assert.equal(page.reasoningField('reasoningDecisionModel').value, '');
+  page.editReasoningField('decision_model', '');
   page.reasoningAction('apply-reasoning-auto');
   assert.equal(page.hasUnsavedChanges(), false);
   assert.equal(page.reasoningError.hidden, false);
   page.editReasoningField('decision_model', 'other-judge');
   page.reasoningAction('apply-reasoning-auto');
-  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), { ...reasoningConfigured, decision_channel_id: 8, decision_model: 'other-judge' });
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), { ...reasoningConfigured, decision_model: 'other-judge' });
+});
+
+test('reasoning lists server decision models, keeps the stored choice and saves without a channel ID', async (t) => {
+  const page = await loadReasoningPage(t, { ...reasoningConfigured, decision_channel_id: 99, decision_model: 'retired-judge' }, {
+    reasoningDecisionModels: ['new-judge']
+  });
+  await page.openReasoning();
+  const select = page.reasoningField('reasoningDecisionModel');
+  assert.deepEqual(select.options.map(option => option.value), ['', 'retired-judge', 'new-judge']);
+  assert.equal(select.value, 'retired-judge');
+  assert.equal(page.hasUnsavedChanges(), false);
+  page.editReasoningField('timeout_ms', 3);
+  page.reasoningAction('apply-reasoning-auto');
+  page.setAllowSave(true);
+  page.saveButton.click();
+  await flushAsyncWork();
+  const saved = JSON.parse(JSON.parse(saveRequests(page)[0].options.body).reasoning_auto);
+  assert.deepEqual(saved, { ...reasoningConfigured, decision_model: 'retired-judge', timeout_ms: 3000 });
 });
 
 test('invalid reasoning timeout cannot apply a modal draft', async (t) => {
@@ -1309,25 +2181,9 @@ test('invalid reasoning timeout cannot apply a modal draft', async (t) => {
     page.reasoningAction('apply-reasoning-auto');
     assert.equal(page.inputs.reasoning_auto.value, original);
     assert.equal(page.reasoningError.hidden, false);
-    assert.equal(page.reasoningModal.classList.contains('show'), true);
+    assert.equal(page.reasoningModal.attributes.get('aria-hidden'), 'false');
   }
   assert.equal(page.hasUnsavedChanges(), false);
-});
-
-test('stored reasoning request models remain selected when absent from available models', async (t) => {
-  const config = { ...reasoningConfigured, business_models: ['retired-model'] };
-  const page = await loadReasoningPage(t, config);
-  await page.openReasoning();
-  assert.equal(page.reasoningModels().find(input => input.value === 'retired-model').checked, true);
-  page.selectReasoningModel('retired-model', false);
-  page.filterReasoningModels('retired');
-  assert.deepEqual(page.reasoningModels().map(input => [input.value, input.checked]), [['retired-model', false]]);
-  page.filterReasoningModels('');
-  assert.equal(page.reasoningModels().find(input => input.value === 'retired-model').checked, false);
-  page.selectReasoningModel('retired-model', true);
-  page.selectReasoningModel('claude', true);
-  page.reasoningAction('apply-reasoning-auto');
-  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value).business_models, ['retired-model', 'claude']);
 });
 
 test('invalid persisted reasoning is locked until reset and reset cancellation preserves original data', async (t) => {
@@ -1336,11 +2192,13 @@ test('invalid persisted reasoning is locked until reset and reset cancellation p
   const original = page.inputs.reasoning_auto.value;
   await page.openReasoning();
   assert.equal(page.reasoningField('reasoningTimeout').disabled, true);
+  assert.equal(page.reasoningField('reasoningDecisionModel').disabled, true);
   page.editReasoningField('timeout_ms', 3);
   page.reasoningAction('apply-reasoning-auto');
   assert.equal(page.inputs.reasoning_auto.value, original);
   page.reasoningAction('reset-reasoning-auto');
   assert.equal(page.reasoningField('reasoningTimeout').disabled, false);
+  assert.equal(page.reasoningField('reasoningDecisionModel').disabled, false);
   page.editReasoningField('timeout_ms', 3);
   assert.equal(page.inputs.reasoning_auto.value, original);
   page.reasoningAction('close-reasoning-auto');
@@ -1355,10 +2213,9 @@ test('invalid persisted reasoning is locked until reset and reset cancellation p
 });
 
 test('reasoning option load failure preserves the stored decision and selected models', async (t) => {
-  const page = await loadReasoningPage(t, reasoningConfigured, { reasoningLoadError: 'offline' });
+  const page = await loadReasoningPage(t, reasoningConfigured, { reasoningPromptLoadError: 'offline' });
   await page.openReasoning();
   assert.equal(page.reasoningError.hidden, false);
-  assert.equal(page.reasoningField('reasoningDecisionChannel').value, '7');
   assert.equal(page.reasoningField('reasoningDecisionModel').value, 'judge');
   assert.deepEqual(page.reasoningModels().map(input => [input.value, input.checked]), [['gpt-5', true]]);
   page.editReasoningField('timeout_ms', 2.5);
@@ -1418,4 +2275,291 @@ test('reasoning header checkbox is disabled for no matches and invalid stored co
   assert.equal(header.checked, true);
   page.reasoningAction('close-reasoning-auto');
   assert.equal(page.hasUnsavedChanges(), false);
+});
+
+test('reasoning prompt defaults follow server model templates without dirtying legacy settings', async (t) => {
+  const page = await loadReasoningPage(t, reasoningConfigured, {
+    reasoningModelTemplates: { judge: ['jev'], 'aliyun-alias': ['aliyun'], 'gemini-alias': ['gemini'], 'openai-alias': ['openai'], 'vllm-alias': ['vllm-sr'], 'subq-alias': ['subq'] },
+    reasoningDecisionModels: ['aliyun-alias', 'gemini-alias', 'judge', 'openai-alias', 'subq-alias', 'vllm-alias']
+  });
+  await page.openReasoning();
+  assert.equal(page.reasoningField('reasoningPromptTemplate').value, 'auto');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'jev instructions');
+  assert.equal(page.reasoningField('reasoningPromptDepthInstructions').value, 'jev depth instructions');
+  for (const [model, template] of [['aliyun-alias', 'aliyun'], ['gemini-alias', 'gemini'], ['openai-alias', 'openai'], ['vllm-alias', 'vllm-sr'], ['subq-alias', 'subq'], ['judge', 'jev']]) {
+    page.editReasoningField('decision_model', model);
+    assert.equal(page.reasoningField('reasoningPromptInstructions').value, `${template} instructions`);
+    assert.equal(page.reasoningField('reasoningPromptDepthInstructions')?.value,
+      ['jev', 'vllm-sr', 'subq'].includes(template) ? `${template} depth instructions` : undefined);
+  }
+  page.reasoningAction('apply-reasoning-auto');
+  assert.equal(page.hasUnsavedChanges(), false);
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), reasoningConfigured);
+});
+
+test('reasoning previews use server routing results for chained redirects and body model overrides', async (t) => {
+  const page = await loadReasoningPage(t, reasoningConfigured, {
+    reasoningDecisionModels: ['body-override', 'intermediate', 'judge'],
+    reasoningModelTemplates: { judge: ['openai'], 'body-override': ['aliyun'] }
+  });
+  await page.openReasoning();
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'openai instructions');
+  page.editReasoningField('decision_model', 'body-override');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'aliyun instructions');
+  page.editReasoningPrompt('instructions', 'edited from routed template');
+  page.reasoningAction('apply-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value).custom_prompt, {
+    ...reasoningTemplateFixtures[1].prompt, instructions: 'edited from routed template'
+  });
+});
+
+test('historical decision models missing from the server map use registered prefixes or the Jev default', async (t) => {
+  const page = await loadReasoningPage(t, { ...reasoningConfigured, decision_model: 'retired-judge' }, { reasoningModelTemplates: {} });
+  await page.openReasoning();
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'jev instructions');
+  page.editReasoningField('decision_model', ' GPT-6-LUNA(high) ');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'openai instructions');
+  page.editReasoningField('decision_model', ' VLLM-SR/D3(high) ');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'vllm-sr instructions');
+  page.editReasoningField('decision_model', ' SUBQ-SNAP-1.3(high) ');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'subq instructions');
+  assert.equal(page.reasoningField('reasoningPromptDepthInstructions').value, 'subq depth instructions');
+});
+
+test('reasoning model-template lookup strips thinking suffixes while preserving logical-name case', async (t) => {
+  const page = await loadReasoningPage(t, { ...reasoningConfigured, decision_model: ' judge(high) ' }, {
+    reasoningModelTemplates: { judge: ['openai'], Judge: ['aliyun'], 'judge(bar)': ['gemini'] }
+  });
+  await page.openReasoning();
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'openai instructions');
+  assert.equal(page.reasoningField('reasoningPromptDepthInstructions'), undefined);
+  page.editReasoningField('decision_model', 'Judge(high)');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'aliyun instructions');
+  page.editReasoningField('decision_model', 'judge(bar)');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'gemini instructions');
+});
+
+test('malformed server model-template maps disable automatic prompt editing without modifying settings', async (t) => {
+  for (const modelTemplates of [null, [], 'invalid', { judge: 'openai' }, { judge: [] }, { judge: ['unknown'] }]) {
+    await t.test(JSON.stringify(modelTemplates), async (t) => {
+      const page = await loadReasoningPage(t, reasoningConfigured, { reasoningModelTemplates: modelTemplates });
+      await page.openReasoning();
+      assert.equal(page.reasoningField('reasoningPromptTemplate').disabled, true);
+      assert.equal(page.reasoningField('reasoningPromptInstructions'), undefined);
+      assert.equal(page.reasoningError.hidden, false);
+      page.reasoningAction('apply-reasoning-auto');
+      assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), reasoningConfigured);
+      assert.equal(page.hasUnsavedChanges(), false);
+    });
+  }
+});
+
+test('reasoning builtin selection saves only its ID and persists across decision model changes', async (t) => {
+  for (const template of ['vllm-sr', 'subq']) {
+    await t.test(template, async (t) => {
+      const page = await loadReasoningPage(t);
+      await page.openReasoning();
+      page.editReasoningField('prompt_template', template);
+      assert.equal(page.reasoningField('reasoningPromptInstructions').value, `${template} instructions`);
+      page.editReasoningField('decision_model', 'other-judge');
+      assert.equal(page.reasoningField('reasoningPromptInstructions').value, `${template} instructions`);
+      assert.equal(page.reasoningField('reasoningPromptDepthInstructions').value, `${template} depth instructions`);
+      page.reasoningAction('apply-reasoning-auto');
+      const expected = { ...reasoningConfigured, decision_model: 'other-judge', prompt_template: template };
+      assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), expected);
+      page.setAllowSave(true);
+      page.saveButton.click();
+      await flushAsyncWork();
+      assert.deepEqual(JSON.parse(JSON.parse(saveRequests(page)[0].options.body).reasoning_auto), expected);
+    });
+  }
+});
+
+test('editing any reasoning prompt field creates a complete custom snapshot and preserves model-independent edits', async (t) => {
+  const page = await loadReasoningPage(t, reasoningConfigured, { reasoningModelTemplates: { judge: ['vllm-sr'], 'other-judge': ['jev'] } });
+  await page.openReasoning();
+  const expected = structuredClone(reasoningTemplateFixtures.find(template => template.id === 'vllm-sr').prompt);
+  page.editReasoningPrompt('criteria.low', 'first edit');
+  assert.equal(page.reasoningField('reasoningPromptTemplate').value, 'custom');
+  page.editReasoningField('decision_model', 'other-judge');
+  assert.equal(page.reasoningField('reasoningPromptlow').value, 'first edit');
+  page.reasoningAction('apply-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value).custom_prompt, {
+    ...expected, criteria: { ...expected.criteria, low: 'first edit' }
+  });
+  await page.openReasoning();
+  const paths = ['instructions', ...['low', 'medium', 'high', 'xhigh', 'max'].map(level => `criteria.${level}`),
+    'depth.instructions', ...['high', 'xhigh', 'max'].map(level => `depth.criteria.${level}`)];
+  for (const path of paths) {
+    page.editReasoningPrompt(path, `edited ${path}`);
+    const parts = path.split('.');
+    let object = expected;
+    for (const part of parts.slice(0, -1)) object = object[part];
+    object[parts.at(-1)] = `edited ${path}`;
+  }
+  page.reasoningAction('apply-reasoning-auto');
+  page.setAllowSave(true);
+  page.saveButton.click();
+  await flushAsyncWork();
+  const saved = JSON.parse(JSON.parse(saveRequests(page)[0].options.body).reasoning_auto);
+  assert.equal(saved.prompt_template, 'custom');
+  assert.deepEqual(saved.custom_prompt, expected);
+});
+
+test('restoring model defaults or choosing automatic mode clears the custom snapshot', async (t) => {
+  const custom = { ...reasoningConfigured, prompt_template: 'custom', custom_prompt: reasoningTemplateFixtures[0].prompt };
+  const page = await loadReasoningPage(t, custom, {
+    reasoningModelTemplates: { judge: ['vllm-sr'] }
+  });
+  await page.openReasoning();
+  page.reasoningAction('restore-reasoning-prompt');
+  assert.equal(page.reasoningField('reasoningPromptTemplate').value, 'auto');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'vllm-sr instructions');
+  page.reasoningAction('apply-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), reasoningConfigured);
+  await page.openReasoning();
+  page.editReasoningPrompt('instructions', 'custom again');
+  page.editReasoningField('prompt_template', 'auto');
+  page.reasoningAction('apply-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), reasoningConfigured);
+});
+
+test('cancelling reasoning instruction edits or model-default restoration preserves the stored custom prompt', async (t) => {
+  const config = { ...reasoningConfigured, prompt_template: 'custom', custom_prompt: reasoningTemplateFixtures[0].prompt };
+  const page = await loadReasoningPage(t, config);
+  await page.openReasoning();
+  page.editReasoningPrompt('instructions', 'discard me');
+  page.reasoningAction('close-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), config);
+  assert.equal(page.hasUnsavedChanges(), false);
+  await page.openReasoning();
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, config.custom_prompt.instructions);
+  page.reasoningAction('restore-reasoning-prompt');
+  page.pressDocumentKey('Escape');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), config);
+  assert.equal(page.hasUnsavedChanges(), false);
+});
+
+test('reasoning aliases with conflicting channel templates require an explicit template before editing', async (t) => {
+  const page = await loadReasoningPage(t, reasoningConfigured, {
+    reasoningModelTemplates: { judge: ['jev', 'vllm-sr'] }
+  });
+  await page.openReasoning();
+  assert.equal(page.reasoningField('reasoningPromptStatus').textContent, 'settings.reasoningAuto.promptAmbiguous');
+  assert.equal(page.reasoningField('reasoningPromptInstructions'), undefined);
+  page.reasoningAction('apply-reasoning-auto');
+  assert.equal(page.hasUnsavedChanges(), false);
+  await page.openReasoning();
+  page.editReasoningField('prompt_template', 'jev');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'jev instructions');
+  page.editReasoningPrompt('instructions', 'chosen baseline');
+  page.reasoningAction('apply-reasoning-auto');
+  const saved = JSON.parse(page.inputs.reasoning_auto.value);
+  assert.equal(saved.prompt_template, 'custom');
+  assert.equal(saved.custom_prompt.instructions, 'chosen baseline');
+  assert.deepEqual(saved.custom_prompt.depth, reasoningTemplateFixtures[0].prompt.depth);
+});
+
+test('different redirected models using the same provider keep automatic instructions editable', async (t) => {
+  const page = await loadReasoningPage(t, reasoningConfigured, {
+    reasoningModelTemplates: { judge: ['openai'] }
+  });
+  await page.openReasoning();
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, 'openai instructions');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').disabled, false);
+});
+
+test('failed prompt loading preserves custom instructions and permits applying unrelated reasoning fields', async (t) => {
+  const config = { ...reasoningConfigured, prompt_template: 'custom', custom_prompt: reasoningTemplateFixtures[0].prompt };
+  const page = await loadReasoningPage(t, config, { reasoningPromptLoadError: 'offline' });
+  await page.openReasoning();
+  assert.equal(page.reasoningError.hidden, false);
+  assert.equal(page.reasoningField('reasoningPromptStatus').textContent, 'settings.reasoningAuto.promptUnavailable');
+  assert.equal(page.reasoningField('reasoningPromptInstructions').value, config.custom_prompt.instructions);
+  assert.equal(page.reasoningField('reasoningPromptInstructions').disabled, true);
+  assert.equal(page.reasoningField('reasoningPromptTemplate').disabled, true);
+  assert.equal(page.reasoningField('reasoningPromptRestore').disabled, true);
+  page.reasoningAction('restore-reasoning-prompt');
+  page.editReasoningPrompt('instructions', 'cannot edit');
+  page.editReasoningField('timeout_ms', 2.5);
+  page.reasoningAction('apply-reasoning-auto');
+  assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), { ...config, timeout_ms: 2500 });
+});
+
+test('malformed prompt responses disable instruction changes and preserve builtin selections', async (t) => {
+  for (const templates of [[], reasoningTemplateFixtures.slice(1),
+    reasoningTemplateFixtures.map(template => ({ ...template, id: 'jev' })),
+    reasoningTemplateFixtures.map(template => ({ ...template, prompt: { instructions: '' } }))]) {
+    await t.test(JSON.stringify(templates).slice(0, 60), async (t) => {
+      const config = { ...reasoningConfigured, prompt_template: 'openai' };
+      const page = await loadReasoningPage(t, config, { reasoningTemplates: templates });
+      await page.openReasoning();
+      assert.equal(page.reasoningField('reasoningPromptTemplate').disabled, true);
+      assert.equal(page.reasoningField('reasoningPromptTemplate').value, 'openai');
+      assert.ok(page.reasoningField('reasoningPromptTemplate').options.some(option => option.value === 'openai'));
+      assert.equal(page.reasoningField('reasoningPromptRestore').disabled, true);
+      assert.equal(page.reasoningError.hidden, false);
+      page.editReasoningField('timeout_ms', 3);
+      page.reasoningAction('apply-reasoning-auto');
+      assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), { ...config, timeout_ms: 3000 });
+    });
+  }
+});
+
+test('unknown or incomplete stored reasoning prompts stay locked until an explicit reset', async (t) => {
+  const complete = reasoningTemplateFixtures[0].prompt;
+  const invalid = [
+    { prompt_template: 'future-template' }, { prompt_template: null }, { custom_prompt: null },
+    { prompt_template: 'openai', custom_prompt: complete }, { prompt_template: 'custom' },
+    { prompt_template: 'custom', custom_prompt: null },
+    { prompt_template: 'custom', custom_prompt: { instructions: 'incomplete' } },
+    { prompt_template: 'custom', custom_prompt: { ...complete, unknown: true } },
+    { prompt_template: 'custom', custom_prompt: { ...complete, criteria: { ...complete.criteria, extra: 'unknown' } } },
+    { prompt_template: 'custom', custom_prompt: { ...complete, depth: { instructions: 'incomplete' } } }
+  ];
+  for (const fields of invalid) {
+    await t.test(JSON.stringify(fields).slice(0, 80), async (t) => {
+      const config = { ...reasoningConfigured, ...fields };
+      const page = await loadReasoningPage(t, config);
+      const original = page.inputs.reasoning_auto.value;
+      await page.openReasoning();
+      assert.equal(page.reasoningField('reasoningPromptTemplate').disabled, true);
+      assert.equal(page.reasoningField('reasoningTimeout').disabled, true);
+      page.reasoningAction('apply-reasoning-auto');
+      assert.equal(page.inputs.reasoning_auto.value, original);
+      assert.equal(page.hasUnsavedChanges(), false);
+      page.reasoningAction('reset-reasoning-auto');
+      page.reasoningAction('apply-reasoning-auto');
+      assert.deepEqual(JSON.parse(page.inputs.reasoning_auto.value), reasoningDefaults);
+    });
+  }
+});
+
+test('reasoning prompt edits enforce nonempty text and UTF-8 field limits before applying', async (t) => {
+  const page = await loadReasoningPage(t);
+  await page.openReasoning();
+  const original = page.inputs.reasoning_auto.value;
+  for (const text of ['', ' \n ', '😀'.repeat(2049)]) {
+    page.editReasoningPrompt('instructions', text);
+    page.reasoningAction('apply-reasoning-auto');
+    assert.equal(page.inputs.reasoning_auto.value, original);
+    assert.equal(page.reasoningError.hidden, false);
+    assert.equal(page.reasoningModal.attributes.get('aria-hidden'), 'false');
+  }
+  page.editReasoningPrompt('instructions', '😀'.repeat(2048));
+  page.reasoningAction('apply-reasoning-auto');
+  assert.equal(JSON.parse(page.inputs.reasoning_auto.value).custom_prompt.instructions, '😀'.repeat(2048));
+});
+
+test('reasoning apply rejects oversized custom snapshots even when every individual field is valid', async (t) => {
+  const page = await loadReasoningPage(t);
+  await page.openReasoning();
+  const text = 'x'.repeat(8192);
+  for (const path of ['instructions', 'depth.instructions',
+    ...['low', 'medium', 'high', 'xhigh', 'max'].map(level => `criteria.${level}`),
+    ...['high', 'xhigh', 'max'].map(level => `depth.criteria.${level}`)]) page.editReasoningPrompt(path, text);
+  page.reasoningAction('apply-reasoning-auto');
+  assert.equal(page.hasUnsavedChanges(), false);
+  assert.equal(page.reasoningError.hidden, false);
+  assert.equal(page.reasoningModal.attributes.get('aria-hidden'), 'false');
 });

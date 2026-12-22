@@ -1,0 +1,713 @@
+/* ===== 动态思考判断指令 ===== */
+.reasoning-prompt-editor {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 22px;
+  padding: 16px;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+}
+
+.reasoning-prompt-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+/* 与上方判断模型同为行内标签，恢复按钮与下拉框同高 */
+.reasoning-prompt-toolbar > div {
+  display: flex;
+  flex: 1 1 240px;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.reasoning-prompt-toolbar .form-label {
+  flex: 0 0 auto;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.reasoning-prompt-toolbar .btn {
+  padding: 7px 14px;
+  white-space: nowrap;
+}
+
+.reasoning-prompt-toolbar .form-input,
+.reasoning-prompt-toolbar .searchable-select-wrapper {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.reasoning-prompt-field textarea {
+  width: 100%;
+}
+
+.reasoning-prompt-editor .settings-dialog-note {
+  margin: 0;
+}
+
+.reasoning-prompt-details > summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.reasoning-prompt-details > .reasoning-prompt-field,
+.reasoning-prompt-details > .settings-dialog-section-title,
+.reasoning-prompt-details > .reasoning-prompt-details {
+  margin-top: 12px;
+}
+
+.reasoning-prompt-criteria {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.reasoning-prompt-field textarea {
+  resize: vertical;
+  min-height: 60px;
+  line-height: 1.5;
+}
+
+/* ===== 隐私脱敏 ===== */
+/* 固定高度避免切换页签时弹窗跳动；正文用浅底衬托白色卡片 */
+#privacyRedactionModal .settings-dialog {
+  --privacy-gutter: 24px;
+  --privacy-dialog-gap: 48px;
+  width: min(1200px, calc(100vw - var(--privacy-dialog-gap)));
+  height: min(980px, calc(100dvh - var(--privacy-dialog-gap)));
+}
+
+#privacyRedactionModal .settings-dialog-header {
+  padding-block: 18px 6px;
+  border-bottom: 0;
+}
+
+#privacyRedactionModal .settings-dialog-body {
+  padding: 16px var(--privacy-gutter) 20px;
+  background: var(--surface-bg-muted);
+  scrollbar-gutter: stable;
+}
+
+.privacy-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  padding-inline: calc(var(--privacy-gutter) - 10px);
+  border-bottom: 1px solid var(--surface-border);
+}
+
+.privacy-tabs > button {
+  min-width: 0;
+  min-height: 42px;
+  margin-bottom: -1px;
+  padding: 6px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.privacy-tabs > button:hover:not(:disabled) {
+  color: var(--color-text);
+}
+
+.privacy-tabs > button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.privacy-tabs > button[aria-selected="true"] {
+  border-bottom-color: var(--primary-500);
+  color: var(--primary-700);
+}
+
+.privacy-tabs > button:focus-visible,
+.privacy-disclosure > summary:focus-visible {
+  outline-offset: -2px;
+}
+
+#privacyRedactionEditor > [role="tabpanel"],
+.privacy-redaction-test {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+
+/* 总开关与分组卡片同宽，用主色浅底区分层级 */
+.privacy-global,
+.privacy-card {
+  min-width: 0;
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  background: var(--surface-bg-strong);
+}
+
+.privacy-global {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 14px 16px;
+  border-color: var(--primary-200);
+  background: var(--primary-50);
+}
+
+.privacy-redaction-enable {
+  min-height: 0;
+  color: var(--color-text);
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+
+.privacy-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 52px;
+  padding: 10px 16px;
+}
+
+.privacy-card-title {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  min-width: 0;
+}
+
+.privacy-card-title > h3 {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.privacy-count {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.privacy-card-switch {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+.privacy-card-body {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--surface-border);
+}
+
+.privacy-panel-note {
+  padding-inline: 2px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.privacy-subtitle {
+  margin: 4px 0 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* 类型较多时两列排布，缩短名称与处理方式之间的视线距离 */
+.privacy-modes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+  gap: 8px;
+}
+
+.privacy-modes:empty {
+  display: none;
+}
+
+.privacy-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 4px 4px 4px 12px;
+  border-radius: 8px;
+  background: var(--surface-bg-muted);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+}
+
+.privacy-mode-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.privacy-mode-options {
+  display: grid;
+  flex: 0 0 auto;
+  grid-auto-flow: column;
+  grid-auto-columns: 3.5rem;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  background: var(--surface-bg-strong);
+}
+
+.privacy-mode-options > label {
+  position: relative;
+  display: grid;
+}
+
+.privacy-mode-options input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.privacy-mode-options label > span {
+  display: grid;
+  place-items: center;
+  min-height: 26px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  text-align: center;
+  overflow-wrap: anywhere;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.privacy-mode-options input:hover:not(:disabled) + span {
+  background: var(--surface-hover);
+  color: var(--color-text);
+}
+
+.privacy-mode-options input:checked + span {
+  background: var(--surface-active);
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.privacy-mode-options input[value="mask"]:checked + span {
+  background: var(--primary-500);
+  color: #fff;
+}
+
+.privacy-mode-options input[value="block"]:checked + span {
+  background: var(--error-500);
+  color: #fff;
+}
+
+.privacy-mode-options input:focus-visible + span {
+  outline: 2px solid var(--primary-500);
+  outline-offset: 1px;
+}
+
+.privacy-mode-options input:disabled + span {
+  opacity: 0.55;
+}
+
+.privacy-mode-options input:disabled {
+  cursor: not-allowed;
+}
+
+.privacy-conflict,
+#privacyRedactionError {
+  flex: 0 0 auto;
+  max-height: min(6rem, 18dvh);
+  margin: 10px var(--privacy-gutter) 0;
+  padding: 8px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--error-200);
+  border-radius: 8px;
+  background: var(--error-50);
+  color: var(--error-700);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.privacy-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  border-color: var(--warning-200);
+  background: var(--warning-50);
+  color: var(--warning-800);
+}
+
+.privacy-conflict > span {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.privacy-save-hint {
+  flex: 1 1 auto;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+#privacyRedactionModal .settings-dialog-footer {
+  padding-block: 12px;
+}
+
+#privacyRedactionModal .settings-dialog-footer .btn,
+.privacy-conflict > button,
+.privacy-redaction-actions > .btn,
+#privacyTestRun {
+  padding: 7px 14px;
+  border-radius: 8px;
+}
+
+.privacy-redaction-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 说明与批量导入统一为带旋转箭头的轻量折叠项 */
+.privacy-disclosure > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--primary-700);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+
+.privacy-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.privacy-disclosure > summary::before {
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  content: "";
+  transform: rotate(-45deg);
+  transition: transform 0.15s;
+}
+
+.privacy-disclosure[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.privacy-disclosure > .privacy-redaction-help,
+.privacy-redaction-import-body {
+  margin-top: 8px;
+}
+
+.privacy-disclosure > .privacy-redaction-help + .privacy-redaction-help {
+  margin-top: 4px;
+}
+
+.privacy-redaction-import-body {
+  display: grid;
+  gap: 8px;
+}
+
+.privacy-redaction-import-status:empty {
+  display: none;
+}
+
+.privacy-redaction-import-status.is-error {
+  color: var(--error-700);
+}
+
+.privacy-redaction-help {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.privacy-redaction-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.privacy-redaction-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+}
+
+#privacyRedactionEditor textarea,
+.privacy-redaction-test textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.privacy-redaction-rules-container {
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  box-shadow: none;
+}
+
+.privacy-redaction-rules-container:has(tbody:empty) {
+  display: none;
+}
+
+.privacy-rules-empty {
+  padding: 18px 12px;
+  border: 1px dashed var(--surface-border-strong);
+  border-radius: 10px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.privacy-redaction-rules-container:has(tbody:not(:empty)) + .privacy-rules-empty {
+  display: none;
+}
+
+.privacy-redaction-rules {
+  table-layout: fixed;
+}
+
+/* 表头文字与下方输入框左边缘对齐；列窄时表头换行而不是压到相邻列 */
+.settings-dialog .privacy-redaction-rules th {
+  padding: 9px 6px;
+  white-space: normal;
+}
+
+.privacy-redaction-rules td {
+  padding: 6px;
+  vertical-align: middle;
+}
+
+/* 前缀通常很短、正则最长 300 字符：类型与前缀各 24%，剩余宽度全给正则 */
+.settings-dialog .privacy-redaction-rules th:first-child,
+.privacy-redaction-rules td:first-child {
+  width: 24%;
+  padding-left: 12px;
+}
+
+.settings-dialog .privacy-redaction-rules th:nth-child(2) {
+  width: 24%;
+}
+
+.settings-dialog .privacy-redaction-rules th:last-child,
+.privacy-redaction-rules td:last-child {
+  width: 56px;
+  padding-right: 12px;
+  text-align: center;
+}
+
+.privacy-redaction-rules tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.privacy-redaction-rules .form-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.privacy-redaction-remove {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  line-height: 1;
+}
+
+#privacyRedactionEditor code {
+  overflow-wrap: anywhere;
+}
+
+.privacy-test-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.privacy-test-bar > #privacyTestRun {
+  margin-inline-start: auto;
+}
+
+.privacy-redaction-warnings {
+  color: var(--warning-700);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+.settings-privacy-warnings {
+  margin: 0 24px 16px;
+}
+
+#privacyTestStatus {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+#privacyTestStatus:empty {
+  display: none;
+}
+
+#privacyTestStatus.is-error {
+  color: var(--error-700);
+}
+
+/* 未输入样例时的禁用不是“处理中”，不沿用页脚的等待光标 */
+#privacyTestRun:disabled:not([aria-busy]) {
+  cursor: not-allowed;
+}
+
+.privacy-redaction-test-result {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.privacy-redaction-test-output {
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  background: var(--surface-bg-strong);
+  color: var(--color-text);
+  font-family: var(--font-family-mono);
+  font-size: var(--text-xs);
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.privacy-redaction-test-hits {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  background: var(--surface-bg-strong);
+  list-style: none;
+}
+
+.privacy-redaction-test-hits li {
+  display: grid;
+  grid-template-columns: minmax(96px, 2fr) minmax(0, 3fr);
+  gap: 12px;
+  align-items: baseline;
+  padding: 8px 14px;
+  font-size: var(--text-xs);
+}
+
+.privacy-redaction-test-hits li + li {
+  border-top: 1px solid var(--surface-border);
+}
+
+.privacy-redaction-test-kind {
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* 密钥等长值没有空格，窄屏下须强制折行，否则撑出横向滚动 */
+.privacy-redaction-test-hits code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 768px) {
+  #privacyRedactionModal .settings-dialog {
+    --privacy-gutter: 14px;
+    --privacy-dialog-gap: 24px;
+  }
+
+  .privacy-card-head,
+  .privacy-card-body {
+    padding-inline: 12px;
+  }
+
+  .privacy-redaction-rules.mobile-card-table tbody .mobile-card-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+  }
+
+  .privacy-redaction-rules td:not(:first-child, :last-child) {
+    grid-column: 1 / -1;
+  }
+
+  .privacy-redaction-rules td:last-child {
+    grid-area: 1 / 2;
+  }
+}
+
+@media (max-width: 480px) {
+  .privacy-tabs > button {
+    flex: 1 1 0;
+    padding-inline: 4px;
+  }
+
+  .privacy-mode-options {
+    grid-auto-columns: 3.25rem;
+  }
+
+  .privacy-mode-options label > span {
+    padding-inline: 1px;
+    min-height: 30px;
+  }
+
+  #privacyRedactionModal .settings-dialog-footer {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .privacy-save-hint {
+    grid-area: 1 / 1 / auto / -1;
+  }
+
+  #privacyRedactionModal .settings-dialog-footer .btn {
+    min-width: 0;
+    padding-inline: 6px;
+    font-size: var(--text-xs);
+    text-align: center;
+    white-space: normal;
+  }
+}
+
+@media (max-height: 480px) {
+  #privacyRedactionModal .settings-dialog {
+    overflow-y: auto;
+  }
+
+  #privacyRedactionModal .settings-dialog-body {
+    flex-shrink: 0;
+  }
+}
+
+#privacyRedactionModal [hidden] {
+  display: none;
+}

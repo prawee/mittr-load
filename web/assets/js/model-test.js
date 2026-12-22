@@ -2,7 +2,6 @@ const TEST_MODE_CHANNEL = 'channel';
 const TEST_MODE_MODEL = 'model';
 const TEST_MODE_CHAT = 'chat';
 const TEST_MODE_IMAGE = 'image';
-const TEST_MODE_PREVIEW = 'preview';
 
 // localStorage keys
 const STORAGE_KEY_TEST_MODE = 'ccload_model_test_mode';
@@ -137,7 +136,7 @@ const CHANNEL_MODE_HEAD = `
   <th class="table-col-duration" data-i18n="modelTest.totalDuration" data-sort-key="duration">总耗时</th>
   <th class="table-col-metric" data-i18n="common.input" data-sort-key="inputTokens">输入</th>
   <th class="table-col-metric" data-i18n="common.output" data-sort-key="outputTokens">输出</th>
-  <th class="table-col-speed" data-i18n="modelTest.speed" data-sort-key="speed">速度(tok/s)</th>
+  <th class="table-col-speed" data-i18n="modelTest.speed" data-i18n-title="common.speedTitle" data-sort-key="speed">速度(tok/s)</th>
   <th class="table-col-metric" data-i18n="modelTest.cacheRead" data-sort-key="cacheRead">缓读</th>
   <th class="table-col-metric" data-i18n="modelTest.cacheCreate" data-sort-key="cacheCreate">缓建</th>
   <th class="table-col-cost" data-i18n="common.cost" data-sort-key="cost">费用</th>
@@ -153,7 +152,7 @@ const MODEL_MODE_HEAD = `
   <th class="table-col-duration" data-i18n="modelTest.totalDuration" data-sort-key="duration">总耗时</th>
   <th class="table-col-metric" data-i18n="common.input" data-sort-key="inputTokens">输入</th>
   <th class="table-col-metric" data-i18n="common.output" data-sort-key="outputTokens">输出</th>
-  <th class="table-col-speed" data-i18n="modelTest.speed" data-sort-key="speed">速度(tok/s)</th>
+  <th class="table-col-speed" data-i18n="modelTest.speed" data-i18n-title="common.speedTitle" data-sort-key="speed">速度(tok/s)</th>
   <th class="table-col-metric" data-i18n="modelTest.cacheRead" data-sort-key="cacheRead">缓读</th>
   <th class="table-col-metric" data-i18n="modelTest.cacheCreate" data-sort-key="cacheCreate">缓建</th>
   <th class="table-col-cost" data-i18n="common.cost" data-sort-key="cost">费用</th>
@@ -914,7 +913,8 @@ function calculateTestSpeed(data, usage) {
   return calculateTokenSpeed(
     outputTokens,
     Number(data?.duration_ms) / 1000,
-    Number(data?.first_byte_duration_ms) / 1000
+    Number(data?.first_byte_duration_ms) / 1000,
+    usage?.reasoning_tokens
   );
 }
 
@@ -1759,8 +1759,10 @@ function renderChannelModeRows() {
   finalizeTableRender();
 }
 
+/**
+ * @brief 按当前渠道模型并集刷新模型选择器。
+ */
 function populateModelSelector() {
-  window.ModelTestRoutePreview.refreshModels();
   const models = getAllModels();
   const typedModel = getModelInputValue();
 
@@ -1864,12 +1866,14 @@ function renderRowsByMode() {
   }
 }
 
+/**
+ * @brief 模型测试页面的独立功能页签及键盘切换顺序。
+ */
 const MODEL_TEST_MODE_TABS = [
   { id: 'modeTabChat', mode: TEST_MODE_CHAT },
   { id: 'modeTabImage', mode: TEST_MODE_IMAGE },
   { id: 'modeTabChannel', mode: TEST_MODE_CHANNEL },
-  { id: 'modeTabModel', mode: TEST_MODE_MODEL },
-  { id: 'modeTabPreview', mode: TEST_MODE_PREVIEW }
+  { id: 'modeTabModel', mode: TEST_MODE_MODEL }
 ];
 
 function syncModeTabState() {
@@ -1914,12 +1918,14 @@ function initModeTabKeyboard() {
   });
 }
 
+/**
+ * @brief 根据当前模式切换面板、选择器和测试操作。
+ */
 function updateModeUI() {
   const isModelMode = testMode === TEST_MODE_MODEL;
   const isChatMode = testMode === TEST_MODE_CHAT;
   const isImageMode = testMode === TEST_MODE_IMAGE;
-  const isPreviewMode = testMode === TEST_MODE_PREVIEW;
-  const isStandaloneMode = isChatMode || isImageMode || isPreviewMode;
+  const isStandaloneMode = isChatMode || isImageMode;
   const fetchModelsBtn = getFetchModelsBtn();
   const addModelsBtn = getAddModelsBtn();
   const deleteModelsBtn = getDeleteModelsBtn();
@@ -1934,7 +1940,6 @@ function updateModeUI() {
   chatToolbar?.classList.toggle('hidden', !isChatMode);
   chatPanel?.classList.toggle('hidden', !isChatMode);
   imagePanel?.classList.toggle('hidden', !isImageMode);
-  document.getElementById('routePreviewPanel')?.classList.toggle('hidden', !isPreviewMode);
   modelTestCard?.classList.toggle('model-test-card--chat-mode', isChatMode);
 
   if (isStandaloneMode) return;
@@ -2287,13 +2292,6 @@ async function runModelTests() {
 function selectAllModels() {
   getVisibleRowCheckboxes().forEach(cb => {
     cb.checked = true;
-  });
-  syncSelectAllCheckbox();
-}
-
-function deselectAllModels() {
-  getVisibleRowCheckboxes().forEach(cb => {
-    cb.checked = false;
   });
   syncSelectAllCheckbox();
 }
@@ -3414,8 +3412,12 @@ function bindEvents() {
   });
 }
 
+/**
+ * @brief 切换测试模式并初始化对应操作区。
+ * @param mode channel、model、chat 或 image；其他值忽略
+ */
 function setTestMode(mode) {
-  if (mode !== TEST_MODE_CHANNEL && mode !== TEST_MODE_MODEL && mode !== TEST_MODE_CHAT && mode !== TEST_MODE_IMAGE && mode !== TEST_MODE_PREVIEW) return;
+  if (mode !== TEST_MODE_CHANNEL && mode !== TEST_MODE_MODEL && mode !== TEST_MODE_CHAT && mode !== TEST_MODE_IMAGE) return;
   if (testMode === mode) return;
 
   const previousMode = testMode;
@@ -3427,11 +3429,6 @@ function setTestMode(mode) {
   saveTestModeToStorage(mode);
   clearProgress();
 
-  if (testMode === TEST_MODE_PREVIEW) {
-    updateModeUI();
-    window.ModelTestRoutePreview.open();
-    return;
-  }
   if (testMode === TEST_MODE_CHAT) {
     updateModeUI();
     initChatPanel();
@@ -3462,7 +3459,6 @@ function setTestMode(mode) {
 
 window.setTestMode = setTestMode;
 window.selectAllModels = selectAllModels;
-window.deselectAllModels = deselectAllModels;
 window.toggleAllModels = toggleAllModels;
 window.runModelTests = runModelTests;
 window.fetchAndAddModels = fetchAndAddModels;
@@ -3477,10 +3473,18 @@ function saveTestModeToStorage(mode) {
   } catch (_) { /* ignore */ }
 }
 
+/**
+ * @brief 恢复测试模式，将已移除的预演偏好迁移至按模型测试。
+ * @return 已保存的有效模式；无有效偏好时返回 channel
+ */
 function loadTestModeFromStorage() {
   try {
     const mode = localStorage.getItem(STORAGE_KEY_TEST_MODE);
-    if (mode === TEST_MODE_CHANNEL || mode === TEST_MODE_MODEL || mode === TEST_MODE_CHAT || mode === TEST_MODE_IMAGE || mode === TEST_MODE_PREVIEW) {
+    if (mode === 'preview') {
+      saveTestModeToStorage(TEST_MODE_MODEL);
+      return TEST_MODE_MODEL;
+    }
+    if (mode === TEST_MODE_CHANNEL || mode === TEST_MODE_MODEL || mode === TEST_MODE_CHAT || mode === TEST_MODE_IMAGE) {
       return mode;
     }
   } catch (_) { /* ignore */ }
@@ -4656,7 +4660,7 @@ function markChatCopyButtonCopied(btn, copiedClass) {
 /**
  * 在 assistant 气泡右下方渲染 token 统计信息。
  * @param {HTMLElement} bubble
- * @param {object} summary - { first_byte_ms, duration_ms, input_tokens, output_tokens, cache_read, cache_create, speed, cost_usd }
+ * @param {object} summary - { first_byte_ms, duration_ms, input_tokens, output_tokens, reasoning_tokens, cache_read, cache_create, cost_usd }
  */
 function renderChatBubbleStats(bubble, summary) {
   if (!bubble || !summary) return;
@@ -4681,8 +4685,14 @@ function renderChatBubbleStats(bubble, summary) {
   if (summary.cache_create != null && summary.cache_create > 0) {
     parts.push(chatStatPart('modelTest.cacheCreate', '缓建', chatStatValue(formatChatStatNumber(summary.cache_create), 'token-type--cache-create', '')));
   }
-  if (summary.speed != null && summary.speed > 0) {
-    parts.push(chatStatValue(`${summary.speed.toFixed(1)} tok/s`, 'stats-value-dynamic', `--stats-accent:${window.getSpeedColor(summary.speed)};`));
+  const speed = calculateTokenSpeed(
+    summary.output_tokens,
+    Number(summary.duration_ms) / 1000,
+    Number(summary.first_byte_ms) / 1000,
+    summary.reasoning_tokens
+  );
+  if (speed !== null) {
+    parts.push(`<span title="${chatStatLabel('common.speedTitle', '')}">${chatStatValue(`${speed.toFixed(1)} tok/s`, 'stats-value-dynamic', `--stats-accent:${window.getSpeedColor(speed)};`)}</span>`);
   }
   if (summary.cost_usd != null && summary.cost_usd > 0) {
     parts.push(chatStatValue(formatCost(summary.cost_usd), 'stats-value-warning', ''));
@@ -4958,6 +4968,10 @@ document.addEventListener('click', (e) => {
 
 });
 
+/**
+ * @brief 初始化测试页面并按账户角色加载可用功能。
+ * @return 页面初始化完成的 Promise
+ */
 async function bootstrap() {
   if (window.isAPITokenRole()) {
     await window.TokenModelTest.init();
@@ -4972,7 +4986,6 @@ async function bootstrap() {
   bindEvents();
   initChatExportDropdown();
   initModeTabKeyboard();
-  window.ModelTestRoutePreview.init({ t: i18nText, protocols: getClientProtocols(), protocolLabel, getModelOptions: getAllChatModelOptions });
   window.ModelTestImage?.init({
     t: i18nText,
     getModelName,
@@ -5034,8 +5047,6 @@ async function bootstrap() {
     initChatPanel();
   } else if (testMode === TEST_MODE_IMAGE) {
     window.ModelTestImage?.open();
-  } else if (testMode === TEST_MODE_PREVIEW) {
-    window.ModelTestRoutePreview.open();
   }
 }
 

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,14 +19,25 @@ import (
 	"testing"
 	"time"
 
+	"ccLoad/internal/accioauth"
+	"ccLoad/internal/anthropicauth"
+	"ccLoad/internal/antigravityauth"
+	"ccLoad/internal/codebuddyauth"
+	"ccLoad/internal/codexauth"
+	"ccLoad/internal/cooldown"
+	"ccLoad/internal/cursorauth"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
+	"ccLoad/internal/privacy"
+	"ccLoad/internal/qoderauth"
 	"ccLoad/internal/storage"
 	"ccLoad/internal/testutil"
 	"ccLoad/internal/util"
+	"ccLoad/internal/xaiauth"
+	"ccLoad/internal/zaiauth"
 
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // 固定第一方与第三方 target，覆盖 API Key 认证边界和 Haiku helper 的窄 CCH 策略。
@@ -40,8 +53,6 @@ func mustParseTestURL(raw string) *url.URL {
 	}
 	return parsed
 }
-
-const antigravitySandboxDailyBaseURLForTest = "https://daily-cloudcode-pa.sandbox.googleapis.com"
 
 func channelURLsForTest(rawValues ...string) model.ChannelURLs {
 	urls := make(model.ChannelURLs, 0, len(rawValues))
@@ -150,7 +161,6 @@ var (
 )
 
 func init() {
-	authPasswordHashCost = bcrypt.MinCost
 	util.SetModelsFetcherHTTPClientForTesting(sharedTestHTTPClient)
 }
 
@@ -201,12 +211,12 @@ func dispatchTestHTTPRequest(req *http.Request) (*http.Response, error) {
 	// 与真实 net/http 一致：请求 context 被 WithCancelCause 取消时，传输层向调用方
 	// 暴露的是 cause 本身而不是 context.Canceled。管理端手动中断依赖这条语义走网络故障
 	// 分类，harness 若在这里退化成 ctx.Err() 就会把中断测成客户端取消。
-	go func() {
-		<-req.Context().Done()
+	stopAbort := context.AfterFunc(req.Context(), func() {
 		rw.abort(context.Cause(req.Context()))
-	}()
+	})
 
 	go func() {
+		defer stopAbort()
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				rw.finish(fmt.Errorf("test upstream panic: %v", recovered))
@@ -219,8 +229,9 @@ func dispatchTestHTTPRequest(req *http.Request) (*http.Response, error) {
 		if clone.Body == nil {
 			clone.Body = http.NoBody
 		}
-		// 与 chatgpt.com 一致：服务端解码 zstd 请求体。Content-Encoding 保留给测试断言线上编码。
-		if strings.EqualFold(clone.Header.Get("Content-Encoding"), "zstd") {
+		// 模拟 Codex 和 CodeBuddy 上游解码。其他 gzip 请求由相应测试处理。
+		encoding := strings.ToLower(clone.Header.Get("Content-Encoding"))
+		if encoding == "zstd" || (encoding == "gzip" && clone.Header.Get("X-CodeBuddy-Request") == "1") {
 			body, err := readTestUpstreamRequestBody(clone)
 			if err != nil {
 				panic(err)
@@ -246,8 +257,21 @@ func dispatchTestHTTPRequest(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// readTestUpstreamRequestBody 读取测试上游收到的请求体，Codex OAuth 的 zstd 请求体按上游语义解码。
+/**
+ * @brief 读取模拟上游收到的正文并按请求头解码。
+ * @param r 模拟传输边界收到的请求。
+ * @return 解码后的正文，未压缩时返回原文。
+ * @return 读取或解码失败时的错误。
+ */
 func readTestUpstreamRequestBody(r *http.Request) ([]byte, error) {
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+		decoder, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = decoder.Close() }()
+		return io.ReadAll(decoder)
+	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil || !strings.EqualFold(r.Header.Get("Content-Encoding"), "zstd") {
 		return body, err
@@ -449,13 +473,86 @@ func newInMemoryServerWithCustomStore(t testing.TB, wrap func(storage.Store) sto
 	return newInMemoryServerCore(t, nil, wrap)
 }
 
+/**
+ * @brief 建服务前写入数据库的调试日志开关
+ * @details 启动时的调试日志清理按数据库开关异步清空 debug_logs；只改内存缓存时，
+ * 高负载下清理可能晚于测试写入而删掉调试日志，读取落库调试日志的测试须用此设置建服务。
+ */
+var debugLogEnabledSettings = map[string]string{"debug_log_enabled": "true"}
+
 func newInMemoryServerWithSettings(t testing.TB, settings map[string]string) *Server {
 	return newInMemoryServerCore(t, settings, nil)
 }
 
+/**
+ * @brief 缓存进程内 SQLite 空库快照的默认设置，供各服务复制。
+ */
+var initialTestSettings = sync.OnceValues(func() ([]*model.SystemSetting, error) {
+	store, err := storage.CreateSQLiteStore(":memory:")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = store.Close() }()
+	return store.ListAllSettings(context.Background())
+})
+
+/**
+ * @brief 各测试只读共享内置协议转换器，覆盖转换器的测试单独建立注册表。
+ */
+var testProtocolRegistry = newProtocolRegistry()
+
+/**
+ * @brief 创建独立测试服务，配置覆写和自定义存储仍走完整启动查询。
+ * @param t 测试上下文。
+ * @param settings 启动前写入的配置。
+ * @param wrapStore 启动前安装的存储包装。
+ * @return 由测试清理函数关闭的服务。
+ */
 func newInMemoryServerCore(t testing.TB, settings map[string]string, wrapStore func(storage.Store) storage.Store) *Server {
 	t.Helper()
+	cs := newInMemoryTestConfig(t, settings, wrapStore)
+	srv := newServer(cs, testLogBatchTimeout)
+	closeUpstreamHTTPClient(srv.client)
+	closeUpstreamHTTPClient(srv.antigravityClient)
+	srv.client = newTestHTTPClient()
+	srv.antigravityClient = newTestHTTPClient()
+	cleanupTestServer(t, srv)
+	return srv
+}
 
+/**
+ * @brief 测试保留异步日志落库，缩短批量写入的等待时间。
+ */
+const testLogBatchTimeout = 20 * time.Millisecond
+
+/**
+ * @brief 在独立空库上运行代理请求，省去管理端登录、历史恢复与定时维护。
+ * @param t 负责服务清理的测试。
+ * @param settings 构造代理前写入的配置。
+ * @return 启用真实认证、日志、计费及额度更新的代理实例。
+ */
+func newProxyTestServer(t testing.TB, settings map[string]string) *Server {
+	t.Helper()
+	cs := newInMemoryTestConfig(t, settings, nil)
+	loadStartupSettings(cs)
+	client := newTestHTTPClient()
+	srv := newProxyServer(cs, loadServerRuntimeConfig(cs), client, client, testLogBatchTimeout)
+	srv.protocolRegistry = testProtocolRegistry
+	srv.authService = NewAuthService(os.Getenv("CCLOAD_PASS"), nil, cs.store, cs)
+	srv.startProxyWorkers()
+	cleanupTestServer(t, srv)
+	return srv
+}
+
+/**
+ * @brief 创建独立测试库并按启动条件准备设置。
+ * @param t 测试上下文。
+ * @param settings 建服务之前持久化的配置。
+ * @param wrapStore 可选的存储包装器，先于所有后台任务安装。
+ * @return 绑定内存库的配置服务，存储随服务关闭。
+ */
+func newInMemoryTestConfig(t testing.TB, settings map[string]string, wrapStore func(storage.Store) storage.Store) *ConfigService {
+	t.Helper()
 	store, err := storage.CreateSQLiteStore(":memory:")
 	if err != nil {
 		t.Fatalf("CreateSQLiteStore failed: %v", err)
@@ -467,29 +564,39 @@ func newInMemoryServerCore(t testing.TB, settings map[string]string, wrapStore f
 		}
 	}
 
-	var serverStore storage.Store
 	if wrapStore != nil {
-		serverStore = wrapStore(store)
-	} else {
-		serverStore = store
+		store = wrapStore(store)
 	}
-	// Keep asynchronous persistence while avoiding the production batching wait.
-	srv := newServer(serverStore, 20*time.Millisecond)
-	closeUpstreamHTTPClient(srv.client)
-	closeUpstreamHTTPClient(srv.antigravityClient)
-	testClient := newTestHTTPClient()
-	srv.client = testClient
-	srv.antigravityClient = testClient
+	cs := NewConfigService(store)
+	if len(settings) == 0 && wrapStore == nil {
+		defaults, err := initialTestSettings()
+		if err != nil {
+			_ = store.Close()
+			t.Fatal(err)
+		}
+		for _, setting := range defaults {
+			value := *setting
+			cs.cache[setting.Key] = &value
+		}
+		cs.loaded = true
+	}
+	return cs
+}
+
+/**
+ * @brief 注册服务关闭流程，等待异步写入完成后关闭测试库。
+ * @param t 拥有服务的测试。
+ * @param srv 由测试独占的服务。
+ */
+func cleanupTestServer(t testing.TB, srv *Server) {
+	t.Helper()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
 			t.Errorf("Server.Shutdown failed: %v", err)
 		}
-		// store.Close() 已在 srv.Shutdown 内部调用，无需重复关闭
 	})
-
-	return srv
 }
 
 func newRequest(method, target string, body io.Reader) *http.Request {
@@ -532,13 +639,20 @@ func mustUnmarshalAPIResponseData(t testing.TB, body []byte, out any) {
 	}
 }
 
-// newTestAuthService 创建测试用 AuthService（不启动 worker，不加载数据库）
+/**
+ * @brief 创建测试用 AuthService，令牌由测试直接注入内存
+ * @param t 测试句柄，用于注册 store 与服务的清理
+ * @return 带内存 SQLite store 的 AuthService；不启动 worker，令牌视为刚加载，不会自动 reload
+ */
 func newTestAuthService(t testing.TB) *AuthService {
 	t.Helper()
+	store, cleanup := testutil.SetupTestStore(t)
+	t.Cleanup(cleanup)
 	s := &AuthService{
+		store:               store,
 		authTokens:          make(map[string]int64),
 		authTokenIDs:        make(map[string]int64),
-		authTokenModels:     make(map[string][]string),
+		authTokenModels:     make(map[string]model.ModelRestriction),
 		authTokenChannels:   make(map[string]model.ChannelRestriction),
 		authTokenCostLimits: make(map[string]tokenCostLimit),
 		authTokenMaxConns:   make(map[string]int),
@@ -548,6 +662,7 @@ func newTestAuthService(t testing.TB) *AuthService {
 		lastUsedCh:          make(chan string, 256),
 		done:                make(chan struct{}),
 	}
+	s.authTokensReloadAt.Store(time.Now().UnixMilli())
 	t.Cleanup(s.Close) // 幂等关闭（closeOnce 保护）
 	return s
 }
@@ -557,6 +672,22 @@ func mustChannelRestriction(t testing.TB, mode string, channelIDs ...int64) mode
 	restriction, err := model.NewChannelRestriction(mode, channelIDs)
 	if err != nil {
 		t.Fatalf("NewChannelRestriction failed: %v", err)
+	}
+	return restriction
+}
+
+/**
+ * @brief 为测试构建令牌的模型访问策略。
+ * @param t 测试上下文，策略无效时终止用例。
+ * @param mode 白名单或黑名单模式。
+ * @param names 列表中的公开模型名。
+ * @return 校验后的策略。
+ */
+func mustModelRestriction(t testing.TB, mode string, names ...string) model.ModelRestriction {
+	t.Helper()
+	restriction, err := model.NewModelRestriction(mode, names)
+	if err != nil {
+		t.Fatalf("NewModelRestriction failed: %v", err)
 	}
 	return restriction
 }
@@ -601,4 +732,131 @@ func runMiddleware(t testing.TB, middleware gin.HandlerFunc, req *http.Request) 
 
 	engine.ServeHTTP(w, req)
 	return w
+}
+
+/**
+ * @brief 为测试手写的 Server 补齐 NewServer 无条件创建的运行时依赖
+ * @param s 测试显式设置了部分字段的 Server；已设置的字段保持不变
+ * @return 同一个 s，便于直接包裹字面量
+ * @note 修改入参；健康度排序默认关闭且不启动后台协程，ConfigService 使用 s.store 且未加载默认值
+ */
+func newTestServer(s *Server) *Server {
+	if s.baseCtx == nil {
+		s.baseCtx = context.Background()
+	}
+	if s.configService == nil {
+		s.configService = NewConfigService(s.store)
+	}
+	if s.credentialTransports == nil {
+		s.credentialTransports = newCredentialHTTPClientCache(credentialHTTPClientCacheCapacity)
+	}
+	if s.keySelector == nil {
+		s.keySelector = NewKeySelector()
+	}
+	if s.urlSelector == nil {
+		s.urlSelector = NewURLSelector()
+	}
+	if s.healthCache == nil {
+		s.healthCache = NewHealthCache(s.store, model.HealthScoreConfig{}, s.shutdownCh, &s.isShuttingDown, &s.wg)
+	}
+	if s.costCache == nil {
+		s.costCache = NewCostCache()
+	}
+	if s.channelRPMLimiter == nil {
+		s.channelRPMLimiter = newRPMLimiter(time.Now)
+	}
+	if s.privacyEngine == nil {
+		s.privacyEngine = privacy.NewEngine()
+	}
+	if s.privacyPolicy.Load() == nil {
+		policy, err := parsePrivacyPolicy("{}")
+		if err != nil {
+			panic(err)
+		}
+		s.privacyPolicy.Store(policy)
+	}
+	if s.protocolRegistry == nil {
+		s.protocolRegistry = testProtocolRegistry
+	}
+	if s.sessionAffinity == nil {
+		s.sessionAffinity = newSessionAffinityStore()
+	}
+	if s.channelConcurrencyLimiter == nil {
+		s.channelConcurrencyLimiter = newChannelConcurrencyLimiter()
+	}
+	if s.oauthCredentialRefreshes == nil {
+		s.oauthCredentialRefreshes = newOAuthCredentialRefreshTracker()
+	}
+	if s.channelManagement == nil {
+		s.channelManagement = newChannelManagementService(s.store, s.getClientForChannel)
+	}
+	if s.cooldownManager == nil {
+		s.cooldownManager = cooldown.NewManager(s.store)
+	}
+	if s.authService == nil {
+		s.authService = &AuthService{store: s.store}
+	}
+	invalidateChannelList := func(int64) { s.InvalidateChannelListCache() }
+	if s.codexService == nil {
+		s.codexService = codexauth.NewService(s.client)
+	}
+	if s.codexCredentials == nil {
+		s.codexCredentials = newCodexCredentialManager(s.codexService, s.store, s.getClientForChannel, invalidateChannelList)
+	}
+	if s.antigravityService == nil {
+		s.antigravityService = antigravityauth.NewService(s.antigravityClient)
+	}
+	if s.antigravityCredentials == nil {
+		s.antigravityCredentials = newAntigravityCredentialManager(s.antigravityService, s.store, s.getClientForChannel, invalidateChannelList)
+	}
+	if s.xaiService == nil {
+		s.xaiService = xaiauth.NewService(s.client)
+	}
+	if s.xaiCredentials == nil {
+		s.xaiCredentials = newXAICredentialManager(s.store, s.getClientForChannel, invalidateChannelList)
+	}
+	if s.anthropicService == nil {
+		s.anthropicService = anthropicauth.NewService(s.client)
+	}
+	if s.anthropicCredentials == nil {
+		s.anthropicCredentials = newAnthropicCredentialManager(s.anthropicService, s.store, s.getClientForChannel, invalidateChannelList)
+		s.anthropicCredentials.disableAccountOnHold = s.disableTerminalOAuthCredential
+	}
+	if s.zaiService == nil {
+		s.zaiService = zaiauth.NewService(s.client)
+	}
+	if s.zaiCredentials == nil {
+		s.zaiCredentials = newZAICredentialManager(s.store, s.getClientForChannel, invalidateChannelList)
+	}
+	if s.cursorService == nil {
+		s.cursorService = cursorauth.NewService(s.client)
+	}
+	if s.cursorCredentials == nil {
+		s.cursorCredentials = newCursorCredentialManager(s.store, s.getClientForChannel, invalidateChannelList)
+	}
+	if s.vertexCredentials == nil {
+		s.vertexCredentials = newVertexCredentialManager(s.getClientForChannel)
+	}
+	if s.loomyService == nil {
+		s.loomyService = loomyauth.NewService(s.client)
+	}
+	if s.codeBuddyService == nil {
+		s.codeBuddyService = codebuddyauth.NewService(s.client)
+	}
+	if s.codeBuddyCredentials == nil {
+		s.codeBuddyCredentials = &codeBuddyCredentialManager{server: s}
+	}
+	if s.accioService == nil {
+		s.accioService = accioauth.NewService(s.client)
+	}
+	if s.accioCredentials == nil {
+		s.accioCredentials = &accioCredentialManager{server: s}
+	}
+	if s.qoderService == nil {
+		s.qoderService = qoderauth.NewService(s.client)
+	}
+	if s.qoderCredentials == nil {
+		s.qoderCredentials = &qoderCredentialManager{server: s}
+	}
+	return s
 }

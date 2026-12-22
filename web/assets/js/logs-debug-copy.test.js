@@ -157,6 +157,11 @@ test('debug log copy works when the native Clipboard API is unavailable', async 
   }
 });
 
+/**
+ * @brief 在浏览器桩环境中加载日志页并等待已获取日志完成渲染。
+ * @param options 日志数据、筛选、权限与语言设置。
+ * @param assertions 对日志页面的请求和渲染结果进行断言。
+ */
 async function withLoadedLogsPage(options, assertions) {
   const previousGlobals = new Map();
   const setGlobal = (key, value) => {
@@ -167,8 +172,12 @@ async function withLoadedLogsPage(options, assertions) {
     isTokenRole = false,
     showChannels = false,
     logSource = 'proxy',
-    entries = []
+    entries = [],
+    locale
   } = options;
+  const localeScripts = ['../locales/zh-CN.js', '../locales/en.js', './i18n.js'];
+  let escapeHtml = (value) => String(value ?? '');
+  if (locale) withUiFormatters(ui => { escapeHtml = ui.escapeHtml; });
   const windowListeners = {};
   const requestedURLs = [];
   const sourceGroup = { hidden: false };
@@ -235,12 +244,13 @@ async function withLoadedLogsPage(options, assertions) {
     addEventListener() {},
     getElementById: (id) => elements[id] || null,
     querySelector: () => null,
-    querySelectorAll: () => []
+    querySelectorAll: () => [],
+    documentElement: {}
   });
-  setGlobal('localStorage', { getItem: () => null });
+  setGlobal('localStorage', { getItem: key => key === 'ccload_locale' ? locale ?? null : null });
   setGlobal('location', { search: '', pathname: '/web/logs.html' });
   setGlobal('TemplateEngine', { render: () => null });
-  setGlobal('escapeHtml', (value) => String(value ?? ''));
+  setGlobal('escapeHtml', escapeHtml);
   setGlobal('calculateTokenSpeed', () => null);
   setGlobal('getCostDisplayInfo', (standardCost, effectiveCost) => ({standardCost, effectiveCost, hasMultiplier: false}));
   setGlobal('formatCost', value => '$' + value);
@@ -257,12 +267,14 @@ async function withLoadedLogsPage(options, assertions) {
   });
 
   try {
+    if (locale) localeScripts.forEach(script => require(script));
     delete require.cache[require.resolve('./logs.js')];
     require('./logs.js');
     await windowListeners.pageshow({ persisted: true });
     await new Promise(resolve => setImmediate(resolve));
     await assertions({ requestedURLs, sourceGroup, sourceSelect, tbody });
   } finally {
+    if (locale) localeScripts.forEach(script => delete require.cache[require.resolve(script)]);
     delete require.cache[require.resolve('./logs.js')];
     for (const [key, descriptor] of previousGlobals) {
       if (descriptor === undefined) delete global[key];
@@ -324,14 +336,40 @@ test('channelless count_tokens logs link to their debug-log entry', async () => 
   });
 });
 
+test('privacy block logs display the original message with HTML escaping in both languages', async () => {
+  const blocked = 'local: request blocked by privacy policy';
+  const messages = [
+    `${blocked}: PRIVATE_KEY, API_KEY, CUSTOM_TOKEN`,
+    blocked,
+    `${blocked}: <custom>"`,
+    'upstream: request blocked by privacy policy: API_KEY'
+  ];
+  const entries = messages.map(message => ({
+    time: Date.now(), status_code: 400, duration: 0, log_source: 'proxy', message
+  }));
+  const expected = [messages[0], blocked, `${blocked}: &lt;custom&gt;&quot;`, messages[3]];
+  for (const locale of ['zh-CN', 'en']) {
+    await withLoadedLogsPage({ entries, locale }, ({ tbody }) => {
+      const rendered = [...tbody.innerHTML.matchAll(/logs-message-text[^>]* title="([^"]*)">([^<]*)<\/span>/g)]
+        .map(([, title, label]) => [title, label]);
+      assert.deepEqual(rendered, expected.map(message => [message, message]));
+    });
+  }
+});
+
 test('token channel visibility also controls actual model text and hover', async () => {
   for (const [isTokenRole, showChannels] of [[true, false], [true, true], [false, false]]) {
-    for (const modelField of ['actual_model', 'response_model']) {
+    for (const models of [
+      { actual_model: 'private-forwarded-model' },
+      { response_model: 'private-response-model' },
+      { actual_model: 'private-forwarded-model', response_model: 'private-response-model' },
+      { actual_model: 'private-forwarded-model', response_model: 'requested-model' }
+    ]) {
       await withLoadedLogsPage({
         isTokenRole,
         showChannels,
         entries: [{
-          time: Date.now(), model: 'requested-model', [modelField]: 'private-upstream-model',
+          time: Date.now(), model: 'requested-model', ...models,
           thinking_effort: 'high', reasoning_tokens: 123,
           status_code: 200, duration: 0, log_source: 'proxy'
         }]
@@ -339,9 +377,11 @@ test('token channel visibility also controls actual model text and hover', async
         const html = tbody.innerHTML;
         assert.match(html, /requested-model/);
         if (isTokenRole && !showChannels) {
-          assert.doesNotMatch(html, /private-upstream-model|model-actual|logs\.titleActualModel/);
+          assert.doesNotMatch(html, /private-forwarded-model|private-response-model|logs\.titleForwardedModel|logs\.titleResponseModel/);
         } else {
-          assert.match(html, /logs\.titleActualModel private-upstream-model/);
+          assert.match(html, /logs\.titleForwardedModel/);
+          if (models.actual_model) assert.match(html, /logs\.titleForwardedModel private-forwarded-model/);
+          if (models.response_model) assert.ok(html.includes(`logs.titleResponseModel ${models.response_model}`));
         }
       });
     }
@@ -533,4 +573,18 @@ test('narrow desktop hides IP and token columns by default while explicit choice
       else Object.defineProperty(global, key, descriptor);
     }
   }
+});
+
+test('token speed subtracts first byte only for fast streams without reasoning tokens', () => {
+  withUiFormatters(({ calculateTokenSpeed }) => {
+    // 无推理、首字 ≤ 3 秒：扣除首字 → 654 / (8 - 2)
+    assert.equal(calculateTokenSpeed(654, 8, 2, 0), 109);
+    // 无推理但首字 > 3 秒：视为首字前有隐藏生成，按总耗时 → 654 / 27
+    assert.equal(calculateTokenSpeed(654, 27, 25, 0), 654 / 27);
+    // 含推理：隐藏推理在首字前生成，按总耗时 → 654 / 27
+    assert.equal(calculateTokenSpeed(654, 27, 25, 516), 654 / 27);
+    // 扣除首字后不足 1 秒时用总耗时
+    assert.equal(calculateTokenSpeed(10, 1.5, 1, 0), 10 / 1.5);
+    assert.equal(calculateTokenSpeed(0, 5, 1, 0), null);
+  });
 });

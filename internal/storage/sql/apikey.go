@@ -16,21 +16,34 @@ import (
 // ==================== API Keys CRUD 实现 ====================
 // [INFO] Linus风格：删除轮询指针数据库代码，已改用内存atomic计数器
 
-// GetAPIKeys 获取指定渠道的所有 API Key（按 key_index 升序）
-func (s *SQLStore) GetAPIKeys(ctx context.Context, channelID int64) ([]*model.APIKey, error) {
-	query := `
+/**
+ * @brief 读取完整 Key 配置，按渠道内索引排序。
+ */
+const apiKeysByChannelQuery = `
 		SELECT id, channel_id, key_index, api_key, key_strategy,
-		       note, allowed_models, COALESCE(detected_models, ''), model_scope_empty, model_scope_auto, cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, created_at, updated_at
+		       note, allowed_models, COALESCE(detected_models, ''), model_scope_empty, model_scope_auto, cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, weight, created_at, updated_at
 		FROM api_keys
 		WHERE channel_id = ?
 		ORDER BY key_index ASC
 	`
-	rows, err := s.QueryContext(ctx, query, channelID)
+
+// GetAPIKeys 获取指定渠道的所有 API Key（按 key_index 升序）
+func (s *SQLStore) GetAPIKeys(ctx context.Context, channelID int64) ([]*model.APIKey, error) {
+	rows, err := s.QueryContext(ctx, apiKeysByChannelQuery, channelID)
 	if err != nil {
 		return nil, fmt.Errorf("query api keys: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	return scanAPIKeys(rows)
+}
 
+/**
+ * @brief 读取 Key 查询的所有行，保留配置与运行态字段。
+ * @param rows 调用方负责关闭的完整 Key 查询结果。
+ * @return Key 切片，查询无行时为空切片。
+ * @return 数据库扫描或字段解码失败时返回错误。
+ */
+func scanAPIKeys(rows *sql.Rows) ([]*model.APIKey, error) {
 	var keys []*model.APIKey
 	for rows.Next() {
 		key := &model.APIKey{}
@@ -54,6 +67,7 @@ func (s *SQLStore) GetAPIKeys(ctx context.Context, channelID int64) ([]*model.AP
 			&disabled,
 			&key.CostMultiplier,
 			&key.Priority,
+			&key.Weight,
 			&createdAt,
 			&updatedAt,
 		)
@@ -89,7 +103,7 @@ func (s *SQLStore) GetAPIKeys(ctx context.Context, channelID int64) ([]*model.AP
 func (s *SQLStore) GetAPIKey(ctx context.Context, channelID int64, keyIndex int) (*model.APIKey, error) {
 	query := `
 		SELECT id, channel_id, key_index, api_key, key_strategy,
-		       note, allowed_models, COALESCE(detected_models, ''), model_scope_empty, model_scope_auto, cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, created_at, updated_at
+		       note, allowed_models, COALESCE(detected_models, ''), model_scope_empty, model_scope_auto, cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, weight, created_at, updated_at
 		FROM api_keys
 		WHERE channel_id = ? AND key_index = ?
 	`
@@ -116,6 +130,7 @@ func (s *SQLStore) GetAPIKey(ctx context.Context, channelID int64, keyIndex int)
 		&disabled,
 		&key.CostMultiplier,
 		&key.Priority,
+		&key.Weight,
 		&createdAt,
 		&updatedAt,
 	)
@@ -171,23 +186,20 @@ func (s *SQLStore) createAPIKeysBatchTx(ctx context.Context, tx *sql.Tx, keys []
 	// 构建批量插入语句（每批最多100条，避免SQL语句过长）
 	const batchSize = 100
 	for i := 0; i < len(keys); i += batchSize {
-		end := i + batchSize
-		if end > len(keys) {
-			end = len(keys)
-		}
+		end := min(i+batchSize, len(keys))
 		batch := keys[i:end]
 
 		// 构建 VALUES 部分
 		var sb strings.Builder
 		sb.WriteString(`INSERT INTO api_keys (channel_id, key_index, api_key, note, allowed_models, detected_models, model_scope_empty, model_scope_auto, key_strategy,
-		                      cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, created_at, updated_at) VALUES `)
+		                      cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, weight, created_at, updated_at) VALUES `)
 
-		args := make([]any, 0, len(batch)*16)
+		args := make([]any, 0, len(batch)*17)
 		for j, key := range batch {
 			if j > 0 {
 				sb.WriteString(",")
 			}
-			sb.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			sb.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 
 			strategy := key.KeyStrategy
 			if strategy == "" {
@@ -202,7 +214,7 @@ func (s *SQLStore) createAPIKeysBatchTx(ctx context.Context, tx *sql.Tx, keys []
 				return fmt.Errorf("api key index %d detected models: %w", key.KeyIndex, err)
 			}
 			args = append(args, key.ChannelID, key.KeyIndex, key.APIKey, key.Note, allowedModelsJSON, detectedModelsJSON, key.ModelScopeEmpty, key.ModelScopeAuto, strategy,
-				key.CooldownUntil, key.CooldownDurationMs, key.Disabled, normalizeCostMultiplier(key.CostMultiplier), key.Priority, nowUnix, nowUnix)
+				key.CooldownUntil, key.CooldownDurationMs, key.Disabled, normalizeCostMultiplier(key.CostMultiplier), key.Priority, key.Weight, nowUnix, nowUnix)
 		}
 
 		if _, err := s.execTx(ctx, tx, sb.String(), args...); err != nil {
@@ -210,145 +222,6 @@ func (s *SQLStore) createAPIKeysBatchTx(ctx context.Context, tx *sql.Tx, keys []
 		}
 	}
 
-	return nil
-}
-
-// UpdateAPIKeysStrategy 批量更新渠道所有Key的策略（单条SQL，高效）
-func (s *SQLStore) UpdateAPIKeysStrategy(ctx context.Context, channelID int64, strategy string) error {
-	if err := s.ensureAPIKeyChannelMutable(ctx, channelID); err != nil {
-		return err
-	}
-	if strategy == "" {
-		strategy = model.KeyStrategySequential
-	}
-
-	updatedAtUnix := timeToUnix(time.Now())
-
-	_, err := s.ExecContext(ctx, `
-		UPDATE api_keys
-		SET key_strategy = ?, updated_at = ?
-		WHERE channel_id = ?
-	`, strategy, updatedAtUnix, channelID)
-
-	if err != nil {
-		return fmt.Errorf("update api keys strategy: %w", err)
-	}
-
-	return nil
-}
-
-// UpdateAPIKeyNotes updates admin-only notes for existing API keys by key index.
-func (s *SQLStore) UpdateAPIKeyNotes(ctx context.Context, channelID int64, notesByIndex map[int]string) error {
-	if len(notesByIndex) == 0 {
-		return nil
-	}
-	if err := s.ensureAPIKeyChannelMutable(ctx, channelID); err != nil {
-		return err
-	}
-
-	tx, err := s.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin update api key notes transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := s.prepareTx(ctx, tx, `
-		UPDATE api_keys
-		SET note = ?, updated_at = ?
-		WHERE channel_id = ? AND key_index = ?
-	`)
-	if err != nil {
-		return fmt.Errorf("prepare update api key notes: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-
-	updatedAtUnix := timeToUnix(time.Now())
-	for keyIndex, note := range notesByIndex {
-		if _, err := stmt.ExecContext(ctx, note, updatedAtUnix, channelID, keyIndex); err != nil {
-			return fmt.Errorf("update api key note index %d: %w", keyIndex, err)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit update api key notes: %w", err)
-	}
-	return nil
-}
-
-// UpdateAPIKeyCostMultipliers updates cost multipliers for existing API keys by key index.
-// 只更新显式提交的 Key，未提交的 Key 保持现值；负数退化为 1，0 表示免费 Key。
-func (s *SQLStore) UpdateAPIKeyCostMultipliers(ctx context.Context, channelID int64, multipliersByIndex map[int]float64) error {
-	if len(multipliersByIndex) == 0 {
-		return nil
-	}
-	if err := s.ensureAPIKeyChannelMutable(ctx, channelID); err != nil {
-		return err
-	}
-
-	tx, err := s.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin update api key cost multipliers transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := s.prepareTx(ctx, tx, `
-		UPDATE api_keys
-		SET cost_multiplier = ?, updated_at = ?
-		WHERE channel_id = ? AND key_index = ?
-	`)
-	if err != nil {
-		return fmt.Errorf("prepare update api key cost multipliers: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-
-	updatedAtUnix := timeToUnix(time.Now())
-	for keyIndex, multiplier := range multipliersByIndex {
-		if _, err := stmt.ExecContext(ctx, normalizeCostMultiplier(multiplier), updatedAtUnix, channelID, keyIndex); err != nil {
-			return fmt.Errorf("update api key cost multiplier index %d: %w", keyIndex, err)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit update api key cost multipliers: %w", err)
-	}
-	return nil
-}
-
-// UpdateAPIKeyPriorities updates ordering metadata without changing runtime state.
-func (s *SQLStore) UpdateAPIKeyPriorities(ctx context.Context, channelID int64, prioritiesByIndex map[int]int) error {
-	if len(prioritiesByIndex) == 0 {
-		return nil
-	}
-	if err := s.ensureAPIKeyChannelMutable(ctx, channelID); err != nil {
-		return err
-	}
-
-	tx, err := s.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin update api key priorities transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := s.prepareTx(ctx, tx, `
-		UPDATE api_keys
-		SET priority = ?, updated_at = ?
-		WHERE channel_id = ? AND key_index = ?
-	`)
-	if err != nil {
-		return fmt.Errorf("prepare update api key priorities: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-
-	updatedAtUnix := timeToUnix(time.Now())
-	for keyIndex, priority := range prioritiesByIndex {
-		if _, err := stmt.ExecContext(ctx, priority, updatedAtUnix, channelID, keyIndex); err != nil {
-			return fmt.Errorf("update api key priority index %d: %w", keyIndex, err)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit update api key priorities: %w", err)
-	}
 	return nil
 }
 
@@ -453,17 +326,15 @@ func (s *SQLStore) DeleteAllAPIKeys(ctx context.Context, channelID int64) error 
 
 // ==================== 批量导入优化 (P3性能优化) ====================
 
-// ImportChannelBatch 批量导入渠道配置（原子性+性能优化）
-// 单事务+预编译语句，提升CSV导入性能
-// [INFO] ACID原则：确保批量导入的原子性（要么全部成功，要么全部回滚）
-//
-// 参数:
-//   - channels: 渠道配置和API Keys的批量数据
-//
-// 返回:
-//   - created: 新创建的渠道数量
-//   - updated: 更新的渠道数量
-//   - error: 导入失败时的错误信息
+/**
+ * @brief 在单个事务中批量创建或更新渠道及其 API Key。
+ * @param ctx 数据库操作上下文。
+ * @param channels 导入的配置和凭据，ID 为零时按名称匹配已有渠道。
+ * @return 新建渠道数量。
+ * @return 更新渠道数量。
+ * @return 遇到无效数据或写入失败时返回错误并回滚。
+ * @note 填充导入配置和 Key 的渠道 ID 及默认调度参数。
+ */
 func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.ChannelWithKeys) (created, updated int, err error) {
 	if len(channels) == 0 {
 		return 0, 0, nil
@@ -511,8 +382,8 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 		var channelUpsertByNameSQL string
 		if s.supportsONConflict() {
 			channelUpsertWithIDSQL = `
-				INSERT INTO channels(id, name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, created_at, updated_at)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO channels(id, name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, reachability_enabled, reachability_interval_minutes, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, weight, created_at, updated_at)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(id) DO UPDATE SET
 					name = excluded.name,
 					url = excluded.url,
@@ -531,13 +402,16 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 					scheduled_check_interval_minutes = excluded.scheduled_check_interval_minutes,
 					scheduled_check_start_time = excluded.scheduled_check_start_time,
 					scheduled_check_model = excluded.scheduled_check_model,
+					reachability_enabled = excluded.reachability_enabled,
+					reachability_interval_minutes = excluded.reachability_interval_minutes,
 					cooldown_detection_rules = excluded.cooldown_detection_rules,
 					retry_other_keys_on_failure = excluded.retry_other_keys_on_failure,
 					same_channel_retries = excluded.same_channel_retries,
+					weight = excluded.weight,
 					updated_at = excluded.updated_at`
 			channelUpsertByNameSQL = `
-				INSERT INTO channels(name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, created_at, updated_at)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO channels(name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, reachability_enabled, reachability_interval_minutes, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, weight, created_at, updated_at)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(name) DO UPDATE SET
 					url = excluded.url,
 					priority = excluded.priority,
@@ -555,14 +429,17 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 					scheduled_check_interval_minutes = excluded.scheduled_check_interval_minutes,
 					scheduled_check_start_time = excluded.scheduled_check_start_time,
 					scheduled_check_model = excluded.scheduled_check_model,
+					reachability_enabled = excluded.reachability_enabled,
+					reachability_interval_minutes = excluded.reachability_interval_minutes,
 					cooldown_detection_rules = excluded.cooldown_detection_rules,
 					retry_other_keys_on_failure = excluded.retry_other_keys_on_failure,
 					same_channel_retries = excluded.same_channel_retries,
+					weight = excluded.weight,
 					updated_at = excluded.updated_at`
 		} else {
 			channelUpsertWithIDSQL = `
-				INSERT INTO channels(id, name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, created_at, updated_at)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO channels(id, name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, reachability_enabled, reachability_interval_minutes, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, weight, created_at, updated_at)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON DUPLICATE KEY UPDATE
 					name = VALUES(name),
 					url = VALUES(url),
@@ -578,13 +455,16 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 					scheduled_check_interval_minutes = VALUES(scheduled_check_interval_minutes),
 					scheduled_check_start_time = VALUES(scheduled_check_start_time),
 					scheduled_check_model = VALUES(scheduled_check_model),
+					reachability_enabled = VALUES(reachability_enabled),
+					reachability_interval_minutes = VALUES(reachability_interval_minutes),
 					cooldown_detection_rules = VALUES(cooldown_detection_rules),
 					retry_other_keys_on_failure = VALUES(retry_other_keys_on_failure),
 					same_channel_retries = VALUES(same_channel_retries),
+					weight = VALUES(weight),
 					updated_at = VALUES(updated_at)`
 			channelUpsertByNameSQL = `
-				INSERT INTO channels(name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, created_at, updated_at)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO channels(name, url, priority, rpm_limit, max_concurrency, auth_type, oauth_credential, websockets, oauth_quota_passthrough, protocol_transform_mode, enabled, scheduled_check_enabled, scheduled_check_interval_minutes, scheduled_check_start_time, scheduled_check_model, reachability_enabled, reachability_interval_minutes, cooldown_detection_rules, retry_other_keys_on_failure, same_channel_retries, weight, created_at, updated_at)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON DUPLICATE KEY UPDATE
 					url = VALUES(url),
 					priority = VALUES(priority),
@@ -599,9 +479,12 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 					scheduled_check_interval_minutes = VALUES(scheduled_check_interval_minutes),
 					scheduled_check_start_time = VALUES(scheduled_check_start_time),
 					scheduled_check_model = VALUES(scheduled_check_model),
+					reachability_enabled = VALUES(reachability_enabled),
+					reachability_interval_minutes = VALUES(reachability_interval_minutes),
 					cooldown_detection_rules = VALUES(cooldown_detection_rules),
 					retry_other_keys_on_failure = VALUES(retry_other_keys_on_failure),
 					same_channel_retries = VALUES(same_channel_retries),
+					weight = VALUES(weight),
 					updated_at = VALUES(updated_at)`
 		}
 
@@ -620,8 +503,8 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 		// 预编译API Key插入语句
 		keyStmt, err := s.prepareTx(ctx, tx, `
 			INSERT INTO api_keys (channel_id, key_index, api_key, note, allowed_models, detected_models, model_scope_empty, model_scope_auto, key_strategy,
-				                      cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				                      cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, weight, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return fmt.Errorf("prepare api key statement: %w", err)
@@ -665,6 +548,9 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 			if err := config.NormalizeScheduledCheckSchedule(); err != nil {
 				return fmt.Errorf("import channel %s: %w", config.Name, err)
 			}
+			if err := config.NormalizeReachabilitySettings(authType); err != nil {
+				return fmt.Errorf("import channel %s: %w", config.Name, err)
+			}
 			useExplicitID := config.ID != 0
 			cooldownDetectionRules, err := marshalCooldownDetectionRules(config.CooldownDetectionRules)
 			if err != nil {
@@ -690,7 +576,7 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 				channelID = config.ID
 				_, err := channelStmtWithID.ExecContext(ctx,
 					config.ID, config.Name, config.URLs, config.Priority,
-					config.RPMLimit, config.MaxConcurrency, authType, config.OAuthCredential, config.Websockets, config.OAuthQuotaPassthrough, protocolTransformMode, config.Enabled, config.ScheduledCheckEnabled, config.ScheduledCheckIntervalMinutes, config.ScheduledCheckStartTime, config.ScheduledCheckModel, cooldownDetectionRules, config.RetryOtherKeysOnFailure, config.SameChannelRetries, nowUnix, nowUnix)
+					config.RPMLimit, config.MaxConcurrency, authType, config.OAuthCredential, config.Websockets, config.OAuthQuotaPassthrough, protocolTransformMode, config.Enabled, config.ScheduledCheckEnabled, config.ScheduledCheckIntervalMinutes, config.ScheduledCheckStartTime, config.ScheduledCheckModel, config.ReachabilityEnabled, config.ReachabilityIntervalMinutes, cooldownDetectionRules, config.RetryOtherKeysOnFailure, config.SameChannelRetries, config.Weight, nowUnix, nowUnix)
 				if err != nil {
 					return fmt.Errorf("import channel %s: %w", config.Name, err)
 				}
@@ -700,7 +586,7 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 			} else {
 				_, err := channelStmtByName.ExecContext(ctx,
 					config.Name, config.URLs, config.Priority,
-					config.RPMLimit, config.MaxConcurrency, authType, config.OAuthCredential, config.Websockets, config.OAuthQuotaPassthrough, protocolTransformMode, config.Enabled, config.ScheduledCheckEnabled, config.ScheduledCheckIntervalMinutes, config.ScheduledCheckStartTime, config.ScheduledCheckModel, cooldownDetectionRules, config.RetryOtherKeysOnFailure, config.SameChannelRetries, nowUnix, nowUnix)
+					config.RPMLimit, config.MaxConcurrency, authType, config.OAuthCredential, config.Websockets, config.OAuthQuotaPassthrough, protocolTransformMode, config.Enabled, config.ScheduledCheckEnabled, config.ScheduledCheckIntervalMinutes, config.ScheduledCheckStartTime, config.ScheduledCheckModel, config.ReachabilityEnabled, config.ReachabilityIntervalMinutes, cooldownDetectionRules, config.RetryOtherKeysOnFailure, config.SameChannelRetries, config.Weight, nowUnix, nowUnix)
 				if err != nil {
 					return fmt.Errorf("import channel %s: %w", config.Name, err)
 				}
@@ -746,7 +632,7 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 				}
 				_, err = keyStmt.ExecContext(ctx,
 					channelID, key.KeyIndex, key.APIKey, key.Note, allowedModelsJSON, detectedModelsJSON, key.ModelScopeEmpty, key.ModelScopeAuto, key.KeyStrategy,
-					key.CooldownUntil, key.CooldownDurationMs, key.Disabled, normalizeCostMultiplier(key.CostMultiplier), key.Priority, nowUnix, nowUnix)
+					key.CooldownUntil, key.CooldownDurationMs, key.Disabled, normalizeCostMultiplier(key.CostMultiplier), key.Priority, key.Weight, nowUnix, nowUnix)
 				if err != nil {
 					return fmt.Errorf("insert api key %d for channel %d: %w", key.KeyIndex, channelID, err)
 				}
@@ -788,7 +674,7 @@ func (s *SQLStore) ImportChannelBatch(ctx context.Context, channels []*model.Cha
 func (s *SQLStore) GetAllAPIKeys(ctx context.Context) (map[int64][]*model.APIKey, error) {
 	query := `
 		SELECT id, channel_id, key_index, api_key, key_strategy,
-		       note, allowed_models, COALESCE(detected_models, ''), model_scope_empty, model_scope_auto, cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, created_at, updated_at
+		       note, allowed_models, COALESCE(detected_models, ''), model_scope_empty, model_scope_auto, cooldown_until, cooldown_duration_ms, disabled, cost_multiplier, priority, weight, created_at, updated_at
 		FROM api_keys
 		ORDER BY channel_id ASC, key_index ASC
 	`
@@ -821,6 +707,7 @@ func (s *SQLStore) GetAllAPIKeys(ctx context.Context) (map[int64][]*model.APIKey
 			&disabled,
 			&key.CostMultiplier,
 			&key.Priority,
+			&key.Weight,
 			&createdAt,
 			&updatedAt,
 		)

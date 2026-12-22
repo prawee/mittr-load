@@ -27,8 +27,8 @@
 | `SQLITE_JOURNAL_MODE` | `WAL` | SQLite Journal 模式（WAL/TRUNCATE/DELETE 等，容器环境建议 TRUNCATE） |
 | `CCLOAD_HOST_OVERRIDES` | 无 | DNS 覆盖：将上游域名钉到固定 IP，绕过 DNS 解析。格式：`host1=ip1,host2=ip2`，例如 `anyrouter.top=47.246.23.200`。不影响 TLS SNI/证书/Host 头 |
 | `CCLOAD_MODEL_CATALOG_CACHE` | 无 | models.dev 模型目录缓存文件路径（默认 `data/model-catalog.json`，默认目录不可写时回退临时目录） |
-| `CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` | `true` | 每小时从 GitHub 同步最新 Claude Code CLI 版本，作为 Anthropic OAuth 指纹的版本下限；设为 `false` 只使用内置与已缓存版本 |
-| `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` | 无 | Claude Code CLI 版本缓存文件路径（默认与模型目录缓存同目录的 `anthropic-cli-version.json`；容器部署须位于持久化卷） |
+
+`CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` 和 `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` 已废止，设置后不再生效。Anthropic OAuth 使用随 ccLoad 发布的完整软件基线（Claude Code `2.1.354`、SDK `0.128.0`、Node `v26.12.1`），或在本次原生请求的 CLI 版本不低于随版本发布的官方 stable 版本（`2.1.352`）且软件信息完整合法时整组保留。旧 `anthropic-cli-version.json` 缓存不再读取，可自行删除。
 
 > 如果你的服务挂在反向代理或负载均衡后面，建议显式设置 `TRUSTED_PROXIES`，避免伪造 `X-Forwarded-For` 干扰客户端 IP 识别和登录限速。
 > 可通过 `GET /admin/runtime-metrics` 查看 Responses WebSocket、日志队列/落库失败，以及混合存储主库待同步、失败、丢弃与最后成功时间。
@@ -66,7 +66,7 @@ export CCLOAD_ENABLE_SQLITE_REPLICA=1
 
 ## Web 管理配置（数据库存储，保存后自动重启）
 
-这些配置存在数据库中，在 Web 界面 `/web/settings.html` 修改。保存会先写库，随后约 2 秒自动重启进程——重启本身就是生效机制，进行中的请求会先跑完再退出。`model_multimodal_fallback` 是唯一热重载的设置——只保存该映射时原子替换内存快照、无需重启：
+这些配置存在数据库中，在 Web 界面 `/web/settings.html` 修改。保存会先写库，随后约 2 秒自动重启进程——重启本身就是生效机制，进行中的请求会先跑完再退出。`model_multimodal_fallback`、`model_custom_pricing`、`reasoning_auto`（动态思考等级）和 `privacy_redaction`（隐私脱敏）热重载——保存的内容只含这几项时原子替换内存快照、无需重启；同时保存了其他设置则仍会重启：
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
@@ -76,6 +76,7 @@ export CCLOAD_ENABLE_SQLITE_REPLICA=1
 | `http_read_timeout_seconds` | `0` | 下游请求读取超时（秒）；`0` 使用内建 120 秒。覆盖请求头和请求体的完整读取，超时返回 408，与请求体大小限制独立。 |
 | `max_body_bytes` | `33554432` | 请求体最大字节数，默认 32MB |
 | `max_image_body_bytes` | `20971520` | Images API 请求体最大字节数，默认 20MB |
+| `request_body_memory_budget_bytes` | `536870912` | HTTP 代理请求正文共享内存预算，默认 512 MiB；须为正整数字节数，在限额组以 MiB 编辑，保存后重启生效 |
 | `cooldown_auth_seconds` | `300` | 认证错误（401/402/403）初始冷却时间（秒） |
 | `cooldown_server_seconds` | `120` | 服务器错误（5xx）初始冷却时间（秒） |
 | `cooldown_timeout_seconds` | `60` | 超时错误（597/598）初始冷却时间（秒） |
@@ -113,9 +114,11 @@ export CCLOAD_ENABLE_SQLITE_REPLICA=1
 | `model_catalog_sync_interval_hours` | `6` | 每 6 小时从 models.dev 同步模型目录；`0` 禁用网络同步。启动时使用最近一次成功的缓存，失败时回退内嵌目录；渠道 `cost_multiplier` 仍然适用。 |
 | `auto_update_interval_hours` | `12` | 非容器部署的版本检查间隔（小时，0=禁用，启用时最低 1 小时）；容器中不可用 |
 | `auto_update_channel` | `stable` | 非容器部署的发布渠道：`stable` 只接收稳定版；`preview` 同时接收稳定版和测试版，并选择语义版本最高者；容器中不可用 |
-| `model_multimodal_fallback` | `{}` | JSON 映射 `{"非视觉模型":"回退模型"}`（最多 64 条 / 8 KB）；唯一保存后立即生效、无需重启的设置 |
+| `model_multimodal_fallback` | `{}` | JSON 映射 `{"非视觉模型":"回退模型"}`（最多 64 条 / 8 KB）；保存后立即生效，无需重启 |
 | `model_fuzzy_match` | `false` | 模型名精确匹配未命中时，回退到子串匹配 + 版本排序 |
 | `model_custom_pricing` | `{}` | JSON 对象，覆盖模型价格（单位：美元/百万 Token）；优先级高于 models.dev 目录和内嵌定价 |
+| `reasoning_auto` | `{"enabled":false,…,"timeout_ms":2000}` | 动态思考等级：`enabled`、`decision_model`（按模型选择启用的 System One 渠道并故障转移）、`business_models`（精确基名，空名单不启用）、`timeout_ms`（100–10000）；保存后立即生效，见[使用指南](usage.zh-CN.md#动态思考等级) |
+| `privacy_redaction` | `{}` | 隐私脱敏规则（默认关闭）；建议在设置页「隐私脱敏」弹窗中编辑，保存后立即生效，见[使用指南](usage.zh-CN.md#隐私脱敏) |
 | `responses_ws_max_connections` | `128` | 下游 Responses WebSocket 全局最大并发连接数；`0` 使用内建默认值 |
 | `responses_ws_max_connections_per_token` | `64` | 单个认证 Token 的下游 Responses WebSocket 最大并发连接数；`0` 使用内建默认值 |
 | `responses_ws_max_sessions` | `256` | 整个进程保留的 Responses WebSocket 执行会话数上限；`0` 使用内建默认值 |
@@ -131,13 +134,19 @@ export CCLOAD_ENABLE_SQLITE_REPLICA=1
 | `CODEX_BASE_URL` | 空 | Codex OAuth 渠道的全局上游地址（完整 Responses URL；官方默认 `https://chatgpt.com/backend-api/codex/responses`） |
 | `ANTHROPIC_BASE_URL` | 空 | Anthropic OAuth 渠道的全局 API 根地址（官方默认 `https://api.anthropic.com`） |
 | `XAI_BASE_URL` | 空 | xAI OAuth 渠道的全局 API 根地址（通常以 `/v1` 结尾；官方默认 `https://cli-chat-proxy.grok.com/v1`） |
-| `ANTIGRAVITY_URL` | 空 | Antigravity OAuth 渠道的全局上游地址（官方默认 `https://daily-cloudcode-pa.googleapis.com`，备用 `https://cloudcode-pa.googleapis.com`） |
+| `ANTIGRAVITY_URL` | 空 | 覆盖全部 Antigravity OAuth 渠道的上游地址。内置地址默认只使用 `https://daily-cloudcode-pa.googleapis.com`，失败后不会自动切到 prod 或 sandbox。 |
+
+要让单个 Antigravity 渠道使用 AICode v1alpha，在该渠道的 Gemini 上游 URL 填 `https://aicode.googleapis.com`。全局 `ANTIGRAVITY_URL` 非空时优先于渠道 URL。个人账号须通过 Google 的付费许可检查。企业账号使用 `https://businessaicode.googleapis.com`，导入的凭据须包含 `quota_project` 和 `auth_mode`（`business_licensed_enterprise` 或 `business_agent_platform_paygo`）。在渠道页面获取模型，从该账号的目录中选择。若 Google 拒绝 `auth/aicode`，请用同一 OAuth 客户端重新授权该渠道。首段使用仅限 AICode 的令牌；Google 要求续接时，ccLoad 用同一账号访问 Cloud Code。额度查询也走 Cloud Code。
+
+AICode 渠道可以选择 Gemini 家族名，让 ccLoad 按请求的 `thinkingLevel` 选择账号可用的变体。账号目录有完全匹配的模型 ID 时优先使用该模型。要固定变体，直接选择具体 ID。账号缺少该变体时，请求会失败。
+
+`request_body_memory_budget_bytes` 由所有进行中的 HTTP 代理请求共用，计入保留至 handler 完成的正文缓冲、读取扩容瞬间的新旧缓冲，以及按请求内容编码预留的解码工作区。预算不足返回 HTTP 503 和 `Retry-After: 1`；单请求体积超限仍返回 413。即使未超过单请求上限，请求仍可能超过共享预算。默认 512 MiB 可按部署内存调整。该预算不含协议改写、响应或 WebSocket 会话记录（已有独立预算），也不是进程总堆内存上限。
 
 分协议超时按“实际转发到的上游协议”生效：协议转换后转发到 OpenAI，就读取 `openai_*_timeout`；对应值为 `0` 时回退全局超时。
 
 渠道定时检测是渠道级配置而非全局配置：渠道编辑器持有 `scheduled_check_enabled`、`scheduled_check_interval_minutes`（1–1440，默认 `300`）和 `scheduled_check_start_time`（`HH:MM`，默认 `00:00`），每个渠道可按各自节奏检测。旧的全局设置 `channel_check_interval_hours` 已移除：升级后首次启动会把它的值折算进每个渠道的间隔，并删除该行记录。
 
-四个 OAuth 全局上游地址默认为空，表示使用各提供商官方地址。设置后，对应 OAuth 渠道的数据请求、模型发现、渠道测试和额度查询只使用该全局地址并忽略渠道 URL；OAuth 授权和 Token 交换/刷新仍走提供商官方地址，API Key 渠道不受影响。
+四个 OAuth 全局上游地址默认为空，表示使用各提供商官方地址。设置后，对应 OAuth 渠道的数据请求、模型发现、渠道测试和额度查询（AICode 的 Cloud Code 操作见上文）使用该全局地址并忽略渠道 URL；OAuth 授权和 Token 交换/刷新仍走提供商官方地址，API Key 渠道不受影响。
 
 ### 渠道动态排序说明
 
@@ -154,7 +163,7 @@ export CCLOAD_ENABLE_SQLITE_REPLICA=1
 有效优先级 = 基础优先级 - 失败惩罚 - 首字惩罚
 ```
 
-**置信度因子**用于避免新渠道或低流量渠道因少量样本被全额惩罚。首字排序只统计成功请求，以健康统计时间窗口内全部渠道的有效平均首字时间中位数为统一基准。统计与基准随健康缓存一起刷新；渠道列表、选路预演和真实 HTTP/WS 选路使用同一评分口径，筛选模型、令牌、列表或冷却渠道不会改变分数。达到或快于中位数的渠道不受首字惩罚，全局少于两个渠道有有效首字数据时不启用该项惩罚，无样本渠道不惩罚。
+**置信度因子**用于避免新渠道或低流量渠道因少量样本被全额惩罚。首字排序只统计成功请求，以健康统计时间窗口内全部渠道的有效平均首字时间中位数为统一基准。统计与基准随健康缓存一起刷新；渠道列表和真实 HTTP/WS 选路使用同一评分口径，筛选模型、令牌、列表或冷却渠道不会改变分数。达到或快于中位数的渠道不受首字惩罚，全局少于两个渠道有有效首字数据时不启用该项惩罚，无样本渠道不惩罚。
 
 普通会话粘性只在最高有效优先级档内生效。已绑定的 Responses 执行会话仍优先复用原渠道，以保留上游连接与续接状态；渠道不可用时按既有故障切换规则处理。动态分数表示健康排序，不覆盖这些执行会话约束。
 
@@ -200,7 +209,7 @@ export CCLOAD_ENABLE_SQLITE_REPLICA=1
 
 **令牌高级功能**：
 - **费用限额**：通过 `cost_limit_usd`、`cost_daily_limit_usd`、`cost_monthly_limit_usd` 分别设置总、日、月费用上限（美元）；`0` 表示不限制。任一已启用限额达到上限即返回 429；设置费用限额时还必须将 `max_concurrency` 设为正数。
-- **模型限制**：限制令牌可访问的模型列表，增强访问控制
+- **模型限制**使用 `allowed_models` 保存选中项。`model_restriction_mode` 默认为 `allow`（白名单），可切换为 `deny`（黑名单）。空名单均不限制。模型列表和实际调用同时受模型与渠道权限限制。黑名单以外的新模型自动放行，非空白名单需要手动添加新模型。更新时省略模式会保留原值。
 - **渠道限制**：`allowed_channel_ids` 配合 `channel_restriction_mode`——`allow` 为白名单，`deny` 为黑名单；两种模式下空列表均表示不限制
 - **并发限制**：`max_concurrency` 限制单令牌同时在飞的请求数（`0`=不限制）
 - **首字节时间**：记录流式请求的 TTFB（毫秒），便于诊断上游延迟

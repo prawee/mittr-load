@@ -2,6 +2,7 @@ package codebuddyauth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -15,6 +16,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"ccLoad/internal/util"
 )
 
 // Service implements the wire contract from lovingfish/workbuddy-cliproxy,
@@ -42,9 +45,10 @@ const BillingBaseURL = "https://www.codebuddy.cn"
 
 // APIError retains status and business code without reflecting tokens or upstream bodies.
 type APIError struct {
-	Status  int
-	Code    int
-	Message string
+	Status     int
+	Code       int
+	Message    string
+	retryAfter time.Time
 }
 
 func (e *APIError) Error() string {
@@ -59,6 +63,12 @@ func (e *APIError) StatusCode() int { return e.Status }
 
 // UpstreamResponseBody deliberately excludes sensitive upstream data.
 func (e *APIError) UpstreamResponseBody() string { return "{}" }
+
+/**
+ * @brief 返回 HTTP 错误响应给出的恢复时间。
+ * @return Retry-After 截止时间；缺失或无法解析时为零。
+ */
+func (e *APIError) RetryAfter() time.Time { return e.retryAfter }
 
 // ErrCannotRefresh requires reauthorization because no refresh token is available.
 var ErrCannotRefresh = errors.New("CodeBuddy credential has no refresh token; authorize again")
@@ -128,12 +138,9 @@ func acceptLanguageForBaseURL(baseURL string) string {
 // Refresh tokens belong only on the token refresh endpoint; chat and catalog
 // requests that carry X-Refresh-Token are a WAF/fingerprint tell.
 func ApplyCredentialHeaders(h http.Header, c *Credential) {
-	base := BaseURL
-	if c != nil {
-		base = c.Endpoint()
-		if c.IsInternational() {
-			base = ChatBaseURL(c)
-		}
+	base := c.Endpoint()
+	if c.IsInternational() {
+		base = ChatBaseURL(c)
 	}
 	ApplySourceHeadersForBaseURL(h, base)
 	h.Set("Authorization", "Bearer "+c.AccessToken)
@@ -152,18 +159,18 @@ func ApplyCredentialHeaders(h http.Header, c *Credential) {
 }
 
 // ApplyChatHeaders is the official CLI chat fingerprint. Conversation IDs are
-// generated per request; Origin/X-Domain follow JWT iss when it disagrees
-// with the stored portal base_url.
+// generated per request; Origin/X-Domain follow the CodeBuddy endpoint
+// selected for the token's public edition.
 func ApplyChatHeaders(h http.Header, c *Credential) {
 	ApplyCredentialHeaders(h, c)
-	EnsureChatFingerprint(h, c)
+	EnsureChatFingerprint(h, &url.URL{Scheme: "https", Host: ChatHost(c)})
 }
 
-// EnsureChatFingerprint aligns chat-only headers with the token's product host
+// EnsureChatFingerprint aligns chat-only headers with the request endpoint
 // and fills conversation IDs when missing.
-func EnsureChatFingerprint(h http.Header, c *Credential) {
-	origin := ChatBaseURL(c)
-	host := ChatHost(c)
+func EnsureChatFingerprint(h http.Header, endpoint *url.URL) {
+	origin := endpoint.Scheme + "://" + endpoint.Host
+	host := endpoint.Hostname()
 	h.Set("Origin", origin)
 	h.Set("Referer", origin+"/")
 	h.Set("X-Domain", host)
@@ -228,12 +235,6 @@ func ApplyBillingHeaders(h http.Header, c *Credential) {
 }
 
 func (s *Service) requestAt(ctx context.Context, client *http.Client, baseURL, method, path string, headers http.Header, body []byte) (json.RawMessage, error) {
-	if s == nil || client == nil {
-		return nil, errors.New("CodeBuddy service is unavailable")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(body))
@@ -265,7 +266,8 @@ func (s *Service) requestAt(ctx context.Context, client *http.Client, baseURL, m
 		if json.Unmarshal(raw, &envelope) == nil && envelope.Code != nil {
 			code = *envelope.Code
 		}
-		return nil, &APIError{Status: resp.StatusCode, Code: code, Message: envelope.Message}
+		retryAfter, _ := util.ParseRetryAfter(resp.Header, time.Now())
+		return nil, &APIError{Status: resp.StatusCode, Code: code, Message: envelope.Message, retryAfter: retryAfter}
 	}
 	var envelope struct {
 		Code *int            `json:"code"`
@@ -281,9 +283,6 @@ func (s *Service) requestAt(ctx context.Context, client *http.Client, baseURL, m
 }
 
 func (s *Service) billingBaseURL() string {
-	if s == nil {
-		return BillingBaseURL
-	}
 	// A custom BaseURL is commonly injected by tests and embedders. Unless the
 	// billing endpoint was explicitly changed as well, keep those calls local.
 	if strings.TrimSpace(s.BillingBaseURL) == "" ||
@@ -294,23 +293,23 @@ func (s *Service) billingBaseURL() string {
 }
 
 func (s *Service) credentialBaseURL(c *Credential) string {
-	if c != nil && c.IsInternational() {
+	if c.IsInternational() {
 		return ChatBaseURL(c)
 	}
-	if c != nil && strings.TrimSpace(c.BaseURL) != "" {
+	if strings.TrimSpace(c.BaseURL) != "" {
 		return c.Endpoint()
 	}
-	if s == nil || strings.TrimSpace(s.BaseURL) == "" {
+	if strings.TrimSpace(s.BaseURL) == "" {
 		return BaseURL
 	}
 	return s.BaseURL
 }
 
 func (s *Service) billingBaseURLForCredential(c *Credential) string {
-	if c != nil && c.IsInternational() {
+	if c.IsInternational() {
 		return ChatBaseURL(c)
 	}
-	if c != nil && strings.TrimSpace(c.BaseURL) != "" {
+	if strings.TrimSpace(c.BaseURL) != "" {
 		return c.Endpoint()
 	}
 	return s.billingBaseURL()
@@ -319,9 +318,6 @@ func (s *Service) billingBaseURLForCredential(c *Credential) string {
 // FetchModels reads the account's live cloud product catalog, as CodeBuddy CLI
 // 2.148.0 CloudProductProvider does. It never falls back to a compiled catalog.
 func (s *Service) FetchModels(ctx context.Context, credential *Credential) ([]string, error) {
-	if credential == nil {
-		return nil, errors.New("CodeBuddy model discovery requires credentials")
-	}
 	c := *credential
 	if err := c.Normalize(); err != nil {
 		return nil, err
@@ -381,9 +377,6 @@ func (s *Service) FetchModels(ctx context.Context, credential *Credential) ([]st
 
 // DailyCheckin performs the CodeBuddy daily check-in.
 func (s *Service) DailyCheckin(ctx context.Context, credential *Credential) error {
-	if s == nil || credential == nil {
-		return errors.New("CodeBuddy credential is required")
-	}
 	if !credential.SupportsDailyCheckin() {
 		return ErrDailyCheckinUnsupported
 	}
@@ -407,12 +400,15 @@ type ResourceUsage struct {
 	Unlimited bool     `json:"unlimited,omitempty"`
 }
 
-// UserResource returns personal package credits or the enterprise member's
-// remaining allowance for the current billing cycle.
+/**
+ * @brief 查询当前周期个人套餐或企业成员的积分余额。
+ * @param ctx 查询上下文，取消时中止后续分页。
+ * @param credential 用于选择计费端点和个人或企业口径的账号凭证。
+ * @return 完整积分快照，查询失败时为 nil。
+ * @return 上游失败或分页数据不完整时返回错误。
+ * @details 个人接口有 TotalCount 时按总数收齐。缺少总数时，以短页为结束标志，最多读取 20 个满页及一次探测页。
+ */
 func (s *Service) UserResource(ctx context.Context, credential *Credential) (*ResourceUsage, error) {
-	if s == nil || credential == nil {
-		return nil, errors.New("CodeBuddy credential is required")
-	}
 	if credential.EnterpriseID != "" {
 		return s.enterpriseUserResource(ctx, credential)
 	}
@@ -420,51 +416,113 @@ func (s *Service) UserResource(ctx context.Context, credential *Credential) (*Re
 	if s.Now != nil {
 		now = s.Now()
 	}
-	body, _ := json.Marshal(map[string]any{"PageNumber": 1, "PageSize": 100, "ProductCode": "p_tcaca", "Status": []int{0, 3}, "PackageEndTimeRangeBegin": now.Format("2006-01-02 15:04:05"), "PackageEndTimeRangeEnd": now.Add(365 * 101 * 24 * time.Hour).Format("2006-01-02 15:04:05")})
+	const pageSize, maxFullPagesWithoutTotal = 100, 20
+	params := map[string]any{
+		"PageSize": pageSize, "ProductCode": "p_tcaca", "Status": []int{0, 3},
+		"PackageEndTimeRangeBegin": now.Format("2006-01-02 15:04:05"),
+		"PackageEndTimeRangeEnd":   now.Add(365 * 101 * 24 * time.Hour).Format("2006-01-02 15:04:05"),
+	}
 	h := make(http.Header)
 	ApplyBillingHeaders(h, credential)
-	raw, err := s.requestAt(ctx, s.Client, s.billingBaseURLForCredential(credential), http.MethodPost, "/v2/billing/meter/get-user-resource", h, body)
-	if err != nil {
-		return nil, err
+	baseURL := s.billingBaseURLForCredential(credential)
+	type account struct {
+		CapacityRemain             *float64        `json:"CapacityRemain"`
+		CapacitySize               *float64        `json:"CapacitySize"`
+		CycleCapacityRemain        *float64        `json:"CycleCapacityRemain"`
+		CycleCapacitySize          *float64        `json:"CycleCapacitySize"`
+		CycleCapacityUsed          *float64        `json:"CycleCapacityUsed"`
+		CapacityRemainPrecise      json.RawMessage `json:"CapacityRemainPrecise"`
+		CapacitySizePrecise        json.RawMessage `json:"CapacitySizePrecise"`
+		CycleCapacityRemainPrecise json.RawMessage `json:"CycleCapacityRemainPrecise"`
+		CycleCapacitySizePrecise   json.RawMessage `json:"CycleCapacitySizePrecise"`
+		CycleCapacityUsedPrecise   json.RawMessage `json:"CycleCapacityUsedPrecise"`
 	}
-	var v struct {
-		Response struct {
-			Data struct {
-				Accounts []struct {
-					CapacityRemain      float64  `json:"CapacityRemain"`
-					CapacitySize        *float64 `json:"CapacitySize"`
-					CycleCapacityRemain float64  `json:"CycleCapacityRemain"`
-					CycleCapacitySize   float64  `json:"CycleCapacitySize"`
-					CycleCapacityUsed   float64  `json:"CycleCapacityUsed"`
-				} `json:"Accounts"`
-			} `json:"Data"`
-		} `json:"Response"`
-	}
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil, fmt.Errorf("resource parse: %w", err)
+	amount := func(legacy *float64, precise json.RawMessage) *float64 {
+		if legacy != nil || len(precise) == 0 {
+			return legacy
+		}
+		var number json.Number
+		if json.Unmarshal(precise, &number) != nil {
+			return nil
+		}
+		value, err := number.Float64()
+		if err != nil {
+			return nil
+		}
+		return &value
 	}
 	usage := &ResourceUsage{}
-	var total float64
+	var total, zero float64
 	complete := true
-	for _, a := range v.Response.Data.Accounts {
-		remain := a.CapacityRemain
-		var size *float64
-		switch {
-		case a.CycleCapacitySize > 0:
-			remain = a.CycleCapacityRemain
-			size = &a.CycleCapacitySize
-		case a.CycleCapacityRemain > 0 || a.CycleCapacityUsed > 0:
-			remain = a.CycleCapacityRemain
-			cycleTotal := max(0, remain) + max(0, a.CycleCapacityUsed)
-			size = &cycleTotal
-		default:
-			size = a.CapacitySize
+	seen := 0
+	var totalCount *int
+	for page := 1; ; page++ {
+		params["PageNumber"] = page
+		body, _ := json.Marshal(params)
+		raw, err := s.requestAt(ctx, s.Client, baseURL, http.MethodPost, "/v2/billing/meter/get-user-resource", h, body)
+		if err != nil {
+			return nil, err
 		}
-		usage.Remain += max(0, remain)
-		if size == nil || *size < 0 {
-			complete = false
-		} else {
-			total += *size
+		var v struct {
+			Response struct {
+				Data struct {
+					Accounts   []account `json:"Accounts"`
+					TotalCount *int      `json:"TotalCount"`
+				} `json:"Data"`
+			} `json:"Response"`
+		}
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("resource parse: %w", err)
+		}
+		data := v.Response.Data
+		if data.Accounts == nil || len(data.Accounts) > pageSize {
+			return nil, errors.New("CodeBuddy resource page is missing a valid Accounts array")
+		}
+		if count := data.TotalCount; count != nil {
+			if *count < 0 || (totalCount != nil && *count != *totalCount) {
+				return nil, errors.New("CodeBuddy resource pages report an invalid TotalCount")
+			}
+			totalCount = count
+		}
+		rows := len(data.Accounts)
+		if totalCount != nil && rows > *totalCount-seen {
+			return nil, errors.New("CodeBuddy resource pages exceed TotalCount")
+		}
+		seen += rows
+		if rows < pageSize && totalCount != nil && seen < *totalCount {
+			return nil, errors.New("CodeBuddy resource pages ended before reaching TotalCount")
+		}
+		if totalCount == nil && page > maxFullPagesWithoutTotal && rows == pageSize {
+			return nil, errors.New("CodeBuddy resource pagination exceeded the page limit without TotalCount")
+		}
+		for _, a := range data.Accounts {
+			remain := amount(a.CapacityRemain, a.CapacityRemainPrecise)
+			size := amount(a.CapacitySize, a.CapacitySizePrecise)
+			cycleSize := cmp.Or(amount(a.CycleCapacitySize, a.CycleCapacitySizePrecise), &zero)
+			cycleRemain := amount(a.CycleCapacityRemain, a.CycleCapacityRemainPrecise)
+			cycleRemainValue := *cmp.Or(cycleRemain, &zero)
+			cycleUsed := *cmp.Or(amount(a.CycleCapacityUsed, a.CycleCapacityUsedPrecise), &zero)
+			switch {
+			case *cycleSize > 0:
+				remain, size = cycleRemain, cycleSize
+			case cycleRemainValue > 0 || cycleUsed > 0:
+				cycleTotal := max(0, cycleRemainValue) + max(0, cycleUsed)
+				remain, size = cycleRemain, &cycleTotal
+			case remain == nil:
+				remain, size = cycleRemain, nil
+			}
+			if remain == nil {
+				return nil, errors.New("CodeBuddy resource account is missing a balance")
+			}
+			usage.Remain += max(0, *remain)
+			if size == nil || *size < 0 {
+				complete = false
+			} else {
+				total += *size
+			}
+		}
+		if rows < pageSize || (totalCount != nil && seen == *totalCount) {
+			break
 		}
 	}
 	if complete {
@@ -505,19 +563,8 @@ type Login struct {
 	client  *http.Client
 }
 
-// Start creates an isolated browser authorization session.
-func (s *Service) Start(ctx context.Context) (*Login, error) {
-	if s == nil {
-		return nil, errors.New("CodeBuddy service is unavailable")
-	}
-	return s.StartAt(ctx, s.BaseURL)
-}
-
 // StartAt creates an isolated browser authorization session for a public edition.
 func (s *Service) StartAt(ctx context.Context, baseURL string) (*Login, error) {
-	if s == nil || s.Client == nil {
-		return nil, errors.New("CodeBuddy service is unavailable")
-	}
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = BaseURL
 	}
@@ -562,7 +609,7 @@ func (s *Service) tokenCredential(raw []byte, current *Credential) (*Credential,
 		*c = *current
 	}
 	now := time.Now()
-	if s != nil && s.Now != nil {
+	if s.Now != nil {
 		now = s.Now()
 	}
 	c.AccessToken, c.ExpiresAt = tok.AccessToken, now.Unix()+tok.ExpiresIn
@@ -580,9 +627,6 @@ func (s *Service) tokenCredential(raw []byte, current *Credential) (*Credential,
 
 // Poll returns nil, nil only for the documented pending-login business code.
 func (s *Service) Poll(ctx context.Context, login *Login) (*Credential, error) {
-	if s == nil || login == nil || login.client == nil {
-		return nil, errors.New("CodeBuddy login session is unavailable")
-	}
 	baseURL := login.BaseURL
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = s.BaseURL
@@ -624,9 +668,6 @@ func (s *Service) Poll(ctx context.Context, login *Login) (*Credential, error) {
 
 // Refresh rotates tokens while retaining account identity and omitted fields.
 func (s *Service) Refresh(ctx context.Context, c *Credential) (*Credential, error) {
-	if s == nil || c == nil {
-		return nil, errors.New("CodeBuddy credential is required")
-	}
 	if c.RefreshToken == "" {
 		return nil, ErrCannotRefresh
 	}

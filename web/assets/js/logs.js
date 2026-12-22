@@ -500,19 +500,32 @@ function isPrefixOrSuffixVariant(model, actualModel) {
   return prefixLen > 0 && suffixLen > 0 && prefixLen + suffixLen === short.length;
 }
 
-function buildLogModelDisplay(model, actualModel, thinkingEffort, reasoningTokens, clientEffort = '') {
+/**
+ * @brief 展示请求与响应模型，悬停保留转发信息；隐藏渠道时隐藏上游模型信息。
+ * @param model 请求模型。
+ * @param actualModel 实际转发模型，空表示未重定向。
+ * @param responseModel 上游响应声明的模型，缺失时展示转发模型。
+ * @param thinkingEffort 生效的思考等级。
+ * @param reasoningTokens 推理 token 数。
+ * @param clientEffort 客户端请求的思考等级。
+ * @return 已转义的模型展示 HTML。
+ */
+function buildLogModelDisplay(model, actualModel, responseModel, thinkingEffort, reasoningTokens, clientEffort = '') {
   if (!model) {
     return '<span style="color: var(--neutral-500);">-</span>';
   }
 
-  const redirected = !window.shouldHideChannels?.() && actualModel && actualModel !== model && !isPrefixOrSuffixVariant(model, actualModel);
+  const showUpstream = !window.shouldHideChannels?.();
+  const displayedModel = responseModel || actualModel;
+  const redirected = showUpstream && displayedModel && displayedModel !== model && !isPrefixOrSuffixVariant(model, displayedModel);
   const effort = normalizeThinkingEffortDisplay(thinkingEffort);
   const tokens = normalizeReasoningTokens(reasoningTokens);
   const classes = ['model-tag'];
   const titleParts = [];
-  if (redirected) {
+  if (showUpstream && (actualModel || responseModel)) {
     titleParts.push(escapeHtml(t('logs.titleRequestedModel', { model })));
-    titleParts.push(escapeHtml(t('logs.titleActualModel', { model: actualModel })));
+    titleParts.push(escapeHtml(t('logs.titleForwardedModel', { model: actualModel || model })));
+    if (responseModel) titleParts.push(escapeHtml(t('logs.titleResponseModel', { model: responseModel })));
   }
   if (effort) {
     classes.push('model-thinking');
@@ -530,7 +543,7 @@ function buildLogModelDisplay(model, actualModel, thinkingEffort, reasoningToken
   return `<span class="model-display">
       <span class="${classes.join(' ')}"${title}>
         <span class="model-text">${escapeHtml(model)}</span>
-        ${redirected ? `<span class="model-actual"><span aria-hidden="true">→</span><span class="model-text">${escapeHtml(actualModel)}</span></span>` : ''}
+        ${redirected ? `<span class="model-actual"><span aria-hidden="true">→</span><span class="model-text">${escapeHtml(displayedModel)}</span></span>` : ''}
       </span>
       ${badgeHtml}
     </span>`;
@@ -599,6 +612,45 @@ function renderLogSourceBadge(logSource) {
   }
 }
 
+const LOG_PRIVACY_GROUPS = [
+  ['secret', 'settings.privacyRedaction.secrets'],
+  ['personal', 'settings.privacyRedaction.personal'],
+  ['word', 'settings.privacyRedaction.wordsTitle'],
+  ['custom', 'settings.privacyRedaction.rules']
+];
+
+/**
+ * @brief 将日志中的脱敏扫描纳秒数转换为易读的时长。
+ * @param ns 日志 API 的耗时，缺省或零表示无记录。
+ * @return 带单位的时长，无记录时为空字符串。
+ */
+function formatLogPrivacyDuration(ns) {
+  if (!Number.isFinite(ns) || ns <= 0) return '';
+  if (ns < 1e3) return `${ns} ns`;
+  // 按舍入后的值选单位，避免 999999 ns 显示为 1000.0 µs
+  const micros = Number((ns / 1e3).toFixed(1));
+  if (micros < 1e3) return `${micros.toFixed(1)} µs`;
+  const millis = Number((ns / 1e6).toFixed(1));
+  if (millis < 1e3) return `${millis.toFixed(1)} ms`;
+  return `${(ns / 1e9).toFixed(2)} s`;
+}
+
+/**
+ * @brief 在日志信息列展示脱敏替换总数，悬停时显示分类计数。
+ * @param masked 日志 API 返回的分类替换数。
+ * @return 脱敏徽章 HTML，无替换时为空字符串。
+ */
+function renderLogPrivacyBadge(masked) {
+  if (!masked) return '';
+  const groups = LOG_PRIVACY_GROUPS
+    .map(([key, labelKey]) => [t(labelKey), masked[key] || 0])
+    .filter(([, count]) => count > 0);
+  if (!groups.length) return '';
+  const total = groups.reduce((sum, [, count]) => sum + count, 0);
+  const title = t('logs.privacyMaskedTitle', {groups: groups.map(([label, count]) => `${label} ${count}`).join(' · ')});
+  return `<span class="log-privacy-badge" title="${escapeHtml(title)}">🛡︎ ${total}</span>`;
+}
+
 function canInspectDebugLog(entry) {
   const isTokenSession = typeof window.isAPITokenRole === 'function' && window.isAPITokenRole();
   // count_tokens 本地估算没有渠道，但同样可能带 debug 记录。
@@ -627,11 +679,17 @@ function reasoningDecisionDescription(entry) {
   return '';
 }
 
+/**
+ * @brief 生成日志消息及详情入口，传递本条日志的脱敏耗时。
+ * @param entry 日志 API 条目。
+ * @return 转义后的消息及徽章 HTML。
+ */
 function buildLogMessageContent(entry) {
-  const sourceBadge = renderLogSourceBadge(entry.log_source || 'proxy');
+  const badgeHtml = renderLogSourceBadge(entry.log_source || 'proxy') + renderLogPrivacyBadge(entry.privacy_masked);
+  const badges = badgeHtml ? `<span class="log-badges">${badgeHtml}</span>` : '';
   const decisionText = reasoningDecisionDescription(entry);
   const messageText = escapeHtml([entry.message, decisionText].filter(Boolean).join(' · '));
-  if (!sourceBadge && !messageText) {
+  if (!badges && !messageText) {
     return '';
   }
 
@@ -643,9 +701,11 @@ function buildLogMessageContent(entry) {
   } else {
     const logId = Number(entry?.id);
     const logIdAttr = Number.isFinite(logId) && logId > 0 ? ` data-log-id="${logId}"` : '';
-    inner = `<span class="logs-message-text debug-log-link has-upstream-detail"${logIdAttr}${titleAttr}>${messageText}</span>`;
+    const privacyMaskNS = entry.privacy_mask_ns;
+    const privacyAttr = Number.isFinite(privacyMaskNS) && privacyMaskNS > 0 ? ` data-privacy-mask-ns="${privacyMaskNS}"` : '';
+    inner = `<span class="logs-message-text debug-log-link has-upstream-detail"${logIdAttr}${privacyAttr}${titleAttr}>${messageText}</span>`;
   }
-  return `${sourceBadge}${inner}`;
+  return `${badges}${inner}`;
 }
 
 function getLogCostInfo(entry) {
@@ -740,7 +800,8 @@ function formatDebugSettingValue(setting) {
   }
 }
 
-function buildDebugLogUnavailableHtml(data) {
+function buildDebugLogUnavailableHtml(data, privacyMaskNS) {
+  const duration = formatLogPrivacyDuration(privacyMaskNS);
   const enabledSetting = data?.debug_log_enabled || null;
   const retentionSetting = data?.debug_log_retention_minutes || null;
   const enabledValue = String(enabledSetting?.value || '').trim().toLowerCase();
@@ -753,6 +814,7 @@ function buildDebugLogUnavailableHtml(data) {
   return `
     <div class="debug-log-unavailable">
       <div class="debug-log-unavailable__title">${escapeHtml(t('logs.debugUnavailableTitle'))}</div>
+      ${duration ? `<div>${escapeHtml(t('logs.privacyMaskDuration', { duration }))}</div>` : ''}
       <div class="debug-log-unavailable__hint">${escapeHtml(t(hintKey))}</div>
       <div class="debug-log-unavailable__settings-title">${escapeHtml(t('logs.debugUnavailableSettingsTitle'))}</div>
       <div class="debug-log-unavailable__settings">
@@ -773,7 +835,8 @@ function calculateLogSpeed(entry) {
   return calculateTokenSpeed(
     Number(entry?.output_tokens),
     Number(entry?.duration),
-    entry?.is_streaming ? Number(entry?.first_byte_time) : 0
+    entry?.is_streaming ? Number(entry?.first_byte_time) : 0,
+    entry?.reasoning_tokens
   );
 }
 
@@ -985,7 +1048,7 @@ function renderActiveRequests(activeRequests) {
 
     const channelDisplay = buildActiveRequestChannelDisplay(req);
     const statusDisplay = buildActiveRequestStatusHtml(req);
-    const modelDisplay = buildLogModelDisplay(req.model, '', req.thinking_effort, req.reasoning_tokens, req.client_effort);
+    const modelDisplay = buildLogModelDisplay(req.model, '', '', req.thinking_effort, req.reasoning_tokens, req.client_effort);
     const tokenDescDisplay = buildActiveRequestTokenDescDisplay(req);
     const tokenDescCellClass = `logs-col-token-desc${tokenDescDisplay ? '' : ' mobile-empty-cell'}`;
     const abortDisplay = buildActiveRequestAbortHtml(req, id, startMs);
@@ -1128,9 +1191,16 @@ function buildCacheCreationDisplay(entry) {
 
   const cache5m = entry.cache_5m_input_tokens || 0;
   const cache1h = entry.cache_1h_input_tokens || 0;
+  const cache30m = entry.cache_30m_input_tokens || 0;
+  const cache12h = entry.cache_12h_input_tokens || 0;
 
   let badge = '';
-  if (cache5m > 0 && cache1h === 0) {
+  if (cache30m > 0 || cache12h > 0) {
+    const labels = [];
+    if (cache30m > 0) labels.push('30m');
+    if (cache12h > 0) labels.push('12h');
+    badge = ` <sup>${labels.join('+')}</sup>`;
+  } else if (cache5m > 0 && cache1h === 0) {
     badge = ' <sup style="color: var(--primary-500); font-size: 0.75em; font-weight: 600;">5m</sup>';
   } else if (cache1h > 0 && cache5m === 0) {
     badge = ' <sup style="color: var(--warning-600); font-size: 0.75em; font-weight: 600;">1h</sup>';
@@ -1201,11 +1271,9 @@ function renderLogs(data) {
 
     // 2. 状态码样式
     const statusClass = getLogStatusClass(entry.status_code);
-    const statusCode = entry.status_code;
 
     // 3. 模型显示（支持重定向与思考等级角标）
-    const displayedActualModel = entry.actual_model || entry.response_model;
-    const modelDisplay = buildLogModelDisplay(entry.model, displayedActualModel, entry.thinking_effort, entry.reasoning_tokens, reasoningClientEffort(entry));
+    const modelDisplay = buildLogModelDisplay(entry.model, entry.actual_model, entry.response_model, entry.thinking_effort, entry.reasoning_tokens, reasoningClientEffort(entry));
 
     // 4. 响应时间显示(流式/非流式)
     const hasDuration = entry.duration !== undefined && entry.duration !== null;
@@ -1258,12 +1326,14 @@ function renderLogs(data) {
     }
 
     // 6. Token统计显示(0值为空)：与其他页面一致用 K/M 缩写，精确值放 title
-    const tokenValue = (value, type) => {
+    const tokenValue = (value, type, estimated = false) => {
       if (value === undefined || value === null || value === 0) return '';
-      return `<span class="token-metric-value${type ? ` token-type--${type}` : ''}" title="${value.toLocaleString()}">${window.formatNumber(value)}</span>`;
+      const title = estimated ? `${value.toLocaleString()} · ${t('logs.tokenEstimateTooltip')}` : value.toLocaleString();
+      return `<span class="token-metric-value${type ? ` token-type--${type}` : ''}" title="${escapeHtml(title)}">${estimated ? '≈' : ''}${window.formatNumber(value)}</span>`;
     };
-    const inputTokensDisplay = tokenValue(entry.input_tokens);
-    const outputTokensDisplay = tokenValue(entry.output_tokens);
+    const displayedUsage = entry.usage_estimate || entry;
+    const inputTokensDisplay = tokenValue(displayedUsage.input_tokens, '', Boolean(entry.usage_estimate));
+    const outputTokensDisplay = tokenValue(displayedUsage.output_tokens, '', Boolean(entry.usage_estimate));
     const cacheReadDisplay = tokenValue(entry.cache_read_input_tokens, 'cache-read');
 
     // 缓存建列
@@ -1289,7 +1359,7 @@ function renderLogs(data) {
           <td class="logs-col-api-key" data-mobile-label="${logMobileLabels.apiKey}" style="text-align: center; white-space: nowrap;">${apiKeyDisplay}</td>
           <td class="logs-col-channel" data-mobile-label="${logMobileLabels.channel}" style="text-align: left;">${configDisplay}</td>
           <td class="logs-col-model" data-mobile-label="${logMobileLabels.model}">${modelDisplay}</td>
-          <td class="logs-col-status" data-mobile-label="${logMobileLabels.status}"><span class="${statusClass}">${statusCode}</span></td>
+          <td class="logs-col-status" data-mobile-label="${logMobileLabels.status}"><span class="${statusClass}">${entry.status_code}</span></td>
           <td class="logs-col-timing" data-mobile-label="${logMobileLabels.timing}" style="text-align: right; white-space: nowrap;">${responseTimingDisplay}</td>
           <td class="logs-col-speed${speedDisplay ? '' : ' mobile-empty-cell'}" data-mobile-label="${logMobileLabels.speed}" style="text-align: right; white-space: nowrap;">${speedDisplay}</td>
           <td class="logs-col-input${inputTokensDisplay ? '' : ' mobile-empty-cell'}" data-mobile-label="${logMobileLabels.input}" style="text-align: right; white-space: nowrap;">${inputTokensDisplay}</td>
@@ -2055,7 +2125,7 @@ window.initPageBootstrap({
       if (debugLink) {
         const logId = parseInt(debugLink.dataset.logId, 10);
         if (Number.isFinite(logId) && logId > 0) {
-          showDebugLogModal(logId);
+          showDebugLogModal(logId, Number(debugLink.dataset.privacyMaskNs));
         }
         return;
       }
@@ -2524,7 +2594,7 @@ function activateDebugTab(target) {
   modal.querySelectorAll('.upstream-tab-panel').forEach(panel => {
     panel.classList.toggle('active', panel.dataset.tab === target);
   });
-  updateDebugResponseActionButtons();
+  updateDebugActionButtons();
 }
 
 function configureDebugProtocolTabs(data) {
@@ -2548,25 +2618,47 @@ let activeDebugLogRefreshTimer = null;
 let activeDebugLogRefreshInFlight = false;
 let debugLogWrapEnabled = true;
 let currentDebugLogData = null;
-const debugResponseViews = {
+let currentDebugLogUrl = '';
+/**
+ * 各 Debug 页签的原始/合并视图；请求在前端解析，响应交给后端按协议合并流式事件。
+ * Codex 续接轮次的请求体只有增量 input，合并视图优先用服务端另存的完整会话请求体。
+ */
+const debugMergeViews = {
+  request: {
+    rawId: 'debugReqRaw',
+    mergedId: 'debugReqMerged',
+    isRequest: true,
+    body: data => data.session_req_body || (data.protocol_transformed ? data.original_req_body : data.req_body)
+  },
+  'translated-request': {
+    rawId: 'debugTranslatedReqRaw',
+    mergedId: 'debugTranslatedReqMerged',
+    isRequest: true,
+    body: data => data.req_body
+  },
   response: {
     rawId: 'debugRespRaw',
     mergedId: 'debugRespMerged',
-    bodyKey: 'resp_body'
+    body: data => data.resp_body
   },
   'translated-response': {
     rawId: 'debugTranslatedRespRaw',
     mergedId: 'debugTranslatedRespMerged',
-    bodyKey: 'translated_resp_body'
+    body: data => data.translated_resp_body
   }
 };
-const debugMergedStates = {
-  response: { visible: false, sourceBody: null, loading: false },
-  'translated-response': { visible: false, sourceBody: null, loading: false }
-};
+const debugMergedStates = Object.fromEntries(
+  Object.keys(debugMergeViews).map(tab => [tab, { visible: false, sourceBody: null, loading: false }])
+);
 
-async function showDebugLogModal(logId) {
-  return showDebugLogModalFromUrl(`/admin/debug-logs/${logId}`, { activeRequestId: 0 });
+/**
+ * @brief 打开历史日志详情，包括列表 API 返回的脱敏耗时。
+ * @param logId 历史日志 ID。
+ * @param privacyMaskNS 当前日志的扫描纳秒数，缺省为 NaN。
+ * @return 详情完成加载的 Promise。
+ */
+async function showDebugLogModal(logId, privacyMaskNS) {
+  return showDebugLogModalFromUrl(`/admin/debug-logs/${logId}`, { privacyMaskNS });
 }
 
 async function showActiveDebugLogModal(activeRequestId) {
@@ -2591,22 +2683,24 @@ async function showDebugLogModalFromUrl(url, opts = {}) {
   error.textContent = '';
   content.style.display = 'none';
   setDebugLogStatus(null);
+  renderDebugPrivacySummary(null);
   currentDebugLogData = null;
+  currentDebugLogUrl = url;
   modal.classList.add('show');
 
   // Reset tabs
   configureDebugProtocolTabs(null);
   activateDebugTab('request');
-  resetDebugMergedResponses();
+  resetDebugMergedViews();
   applyDebugLogWrapMode();
-  updateDebugResponseActionButtons();
+  updateDebugActionButtons();
 
   try {
     const { res, payload } = await fetchAPIWithAuthRaw(url);
     if (!payload.success) {
       if (res.status === 404) {
         loading.style.display = 'none';
-        error.innerHTML = buildDebugLogUnavailableHtml(payload.data || null);
+        error.innerHTML = buildDebugLogUnavailableHtml(payload.data || null, opts.privacyMaskNS);
         error.style.display = '';
         return;
       }
@@ -2619,11 +2713,12 @@ async function showDebugLogModalFromUrl(url, opts = {}) {
     content.style.display = 'flex';
 
     configureDebugProtocolTabs(data);
+    renderDebugPrivacySummary(data, opts.privacyMaskNS);
     window.setHighlightedCodeContent('debugReqRaw', composeDebugRawRequest(data), 'request');
     window.setHighlightedCodeContent('debugTranslatedReqRaw', composeDebugTranslatedRequest(data), 'request');
     window.setHighlightedCodeContent('debugRespRaw', composeDebugRawResponse(data), 'response');
     window.setHighlightedCodeContent('debugTranslatedRespRaw', composeDebugTranslatedResponse(data), 'response');
-    resetDebugMergedResponses();
+    resetDebugMergedViews();
 
     // 如果是实时活跃请求，启动轮询
     const activeRequestId = Number(opts.activeRequestId);
@@ -2654,6 +2749,64 @@ function setDebugLogStatus(kind) {
     el.textContent = (typeof t === 'function' ? t('logs.debugRequestFinished') : '请求已结束') || '请求已结束';
   }
   el.hidden = false;
+}
+
+/**
+ * @brief 展示日志脱敏扫描耗时、外发占位符统计与按类别定位按钮。
+ * @param data 可选的 Debug 日志正文和请求信息。
+ * @param privacyMaskNS 可选的扫描纳秒数；与正文均未提供时清空面板。
+ */
+function renderDebugPrivacySummary(data, privacyMaskNS) {
+  const el = document.getElementById('debugPrivacySummary');
+  if (!el) return;
+  const stats = data ? window.privacyPlaceholderStats(data.req_body) : null;
+  const duration = formatLogPrivacyDuration(privacyMaskNS);
+  el.replaceChildren();
+  if (duration) {
+    const timing = document.createElement('span');
+    timing.textContent = t('logs.privacyMaskDuration', {duration});
+    el.append(timing);
+  }
+  if (stats?.values > 0) {
+    const text = document.createElement('span');
+    text.textContent = t('logs.debugPrivacySummary', { count: stats.occurrences });
+    const kinds = document.createElement('span');
+    kinds.className = 'debug-privacy-summary__kinds';
+    for (const [kind, count] of stats.kinds) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'debug-privacy-summary__kind';
+      chip.dataset.privacyKind = kind;
+      chip.textContent = `${kind} ×${count}`;
+      chip.title = t('logs.debugPrivacyJump', { kind });
+      kinds.append(chip);
+    }
+    el.append(text, kinds);
+  }
+  el.hidden = !el.hasChildNodes();
+}
+
+/**
+ * @brief 切到实际外发请求，循环定位同类脱敏占位符并展开其折叠祖先。
+ * @param kind 脱敏统计按钮对应的占位符类别。
+ */
+function jumpToDebugPrivacyPlaceholder(kind) {
+  const transformed = currentDebugLogData.protocol_transformed;
+  activateDebugTab(transformed ? 'translated-request' : 'request');
+  const pre = document.getElementById(transformed ? 'debugTranslatedReqRaw' : 'debugReqRaw');
+  const matches = Array.from(pre.querySelectorAll('mark.privacy-placeholder'))
+    .filter(mark => mark.dataset.privacyKind === kind);
+  if (matches.length === 0) return;
+  const current = pre.querySelector('.privacy-placeholder--active');
+  const next = matches[(matches.indexOf(current) + 1) % matches.length];
+  current?.classList.remove('privacy-placeholder--active');
+  next.classList.add('privacy-placeholder--active');
+  const regions = next.closest('.code-line').dataset.foldRegion;
+  for (const id of regions ? regions.split(' ') : []) {
+    const toggle = pre.querySelector(`[data-fold-toggle="${id}"]`);
+    if (toggle.getAttribute('aria-expanded') === 'false') toggle.click();
+  }
+  next.scrollIntoView({ block: 'center', inline: 'center' });
 }
 
 function startActiveDebugLogPolling(activeRequestId) {
@@ -2706,13 +2859,14 @@ async function refreshActiveDebugLogOnce(activeRequestId) {
 
 function updateDebugLogContentPreserveScroll(data) {
   configureDebugProtocolTabs(data);
+  renderDebugPrivacySummary(data);
   updateDebugPanePreserveScroll('debugReqRaw', composeDebugRawRequest(data), 'request');
   updateDebugPanePreserveScroll('debugTranslatedReqRaw', composeDebugTranslatedRequest(data), 'request');
   updateDebugPanePreserveScroll('debugRespRaw', composeDebugRawResponse(data), 'response');
   updateDebugPanePreserveScroll('debugTranslatedRespRaw', composeDebugTranslatedResponse(data), 'response');
-  for (const tab of Object.keys(debugResponseViews)) {
+  for (const tab of Object.keys(debugMergeViews)) {
     if (debugMergedStates[tab].visible) {
-      void refreshDebugMergedResponse(data, tab);
+      void refreshDebugMergedView(data, tab);
     }
   }
 }
@@ -2729,7 +2883,7 @@ function updateDebugPanePreserveScroll(targetId, text, mode) {
   const prevScrollTop = pre.scrollTop;
 
   if (mode === 'markdown') {
-    window.MarkdownRenderer.renderResponse(targetId, text || { reasoning: '', content: '' });
+    window.MergedRequestView.renderResponse(pre, text);
   } else {
     window.setHighlightedCodeContent(targetId, text || '', mode);
   }
@@ -2765,7 +2919,7 @@ function closeDebugLogModal() {
   stopActiveDebugLogPolling();
   setDebugLogStatus(null);
   currentDebugLogData = null;
-  resetDebugMergedResponses();
+  resetDebugMergedViews();
   document.getElementById('debugLogModal').classList.remove('show');
 }
 
@@ -2794,26 +2948,21 @@ function setDebugLogWrapEnabled(enabled) {
   applyDebugLogWrapMode();
 }
 
-function updateDebugResponseActionButtons() {
-  const activeTab = document.querySelector('#debugLogModal .upstream-tab.active')?.dataset.tab || 'request';
-  const responseView = debugResponseViews[activeTab];
-  const mergedVisible = responseView ? debugMergedStates[activeTab].visible : false;
-  const copyTargets = {
-    request: 'debugReqRaw',
-    'translated-request': 'debugTranslatedReqRaw',
-    response: debugMergedStates.response.visible ? 'debugRespMerged' : 'debugRespRaw',
-    'translated-response': debugMergedStates['translated-response'].visible
-      ? 'debugTranslatedRespMerged'
-      : 'debugTranslatedRespRaw'
-  };
+/**
+ * @brief 按当前页签同步复制目标与合并按钮状态
+ */
+function updateDebugActionButtons() {
+  const activeTab = activeDebugMergeTab();
+  const view = debugMergeViews[activeTab];
+  const mergedVisible = view ? debugMergedStates[activeTab].visible : false;
   const copyBtn = document.querySelector('#debugLogModal .upstream-copy-btn--tabs');
-  if (copyBtn) {
-    copyBtn.dataset.copyTarget = copyTargets[activeTab] || 'debugReqRaw';
+  if (copyBtn && view) {
+    copyBtn.dataset.copyTarget = mergedVisible ? view.mergedId : view.rawId;
   }
 
   const mergeBtn = document.getElementById('debugMergeBtn');
   if (mergeBtn) {
-    mergeBtn.hidden = !responseView;
+    mergeBtn.hidden = !view;
     const key = mergedVisible ? 'logs.debugRaw' : 'logs.debugMerge';
     mergeBtn.classList.toggle('active', mergedVisible);
     mergeBtn.setAttribute('aria-pressed', mergedVisible ? 'true' : 'false');
@@ -2822,29 +2971,38 @@ function updateDebugResponseActionButtons() {
   }
 }
 
-function activeDebugResponseTab() {
+/**
+ * @brief 读取当前激活且支持合并的 Debug 页签
+ * @return 页签名；未知页签返回空串
+ */
+function activeDebugMergeTab() {
   const tab = document.querySelector('#debugLogModal .upstream-tab.active')?.dataset.tab;
-  return debugResponseViews[tab] ? tab : '';
+  return debugMergeViews[tab] ? tab : '';
 }
 
-function setDebugResponseMergedVisible(visible, tab = activeDebugResponseTab()) {
-  const view = debugResponseViews[tab];
+/**
+ * @brief 切换指定页签的原始/合并视图，显示合并视图时按需渲染
+ * @param visible 是否显示合并视图
+ * @param tab debugMergeViews 中的页签名
+ */
+function setDebugMergedVisible(visible, tab) {
+  const view = debugMergeViews[tab];
   const state = debugMergedStates[tab];
-  if (!view || !state) return;
   state.visible = !!visible;
-  const raw = document.getElementById(view.rawId);
-  const merged = document.getElementById(view.mergedId);
-  if (raw) raw.hidden = state.visible;
-  if (merged) merged.hidden = !state.visible;
-  updateDebugResponseActionButtons();
+  document.getElementById(view.rawId).hidden = state.visible;
+  document.getElementById(view.mergedId).hidden = !state.visible;
+  updateDebugActionButtons();
 
   if (state.visible) {
-    void refreshDebugMergedResponse(currentDebugLogData, tab);
+    void refreshDebugMergedView(currentDebugLogData, tab);
   }
 }
 
-function resetDebugMergedResponses() {
-  for (const [tab, view] of Object.entries(debugResponseViews)) {
+/**
+ * @brief 清空全部合并视图并恢复原始视图，用于打开或关闭弹窗
+ */
+function resetDebugMergedViews() {
+  for (const [tab, view] of Object.entries(debugMergeViews)) {
     const state = debugMergedStates[tab];
     state.visible = false;
     state.sourceBody = null;
@@ -2852,32 +3010,49 @@ function resetDebugMergedResponses() {
     const raw = document.getElementById(view.rawId);
     const merged = document.getElementById(view.mergedId);
     if (raw) raw.hidden = false;
-    if (merged) merged.hidden = true;
-    window.MarkdownRenderer.renderResponse(view.mergedId, { reasoning: '', content: '' });
+    if (!merged) continue;
+    merged.hidden = true;
+    merged.replaceChildren();
+    merged._rawText = '';
   }
-  updateDebugResponseActionButtons();
+  updateDebugActionButtons();
 }
 
-async function refreshDebugMergedResponse(data, tab) {
-  const view = debugResponseViews[tab];
+/**
+ * @brief 按当前日志数据刷新指定页签的合并视图，正文未变化时跳过
+ * @param data 当前 Debug 日志数据；为空时不渲染
+ * @param tab debugMergeViews 中的页签名
+ * @return 渲染完成的 Promise；响应合并失败时在视图内显示错误
+ * @note 请求视图同步渲染并保留滚动位置；响应视图由后端按日志地址读取正文合并，同一时刻只发一个请求
+ */
+async function refreshDebugMergedView(data, tab) {
+  const view = debugMergeViews[tab];
   const state = debugMergedStates[tab];
-  if (!data || !view || !state || state.loading) return;
-  const sourceBody = String(data[view.bodyKey] || '');
+  if (!data || state.loading) return;
+  const sourceBody = String(view.body(data) || '');
   if (state.sourceBody === sourceBody) return;
+  if (view.isRequest) {
+    state.sourceBody = sourceBody;
+    const merged = document.getElementById(view.mergedId);
+    const scrollTop = merged.scrollTop;
+    window.MergedRequestView.render(merged, sourceBody);
+    merged.scrollTop = scrollTop;
+    return;
+  }
   state.loading = true;
-  window.MarkdownRenderer.renderResponse(view.mergedId, {
-    reasoning: '',
-    content: (typeof t === 'function' ? t('common.loading') : '加载中...') || '加载中...',
-  });
+  const mergedEl = document.getElementById(view.mergedId);
+  // 只在首次加载时占位；运行中请求的后续刷新直接替换内容，避免闪烁和丢失滚动位置
+  const firstLoad = state.sourceBody === null;
+  if (firstLoad) window.MergedRequestView.renderResponse(mergedEl, { content: t('common.loading') });
   try {
-    const merged = await window.MergedResponseClient.mergeUpstreamResponse(sourceBody);
+    const merged = await window.MergedResponseClient.mergeDebugLogResponse(
+      currentDebugLogUrl, tab === 'translated-response', sourceBody
+    );
     state.sourceBody = sourceBody;
     updateDebugPanePreserveScroll(view.mergedId, merged, 'markdown');
+    if (firstLoad) mergedEl.scrollTop = 0;
   } catch (e) {
-    window.MarkdownRenderer.renderResponse(view.mergedId, {
-      reasoning: '',
-      content: e?.message || t('logs.debugMergeFailed'),
-    });
+    window.MergedRequestView.renderResponse(mergedEl, { content: e?.message || t('logs.debugMergeFailed') });
   } finally {
     state.loading = false;
   }
@@ -2887,16 +3062,22 @@ async function refreshDebugMergedResponse(data, tab) {
 // 部分测试桩只提供最小 document API，这里避免在脚本加载阶段就假定完整 DOM 存在。
 if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
   document.addEventListener('click', (e) => {
+    const privacyKind = e.target.closest('#debugPrivacySummary button[data-privacy-kind]');
+    if (privacyKind) {
+      jumpToDebugPrivacyPlaceholder(privacyKind.dataset.privacyKind);
+      return;
+    }
+
     const tab = e.target.closest('#debugLogModal .upstream-tab');
     if (tab) {
       activateDebugTab(tab.dataset.tab);
       return;
     }
 
-    const mergeBtn = e.target.closest('#debugLogModal [data-action="merge-debug-response"]');
+    const mergeBtn = e.target.closest('#debugLogModal [data-action="merge-debug-view"]');
     if (mergeBtn) {
-      const tab = activeDebugResponseTab();
-      if (tab) setDebugResponseMergedVisible(!debugMergedStates[tab].visible, tab);
+      const tab = activeDebugMergeTab();
+      if (tab) setDebugMergedVisible(!debugMergedStates[tab].visible, tab);
       return;
     }
 

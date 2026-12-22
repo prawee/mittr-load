@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"ccLoad/internal/protocol"
+
+	"github.com/tidwall/gjson"
 )
 
 // HTTP状态码错误分类器
@@ -91,16 +94,17 @@ const (
 // Rate Limit 相关常量
 const (
 	// RetryAfterThresholdSeconds Retry-After超过此值视为渠道级限流
-	RetryAfterThresholdSeconds = 60
-	// codexUsageFrequencyLimitReason 是 Codex 6004 频率限制的精确冷却原因。
-	codexUsageFrequencyLimitReason = "CODEX_USAGE_FREQUENCY_LIMIT"
+	RetryAfterThresholdSeconds     = 60
+	CodexUsageFrequencyLimitReason = "CODEX_USAGE_FREQUENCY_LIMIT" ///< 6004 模型额度错误给出了有效重置时间。
+	UsageLimitReachedReason        = "USAGE_LIMIT_REACHED"         ///< 上游明确拒绝已达到用量上限的请求。
+	OpenCodeFreeUsageLimitError    = "FreeUsageLimitError"         ///< OpenCode 免费模型额度拒绝。
 	// anthropicRateLimitUnifiedResetHeader 是 Anthropic 当前被拒绝配额窗口的 Unix 秒重置时间。
 	anthropicRateLimitUnifiedResetHeader = "Anthropic-Ratelimit-Unified-Reset"
 	// anthropicMaxRateLimitWindow 是 Anthropic 最长限流窗口（7d）加 1h 时钟偏差余量；
 	// 更晚的时间戳是计费周期边界，不是可恢复的限流。
 	anthropicMaxRateLimitWindow = 7*24*time.Hour + time.Hour
-	// WebsocketConnectionLimitCooldown 是上游 WebSocket 并发连接槽耗尽时的渠道冷却时长。
-	// 连接槽是瞬时资源：冷却只需覆盖“切走再回来”的窗口，绝不能走指数退避。
+	// WebsocketConnectionLimitCooldown 是上游 WebSocket 连接寿命到期、同渠道重连仍未恢复时的渠道冷却时长。
+	// 换新连接即可继续，冷却只需覆盖“切走再回来”的窗口，绝不能走指数退避。
 	WebsocketConnectionLimitCooldown = 5 * time.Second
 	// xaiFreeUsageExhaustedCooldown 是 xAI 免费额度声明的滚动窗口上限。
 	xaiFreeUsageExhaustedCooldown = 24 * time.Hour
@@ -122,6 +126,7 @@ const (
 	ErrorLevelChannel
 	// ErrorLevelClient 客户端错误：不应该冷却，直接返回给客户端
 	ErrorLevelClient
+	ErrorLevelCapability ///< 当前渠道无法满足本次请求的能力要求，其他请求仍可使用它。
 )
 
 // StatusCodeMeta 状态码元数据（统一定义错误级别）
@@ -170,6 +175,9 @@ type sseErrorDetail struct {
 	Message string `json:"message"`
 }
 
+/**
+ * @brief 上游配额错误的顶层字段和 Responses 事件的错误容器。
+ */
 type structuredQuotaErrorResponse struct {
 	Code            any                          `json:"code"`
 	Message         string                       `json:"message"`
@@ -182,6 +190,7 @@ type structuredQuotaErrorResponse struct {
 	Status          string                       `json:"status"`
 	Details         []structuredQuotaErrorDetail `json:"details"`
 	Error           json.RawMessage              `json:"error"`
+	Response        json.RawMessage              `json:"response"` ///< response.failed 事件中的 response.error 容器
 }
 
 type structuredQuotaErrorObject struct {
@@ -198,13 +207,19 @@ type structuredQuotaErrorObject struct {
 	Details         []structuredQuotaErrorDetail `json:"details"`
 }
 
+/**
+ * @brief Google RPC 重试和配额提示，支持两种 ProtoJSON 字段拼写。
+ */
 type structuredQuotaErrorDetail struct {
-	Reason   string `json:"reason"`
-	Metadata struct {
-		Model               string `json:"model"`
-		QuotaResetDelay     string `json:"quotaResetDelay"`
-		QuotaResetTimeStamp string `json:"quotaResetTimeStamp"`
-	} `json:"metadata"`
+	Reason          string `json:"reason"`      ///< 额度错误原因。
+	RetryDelay      string `json:"retryDelay"`  ///< RetryInfo 相对恢复时长。
+	RetryDelaySnake string `json:"retry_delay"` ///< RetryInfo 相对恢复时长的 protobuf 字段名。
+	Metadata        struct {
+		Model                string `json:"model"`               ///< 限流的实际上游模型。
+		QuotaResetDelay      string `json:"quotaResetDelay"`     ///< 相对配额恢复时长。
+		QuotaResetDelaySnake string `json:"quota_reset_delay"`   ///< 相对配额恢复时长的 protobuf 字段名。
+		QuotaResetTimeStamp  string `json:"quotaResetTimeStamp"` ///< RFC3339 恢复时间。
+	} `json:"metadata"` ///< Google RPC ErrorInfo 元数据。
 }
 
 type structuredQuotaError struct {
@@ -217,6 +232,7 @@ type structuredQuotaError struct {
 	status              string
 	quotaResetDelay     string
 	quotaResetTimeStamp string
+	retryDelay          string ///< google.rpc.RetryInfo.retryDelay，上游明确给出的恢复时长
 }
 
 // ErrorType 返回错误类型（优先使用type字段，如果为空则使用code字段）
@@ -228,35 +244,35 @@ func (r *sseErrorResponse) ErrorType() string {
 	return r.Error.Code
 }
 
-// IsContextLengthExceededError reports whether an upstream error says that the
-// current request exceeds the model context window. Codex can emit the error as
-// error, response.error, or a top-level streaming error object; Anthropic sends
-// it as an invalid_request_error identified only by its message.
+/**
+ * @brief Identifies an upstream context overflow in native Anthropic, OpenAI, xAI, or Google errors.
+ * @param responseBody HTTP error body or SSE error payload.
+ * @return True if the error identifies an exceeded input context window.
+ * @details xAI reports the overflow as a flat string `error` beside a non-generic top-level
+ * `code` (`invalid-argument`); the string container is judged by its message alone.
+ */
 func IsContextLengthExceededError(responseBody []byte) bool {
-	if len(responseBody) == 0 {
+	var payload map[string]any
+	if json.Unmarshal(responseBody, &payload) != nil {
 		return false
 	}
 
-	var payload sseErrorResponse
-	if err := json.Unmarshal(responseBody, &payload); err != nil {
-		return false
-	}
-
+	response, _ := payload["response"].(map[string]any)
 	details := [...]sseErrorDetail{
-		payload.Error,
-		payload.Response.Error,
-		{Type: payload.Type, Code: payload.Code, Message: payload.Message},
+		requestErrorDetail(payload["error"]),
+		requestErrorDetail(response["error"]),
+		requestErrorDetail(payload),
 	}
 	for _, detail := range details {
-		code := strings.ToLower(strings.TrimSpace(detail.Code))
-		if code == "context_length_exceeded" || code == "context_too_large" {
+		code := detail.Code
+		if isContextLengthErrorCode(code) {
 			return true
 		}
 		if code != "" && code != "invalid_request_error" && code != "bad_request_error" {
 			continue
 		}
 
-		errorType := strings.ToLower(strings.TrimSpace(detail.Type))
+		errorType := detail.Type
 		if errorType != "" && errorType != "error" && errorType != "invalid_request_error" && errorType != "bad_request_error" {
 			continue
 		}
@@ -270,11 +286,192 @@ func IsContextLengthExceededError(responseBody []byte) bool {
 			return true
 		}
 	}
+	// Google RPC encodes error.code as an HTTP status number.
+	return GoogleInputTokenLimitMessage(responseBody) != ""
+}
+
+/**
+ * @brief Matches the start of Google's input token limit error, including the optional reported count.
+ */
+var googleInputTokenLimit = regexp.MustCompile(`(?i)^(?:prompt is too long:\s*)?(?:the )?input token count(?:\s*\([0-9,]+\))?\s+exceeds the maximum\b`)
+
+/**
+ * @brief Recognizes the Google RPC context overflow envelope.
+ * @param body HTTP error body or SSE error payload.
+ * @return Upstream message, or an empty string for any other error.
+ */
+func GoogleInputTokenLimitMessage(body []byte) string {
+	var payload struct {
+		Error struct {
+			Code    int    `json:"code"`
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil ||
+		payload.Error.Code != http.StatusBadRequest || payload.Error.Status != "INVALID_ARGUMENT" {
+		return ""
+	}
+	message := strings.TrimSpace(payload.Error.Message)
+	if googleInputTokenLimit.MatchString(message) {
+		return message
+	}
+	return ""
+}
+
+/**
+ * @brief 判断上游明确报告的是单次请求的模型上下文超限。
+ * @param code 上游错误码；没有结构化错误码时传空字符串。
+ * @param message 上游错误说明。
+ * @return 明确的上下文错误码或超限文案返回 true，模糊的 token 数和吞吐限流返回 false。
+ */
+func IsExplicitContextLengthExceeded(code, message string) bool {
+	if isContextLengthErrorCode(strings.ToLower(strings.TrimSpace(code))) {
+		return true
+	}
+	message = strings.ToLower(strings.TrimSpace(message))
+	for _, throttle := range [...]string{"rate limit", "rate-limit", "throttl", "quota", "usage limit", "per minute", "per second", "tokens/minute", "tokens/second", "too many requests"} {
+		if strings.Contains(message, throttle) {
+			return false
+		}
+	}
+	marker, _, _ := strings.Cut(message, ":")
+	if isContextLengthErrorCode(strings.TrimSpace(marker)) ||
+		strings.HasPrefix(message, "prompt is too long") || strings.HasPrefix(message, "prompt too long") ||
+		strings.HasPrefix(message, "your prompt is too long") {
+		return true
+	}
+	if strings.Contains(message, "context window") || strings.Contains(message, "context length") {
+		return strings.Contains(message, "exceed") || strings.Contains(message, "too long") ||
+			strings.Contains(message, "too large") || strings.Contains(message, "over the") ||
+			(strings.Contains(message, "maximum context length is ") &&
+				(strings.Contains(message, "you requested") || strings.Contains(message, "your messages resulted in")))
+	}
 	return false
 }
 
-// statusCodeMetaMap 状态码元数据映射表
-// 设计原则：表驱动替代分散的 switch/map，提高可维护性
+/**
+ * @brief 识别上游协议使用的上下文超限错误码。
+ * @param code 已规范为小写且无首尾空白的上游错误码。
+ * @return 出现已知错误码时为 true。
+ */
+func isContextLengthErrorCode(code string) bool {
+	return code == "context_length_exceeded" || code == "context_too_large"
+}
+
+/**
+ * @brief 上游因请求内容拒绝生成时使用的错误码（OpenAI/Codex 内容策略拦截）。
+ */
+var contentPolicyErrorCodes = map[string]struct{}{
+	"cyber_policy":                   {},
+	"cyber_policy_violation":         {},
+	"bio_policy":                     {},
+	"misalignment_policy_violation":  {},
+	"content_policy_violation":       {},
+	"image_content_policy_violation": {},
+}
+
+/**
+ * @brief 允许按官方拦截文案改判的通用请求错误码与类型，空值表示未提供。
+ * @details 其他结构化错误码说明故障另有原因，文案可能只是回显的提示词。
+ */
+var genericRequestErrorMarkers = map[string]struct{}{
+	"":                      {},
+	"invalid_request":       {},
+	"invalid_request_error": {},
+	"bad_request_error":     {},
+	"invalid_prompt":        {},
+	"invalid_value":         {},
+	"unsupported_value":     {},
+}
+
+/**
+ * @brief 判断上游是否因请求内容本身拒绝生成：内容策略拦截或托管生图的请求参数错误。
+ * @param statusCode HTTP 或流内错误状态，未携带状态的错误帧传 0。
+ * @param responseBody HTTP 错误正文或 SSE/WebSocket 错误帧。
+ * @return error、response.error、body.error 或顶层的 code 为策略拦截码、type 为
+ * image_generation_user_error，或命中已知的 OpenAI、Claude 拒绝文案时返回 true；
+ * 任一层带有其他结构化错误码或类型时文案不参与判定。
+ * @details 换 Key、模型或渠道都会被同样拒绝；Codex OAuth 没有独立 Key，误判为 Key 级会冷却整个账号池。
+ */
+func IsRequestContentRejection(statusCode int, responseBody []byte) bool {
+	var payload map[string]any
+	if json.Unmarshal(responseBody, &payload) != nil {
+		return false
+	}
+	response, _ := payload["response"].(map[string]any)
+	body, _ := payload["body"].(map[string]any)
+	details := [...]sseErrorDetail{
+		requestErrorDetail(payload["error"]),
+		requestErrorDetail(response["error"]),
+		requestErrorDetail(body["error"]),
+		requestErrorDetail(payload),
+	}
+	// 顶层 type 是事件类型而非错误类型。
+	if eventType := details[3].Type; eventType == "error" || eventType == "response.failed" || eventType == "response.error" {
+		details[3].Type = ""
+	}
+	for _, detail := range details {
+		if _, ok := contentPolicyErrorCodes[detail.Code]; ok || detail.Type == "image_generation_user_error" {
+			return true
+		}
+	}
+	policyMessage := false
+	for _, detail := range details {
+		_, genericCode := genericRequestErrorMarkers[detail.Code]
+		_, genericType := genericRequestErrorMarkers[detail.Type]
+		if !genericCode || !genericType {
+			return false
+		}
+		policyMessage = policyMessage || isPolicyBlockMessage(statusCode, detail)
+	}
+	return policyMessage
+}
+
+/**
+ * @brief 把错误容器归一为小写的 code/type 与原始 message。
+ * @param container error 对象、字符串 error 或顶层载荷。
+ * @return 字符串容器只填 message；其他非对象容器返回零值。
+ */
+func requestErrorDetail(container any) sseErrorDetail {
+	switch value := container.(type) {
+	case map[string]any:
+		message, _ := value["message"].(string)
+		return sseErrorDetail{
+			Type:    strings.ToLower(strings.TrimSpace(structuredScalarString(value["type"]))),
+			Code:    strings.ToLower(strings.TrimSpace(structuredScalarString(value["code"]))),
+			Message: message,
+		}
+	case string:
+		return sseErrorDetail{Message: value}
+	default:
+		return sseErrorDetail{}
+	}
+}
+
+/**
+ * @brief 识别 OpenAI 策略拦截、Anthropic 内容过滤和 CLIProxyAPI 转发的 Claude 拒绝。
+ * @param statusCode HTTP 或流内错误状态，未知时为 0。
+ * @param detail 当前错误容器的类型、错误码与文案。
+ * @return 命中已知整句或前缀时为 true；Claude 文案不能覆盖其他明确的 HTTP 错误状态。
+ */
+func isPolicyBlockMessage(statusCode int, detail sseErrorDetail) bool {
+	lower := strings.ToLower(strings.TrimSpace(detail.Message))
+	if lower == "output blocked by content filtering policy" || lower == "claude refusal" ||
+		strings.HasPrefix(lower, "claude refusal (") || strings.HasPrefix(lower, "claude refusal:") {
+		return detail.Type == "invalid_request_error" && detail.Code == "" &&
+			(statusCode == 0 || statusCode == http.StatusBadRequest || statusCode == StatusSSEError)
+	}
+	return strings.HasPrefix(lower, "this content was flagged for possible biological risk.") ||
+		strings.HasPrefix(lower, "this content was flagged for possible cybersecurity risk.") ||
+		strings.HasPrefix(lower, "this request has been flagged for possible cybersecurity risk.") ||
+		strings.HasPrefix(lower, "this request was blocked due to a misalignment policy violation.") ||
+		strings.HasPrefix(lower, "invalid prompt: we've limited access to this content for safety reasons.")
+}
+
+/**
+ * @brief 提供上游状态码的默认错误级别。
+ */
 var statusCodeMetaMap = map[int]StatusCodeMeta{
 	// === 客户端取消 ===
 	// 499: 上游返回的客户端关闭请求；基础级别为 Channel，HTTP 分类层收窄到模型作用域
@@ -289,6 +486,7 @@ var statusCodeMetaMap = map[int]StatusCodeMeta{
 	429: {ErrorLevelKey}, // Too Many Requests - rate limited
 
 	// === 渠道级错误：服务器端问题 ===
+	408: {ErrorLevelChannel}, // Request Timeout - 上游等待网关发送请求超时
 	444: {ErrorLevelChannel}, // nginx: No Response (服务器主动关闭连接)
 	500: {ErrorLevelChannel}, // Internal Server Error
 	502: {ErrorLevelChannel}, // Bad Gateway
@@ -305,8 +503,6 @@ var statusCodeMetaMap = map[int]StatusCodeMeta{
 	StatusStreamIncomplete: {ErrorLevelChannel}, // Stream incomplete
 
 	// === 客户端错误：不冷却，直接返回 ===
-	// 408 Request Timeout: RFC 7231 定义为"服务器等待客户端发送完整请求超时"（客户端慢）
-	408: {ErrorLevelClient}, // Request Timeout - client slow
 	// 405 Method Not Allowed: 在代理场景下，这更可能意味着上游 endpoint/路由配置错误（方法不被支持）
 	// 作为渠道级故障处理：触发渠道冷却。
 	405: {ErrorLevelChannel}, // Method Not Allowed
@@ -337,10 +533,13 @@ func GetStatusCodeMeta(status int) StatusCodeMeta {
 	return StatusCodeMeta{ErrorLevelClient}
 }
 
-// IsModelScopedHTTPStatus 判断上游 HTTP 响应是否应先按模型级故障处理。
-// 596-599 是 ccLoad 内部状态码，必须保留各自明确语义。
+/**
+ * @brief 判断上游 HTTP 响应是否默认冷却当前模型。
+ * @param status 上游状态码。
+ * @return 上游 408 及服务端故障返回 true。596–599 由各自的内部状态契约处理。
+ */
 func IsModelScopedHTTPStatus(status int) bool {
-	return status >= 500 && status < StatusQuotaExceeded
+	return status == http.StatusRequestTimeout || status >= 500 && status < StatusQuotaExceeded
 }
 
 // IsModelScopedStreamFailure 判断内部流故障是否只应冷却当前实际模型。
@@ -383,29 +582,72 @@ func ClassifyHTTPStatus(statusCode int) ErrorLevel {
 	return GetStatusCodeMeta(statusCode).Level
 }
 
-// ClassifyHTTPResponseWithMeta 基于状态码 + headers + 响应体智能分类错误级别
-// 返回 HTTPResponseClassification，包含错误级别和固定Key冷却截止时间（如果存在）
-//
-// 分类策略：
-//   - 401/403 做语义分析：默认 Key 级，只在明确账户级不可逆错误时升级为 Channel 级
-//   - 400/413 默认按模型级处理，避免一个模型的请求约束误伤整个渠道；Anthropic 账号终态
-//     （组织禁用/余额耗尽/需身份验证）的 400 例外，按 Key 级处理；上下文超限与图片无法处理
-//     （`Could not process image`）由请求内容决定，换渠道也不会成功，按客户端错误直返；
-//     413 不能当客户端直返：同一份 Claude Code 历史在 Anthropic 能过、在别的网关会 RequestTooLarge，
-//     直返会打断已经开始的渠道 failover
-//   - 429 做限流范围分析：默认 Key 级，只有明确长时间/全局限流特征才升级为 Channel 级
-//   - 1308 错误优先：无论 HTTP 状态码，检测到就按 Key 级处理（用于精确冷却时间）
-//   - 其他状态码：走表驱动分类（statusCodeMetaMap）
+/**
+ * @brief 根据上游响应判断错误影响范围和冷却截止时间。
+ * @param statusCode 本次尝试的有效状态码。
+ * @param headers 上游响应头。
+ * @param responseBody 上游错误正文。
+ * @return 错误级别及已识别的冷却作用域与截止时间。
+ * @details 1308 优先识别；401/403 在明确账户终态时影响整个渠道。400/413 默认只影响模型，
+ * 上下文超限、内容策略拦截、托管生图参数错误与图片无法处理原样直返。429 优先识别具体配额，普通限流按实际模型退避。
+ */
 func ClassifyHTTPResponseWithMeta(statusCode int, headers map[string][]string, responseBody []byte) HTTPResponseClassification {
 	return classifyHTTPResponseWithMetaAt(statusCode, headers, responseBody, time.Now())
 }
 
+/**
+ * @brief 基于本次分类的起算时间解释上游错误信号。
+ * @param statusCode 本次尝试的有效状态码。
+ * @param headers 上游响应头。
+ * @param responseBody 上游错误正文。
+ * @param now 冷却延迟的起算时间。
+ * @return 本次错误的分类和提供商冷却信息。
+ */
 func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string, responseBody []byte, now time.Time) HTTPResponseClassification {
 	// 上游 HTTP 499 与本地 context.Canceled 不同：切换渠道，但只冷却当前实际模型。
 	if statusCode == StatusClientClosedRequest {
 		return HTTPResponseClassification{
 			Level:       ErrorLevelChannel,
 			ModelScoped: true,
+		}
+	}
+
+	if statusCode == http.StatusTooManyRequests {
+		if gjson.GetBytes(responseBody, "error.type").Str == OpenCodeFreeUsageLimitError && gjson.ValidBytes(responseBody) {
+			until, hasUntil := ParseRetryAfter(headers, now)
+			return HTTPResponseClassification{
+				Level:                 ErrorLevelChannel,
+				ModelScoped:           true,
+				PreventKeyFallback:    true,
+				ModelCooldownUntil:    until,
+				HasModelCooldownUntil: hasUntil,
+				ModelCooldownReason:   OpenCodeFreeUsageLimitError,
+			}
+		}
+		if quota, reason := accountQuotaError(responseBody); reason != "" {
+			classification := HTTPResponseClassification{
+				Level:             ErrorLevelKey,
+				CredentialScoped:  true,
+				KeyCooldownReason: reason,
+			}
+			if reason == CodexSubscriptionSharingQuotaCode {
+				// An absolute reset does not move when the same error is retried.
+				resetsAt := quota.Get("resets_at").Int()
+				resetsIn := quota.Get("resets_in_seconds").Int()
+				root := gjson.ParseBytes(responseBody)
+				classification.KeyCooldownUntil, classification.HasKeyCooldownUntil = parseStructuredCooldownUntil(structuredQuotaError{
+					resetsAt: coalesceInt64(resetsAt, root.Get("resets_at").Int()),
+				}, now)
+				if !classification.HasKeyCooldownUntil {
+					classification.KeyCooldownUntil, classification.HasKeyCooldownUntil = parseStructuredCooldownUntil(structuredQuotaError{
+						resetSeconds: coalesceInt64(resetsIn, root.Get("resets_in_seconds").Int()),
+					}, now)
+				}
+			}
+			if !classification.HasKeyCooldownUntil {
+				classification.KeyCooldownUntil, classification.HasKeyCooldownUntil = ParseRetryAfter(headers, now)
+			}
+			return classification
 		}
 	}
 
@@ -420,7 +662,7 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 		}
 	}
 
-	// 上游 WebSocket 连接槽耗尽：切渠道重试，只给一个极短的渠道冷却。
+	// 上游 WebSocket 连接寿命到期：原生 WS 已在同渠道换新连接重放过，仍到达这里才切渠道，只给极短的渠道冷却。
 	// 优先于 597/429 的常规分类，避免健康 Key 被指数退避冷却。
 	if IsWebsocketConnectionLimitError(responseBody) {
 		return HTTPResponseClassification{
@@ -432,7 +674,7 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 	}
 
 	if quotaErr, parsed := parseStructuredQuotaError(responseBody); parsed {
-		if cooldownUntil, reason, level, ok := parseStructuredQuotaCooldown(quotaErr, now); ok {
+		if cooldownUntil, reason, level, ok := parseStructuredQuotaCooldown(quotaErr, now, true); ok {
 			classification := HTTPResponseClassification{
 				Level: level,
 				Model: strings.TrimSpace(quotaErr.model),
@@ -457,9 +699,10 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 				}
 				return classification
 			}
-			if reason == "model_cooldown" || reason == codexUsageFrequencyLimitReason || reason == "INFERENCE_CAP_ERROR" {
+			if reason == "model_cooldown" || reason == CodexUsageFrequencyLimitReason || reason == "INFERENCE_CAP_ERROR" {
 				classification.ModelScoped = true
 				classification.ModelCooldownReason = reason
+				classification.PreventKeyFallback = reason == CodexUsageFrequencyLimitReason
 				if cooldownUntil.After(now) {
 					classification.ModelCooldownUntil = cooldownUntil
 					classification.HasModelCooldownUntil = true
@@ -491,6 +734,10 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 	// SSE 路径使用 597 承载 HTTP 200 中的错误事件；普通 Codex 错误使用 400/413。
 	if (statusCode == StatusSSEError || statusCode == http.StatusBadRequest || statusCode == http.StatusRequestEntityTooLarge) &&
 		IsContextLengthExceededError(responseBody) {
+		return HTTPResponseClassification{Level: ErrorLevelClient}
+	}
+	// 内容策略拦截与托管生图参数错误同样只取决于请求内容。
+	if (statusCode == StatusSSEError || statusCode == http.StatusBadRequest) && IsRequestContentRejection(statusCode, responseBody) {
 		return HTTPResponseClassification{Level: ErrorLevelClient}
 	}
 
@@ -525,7 +772,7 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 	}
 
 	// Anthropic 429 先区分三类：共享 5h/7d 窗口被拒属于整个凭证；fast 模式缺少
-	// usage credits 属于这次请求（换号也一样，且账号对普通请求仍健康）；其余只冷却模型。
+	// usage credits 只影响当前渠道的 fast 请求；其余只冷却模型。
 	if statusCode == 429 {
 		if anthropicUnifiedWindowRejected(headers) {
 			classification := HTTPResponseClassification{
@@ -540,12 +787,12 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 			}
 			return classification
 		}
-		if anthropicFastModeCreditsRequired(responseBody) {
-			return HTTPResponseClassification{Level: ErrorLevelClient}
+		if AnthropicFastModeCreditsRequired(responseBody) {
+			return HTTPResponseClassification{Level: ErrorLevelCapability}
 		}
 	}
 
-	// 其余 429 无论限流范围如何，都只冷却当前实际模型。
+	// 普通 429 默认冷却实际模型。
 	if statusCode == 429 {
 		level := ErrorLevelKey
 		if headers != nil {
@@ -568,7 +815,7 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 			return classification
 		}
 		if IsTransientCapacityError(responseBody) {
-			if until, ok := parseRateLimitRetryAfter(headers, now); ok {
+			if until, ok := ParseRetryAfter(headers, now); ok {
 				classification.ModelCooldownUntil = until
 				classification.HasModelCooldownUntil = true
 				classification.ModelCooldownReason = "retry_after"
@@ -619,16 +866,19 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 	// 不设固定冷却时长（无法预判质询持续时间），也不设置 ModelScoped（切模型无效）。
 	// 必须排在响应体关键字匹配之前：质询页 HTML 匹配不上任何渠道级特征，
 	// 否则会落到默认的 Key 级，OAuth 渠道下更是既不写 Key 冷却也不写渠道冷却。
-	// 1010 浏览器签名封禁同理，只是边缘返回的是纯文本或 JSON 而非 HTML。
 	if statusCode == http.StatusForbidden || statusCode == http.StatusServiceUnavailable {
-		if isCloudflareChallengeResponse(firstHeaderValueFold(headers, "cf-mitigated"), responseBody) ||
-			(statusCode == http.StatusForbidden && isCloudflareBotBlockResponse(responseBody)) {
+		if isCloudflareChallengeResponse(firstHeaderValueFold(headers, "cf-mitigated"), responseBody) {
 			return HTTPResponseClassification{
 				Level:                 ErrorLevelChannel,
 				PreventKeyFallback:    true,
 				ChannelCooldownReason: "cloudflare_challenge",
 			}
 		}
+	}
+
+	// 1010 拒绝本次请求的客户端签名，不应冷却共享渠道或凭证。
+	if statusCode == http.StatusForbidden && isCloudflareBotBlockResponse(responseBody) {
+		return HTTPResponseClassification{Level: ErrorLevelClient}
 	}
 
 	// 仅分析401和403错误,其他状态码使用标准分类器
@@ -676,6 +926,47 @@ func classifyHTTPResponseWithMetaAt(statusCode int, headers map[string][]string,
 	return HTTPResponseClassification{Level: ErrorLevelKey}
 }
 
+/**
+ * @brief Codex 报告 ChatGPT 订阅共享用量耗尽的错误码。
+ */
+const CodexSubscriptionSharingQuotaCode = "subscription_sharing_usage_limit_exceeded"
+
+/**
+ * @brief 获取 OpenAI 或 Codex 结构化凭证额度错误的冷却原因。
+ * @param body 上游 HTTP、SSE 或 WebSocket 错误 JSON。
+ * @return 账单或订阅共享用量的冷却原因；其他错误返回空字符串。
+ */
+func AccountQuotaErrorReason(body []byte) string {
+	_, reason := accountQuotaError(body)
+	return reason
+}
+
+/**
+ * @brief 识别凭证级额度的错误对象，供 HTTP 状态与冷却时间共同使用。
+ * @param body 上游错误 JSON。
+ * @return 携带额度错误码的对象；未匹配时为零值。
+ * @return 冷却原因；未匹配时为空。
+ */
+func accountQuotaError(body []byte) (gjson.Result, string) {
+	if !gjson.ValidBytes(body) {
+		return gjson.Result{}, ""
+	}
+	root := gjson.ParseBytes(body)
+	for _, quota := range [...]gjson.Result{root, root.Get("error"), root.Get("body.error"), root.Get("response.error")} {
+		code := quota.Get("code").Str
+		switch strings.ToLower(strings.TrimSpace(code)) {
+		case "insufficient_quota", "credit_balance_exhausted":
+			return quota, "billing_quota"
+		case CodexSubscriptionSharingQuotaCode:
+			return quota, CodexSubscriptionSharingQuotaCode
+		}
+		if strings.EqualFold(strings.TrimSpace(quota.Get("type").Str), "insufficient_quota") {
+			return quota, "billing_quota"
+		}
+	}
+	return gjson.Result{}, ""
+}
+
 // IsTransientCapacityError recognizes structured turn/model admission failures.
 // An explicit unrelated code wins over capacity wording in the message.
 func IsTransientCapacityError(body []byte) bool {
@@ -718,10 +1009,102 @@ func IsTransientCapacityError(body []byte) bool {
 	return false
 }
 
-func parseRateLimitRetryAfter(headers map[string][]string, now time.Time) (time.Time, bool) {
+/**
+ * @brief 解析 Retry-After 秒数或 HTTP 日期，不接受溢出、非正秒数或无效日期。
+ * @param headers 上游响应头，名称不区分大小写。
+ * @param now 相对秒数的起算时间。
+ * @return 恢复时间；无效值为零，已过期的合法日期仍返回原日期。
+ * @return 恢复时间严格晚于 now 时为 true，否则为 false。
+ */
+func ParseRetryAfter(headers map[string][]string, now time.Time) (time.Time, bool) {
+	return parseRetryAfter(headers, now, false)
+}
+
+/**
+ * @brief 读取 Retry-After 秒数或 HTTP 日期，保留明确要求立即重试的 0。
+ * @param headers 上游响应头，名称不区分大小写。
+ * @param now 相对秒数的起算时间。
+ * @return 恢复时间；字段缺失、秒数无效或溢出时为空。
+ * @return 合法的非负秒数或未来日期返回 true。
+ */
+func ParseRetryAfterHint(headers map[string][]string, now time.Time) (time.Time, bool) {
+	return parseRetryAfter(headers, now, true)
+}
+
+/**
+ * @brief 获取独立 API Key 遇到有效 429 时的冷却截止时间。
+ * @param headers 上游响应头。
+ * @param body 上游错误正文。
+ * @param now 相对延迟的起算时间。
+ * @return 上游明确给出的恢复时间（含立即重试）；缺失或晚于 now 加最长限流窗口时为 now 后一分钟。
+ * @details Key 冷却只会被更晚的截止时间覆盖，超长提示（毫秒时间戳、异常 Retry-After）
+ * 一旦写入便无法被后续短冷却纠正，因此按无效提示处理。
+ */
+func APIKeyRateLimitUntil(headers map[string][]string, body []byte, now time.Time) time.Time {
+	if until := apiKeyRateLimitHint(headers, body, now); until.Sub(now) <= anthropicMaxRateLimitWindow {
+		return until
+	}
+	return now.Add(time.Minute)
+}
+
+/**
+ * @brief 按优先级提取独立 API Key 429 的上游恢复时间提示。
+ * @param headers 上游响应头。
+ * @param body 上游错误正文。
+ * @param now 相对延迟的起算时间。
+ * @return 上游明确给出的恢复时间（含立即重试），不限上限；缺失时为 now 后一分钟。
+ */
+func apiKeyRateLimitHint(headers map[string][]string, body []byte, now time.Time) time.Time {
+	if until, ok := ParseResetTimeFrom1308Error(body); ok && until.After(now) {
+		return until
+	}
+	quotaErr, _ := parseStructuredQuotaError(body)
+	if until, ok := parseStructuredCooldownUntil(quotaErr, now); ok {
+		return until
+	}
+	if until, _, _, ok := parseStructuredQuotaCooldown(quotaErr, now, false); ok && until.After(now) {
+		return until
+	}
+	message := quotaErr.message
+	if message == "" && !json.Valid(body) {
+		message = string(body)
+	}
+	if until, ok := parseGoogleMessageRetryAt(message, now, true); ok {
+		return until
+	}
+	if until, ok := parseRetryAfterSecondsCooldownUntil(message, now); ok {
+		return until
+	}
+	if until, ok := parseTryAgainInCooldownUntil(message, now); ok {
+		return until
+	}
+	if anthropicUnifiedWindowRejected(headers) {
+		if until, ok := anthropicRejectedWindowReset(headers, now); ok {
+			return until
+		}
+	} else if !anthropicPerMinuteRateLimit(headers, body) {
+		if until, ok := parseAnthropicRateLimitReset(headers, now); ok {
+			return until
+		}
+	}
+	if until, ok := ParseRetryAfterHint(headers, now); ok {
+		return until
+	}
+	return now.Add(time.Minute)
+}
+
+/**
+ * @brief 在保留原有未来时间判断的同时支持允许显式零秒的提供商。
+ * @param headers 上游响应头。
+ * @param now 起算时间。
+ * @param allowZero 是否接受明确的零秒数。
+ * @return 恢复时间；无效时为空。
+ * @return 是否可采用该提示。
+ */
+func parseRetryAfter(headers map[string][]string, now time.Time, allowZero bool) (time.Time, bool) {
 	value := strings.TrimSpace(firstHeaderValueFold(headers, "Retry-After"))
 	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
-		if seconds > 0 && seconds <= int64((1<<63-1)/time.Second) {
+		if (seconds > 0 || allowZero && seconds == 0) && seconds <= int64((1<<63-1)/time.Second) {
 			return now.Add(time.Duration(seconds) * time.Second), true
 		}
 		return time.Time{}, false
@@ -792,6 +1175,28 @@ func classifyRateLimitError(headers map[string][]string, responseBody []byte) Er
 
 	// 4. 默认标记为窄域限流；冷却仍只作用于当前模型
 	return ErrorLevelKey
+}
+
+/**
+ * @brief 仅在 Fable 独立周窗口明确拒绝请求时解析该窗口的重置时间。
+ * @param headers Anthropic 上游响应头。
+ * @param now 判断重置时间是否有效的基准。
+ * @return 可用的重置时间，无法确认时返回零值。
+ */
+func AnthropicFableQuotaReset(headers map[string][]string, now time.Time) time.Time {
+	if !strings.EqualFold(firstHeaderValueFold(headers, "Anthropic-Ratelimit-Unified-7d_oi-Status"), "rejected") {
+		return time.Time{}
+	}
+	const reset = "Anthropic-Ratelimit-Unified-7d_oi-Reset"
+	if value := firstHeaderValueFold(headers, reset); value != "" {
+		until, _ := anthropicRateLimitDeadline(headers, reset, value, now)
+		return until
+	}
+	if !strings.EqualFold(firstHeaderValueFold(headers, "Anthropic-Ratelimit-Unified-Representative-Claim"), "seven_day_overage_included") {
+		return time.Time{}
+	}
+	until, _ := parseAnthropicRateLimitReset(headers, now)
+	return until
 }
 
 func parseAnthropicRateLimitReset(headers map[string][]string, now time.Time) (time.Time, bool) {
@@ -889,7 +1294,7 @@ func anthropicOverageOnlyRejection(headers map[string][]string, status5h, status
 	case allowed(status5h) && allowed(status7d):
 		return true
 	case allowed(status7d) && status5h == "":
-		return healthy("5h")
+		return len(headerValuesFold(headers, "Anthropic-Ratelimit-Unified-5h-Utilization")) == 0 || healthy("5h")
 	case allowed(status5h) && status7d == "":
 		return healthy("7d")
 	case status5h == "" && status7d == "" && strings.Contains(claim, "overage"):
@@ -935,9 +1340,12 @@ func upstreamErrorMessageLower(body []byte) string {
 	return strings.ToLower(message)
 }
 
-// anthropicFastModeCreditsRequired 识别 fast 模式缺少 usage credits 的拒绝。
-// 真正的限流从不提 fast，因此不会误伤普通 429。
-func anthropicFastModeCreditsRequired(body []byte) bool {
+/**
+ * @brief 判断上游是否因缺少额度而拒绝 Fast 档位。
+ * @param body 上游响应正文。
+ * @return 后续尝试需要保留 Fast 档位时返回 true。
+ */
+func AnthropicFastModeCreditsRequired(body []byte) bool {
 	message := upstreamErrorMessageLower(body)
 	return strings.Contains(message, "fast request rejected") ||
 		(strings.Contains(message, "fast") &&
@@ -945,7 +1353,7 @@ func anthropicFastModeCreditsRequired(body []byte) bool {
 }
 
 // requestRejectedClassification 是 400/413 的通用兜底：当前模型/上游拒绝这份请求，
-// 响应体里没有凭证、配额、上下文或连接槽等更具体的信号。
+// 响应体里没有凭证、配额、上下文或连接寿命等更具体的信号。
 var requestRejectedClassification = HTTPResponseClassification{Level: ErrorLevelKey, ModelScoped: true}
 
 // IsGenericRequestRejection 判断 400 是否只落到通用兜底分类。Key/凭证终态、
@@ -1003,20 +1411,27 @@ func classifySSEError(responseBody []byte) ErrorLevel {
 	}
 }
 
-// WebsocketConnectionLimitCode 是上游 WebSocket 并发连接数超限的错误码。
+/**
+ * @brief 上游 WebSocket 单条连接达到寿命上限（60 分钟）的错误码
+ */
 const WebsocketConnectionLimitCode = "websocket_connection_limit_reached"
 
-// websocketErrorProbe 只解析判定连接数超限所需的字段。
-// error 既可能是对象也可能是字符串，用 RawMessage 兜住两种形态。
+/**
+ * @brief 只解析判定连接寿命到期所需的字段
+ * @details error 既可能是对象也可能是字符串，用 RawMessage 兜住两种形态。
+ */
 type websocketErrorProbe struct {
 	Code  any             `json:"code"`
 	Error json.RawMessage `json:"error"`
 }
 
-// IsWebsocketConnectionLimitError 判断响应体是否为上游 WebSocket 并发连接槽耗尽。
-//
-// 这不是渠道/Key/模型故障，而是瞬时资源竞争：既有 Key 完全健康，
-// 落到默认分类会被误判成 Key 级错误并触发指数退避冷却。
+/**
+ * @brief 判断响应体是否为上游 WebSocket 单条连接达到寿命上限（60 分钟）
+ * @param responseBody 上游错误响应体或 WebSocket 错误帧
+ * @return 顶层 code、字符串 error 或 error.type/error.code 为该错误码时返回 true
+ * @details 这不是渠道/Key/模型故障：新建连接即可继续，既有 Key 完全健康，
+ * 落到默认分类会被误判成 Key 级错误并触发指数退避冷却。
+ */
 func IsWebsocketConnectionLimitError(responseBody []byte) bool {
 	if len(responseBody) == 0 {
 		return false
@@ -1053,7 +1468,17 @@ func isWebsocketConnectionLimitValue(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), WebsocketConnectionLimitCode)
 }
 
-func parseStructuredQuotaCooldown(quotaErr structuredQuotaError, now time.Time) (time.Time, string, ErrorLevel, bool) {
+/**
+ * @brief 解释已知提供商配额错误的恢复时间和作用域。
+ * @param quotaErr 上游配额错误字段。
+ * @param now 相对延迟的起算时间。
+ * @param allowInferred 是否保留提供商规则中根据错误码推断的窗口。
+ * @return 恢复时间；模型冷却缺少时间或规则未命中时为零值。
+ * @return 规则原因；规则未命中时为空。
+ * @return 冷却的错误级别；规则未命中时为 ErrorLevelNone。
+ * @return 识别到可应用的规则时为 true。
+ */
+func parseStructuredQuotaCooldown(quotaErr structuredQuotaError, now time.Time, allowInferred bool) (time.Time, string, ErrorLevel, bool) {
 	code := quotaErr.code
 	message := quotaErr.message
 	messageUpper := strings.ToUpper(message)
@@ -1061,7 +1486,7 @@ func parseStructuredQuotaCooldown(quotaErr structuredQuotaError, now time.Time) 
 	switch {
 	case code == "6004":
 		if until, ok := parseCodexUsageFrequencyLimitCooldown(message, now); ok {
-			return until, codexUsageFrequencyLimitReason, ErrorLevelKey, true
+			return until, CodexUsageFrequencyLimitReason, ErrorLevelKey, true
 		}
 		return time.Time{}, "", ErrorLevelNone, false
 	case code == "MODEL_COOLDOWN":
@@ -1073,7 +1498,7 @@ func parseStructuredQuotaCooldown(quotaErr structuredQuotaError, now time.Time) 
 		if until, ok := parseStructuredCooldownUntil(quotaErr, now); ok {
 			return until, "RESOURCE_EXHAUSTED", ErrorLevelKey, true
 		}
-		if until, ok := parseRetryInCooldownUntil(message, now); ok {
+		if until, ok := parseGoogleMessageRetryAt(message, now, false); ok {
 			return until, "RESOURCE_EXHAUSTED_RETRY_IN", ErrorLevelKey, true
 		}
 		return time.Time{}, "", ErrorLevelNone, false
@@ -1085,13 +1510,15 @@ func parseStructuredQuotaCooldown(quotaErr structuredQuotaError, now time.Time) 
 		}
 		// 没有精确 reset 时沿用滚动 24 小时窗口；分类出口按上游是否
 		// 明确命名模型区分模型额度和整个凭证的共享额度。
-		return now.Add(xaiFreeUsageExhaustedCooldown), "XAI_FREE_USAGE_EXHAUSTED", ErrorLevelChannel, true
-	case code == "API_KEY_QUOTA_EXHAUSTED":
+		if allowInferred {
+			return now.Add(xaiFreeUsageExhaustedCooldown), "XAI_FREE_USAGE_EXHAUSTED", ErrorLevelChannel, true
+		}
+	case allowInferred && code == "API_KEY_QUOTA_EXHAUSTED":
 		return now.Add(30 * time.Minute), "API_KEY_QUOTA_EXHAUSTED", ErrorLevelKey, true
-	case code == "FREE_TIER_BUDGET_EXCEEDED" || strings.Contains(messageUpper, "FREE_TIER_BUDGET_EXCEEDED"):
+	case allowInferred && (code == "FREE_TIER_BUDGET_EXCEEDED" || strings.Contains(messageUpper, "FREE_TIER_BUDGET_EXCEEDED")):
 		return now.Add(30 * time.Minute), "FREE_TIER_BUDGET_EXCEEDED", ErrorLevelKey, true
-	case code == "DAILY_LIMIT_EXCEEDED" ||
-		(code == "USAGE_LIMIT_EXCEEDED" && strings.Contains(messageUpper, "DAILY_LIMIT_EXCEEDED")):
+	case allowInferred && (code == "DAILY_LIMIT_EXCEEDED" ||
+		(code == "USAGE_LIMIT_EXCEEDED" && strings.Contains(messageUpper, "DAILY_LIMIT_EXCEEDED"))):
 		return nextLocalMidnight(now), "DAILY_LIMIT_EXCEEDED", ErrorLevelKey, true
 	case code == "GLOBAL_FIXED_WINDOW_QUOTA_EXHAUSTED":
 		if until, ok := parseGlobalFixedWindowQuotaCooldownUntil(message, now); ok {
@@ -1119,22 +1546,37 @@ func parseStructuredQuotaCooldown(quotaErr structuredQuotaError, now time.Time) 
 			return until, "INFERENCE_CAP_ERROR", ErrorLevelKey, true
 		}
 		return time.Time{}, "", ErrorLevelNone, false
-	case code == "USAGE_LIMIT_REACHED":
+	case code == UsageLimitReachedReason:
 		// 上游 usage limit（如 Claude Plus 计划限额），优先用 resets_in_seconds / resets_at
 		if until, ok := parseStructuredCooldownUntil(quotaErr, now); ok {
-			return until, "USAGE_LIMIT_REACHED", ErrorLevelKey, true
+			return until, code, ErrorLevelKey, true
 		}
 		// 没有精确重置时间，默认30分钟
-		return now.Add(30 * time.Minute), "USAGE_LIMIT_REACHED", ErrorLevelKey, true
-	default:
-		return time.Time{}, "", ErrorLevelNone, false
+		if allowInferred {
+			return now.Add(30 * time.Minute), code, ErrorLevelKey, true
+		}
 	}
+	return time.Time{}, "", ErrorLevelNone, false
 }
 
+/**
+ * @brief 读取配额错误的代码、文案与结构化重置字段。
+ * @param responseBody 上游错误 JSON；顶层无 error 时读取 Responses 失败事件的 response.error。
+ * @return 解析出的配额错误字段，无有效 JSON 时为零值。
+ * @return 包含错误码、文案或状态时为 true。
+ */
 func parseStructuredQuotaError(responseBody []byte) (structuredQuotaError, bool) {
 	var errResp structuredQuotaErrorResponse
 	if err := json.Unmarshal(responseBody, &errResp); err != nil {
 		return structuredQuotaError{}, false
+	}
+	if len(errResp.Error) == 0 && len(errResp.Response) != 0 {
+		var response struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(errResp.Response, &response) == nil {
+			errResp.Error = response.Error
+		}
 	}
 
 	message := errResp.Message
@@ -1196,6 +1638,12 @@ func parseStructuredQuotaError(responseBody []byte) (structuredQuotaError, bool)
 	return parsed, parsed.code != "" || parsed.message != "" || parsed.status != ""
 }
 
+/**
+ * @brief 从 Google 错误详情补全未收到的模型与配额恢复提示。
+ * @param parsed 正在归一的错误内容。
+ * @param details 当前错误信封的 RPC 详情。
+ * @note 修改 parsed，优先保留先出现的有效时长。
+ */
 func mergeStructuredQuotaDetails(parsed *structuredQuotaError, details []structuredQuotaErrorDetail) {
 	if parsed == nil {
 		return
@@ -1208,12 +1656,28 @@ func mergeStructuredQuotaDetails(parsed *structuredQuotaError, details []structu
 			parsed.quotaResetTimeStamp = strings.TrimSpace(detail.Metadata.QuotaResetTimeStamp)
 		}
 		if parsed.quotaResetDelay == "" {
-			parsed.quotaResetDelay = strings.TrimSpace(detail.Metadata.QuotaResetDelay)
+			parsed.quotaResetDelay = googleRetryDelayField(detail.Metadata.QuotaResetDelay, detail.Metadata.QuotaResetDelaySnake)
 		}
-		if parsed.quotaResetTimeStamp != "" && parsed.quotaResetDelay != "" && parsed.model != "" {
-			return
+		if parsed.retryDelay == "" {
+			parsed.retryDelay = googleRetryDelayField(detail.RetryDelay, detail.RetryDelaySnake)
 		}
 	}
+}
+
+/**
+ * @brief Select a valid Google duration from its two ProtoJSON field spellings.
+ * @param camel Duration in the lower camel case field.
+ * @param snake Duration in the protobuf field.
+ * @return First valid normalized duration including explicit zero, or empty when neither is usable.
+ */
+func googleRetryDelayField(camel, snake string) string {
+	for _, v := range []string{camel, snake} {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			return v
+		}
+	}
+	return ""
 }
 
 // ExtractUpstreamErrorCodeAndMessage returns the canonical error code and message
@@ -1258,8 +1722,15 @@ func structuredScalarString(value any) string {
 	}
 }
 
+/**
+ * @brief 解析结构化配额重置时间或重试延迟。
+ * @param quotaErr 上游配额错误字段。
+ * @param now 相对延迟的起算时间。
+ * @return 未来的恢复时间；未提供有效时间时为零值。
+ * @return 识别到有效截止时间时为 true。
+ */
 func parseStructuredCooldownUntil(quotaErr structuredQuotaError, now time.Time) (time.Time, bool) {
-	if quotaErr.resetSeconds > 0 {
+	if quotaErr.resetSeconds > 0 && quotaErr.resetSeconds <= int64((1<<63-1)/time.Second) {
 		return now.Add(time.Duration(quotaErr.resetSeconds) * time.Second), true
 	}
 
@@ -1285,8 +1756,8 @@ func parseStructuredCooldownUntil(quotaErr structuredQuotaError, now time.Time) 
 		}
 	}
 
-	if quotaErr.quotaResetDelay != "" {
-		duration, err := time.ParseDuration(quotaErr.quotaResetDelay)
+	for _, delay := range [...]string{quotaErr.retryDelay, quotaErr.quotaResetDelay} {
+		duration, err := time.ParseDuration(delay)
 		if err == nil && duration > 0 {
 			return now.Add(duration), true
 		}
@@ -1326,27 +1797,62 @@ func parseCodexUsageFrequencyLimitCooldown(message string, now time.Time) (time.
 	return until, true
 }
 
-func parseRetryInCooldownUntil(message string, now time.Time) (time.Time, bool) {
+/**
+ * @brief 读取 Google 错误正文给出的配额恢复日期或延迟。
+ * @param body 上游错误 JSON。
+ * @param now 相对延迟的起算时间。
+ * @return 恢复时间；无有效提示时为空。
+ * @return 有明确计时提示时为 true，含显式零秒。
+ */
+func GoogleRateLimitRetryAt(body []byte, now time.Time) (time.Time, bool) {
+	quota, _ := parseStructuredQuotaError(body)
+	if until, ok := parseStructuredCooldownUntil(quota, now); ok {
+		return until, true
+	}
+	for _, raw := range []string{quota.retryDelay, quota.quotaResetDelay} {
+		if delay, err := time.ParseDuration(raw); err == nil && delay >= 0 {
+			return now.Add(delay), true
+		}
+	}
+	return parseGoogleMessageRetryAt(quota.message, now, true)
+}
+
+/**
+ * @brief 解析 Google 错误中明确给出的 retry in 时长。
+ * @param message 上游错误文案。
+ * @param now 相对延迟的起算时间。
+ * @param allowZero 是否允许显式零秒。
+ * @return 恢复时间；无有效提示时为空。
+ * @return 有可采用的时长时为 true。
+ */
+func parseGoogleMessageRetryAt(message string, now time.Time, allowZero bool) (time.Time, bool) {
 	matches := retryInDurationRegex.FindStringSubmatch(message)
 	if matches == nil {
 		return time.Time{}, false
 	}
 
 	duration, err := time.ParseDuration(matches[1])
-	if err != nil || duration <= 0 {
+	if err != nil || duration < 0 || (!allowZero && duration == 0) {
 		return time.Time{}, false
 	}
 	return now.Add(duration), true
 }
 
+/**
+ * @brief 读取上游文案明确给出的 Retry after … seconds 延迟。
+ * @param message 上游错误文案。
+ * @param now 相对延迟的起算时间。
+ * @return 未来的恢复时间；未提供有效延迟时为零值。
+ * @return 含有效正秒数时为 true。
+ */
 func parseRetryAfterSecondsCooldownUntil(message string, now time.Time) (time.Time, bool) {
 	matches := retryAfterSecondsRegex.FindStringSubmatch(message)
 	if matches == nil {
 		return time.Time{}, false
 	}
 
-	seconds, err := strconv.Atoi(matches[1])
-	if err != nil || seconds <= 0 {
+	seconds, err := strconv.ParseInt(matches[1], 10, 64)
+	if err != nil || seconds <= 0 || seconds > int64((1<<63-1)/time.Second) {
 		return time.Time{}, false
 	}
 	return now.Add(time.Duration(seconds) * time.Second), true
@@ -1531,6 +2037,27 @@ func ShouldFallbackProtocol(statusCode int, responseBody []byte) bool {
 	}
 }
 
+/**
+ * @brief 识别 Sub2API 拒绝当前 Key 所属分组使用 Messages 的错误。
+ * @param statusCode 上游 HTTP 状态码。
+ * @param responseBody 上游错误响应体。
+ * @return 仅当状态、错误类型和消息匹配分组拒绝时返回 true。
+ */
+func IsMessagesDispatchForbidden(statusCode int, responseBody []byte) bool {
+	if statusCode != http.StatusForbidden {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(responseBody, &payload) == nil &&
+		payload.Error.Type == "permission_error" &&
+		payload.Error.Message == "This group does not allow /v1/messages dispatch"
+}
+
 func isUnsupportedProtocolRequest(responseBody []byte) bool {
 	var payload struct {
 		Error struct {
@@ -1591,16 +2118,17 @@ func isCloudflareChallengeResponse(cfMitigated string, responseBody []byte) bool
 	return isCloudflareBlockPage(responseBody)
 }
 
-// isCloudflareBotBlockResponse 识别 Cloudflare 1010（browser_signature_banned）边缘拦截
-// （对齐 sub2api e0fa4b94f）：纯文本 `error code: 1010`，或 JSON 中 cloudflare_error=true
-// 且 code/error_code 为 1010，或 error_name=browser_signature_banned。普通 JSON 里的
-// code 1010 与正文提到 1010 都不算，避免把上游业务错误误判为边缘拦截。
+/**
+ * @brief 识别 Cloudflare 1010 浏览器签名拒绝。
+ * @param responseBody 上游响应正文。
+ * @return 正文匹配完整纯文本标记，或包含明确的 Cloudflare 1010 JSON 标识时为 true。
+ */
 func isCloudflareBotBlockResponse(responseBody []byte) bool {
 	var payload any
 	if json.Unmarshal(responseBody, &payload) == nil {
 		return containsCloudflareBotBlock(payload)
 	}
-	return strings.Contains(strings.ToLower(string(responseBody)), "error code: 1010")
+	return strings.EqualFold(strings.TrimSpace(string(responseBody)), "error code: 1010")
 }
 
 func containsCloudflareBotBlock(value any) bool {
@@ -1701,21 +2229,13 @@ func ParseResetTimeFrom1308Error(responseBody []byte) (time.Time, bool) {
 	return resetTime, true
 }
 
-// ClassifyError 统一错误分类器（网络错误+HTTP错误）
-// 将proxy_util.go中的classifyError和classifyErrorByString整合到此处
-//
-// 参数:
-//   - err: 错误对象（可能是context错误、网络错误、或其他错误）
-//
-// 返回:
-//   - statusCode: HTTP状态码（或内部错误码）
-//   - errorLevel: 错误级别（Key级/渠道级/客户端级）
-//   - shouldRetry: 是否应该重试
-//
-// 设计原则（DRY+SRP）:
-//   - 统一入口处理所有错误分类
-//   - 消除proxy_util.go中的重复逻辑
-//   - 分层设计：快速路径（context错误）→ 网络错误 → 字符串匹配
+/**
+ * @brief 将传输、取消或请求语义错误归类为代理状态和换渠决策。
+ * @param err 本次转发错误；nil 表示成功。
+ * @return HTTP 状态码或能保留超时阶段的内部状态码。
+ * @return 冷却错误级别；err 为 nil 时返回 ErrorLevelNone。
+ * @return 出站故障允许重试时为 true；本地取消和客户端请求错误为 false。
+ */
 func ClassifyError(err error) (statusCode int, errorLevel ErrorLevel, shouldRetry bool) {
 	if err == nil {
 		return 200, ErrorLevelNone, false
@@ -1753,15 +2273,18 @@ func ClassifyError(err error) (statusCode int, errorLevel ErrorLevel, shouldRetr
 	}
 
 	// 快速路径4：检测net.Error的超时场景
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if netErr, ok := errors.AsType[net.Error](err); ok {
 		if netErr.Timeout() {
 			return 504, ErrorLevelChannel, true // Gateway Timeout，可重试
 		}
 	}
 
-	// 慢速路径：回退到字符串匹配
-	return classifyErrorByString(err.Error())
+	// http.Client.Do 用 *url.Error 包装出站错误，broken pipe 表示上游连接断开。
+	// 下游写入断开时按客户端取消处理。
+	if _, upstream := errors.AsType[*url.Error](err); !upstream && strings.Contains(strings.ToLower(err.Error()), "broken pipe") {
+		return StatusClientClosedRequest, ErrorLevelClient, false
+	}
+	return http.StatusBadGateway, ErrorLevelChannel, true
 }
 
 // IsModelScopedNetworkError 判断网络错误是否只应冷却当前实际模型。
@@ -1796,38 +2319,4 @@ func isModelScopedNetworkErrorText(errLower string) bool {
 		strings.Contains(errLower, "stream error:") ||
 		strings.Contains(errLower, "empty response") ||
 		strings.Contains(errLower, "connection timeout")
-}
-
-// classifyErrorByString 通过字符串匹配分类网络错误
-// 从proxy_util.go迁移，作为ClassifyError的私有辅助函数
-func classifyErrorByString(errStr string) (int, ErrorLevel, bool) {
-	errLower := strings.ToLower(errStr)
-
-	// broken pipe - 客户端主动断开连接，完全不重试
-	if strings.Contains(errLower, "broken pipe") {
-		return 499, ErrorLevelClient, false
-	}
-
-	// 模型生成链路故障：状态仍记为 502/504，但冷却作用域由调用方收窄到模型。
-	if isModelScopedNetworkErrorText(errLower) {
-		return 502, ErrorLevelChannel, true
-	}
-
-	// Connection refused - 应该重试其他渠道
-	if strings.Contains(errLower, "connection refused") {
-		return 502, ErrorLevelChannel, true
-	}
-
-	// 其他常见的网络连接错误也应该重试
-	if strings.Contains(errLower, "no such host") ||
-		strings.Contains(errLower, "host unreachable") ||
-		strings.Contains(errLower, "network unreachable") ||
-		strings.Contains(errLower, "no route to host") {
-		return 502, ErrorLevelChannel, true
-	}
-
-	// 使用负值错误码，避免与HTTP状态码混淆
-	// 其他网络错误 - 可以重试
-	// 对外/日志统一使用标准HTTP语义：502 Bad Gateway
-	return 502, ErrorLevelChannel, true
 }

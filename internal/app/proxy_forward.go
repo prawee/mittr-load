@@ -3,30 +3,43 @@ package app
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"ccLoad/internal/accioauth"
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/config"
 	"ccLoad/internal/cooldown"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
+	"ccLoad/internal/privacy"
 	"ccLoad/internal/protocol"
+	cliproxycommon "ccLoad/internal/protocol/cliproxy/common"
 	"ccLoad/internal/protocol/cliproxy/signature"
+	"ccLoad/internal/protocol/cliproxy/thinking"
+	cliproxyutil "ccLoad/internal/protocol/cliproxy/util"
+	"ccLoad/internal/qoderauth"
 	"ccLoad/internal/util"
 	"ccLoad/internal/xaiauth"
-	"ccLoad/internal/zedauth"
+	"ccLoad/internal/zaiauth"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/bytedance/sonic"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -199,8 +212,20 @@ func classifySSEPrefix(prefix []byte) (matched, needMore bool) {
 // 请求构建和转发
 // ============================================================================
 
-// buildProxyRequest 构建上游代理请求（统一处理URL、Header、认证）
-// 从proxy.go提取，遵循SRP原则
+/**
+ * @brief 按渠道 URL、协议和认证规则构造可发送的上游请求。
+ * @param reqCtx 已解析的下游请求及协议转换上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param apiKey 本次选定的 API Key 或提供商认证材料。
+ * @param method 出站 HTTP 方法。
+ * @param body 已转换或待按上游规则补充的请求体字节。
+ * @param hdr 下游请求头，用于按代理规则复制。
+ * @param rawQuery 不含问号的原始查询串。
+ * @param requestPath 原始请求路径，用于协议路由。
+ * @param baseURL 本次选定的上游根地址或完整端点。
+ * @return 返回完成认证与头规则处理的请求；URL、协议转换或请求构造失败返回错误。
+ * @note 可能更新请求上下文中的转换结果；Loomy 官方认证头在自定义头之后写入。
+ */
 func (s *Server) buildProxyRequest(
 	reqCtx *requestContext,
 	cfg *model.Config,
@@ -222,26 +247,38 @@ func (s *Server) buildProxyRequest(
 	if len(callerBody) == 0 {
 		callerBody = body
 	}
-	callerBodyIsAnthropic := reqCtx == nil || !reqCtx.transformPlan.NeedsTransform
+	callerProtocol := upstreamProtocol
+	if reqCtx != nil && reqCtx.transformPlan.NeedsTransform {
+		callerProtocol = reqCtx.transformPlan.ClientProtocol
+	}
 	var callerWire anthropicCallerWire
 	if isAnthropicMessagesRequest(upstreamProtocol, requestPath) || isAnthropicCountTokensRequest(upstreamProtocol, requestPath) {
-		callerWire = classifyAnthropicRequestCallerWire(callerBody, hdr, upstreamProtocol, requestPath, callerBodyIsAnthropic)
+		callerWire = classifyAnthropicRequestCallerWire(callerBody, hdr, upstreamProtocol, requestPath, callerProtocol == protocol.Anthropic)
 	}
 	callerOwnsAnthropicWire := callerWire.ownsWire()
 	var oauthFingerprint *anthropicOAuthFingerprint
 	if cfg.UsesAnthropicOAuth() {
-		fingerprintSource := http.Header(nil)
+		var fingerprintSource http.Header
 		if callerWire.nativeClaudeCode {
 			fingerprintSource = hdr
 		}
+		// Retries retain the original headers: software selection is pure and
+		// never depends on another request's cached software versions.
 		oauthFingerprint = s.getAnthropicOAuthFingerprint(reqCtx.ctx, cfg, fingerprintSource)
 	}
 	// 上游 URL 在 body 最终化前解析，供旧版 Haiku helper 的 CCH 策略使用。
 	xaiResponsesRequest := isXAIOAuthResponsesRequest(cfg, upstreamProtocol, requestPath)
 	upstreamQuery := upstreamQueryForAttempt(reqCtx, rawQuery)
 	upstreamURL := buildUpstreamURL(baseURL, requestPath, upstreamQuery)
+	var decisionProvider string
 	if upstreamProtocol == protocol.SystemOne {
-		upstreamURL = systemOneURL(baseURL)
+		decisionProvider = reasoningProvider(reqCtx.transformPlan.RequestModel())
+		upstreamURL = reasoningDecisionURL(baseURL, decisionProvider)
+		var err error
+		body, reqCtx.decision, err = translateSystemOneRequest(body, decisionProvider)
+		if err != nil {
+			return nil, &protocol.RequestTranslationError{From: protocol.SystemOne, To: upstreamProtocol, Err: err}
+		}
 	}
 	if !isOpenCodeAPIKeyEndpoint(cfg, baseURL) && (isAnthropicClaudeCodeMessagesRequest(cfg, upstreamProtocol, requestPath) ||
 		isAnthropicCountTokensRequest(upstreamProtocol, requestPath)) {
@@ -281,21 +318,51 @@ func (s *Server) buildProxyRequest(
 			body = deleteJSONPath(body, "metadata.user_id")
 		}
 	}
+	if (cfg.UsesAnthropicOAuth() || cfg.GetAuthType() == model.AuthTypeAPIKey) &&
+		(isAnthropicMessagesRequest(upstreamProtocol, requestPath) || isAnthropicCountTokensRequest(upstreamProtocol, requestPath)) {
+		owner := sha256.Sum256([]byte(apiKey))
+		if cfg.UsesAnthropicOAuth() {
+			credential, err := anthropicauth.ParseCredential([]byte(cfg.OAuthCredential))
+			if err == nil {
+				owner = anthropicAdvisorOAuthOwner(credential)
+			}
+		}
+		advisor := &anthropicAdvisorAttempt{store: &s.anthropicAdvisors, caller: channelRestrictionTokenFromContext(reqCtx.ctx), owner: owner}
+		body = advisor.stripForeign(body)
+		if isAnthropicMessagesRequest(upstreamProtocol, requestPath) {
+			reqCtx.advisor = advisor
+		}
+	}
 	var thinkingOmitStrategy string
+	var thinkingLevel thinking.ThinkingLevel
+	var generatedThinkingBudget int64
+	if reqCtx != nil && !reqCtx.replayBodyRulesApplied && callerProtocol == protocol.Anthropic &&
+		isAnthropicMessagesRequest(upstreamProtocol, requestPath) {
+		_, suffix, _ := model.ParseThinkingSuffix(reqCtx.transformPlan.RequestedModel)
+		thinkingLevel = suffix.Level
+		if thinkingLevel != "" {
+			generatedThinkingBudget = gjson.GetBytes(body, "thinking.budget_tokens").Int()
+		}
+	}
 	body, thinkingOmitStrategy, err = s.prepareTranslatedUpstreamBody(
 		cfg, upstreamProtocol, requestPath, requestModel, body, sourceBody, apiKey, hdr,
 		reqCtx != nil && reqCtx.anthropicClaudeCodeWire, parsedUpstreamURL,
 		reqCtx != nil && reqCtx.replayBodyRulesApplied,
-		callerBodyIsAnthropic,
+		callerProtocol,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if reqCtx != nil {
 		reqCtx.anthropicThinkingOmitStrategy = thinkingOmitStrategy
+		if generatedThinkingBudget > 0 {
+			if body, err = finalizeAnthropicManualThinkingLevel(body, generatedThinkingBudget, thinkingLevel, requestModel); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if vertexWire {
-		body = prepareVertexRequestBody(body, reqCtx != nil && reqCtx.transformPlan.ClientProtocol == protocol.Codex)
+		body = prepareVertexRequestBody(body, callerProtocol)
 	} else if upstreamProtocol == protocol.Gemini && !cfg.UsesAntigravityOAuth() && isGeminiAPIURL(parsedUpstreamURL) {
 		body = signature.SanitizeVertexSignaturesForNonVertex(body, "contents")
 	}
@@ -318,8 +385,8 @@ func (s *Server) buildProxyRequest(
 		if err != nil {
 			return nil, err
 		}
-		if callerWire.nativeClaudeCode && oauthFingerprint != nil {
-			body = syncAnthropicOAuthBillingVersion(body, oauthFingerprint.UserAgent)
+		if oauthFingerprint != nil {
+			body = syncAnthropicOAuthBillingIdentity(body, oauthFingerprint.UserAgent, hdr, callerWire.nativeClaudeCode, parsedUpstreamURL)
 		}
 	}
 	if xaiResponsesRequest {
@@ -337,9 +404,23 @@ func (s *Server) buildProxyRequest(
 		// Complete replay and incremental WS bodies must share the same aliases.
 		body, reqCtx.openCodeResponses = prepareOpenCodeResponsesRequest(parsedUpstreamURL, upstreamProtocol, requestPath, body, reqCtx.openCodeResponses)
 	}
-	body, err = refreshAnthropicCallerCCH(body, callerBody, callerWire)
-	if err != nil {
-		return nil, err
+	// Channel rules and wire repairs may introduce new text. Mask their final
+	// result before signing, compression, debug capture or either transport.
+	if reqCtx != nil && !isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath) {
+		body, err = maskPrivacyBodyFromContext(reqCtx.ctx, body, hdr.Get("Content-Type"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if isCodeBuddyChatRequest(cfg, upstreamProtocol) {
+		body = s.codeBuddyCommas.apply(cfg, parsedUpstreamURL, body)
+	}
+	// ZAI 在选择套餐后执行最终隐私/CCH，其他渠道仍在原位置处理。
+	if !isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath) {
+		body, err = refreshAnthropicCallerCCH(body, callerBody, callerWire)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	anthropicClaudeCodeWire := isAnthropicClaudeCodeMessagesRequest(cfg, upstreamProtocol, requestPath) && !isOpenCodeAPIKeyEndpoint(cfg, parsedUpstreamURL.String())
@@ -350,32 +431,17 @@ func (s *Server) buildProxyRequest(
 	}
 
 	// 1.8 Codex Responses 缓存提示：向 body 注入 prompt_cache_key
-	codexSessionID := ""
 	if !cfg.UsesXAIOAuth() {
-		codexSessionID = resolveCodexSessionHint(reqCtx, body, apiKey, hdr)
-		if codexSessionID != "" {
-			body = injectCodexPromptCacheKey(body, codexSessionID)
+		if cacheKey := resolveCodexSessionHint(reqCtx, body, apiKey, hdr); cacheKey != "" {
+			body = injectCodexPromptCacheKey(body, cacheKey)
 		}
 	}
-	// 1.9 Codex OAuth 账号作用域身份。重试回放的 wire body 已经映射过，不能再映射；
-	// Session-Id 兜底改为跟随最终 prompt_cache_key，首轮与回放保持一致。
+	// 1.9 Codex OAuth 账号作用域身份。重试回放的 wire body 已经映射过，不能再映射。
 	codexIdentityNamespace := codexAccountIdentityNamespace(cfg)
 	if codexIdentityNamespace != "" && isCodexOAuthResponsesRequest(cfg, upstreamProtocol, requestPath) {
 		if reqCtx == nil || !reqCtx.replayBodyRulesApplied {
 			body = scopeCodexAccountIdentityBody(body, codexIdentityNamespace)
 		}
-		if codexSessionID != "" {
-			codexSessionID = readCodexPromptCacheKey(body)
-		}
-	}
-	if isZedResponsesRequest(cfg, upstreamProtocol) {
-		body, reqCtx.zedWire, err = finalizeZedResponsesBodyWithOptions(
-			s.protocolRegistry, body, reqCtx.originalBody, zedBodyRulesPreserveThinking(cfg.BodyRules()),
-		)
-		if err != nil {
-			return nil, err
-		}
-		upstreamStreaming = true
 	}
 
 	// 2. 创建带上下文的请求
@@ -396,19 +462,15 @@ func (s *Server) buildProxyRequest(
 
 	// 4. 注入普通渠道的静态认证头。Codex 的认证与官方客户端身份必须在
 	// 自定义 Header 规则之后重建，否则规则可以篡改渠道身份。
-	if !cfg.UsesOAuth() && upstreamProtocol != protocol.Codex {
+	if upstreamProtocol == protocol.SystemOne {
+		setDecisionAuth(req.Header, decisionProvider, apiKey)
+	} else if !cfg.UsesOAuth() && upstreamProtocol != protocol.Codex {
 		injectAPIKeyHeaders(req, apiKey, runtimeUpstreamProtocol(reqCtx))
 	}
 
 	// 5. 本地协议转换到 Anthropic 上游时，OpenAI/Codex/Gemini 客户端不会携带
 	// anthropic-version。缺失该头会让部分 Claude Code 兼容上游按 OpenAI body 解析。
 	ensureAnthropicVersionHeader(req, runtimeUpstreamProtocol(reqCtx))
-
-	// 5.5 Codex Responses 缓存提示：设置 Session-Id 头（仅客户端未自带时）。
-	// OpenCode 自建会话头；按上游 Key 派生的值会压过按调用方区分的执行身份。
-	if !isOpenCodeAPIKeyEndpoint(cfg, parsedUpstreamURL.String()) {
-		ensureCodexSessionHeader(req.Header, codexSessionID)
-	}
 
 	// 5.6 Codex OAuth 路由提示与 responses-lite 头：由最终 body 派生，早于自定义规则以便
 	// 运维覆盖或删除。WS 客户端的 lite 信号在 client_metadata 里，HTTP 上游只认请求头。
@@ -422,13 +484,13 @@ func (s *Server) buildProxyRequest(
 	// 6. 自定义请求头规则（认证头黑名单保护）
 	applyHeaderRules(req.Header, cfg.HeaderRules())
 	wireRebuilt := false
-	if cfg.UsesCodeBuddyOAuth() {
+	if cfg.UsesLoomySession() {
+		injectLoomyHeaders(req, cfg, apiKey)
+		wireRebuilt = true
+	} else if cfg.UsesCodeBuddyOAuth() {
 		if err := injectCodeBuddyHeaders(req, cfg, apiKey); err != nil {
 			return nil, err
 		}
-		wireRebuilt = true
-	} else if cfg.UsesZedOAuth() {
-		injectZedResponsesHeaders(req, apiKey)
 		wireRebuilt = true
 	} else if cfg.UsesVertexOAuth() {
 		injectVertexAuthHeaders(req, apiKey)
@@ -443,22 +505,27 @@ func (s *Server) buildProxyRequest(
 		if isCodexOAuthResponsesRequest(cfg, upstreamProtocol, requestPath) {
 			upstreamStreaming = true
 		}
-		injectCodexHeaders(req, cfg, apiKey, upstreamStreaming)
+		injectCodexHeaders(req, cfg, apiKey, body, upstreamStreaming)
 	} else if cfg.UsesAntigravityOAuth() {
 		// injectAntigravityOAuthHeaders 整体替换 req.Header，同样属于重建路径。
-		injectAntigravityOAuthHeaders(req, cfg, s.antigravityUserAgent())
+		injectAntigravityOAuthHeaders(req, cfg)
 		wireRebuilt = true
 	} else if isAnthropicCountTokensRequest(upstreamProtocol, requestPath) {
 		injectAnthropicCountTokensHeadersWithFingerprint(req, cfg, apiKey, body, callerOwnsAnthropicWire, oauthFingerprint, hdr)
 		wireRebuilt = true
 	} else if isAnthropicOAuthMessagesRequest(cfg, upstreamProtocol, requestPath) {
-		injectAnthropicOAuthHeadersWithFingerprint(req, cfg, apiKey, body, callerOwnsAnthropicWire, oauthFingerprint, hdr)
+		injectAnthropicOAuthHeadersWithFingerprint(req, apiKey, body, callerOwnsAnthropicWire, oauthFingerprint, hdr)
+		applyAnthropicFirstPartyMessagesProfile(req, body, hdr, callerWire)
 		wireRebuilt = true
 	} else if isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath) {
-		injectZAICodingPlanHeaders(req, cfg, apiKey, body, hdr)
-		wireRebuilt = true
+		captureZAISources(req, apiKey, hdr, callerBody, callerWire)
+		// 流式 timer 不体现在 context.Deadline 中；busy 等待仍必须遵守原预算。
+		if reqCtx.isStreaming {
+			zaiState(req).retryDeadline = zaiRetryDeadline(req.Context(), reqCtx.startTime, reqCtx.firstByteTimeout, reqCtx.streamTimeout, reqCtx.streamIdleTimeout)
+		}
 	} else if anthropicClaudeCodeWire {
 		injectAnthropicAPIKeyHeaders(req, cfg, apiKey, body, callerOwnsAnthropicWire, hdr)
+		applyAnthropicFirstPartyMessagesProfile(req, body, hdr, callerWire)
 		wireRebuilt = true
 	}
 	if mappedAnthropicSessionID != "" && anthropicHeaderValue(hdr, "X-Claude-Code-Session-Id") != "" &&
@@ -470,16 +537,13 @@ func (s *Server) buildProxyRequest(
 	}
 
 	// 6.1 Claude Code CLI / ZCode / Antigravity 指纹路径清空（或整体替换）了请求头再
-	// 重建，步骤 6 的规则产物随之丢失。原生 OAuth 请求继续使用账号指纹；
-	// 模拟请求保留与 billing 版本一致的 User-Agent 和 Stainless 头。
+	// 重建，步骤 6 的规则产物随之丢失。OAuth 恢复本次已选的软件组合与账号平台。
 	if wireRebuilt {
 		applyHeaderRules(req.Header, cfg.HeaderRules())
 		if cfg.UsesAnthropicOAuth() {
-			if callerOwnsAnthropicWire {
-				applyAnthropicOAuthFingerprint(req, oauthFingerprint)
-			} else {
-				applyAnthropicOAuthMimicFingerprint(req, body)
-			}
+			applyAnthropicOAuthFingerprint(req, oauthFingerprint)
+		} else if cfg.UsesAntigravityOAuth() {
+			stripAntigravityLocalProjectHeader(req.Header)
 		}
 	}
 
@@ -509,19 +573,45 @@ func (s *Server) buildProxyRequest(
 	stripAnthropicProtocolHeaders(req, runtimeUpstreamProtocol(reqCtx))
 
 	if reqCtx != nil {
+		if reqCtx.requireFastFallback {
+			tier := requestBodyServiceTier(upstreamProtocol, body)
+			preservesFast := upstreamProtocol == protocol.Anthropic && tier == "fast" ||
+				(upstreamProtocol == protocol.OpenAI || upstreamProtocol == protocol.Codex) && tier == "priority"
+			if !preservesFast {
+				return nil, errFastFallbackUnsupported
+			}
+		}
 		if anthropicClaudeCodeWire {
 			reqCtx.anthropicClaudeCodeWire = true
 		}
 		reqCtx.translatedBody = body
 		reqCtx.transformPlan.TranslatedBody = body
+		if reqCtx.advisor != nil {
+			reqCtx.advisor.sent(body)
+		}
 	}
 
 	return req, nil
 }
 
-// prepareTranslatedUpstreamBody 是协议转换后的统一 body 最终化入口。
-// 正常代理和管理测试必须共用它，否则同一转换器会产生两套实际上游契约。
-// requestModel 是实际上游模型（TransformPlan.RequestModel）；Antigravity 用它查目录上限，禁止从路径刮名。
+/**
+ * @brief 正常代理和管理测试共用的协议转换后正文准备入口。
+ * @param cfg 当前渠道配置。
+ * @param upstreamProtocol 上游协议。
+ * @param requestPath 上游请求路径。
+ * @param requestModel 实际路由模型，用于模型默认值与目录上限。
+ * @param body 转换后的正文。
+ * @param sourceBody 调用方正文，保留显式参数和身份来源。
+ * @param apiKey 当前上游凭据。
+ * @param headers 出站请求头。
+ * @param anthropicAlreadyFinalized 是否已完成 Anthropic wire 最终化。
+ * @param target 上游地址，可为空。
+ * @param wireBodyRulesApplied 是否重放已应用规则的 wire；跳过默认注入与规则。
+ * @param callerProtocol 原始调用方协议，用于判定调用方原生字段。
+ * @return 准备后的正文。
+ * @return 思考省略策略；空字符串表示未指定。
+ * @return JSON 或提供商正文校验失败时返回错误。
+ */
 func (s *Server) prepareTranslatedUpstreamBody(
 	cfg *model.Config,
 	upstreamProtocol protocol.Protocol,
@@ -534,8 +624,19 @@ func (s *Server) prepareTranslatedUpstreamBody(
 	anthropicAlreadyFinalized bool,
 	target *url.URL,
 	wireBodyRulesApplied bool,
-	callerBodyIsAnthropic bool,
+	callerProtocol protocol.Protocol,
 ) ([]byte, string, error) {
+	var geminiIncludeThoughts ojson.Type
+	if !wireBodyRulesApplied && callerProtocol == protocol.Gemini && isAnthropicMessagesRequest(upstreamProtocol, requestPath) &&
+		!isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath) {
+		// Model compatibility may turn an explicit zero budget into adaptive.
+		// It should not turn that caller intent into visible thinking.
+		switch gjson.GetBytes(body, "thinking.type").Str {
+		case "disabled", "between_tools":
+		default:
+			geminiIncludeThoughts = cliproxycommon.GeminiIncludeThoughts(cliproxyutil.ParseGJSONBytesNoCopy(sourceBody))
+		}
+	}
 	if isOpenCodeInferencePath(upstreamProtocol, requestPath) && target != nil && isOpenCodeAPIKeyEndpoint(cfg, target.String()) {
 		if wireBodyRulesApplied {
 			return body, "", nil
@@ -546,6 +647,11 @@ func (s *Server) prepareTranslatedUpstreamBody(
 		prepared := prepareCodexResponsesBodyForUpstream(cfg, upstreamProtocol, requestPath, body)
 		var err error
 		if isAnthropicMessagesRequest(upstreamProtocol, requestPath) {
+			prepared = applyGeminiAnthropicThinkingDisplay(prepared, requestModel, geminiIncludeThoughts)
+			if !isOpenCodeVendorReasoningModel(requestModel) {
+				// Claude 目标与普通 API Key 渠道一样拒收不合规的工具属性名。
+				prepared = normalizeAnthropicToolPropertyNames(prepared)
+			}
 			if prepared, err = normalizeOpenCodeAnthropicMessagesBody(prepared); err != nil {
 				return nil, "", err
 			}
@@ -567,22 +673,50 @@ func (s *Server) prepareTranslatedUpstreamBody(
 	}
 	var callerWire anthropicCallerWire
 	if isAnthropicMessagesRequest(upstreamProtocol, requestPath) || isAnthropicCountTokensRequest(upstreamProtocol, requestPath) {
+		callerBodyIsAnthropic := callerProtocol == protocol.Anthropic
 		callerWire = classifyAnthropicRequestCallerWire(callerBody, headers, upstreamProtocol, requestPath, callerBodyIsAnthropic)
 		if callerBodyIsAnthropic {
 			if err := validateAnthropicClaude55Request(callerBody, requestModel); err != nil {
 				return nil, "", err
 			}
 		} else if !wireBodyRulesApplied {
-			body = relaxAnthropicClaude55ForcedToolChoice(body, requestModel)
+			body = prepareAnthropicConvertedRequest(body, requestModel)
+		}
+		if !wireBodyRulesApplied && !isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath) {
+			body = normalizeAnthropicAdvisorToolModels(body)
+			// Claude 拒收不匹配 ^[a-zA-Z0-9_.-]{1,64}$ 的属性名；此类请求原样发出必然
+			// 400，且客户端每轮重发工具，退避重试删工具只会让工具永久不可用。先于 MCP
+			// 别名改写、CCH 重签与渠道 BodyRules 执行，保证规则可覆盖 description。
+			body = normalizeAnthropicToolPropertyNames(body)
 		}
 	}
 	codexOAuthResponsesRequest := isCodexOAuthResponsesRequest(cfg, upstreamProtocol, requestPath)
+	if !wireBodyRulesApplied && isAccioChatRequest(cfg, upstreamProtocol) {
+		var err error
+		body, err = accioauth.PreserveSessionFields(body, sourceBody)
+		if err != nil {
+			return nil, "", &protocol.RequestTranslationError{Err: err}
+		}
+	}
 	if isCodeBuddyChatRequest(cfg, upstreamProtocol) {
 		body = prepareCodeBuddyDefaults(body, sourceBody)
 	}
+	if !wireBodyRulesApplied && isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath) {
+		// 渠道规则可以覆盖默认值；修复重放不重复增加思考额度。
+		body = prepareZAIThinkingDefaults(body, sourceBody, requestModel)
+	}
 	body = normalizeAnyrouterAdaptiveThinking(cfg, string(upstreamProtocol), requestPath, body)
-	if !wireBodyRulesApplied {
+	body = applyGeminiAnthropicThinkingDisplay(body, requestModel, geminiIncludeThoughts)
+	if !wireBodyRulesApplied && !isCodeBuddyChatRequest(cfg, upstreamProtocol) {
 		body = normalizeOpenAIChatMaxTokens(upstreamProtocol, requestPath, body)
+	}
+	if !wireBodyRulesApplied && cfg.UsesAntigravityOAuth() && target != nil && antigravityauth.IsAICodeURL(target.String()) {
+		business := antigravityauth.IsBusinessAICodeURL(target.String())
+		prepared, err := prepareAICodeEnvelope(requestModel, body, sourceBody, callerProtocol, business, headers.Get("Content-Type"), cfg.BodyRules())
+		if err != nil {
+			return nil, "", &protocol.RequestTranslationError{From: callerProtocol, To: upstreamProtocol, Err: err}
+		}
+		return prepared, "", nil
 	}
 	// Codex OAuth 的契约归一化会删除上游不接受的字段。这类请求的自定义
 	// 规则必须最后执行，才能真正覆盖内置值。
@@ -613,8 +747,12 @@ func (s *Server) prepareTranslatedUpstreamBody(
 	} else if isAnthropicMessagesRequest(upstreamProtocol, requestPath) {
 		var err error
 		switch {
+		case isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath):
+			// 套餐尚未确定，保留 GLM 候选参数；付费在私有最终化中复用原归一。
+			if !isAnthropicJSONObject(body) {
+				return nil, "", errors.New("prepare ZAI request: invalid JSON body")
+			}
 		case !isAnthropicClaudeCodeMessagesRequest(cfg, upstreamProtocol, requestPath):
-			// Z.ai Coding Plan 自带 ZCode 指纹，只做 Anthropic 线协议归一。
 			body, err = normalizeAnthropicMessagesBody(body)
 		case anthropicAlreadyFinalized:
 			// 重试重放已经是完整 wire，请求修复后的 body 不再重判原生身份。
@@ -634,16 +772,7 @@ func (s *Server) prepareTranslatedUpstreamBody(
 		}
 	}
 	body = injectAnyrouterClaudeCodeFallbackTools(cfg, upstreamProtocol, requestPath, headers, callerBody, body)
-	// Z.ai Coding Plan 的 ZCode 设备指纹走 body 的 metadata.user_id。必须留在这个
-	// 共享入口里：挂在代理链路的独立分支上，管理测试就会发出没有指纹的请求。
-	if isZAICodingPlanRequest(cfg, upstreamProtocol, requestPath) {
-		var err error
-		body, err = finalizeZAICodingPlanBody(body, cfg)
-		if err != nil {
-			return nil, "", err
-		}
-	}
-	if cfg != nil && cfg.UsesAntigravityOAuth() {
+	if !wireBodyRulesApplied && cfg != nil && cfg.UsesAntigravityOAuth() {
 		var err error
 		body, err = prepareAntigravityRequestBody(
 			cfg, requestModel, body, sourceBody, headers, s.antigravityPromptMatcher,
@@ -685,13 +814,6 @@ func applyFinalAnthropicBetaBodyPolicy(req *http.Request, body []byte) ([]byte, 
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(sanitized)), nil }
 	req.ContentLength = int64(len(sanitized))
 	return sanitized, nil
-}
-
-func ensureCodexSessionHeader(headers http.Header, sessionID string) {
-	if headers == nil || sessionID == "" || headers.Get("Session_id") != "" || headers.Get("Session-Id") != "" {
-		return
-	}
-	headers.Set("Session-Id", sessionID)
 }
 
 func upstreamQueryForAttempt(reqCtx *requestContext, rawQuery string) string {
@@ -788,14 +910,23 @@ func (s *Server) handleRequestError(
 	}, durationSec, err
 }
 
-// handleErrorResponse 处理错误响应（读取完整响应体）
-// 从proxy.go提取，遵循SRP原则
-// 限制错误体大小防止 OOM（与入站 DefaultMaxBodyBytes 限制对称）
+/**
+ * @brief 读取有界错误响应体，将已知 CodeBuddy 业务错误映射为有效代理状态。
+ * @param reqCtx 当前尝试的请求上下文。
+ * @param resp 上游原始 HTTP 响应。
+ * @param hdrClone 上游响应头快照。
+ * @param readStats 上游读取统计。
+ * @param rules 非 2xx 响应适用的规则，用于在归一前匹配原始错误；不预先匹配时为 nil。
+ * @return 保留原始 HTTP 状态与供故障切换使用的有效状态。
+ * @return 尝试耗时，单位秒。
+ * @return nil；读取异常作为结果中的诊断保留。
+ */
 func (s *Server) handleErrorResponse(
 	reqCtx *requestContext,
 	resp *http.Response,
 	hdrClone http.Header,
 	readStats *streamReadStats,
+	rules *model.CooldownDetectionRules,
 ) (*fwResult, float64, error) {
 	rb, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(config.DefaultMaxBodyBytes)))
 	diagMsg := ""
@@ -803,32 +934,59 @@ func (s *Server) handleErrorResponse(
 		// 不要创建“孤儿日志”（StatusCode=0），而是把诊断信息合并到本次请求的日志中（KISS）。
 		diagMsg = fmt.Sprintf("error reading upstream body: %v", readErr)
 	}
-	if reqCtx != nil && reqCtx.codeBuddyOAuth && resp != nil {
-		rb = rewriteCodeBuddyPublicErrorURLs(resp.Request, rb)
-	}
 
+	status := resp.StatusCode
+	if (reqCtx.transformPlan.UpstreamProtocol == protocol.Codex || reqCtx.transformPlan.UpstreamProtocol == protocol.OpenAI) &&
+		util.AccountQuotaErrorReason(rb) != "" {
+		status = http.StatusTooManyRequests
+	}
+	var detection *cooldown.DetectionEvaluation
+	if reqCtx.codeBuddyOAuth && status != http.StatusGatewayTimeout && status != util.StatusClientClosedRequest && gjson.ValidBytes(rb) {
+		normalized, mapped := normalizeCodeBuddyBusinessError(gjson.ParseBytes(rb))
+		if mapped != 0 && (status != http.StatusUnauthorized || mapped == http.StatusUnauthorized) {
+			if rules != nil && (mapped == http.StatusTooManyRequests || mapped == http.StatusServiceUnavailable) {
+				evaluation := cooldown.EvaluateCooldownDetectionRules(rules, cooldown.DetectionInput{StatusCode: status, ErrorBody: rb}, time.Now())
+				detection = &evaluation
+			}
+			status, rb = mapped, normalized
+			hdrClone.Set("Content-Type", "application/json")
+			hdrClone.Del("Content-Length")
+			markFirstStreamResponse(reqCtx, readStats)
+		}
+	}
 	duration := reqCtx.Duration().Seconds()
 
 	return &fwResult{
-		Status:         resp.StatusCode,
-		UpstreamStatus: resp.StatusCode,
-		Header:         hdrClone,
-		Body:           rb,
-		FirstByteTime:  responseFirstByteSec(reqCtx, readStats),
-		StreamDiagMsg:  diagMsg,
-		ThinkingEffort: extractThinkingEffortFromJSON(rb),
+		Status:              status,
+		UpstreamStatus:      resp.StatusCode,
+		Header:              hdrClone,
+		Body:                rb,
+		FirstByteTime:       responseFirstByteSec(reqCtx, readStats),
+		StreamDiagMsg:       diagMsg,
+		ThinkingEffort:      extractThinkingEffortFromJSON(rb),
+		ConfiguredDetection: detection,
 	}, duration, nil
 }
 
-// streamAndParseResponse 根据Content-Type选择合适的流式传输策略并解析usage
-// 返回: (usageParser, streamErr)
+/**
+ * @brief 按实际响应类型转发正文并解析用量与流事件。
+ * @param reqCtx 当前尝试的取消信号、流式模式和 advisor 归属。
+ * @param body 已解码的上游响应体。
+ * @param w 本次转发的响应写入器。
+ * @param contentType 上游声明的媒体类型。
+ * @param upstreamProtocol 本次尝试的上游协议。
+ * @param responses 非空时为原生 HTTP Responses 按完整事件转发并单独保活。
+ * @param beforeWrite 解析数据后、写入前的回调，可中止转发。
+ * @return 本次使用的解析器，含已接收到的用量与结束状态。
+ * @return 读取、解析、回调、取消或写入产生的错误。
+ */
 func streamAndParseResponse(
-	ctx context.Context,
+	reqCtx *requestContext,
 	body io.ReadCloser,
 	w http.ResponseWriter,
 	contentType string,
 	upstreamProtocol string,
-	isStreaming bool,
+	responses *responsesHTTPStream,
 	beforeWrite func(usageParser) error,
 ) (usageParser, error) {
 	makeFeed := func(parser usageParser) func([]byte) error {
@@ -843,11 +1001,59 @@ func streamAndParseResponse(
 		}
 	}
 	copySSE := func(stream io.Reader, parser *sseUsageParser) error {
+		parser.advisor = reqCtx.advisor
 		feed := makeFeed(parser)
-		if upstreamProtocol != util.ProtocolCodex && upstreamProtocol != util.ProtocolAnthropic {
-			return streamCopySSE(ctx, stream, w, feed)
+		stopAtTerminal := func() bool {
+			if !parser.IsStreamEnded() {
+				return false
+			}
+			if parser.GetLastError() == nil {
+				// 协议正常终止：响应处理返回后、关闭上游前排空剩余正文，让
+				// HTTP/1.1 连接回到空闲池。错误事件与取消不置位。
+				reqCtx.upstreamStreamTerminated = true
+			}
+			return true
 		}
-		return streamCopySSE(ctx, stream, w, func(data []byte) error {
+		if responses != nil {
+			var dataEvent bool
+			parser.observeEvent = func(data string, _ map[string]any) {
+				dataEvent = true
+				responses.cursor.observe(gjson.Parse(data), "")
+			}
+			// 只有完整事件才写给客户端，避免干净 EOF 留下的半帧污染随后的失败事件。
+			return streamTransformSSEEventsUntil(reqCtx.ctx, stream, w, nil, func(event []byte) ([][]byte, error) {
+				dataEvent = false
+				heartbeats := parser.heartbeats
+				if err := feed(event); err != nil {
+					return nil, err
+				}
+				if parser.heartbeats > heartbeats {
+					if !parser.HasStreamOutput() {
+						return nil, responses.heartbeat(event)
+					}
+					dataEvent = true
+				}
+				if dataEvent && parser.HasStreamOutput() {
+					responses.next = time.Now().Add(responsesKeepaliveInterval)
+				}
+				return [][]byte{event}, nil
+			}, stopAtTerminal)
+		}
+		if upstreamProtocol == util.ProtocolOpenAI && reqCtx.isStreaming {
+			return streamCopySSE(reqCtx.ctx, stream, w, func(data []byte) error {
+				if err := feed(data); err != nil {
+					return err
+				}
+				if parser.isEmptyOpenAIStreamEnd() {
+					return errStopStreamAfterWrite
+				}
+				return nil
+			})
+		}
+		if upstreamProtocol != util.ProtocolCodex && upstreamProtocol != util.ProtocolAnthropic {
+			return streamCopySSE(reqCtx.ctx, stream, w, feed)
+		}
+		return streamCopySSE(reqCtx.ctx, stream, w, func(data []byte) error {
 			offset := 0
 			for offset < len(data) {
 				end := len(data)
@@ -858,7 +1064,7 @@ func streamAndParseResponse(
 					return err
 				}
 				offset = end
-				if parser.IsStreamEnded() {
+				if stopAtTerminal() {
 					return &stopStreamAfterWriteError{writeBytes: offset}
 				}
 			}
@@ -874,7 +1080,7 @@ func streamAndParseResponse(
 	}
 
 	// 非标准SSE场景：上游以text/plain发送SSE事件
-	if strings.Contains(contentType, "text/plain") && isStreaming {
+	if strings.Contains(contentType, "text/plain") && reqCtx.isStreaming {
 		reader := bufio.NewReader(body)
 		isSSE := peekUntilSSEOrLimit(reader, SSEProbeSize)
 		streamBody := readerWithCloser{Reader: reader, Closer: body}
@@ -885,13 +1091,13 @@ func streamAndParseResponse(
 			return parser, sseErr
 		}
 		parser := newJSONUsageParser(upstreamProtocol)
-		copyErr := streamCopy(ctx, streamBody, w, makeFeed(parser))
+		copyErr := streamCopy(reqCtx.ctx, streamBody, w, makeFeed(parser))
 		return parser, copyErr
 	}
 
 	// 非SSE响应：边转发边缓存
 	parser := newJSONUsageParser(upstreamProtocol)
-	copyErr := streamCopy(ctx, body, w, makeFeed(parser))
+	copyErr := streamCopy(reqCtx.ctx, body, w, makeFeed(parser))
 	return parser, copyErr
 }
 
@@ -932,7 +1138,7 @@ func buildStreamDiagnostics(streamErr error, readStats *streamReadStats, streamC
 		if streamComplete {
 			return "" // 不触发冷却，数据已完整
 		}
-		return fmt.Sprintf("[WARN] 流传输中断: 错误=%v | 已读取=%d字节(分%d次) | 流结束标志=%v | 渠道=%s | Content-Type=%s | %s",
+		return fmt.Sprintf("stream interrupted: %v | in=%dB reads=%d complete=%v protocol=%s type=%s | %s",
 			streamErr, bytesRead, readCount, streamComplete, upstreamProtocol, contentType,
 			streamTimingDiagnostics(readStats))
 	}
@@ -942,7 +1148,7 @@ func buildStreamDiagnostics(streamErr error, readStats *streamReadStats, streamC
 	if streamErr == nil && !streamComplete && bytesRead > 0 &&
 		upstreamProtocol == string(protocol.Anthropic) &&
 		strings.Contains(strings.ToLower(contentType), "text/event-stream") {
-		return fmt.Sprintf("[WARN] 流响应不完整: 正常EOF但缺少stop_reason/message_stop | 已读取=%d字节(分%d次) | 渠道=%s | Content-Type=%s | %s",
+		return fmt.Sprintf("upstream: EOF before stop_reason/message_stop | in=%dB reads=%d protocol=%s type=%s | %s",
 			bytesRead, readCount, upstreamProtocol, contentType, streamTimingDiagnostics(readStats))
 	}
 
@@ -962,10 +1168,10 @@ func annotateStreamDisconnectError(streamErr error, readStats *streamReadStats) 
 
 func streamTimingDiagnostics(readStats *streamReadStats) string {
 	if readStats == nil {
-		return "流时序: 上游最后读取=未知 | 下游最后写入=未知 | 下游最后Flush=未知 | 下游已写=0字节"
+		return "stream timing unavailable"
 	}
 	return fmt.Sprintf(
-		"流时序: 上游最后读取=%.3fs | 下游最后写入=%.3fs(次数%d) | 下游最后Flush=%.3fs(次数%d) | 下游已写=%d字节",
+		"last read=%.3fs write=%.3fs (%d) flush=%.3fs (%d) out=%dB",
 		readStats.lastReadSec,
 		readStats.lastWriteSec, readStats.downstreamWrites,
 		readStats.lastFlushSec, readStats.downstreamFlushes,
@@ -984,6 +1190,12 @@ func translatedStreamChunksComplete(clientProtocol protocol.Protocol, chunks [][
 
 var sseDoneMarker = []byte("[DONE]")
 
+/**
+ * @brief 判断翻译后的 SSE 事件是否完成客户端协议的输出。
+ * @param clientProtocol 下游客户端协议。
+ * @param chunk 已翻译的 SSE 事件。
+ * @return 识别到客户端协议的成功终态时返回 true。
+ */
 func translatedStreamChunkCompletes(clientProtocol protocol.Protocol, chunk []byte) bool {
 	eventType, data := parseSSEEventChunk(chunk)
 	if len(data) == 0 && eventType == "" {
@@ -994,7 +1206,9 @@ func translatedStreamChunkCompletes(clientProtocol protocol.Protocol, chunk []by
 	case protocol.Anthropic:
 		return eventType == "message_stop" || ssePayloadType(data) == "message_stop"
 	case protocol.Codex:
-		return isSuccessfulResponsesTerminal(eventType) || isSuccessfulResponsesTerminal(ssePayloadType(data))
+		event := parseJSONBytesNoCopy(data)
+		eventType = cmp.Or(event.Get("type").Str, eventType)
+		return isSuccessfulResponsesTerminal(responsesTerminalType(eventType, event))
 	case protocol.OpenAI:
 		if bytes.Equal(data, sseDoneMarker) {
 			return true
@@ -1005,11 +1219,7 @@ func translatedStreamChunkCompletes(clientProtocol protocol.Protocol, chunk []by
 		}
 		return openAIStreamPayloadComplete(payload)
 	case protocol.Gemini:
-		payload, ok := decodeSSEPayload(data)
-		if !ok {
-			return false
-		}
-		return geminiStreamPayloadComplete(payload)
+		return gjson.ValidBytes(data) && gjsonGeminiStreamComplete(string(data))
 	default:
 		return false
 	}
@@ -1053,16 +1263,24 @@ func synthesizedStreamTerminator(upstream, client protocol.Protocol, upstreamCom
 	}
 }
 
-// translatedStreamTruncationDiagnostics 拦截转换流的干净 EOF 截断。
-// Claude 客户端靠 message_stop、Responses 客户端靠 response.completed、OpenAI Chat 客户端靠
-// finish_reason 或 [DONE] 判完成；上游与转换输出都没有终态就 EOF，客户端拿到的是半截回复
-// （Claude Code 与 OpenAI SDK 会当成完成）。转换器拿到上游终态就会输出客户端终态，
-// 两边都缺才判截断。Gemini 客户端与同协议直通一样只按传输错误判定。
+/**
+ * @brief 拦截转换流的干净 EOF 截断。
+ * @details Claude 客户端靠 message_stop、Responses 客户端靠 response.completed、OpenAI Chat 客户端靠
+ * finish_reason 或 [DONE] 判完成；上游与转换输出都没有终态就 EOF，客户端拿到的是半截回复
+ * （Claude Code 与 OpenAI SDK 会当成完成）。两边都缺才判截断；Responses 客户端例外，
+ * 上游已结束但转换器因工具参数残缺没发终态时也判截断。
+ * Gemini 客户端只按传输错误判定，直通流由各协议分别处理。
+ * @param client 客户端协议
+ * @param readStats 上游读取统计；nil 或未读到字节时不判截断
+ * @param upstreamProtocol 上游协议名，写入诊断文案
+ * @param contentType 上游响应的 Content-Type
+ * @return 截断诊断文案；不属于截断时为空串
+ */
 func translatedStreamTruncationDiagnostics(client protocol.Protocol, readStats *streamReadStats, upstreamProtocol, contentType string) string {
 	if readStats == nil || readStats.totalBytes == 0 || (client != protocol.Anthropic && client != protocol.Codex && client != protocol.OpenAI) {
 		return ""
 	}
-	return fmt.Sprintf("[WARN] 转换流不完整: 正常EOF但上游与转换输出均无终态 | 客户端=%s | 已读取=%d字节(分%d次) | 渠道=%s | Content-Type=%s | %s",
+	return fmt.Sprintf("upstream: EOF before terminal event | client=%s in=%dB reads=%d protocol=%s type=%s | %s",
 		client, readStats.totalBytes, readStats.readCount, upstreamProtocol, contentType, streamTimingDiagnostics(readStats))
 }
 
@@ -1247,15 +1465,15 @@ func detectProtocolFromSSEPrefix(prefix []byte) protocol.Protocol {
 
 func detectProtocolFromSSEEvent(event []byte) protocol.Protocol {
 	eventType, data := parseSSEEventChunk(event)
+	payload, _ := decodeSSEPayload(data)
+	if payloadType, _ := payload["type"].(string); payloadType != "" {
+		return detectProtocolFromJSONPayload(payload)
+	}
 	if isAnthropicSSEEventType(eventType) {
 		return protocol.Anthropic
 	}
 	if isCodexSSEEventType(eventType) {
 		return protocol.Codex
-	}
-	payload, ok := decodeSSEPayload(data)
-	if !ok {
-		return ""
 	}
 	return detectProtocolFromJSONPayload(payload)
 }
@@ -1333,7 +1551,58 @@ func isCodexSSEEventType(value string) bool {
 	return strings.HasPrefix(value, "response.")
 }
 
-// handleSuccessResponse 处理成功响应（流式传输）
+/**
+ * @brief 识别经过响应写入器包装的 Responses WebSocket 桥接端。
+ * @param w 客户端响应写入端。
+ * @return 下游是 Responses WebSocket 时为 true。
+ */
+func isResponsesWebsocketResponseWriter(w http.ResponseWriter) bool {
+	for {
+		if _, ok := w.(*responsesWebsocketBridgeWriter); ok {
+			return true
+		}
+		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = unwrapper.Unwrap()
+	}
+}
+
+/**
+ * @brief 仅为直通 Responses HTTP 流安装保活，正文探测和正常转发共用同一计时器。
+ * @param reqCtx 本次尝试的请求及协议转换计划。
+ * @param resp 上游响应，匹配时包装其正文。
+ * @param w 带写入统计的下游。
+ * @param upstreamProtocol 已知或探测出的上游协议。
+ * @return 原生 Responses 流状态，其他路径返回 nil。
+ */
+func prepareResponsesHTTPStream(reqCtx *requestContext, resp *http.Response, w http.ResponseWriter, upstreamProtocol string) *responsesHTTPStream {
+	if !reqCtx.isStreaming || upstreamProtocol != util.ProtocolCodex ||
+		reqCtx.transformPlan.ClientProtocol != protocol.Codex ||
+		reqCtx.transformPlan.RequestFamily != protocol.RequestFamilyResponses ||
+		!responseContentTypeIsSSE(resp, true) || isResponsesWebsocketResponseWriter(w) {
+		return nil
+	}
+	disableResponseWriteTimeout(w, "Responses SSE")
+	stream := &responsesHTTPStream{ReadCloser: resp.Body, target: w, next: time.Now().Add(responsesKeepaliveInterval)}
+	resp.Body = stream
+	return stream
+}
+
+/**
+ * @brief 转发成功的上游响应并保留流内业务错误及已消耗用量
+ * @param reqCtx 当前请求及协议转换状态
+ * @param resp 上游 HTTP 响应
+ * @param hdrClone 原始响应头快照
+ * @param w 客户端响应写入端
+ * @param upstreamProtocol 实际上游协议
+ * @param readStats 上游读取统计
+ * @param observer 首字节及响应观测回调
+ * @return 响应状态、用量与提交状态
+ * @return 当前请求耗时，单位秒
+ * @return 上游读取、转换、客户端写入或提示词过滤错误
+ */
 func (s *Server) handleSuccessResponse(
 	reqCtx *requestContext,
 	resp *http.Response,
@@ -1348,6 +1617,9 @@ func (s *Server) handleSuccessResponse(
 	}
 	finishStreaming := func(result *fwResult, duration float64, streamErr error) (*fwResult, float64, error) {
 		if reqCtx != nil && reqCtx.isStreaming {
+			if result != nil && (streamErr != nil || result.StreamDiagMsg != "") {
+				result.streamLogMessage = readStats.failureSummary(streamErr)
+			}
 			streamErr = annotateStreamDisconnectError(streamErr, readStats)
 		}
 		return result, duration, streamErr
@@ -1358,14 +1630,37 @@ func (s *Server) handleSuccessResponse(
 	// the first chunk arrives.
 	isCodexResponses := reqCtx != nil && (protocol.Protocol(upstreamProtocol) == protocol.Codex ||
 		reqCtx.transformPlan.UpstreamProtocol == protocol.Codex)
+	if reqCtx.decision != nil {
+		return s.handleTranslatedNonStreamSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats)
+	}
+	if reqCtx.accioOAuth {
+		if !reqCtx.isStreaming {
+			return s.handleAccioNonStream(reqCtx, resp, hdrClone, w, readStats)
+		}
+		return finishStreaming(s.handleTranslatedStreamSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats, observer))
+	}
+	if reqCtx.qoderOAuth {
+		if !reqCtx.isStreaming {
+			return s.handleQoderNonStream(reqCtx, resp, hdrClone, w, readStats)
+		}
+		return finishStreaming(s.handleTranslatedStreamSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats, observer))
+	}
 	if reqCtx.codeBuddyOAuth {
 		if !responseIsSSE(resp, true) {
+			result, duration, err := s.handleErrorResponse(reqCtx, resp, hdrClone, readStats, nil)
+			if result.Status != resp.StatusCode {
+				return result, duration, err
+			}
 			return &fwResult{Status: resp.StatusCode, UpstreamStatus: resp.StatusCode, Header: hdrClone},
 				reqCtx.Duration().Seconds(), fmt.Errorf("%w: CodeBuddy requires an SSE completion", util.ErrUpstreamInvalidResponse)
 		}
 		resp.Header.Set("Content-Type", "text/event-stream")
 		if !reqCtx.isStreaming {
-			return s.handleCodeBuddyNonStream(reqCtx, resp, hdrClone, w, readStats)
+			result, duration, err := s.handleCodeBuddyNonStream(reqCtx, resp, hdrClone, w, readStats)
+			if result != nil && err == nil && len(result.SSEErrorEvent) == 0 {
+				result.codeBuddyStreamComplete = true
+			}
+			return result, duration, err
 		}
 		return finishStreaming(s.handleTranslatedStreamSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats, observer))
 	}
@@ -1406,6 +1701,10 @@ func (s *Server) handleSuccessResponse(
 			isSSE = responseIsSSE(resp, true)
 		}
 	}
+	responses, _ := resp.Body.(*responsesHTTPStream)
+	if responses == nil && isSSE {
+		responses = prepareResponsesHTTPStream(reqCtx, resp, w, upstreamProtocol)
+	}
 	if isSSE && isCodexResponses {
 		resp.Body = wrapCodexSSEBody(resp.Body)
 	}
@@ -1418,13 +1717,13 @@ func (s *Server) handleSuccessResponse(
 	if reqCtx.xaiResponses || reqCtx.openCodeResponses != nil || len(reqCtx.anthropicToolAliases) > 0 {
 		hdrClone.Del("Content-Length")
 	}
-	if isResponsesSSE && isSSE {
+	if isSSE && (!reqCtx.isStreaming && isCodexResponses || isResponsesSSE) {
 		return s.handleResponsesSSENonStreamSuccessResponse(reqCtx, resp, hdrClone, w, readStats)
 	}
 	if reqCtx.transformPlan.Streaming && isImagesResponsesPlan(reqCtx.transformPlan) {
 		return finishStreaming(s.handleImagesResponsesStreamSuccessResponse(reqCtx, resp, hdrClone, w, readStats, observer))
 	}
-	if reqCtx.isStreaming && s.protocolRegistry != nil {
+	if reqCtx.isStreaming {
 		detectedProtocol, transform, err := maybePrepareDynamicStreamTransform(reqCtx, resp)
 		if detectedProtocol != "" {
 			upstreamProtocol = string(detectedProtocol)
@@ -1455,12 +1754,21 @@ func (s *Server) handleSuccessResponse(
 			}
 			return finishStreaming(result, reqCtx.Duration().Seconds(), err)
 		}
+		if reqCtx.transformPlan.ClientProtocol == protocol.Codex && !responseContentTypeIsSSE(resp, false) && responseWritten(w) {
+			// 前一渠道可能已发出 HTTP 200 和心跳，不能再把普通 JSON 当作 SSE 转发。
+			return finishStreaming(&fwResult{
+				Status: resp.StatusCode, UpstreamStatus: resp.StatusCode, Header: hdrClone, BytesReceived: readStats.totalBytes,
+			}, reqCtx.Duration().Seconds(), fmt.Errorf("%w: expected SSE after Responses keepalive", util.ErrUpstreamInvalidResponse))
+		}
 		if transform {
 			return finishStreaming(s.handleTranslatedStreamSuccessResponse(reqCtx, resp, hdrClone, w, string(detectedProtocol), readStats, observer))
 		}
+		if responses == nil && detectedProtocol == protocol.Codex {
+			responses = prepareResponsesHTTPStream(reqCtx, resp, w, upstreamProtocol)
+		}
 	}
 
-	if !reqCtx.isStreaming && s.protocolRegistry != nil {
+	if !reqCtx.isStreaming {
 		detectedProtocol, transform, err := maybePrepareDynamicNonStreamTransform(reqCtx, resp)
 		if detectedProtocol != "" {
 			upstreamProtocol = string(detectedProtocol)
@@ -1480,24 +1788,22 @@ func (s *Server) handleSuccessResponse(
 	}
 
 	if reqCtx.isStreaming &&
-		s.protocolRegistry != nil &&
-		(reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth) &&
+		(reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth || upstreamProtocol == util.ProtocolGemini) &&
 		(strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") ||
 			strings.Contains(resp.Header.Get("Content-Type"), "text/plain")) {
 		return finishStreaming(s.handleTranslatedStreamSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats, observer))
 	}
 
 	if !reqCtx.isStreaming &&
-		s.protocolRegistry != nil &&
-		(reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth || reqCtx.responsesCompaction != nil) {
+		(reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth || reqCtx.responsesCompaction != nil || upstreamProtocol == util.ProtocolGemini) {
 		return s.handleTranslatedNonStreamSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats)
 	}
 
 	// [FIX] 流式请求：禁用 WriteTimeout，避免长时间流被服务器自己切断
 	// Go 1.20+ http.ResponseController 支持动态调整 WriteDeadline
-	if reqCtx.isStreaming {
+	if reqCtx.isStreaming && responses == nil {
 		disableResponseWriteTimeout(w, "流式")
-	} else {
+	} else if !reqCtx.isStreaming {
 		disableResponseWriteTimeout(w, "非流式")
 	}
 
@@ -1516,7 +1822,7 @@ func (s *Server) handleSuccessResponse(
 	// 流式传输并解析usage
 	contentType := resp.Header.Get("Content-Type")
 	parser, streamErr := streamAndParseResponse(
-		reqCtx.ctx, resp.Body, streamWriter, contentType, upstreamProtocol, reqCtx.isStreaming,
+		reqCtx, resp.Body, streamWriter, contentType, upstreamProtocol, responses,
 		func(parser usageParser) error {
 			if deferredWriter == nil || deferredWriter.Committed() {
 				return nil
@@ -1524,8 +1830,15 @@ func (s *Server) handleSuccessResponse(
 			if shouldMarkUpstreamFirstByte(parser) {
 				markFirstStreamResponse(reqCtx, readStats)
 			}
-			if reqCtx.isStreaming && parser.GetLastError() != nil {
-				return errAbortStreamBeforeWrite
+			if reqCtx.isStreaming {
+				if lastErr := parser.GetLastError(); lastErr != nil {
+					// 中转站可能先发不带详情的 response.failed、再发带错误码的 error：
+					// 未提交时继续缓冲读取，拿到详情才能分类和修复重试。
+					if sseErrorHasDetail(lastErr) || parser.HasStreamOutput() {
+						return errAbortStreamBeforeWrite
+					}
+					return nil
+				}
 			}
 			if reqCtx.isStreaming && parser.HasStreamOutput() {
 				if err := deferredWriter.Commit(); err != nil {
@@ -1536,7 +1849,22 @@ func (s *Server) handleSuccessResponse(
 			return nil
 		},
 	)
-	abortedBeforeCommit := errors.Is(streamErr, errAbortStreamBeforeWrite)
+	nativeResponsesTruncated := false
+	if sseParser, ok := parser.(*sseUsageParser); ok {
+		streamErr = sseParser.geminiFilterBlockError(streamErr)
+		if responses != nil && streamErr == nil && parser.GetLastError() == nil &&
+			!parser.IsStreamComplete() && (parser.HasStreamOutput() || sseParser.HasStreamMetadata()) {
+			streamErr = context.Cause(reqCtx.ctx)
+			if streamErr == nil {
+				nativeResponsesTruncated = true
+				streamErr = fmt.Errorf("upstream stream closed before terminal event: %w", io.ErrUnexpectedEOF)
+			}
+		}
+	}
+	abortedBeforeCommit := errors.Is(streamErr, errAbortStreamBeforeWrite) ||
+		(reqCtx.isStreaming && !deferredWriter.Committed() && parser.GetLastError() != nil)
+	var nonStreamResponsesTurn responsesWebsocketTurnResult
+	var hasNonStreamResponsesTurn bool
 	if reqCtx.isStreaming {
 		if abortedBeforeCommit {
 			streamErr = nil
@@ -1544,12 +1872,16 @@ func (s *Server) handleSuccessResponse(
 			if streamErr == nil {
 				return emptyOKResponseResult(reqCtx, resp, hdrClone, readStats, emptyStreamDetail(readStats))
 			}
-		} else if !deferredWriter.Committed() {
+		} else if !deferredWriter.Committed() && !errors.Is(streamErr, util.ErrUpstreamPromptBlocked) {
 			if commitErr := deferredWriter.Commit(); commitErr != nil && streamErr == nil {
 				streamErr = commitErr
 			}
 		}
 	} else if !deferredWriter.Committed() && streamErr == nil {
+		reqCtx.advisor.observeJSON(deferredWriter.buffer.Bytes())
+		if reqCtx.transformPlan.ClientProtocol == protocol.Codex && reqCtx.transformPlan.RequestFamily == protocol.RequestFamilyResponses {
+			nonStreamResponsesTurn, hasNonStreamResponsesTurn = responsesHTTPJSONTurn(deferredWriter.buffer.Bytes())
+		}
 		// Non-stream responses are atomic: any bytes read successfully are
 		// committed together. Empty-body validation is handled before this path
 		// by probeEmptyOKResponse; preserving the existing passthrough behavior
@@ -1575,6 +1907,7 @@ func (s *Server) handleSuccessResponse(
 	result.ResponseModel = parser.GetResponseModel()
 	result.ReasoningTokens = parser.GetReasoningTokens()
 	result.Cache5mInputTokens, result.Cache1hInputTokens, result.ServiceTier = parser.GetCacheBreakdown()
+	result.Cache30mInputTokens, result.Cache12hInputTokens = parser.GetOpenAICacheBreakdown()
 	result.ToolCostUSD = parser.GetToolCostUSD()
 	if jsonParser, ok := parser.(*jsonUsageParser); ok && reqCtx.transformPlan.RequestFamily == protocol.RequestFamilyCountTokens {
 		result.InputTokens = jsonParser.countTokensResult()
@@ -1588,9 +1921,23 @@ func (s *Server) handleSuccessResponse(
 
 	if errorEvent := parser.GetLastError(); errorEvent != nil {
 		result.SSEErrorEvent = errorEvent
+		if sseParser, ok := parser.(*sseUsageParser); ok {
+			adoptGeminiSSEErrorStatus(result, sseParser)
+		}
 	}
 	streamComplete = parser.IsStreamComplete()
 	result.ResponsesTurnResult, result.HasResponsesTurnResult = parser.GetResponsesTurnResult()
+	if hasNonStreamResponsesTurn && !result.HasResponsesTurnResult {
+		result.ResponsesTurnResult, result.HasResponsesTurnResult = nonStreamResponsesTurn, true
+	}
+	if errors.Is(streamErr, util.ErrUpstreamPromptBlocked) {
+		if result.ResponseCommitted {
+			if writeErr := writeGeminiPromptBlockStreamError(w, reqCtx.transformPlan.ClientProtocol, responsesStreamCursor{}, streamErr.Error()); writeErr != nil {
+				return finishStreaming(result, reqCtx.Duration().Seconds(), writeErr)
+			}
+		}
+		return finishStreaming(result, reqCtx.Duration().Seconds(), streamErr)
+	}
 	if reqCtx.isStreaming && result.ImageUsage != nil && responseContentTypeIsSSE(resp, true) && !streamComplete &&
 		len(result.SSEErrorEvent) == 0 && streamErr == nil {
 		streamErr = io.ErrUnexpectedEOF
@@ -1600,6 +1947,9 @@ func (s *Server) handleSuccessResponse(
 				streamErr = writeErr
 			}
 		}
+	}
+	if nativeResponsesTruncated && result.ResponseCommitted {
+		result.UnterminatedStream = &responses.cursor
 	}
 
 	// 生成流诊断消息（仅流请求）
@@ -1628,6 +1978,18 @@ func (s *Server) handleSuccessResponse(
 	return finishStreaming(result, reqCtx.Duration().Seconds(), streamErr)
 }
 
+/**
+ * @brief 校验完整上游响应并转换客户端协议；Gemini 零输出异常在提交前返回 502。
+ * @param reqCtx 请求身份、转换计划及提供商状态。
+ * @param resp 成功状态的上游 HTTP 响应。
+ * @param hdrClone 上游响应头快照。
+ * @param w 客户端写入端。
+ * @param upstreamProtocol 实际上游协议。
+ * @param readStats 上游读取统计。
+ * @return 转发结果，包含失败响应的原始用量；信封解包失败时可能为 nil。
+ * @return 本次请求耗时，单位秒。
+ * @return 读取、解包、转换、写入或提示词拦截错误；已分类零输出异常以结果状态返回。
+ */
 func (s *Server) handleTranslatedNonStreamSuccessResponse(
 	reqCtx *requestContext,
 	resp *http.Response,
@@ -1652,8 +2014,22 @@ func (s *Server) handleTranslatedNonStreamSuccessResponse(
 		readStats.readCount = 1
 	}
 	responseBody := rawBody
+	reqCtx.advisor.observeJSON(rawBody)
 	translatedRequestBody := reqCtx.transformPlan.TranslatedBody
 	if reqCtx.antigravityOAuth {
+		if status := antigravityInBandHTTPStatus(rawBody); status != 0 {
+			if status == http.StatusTooManyRequests {
+				hdrClone.Del("Retry-After")
+			}
+			return &fwResult{
+				Status:         status,
+				UpstreamStatus: resp.StatusCode,
+				Header:         hdrClone,
+				Body:           rawBody,
+				FirstByteTime:  responseFirstByteSec(reqCtx, readStats),
+				BytesReceived:  readStats.totalBytes,
+			}, reqCtx.Duration().Seconds(), nil
+		}
 		responseBody, err = unwrapAntigravityResponse(rawBody)
 		if err != nil {
 			return nil, reqCtx.Duration().Seconds(), err
@@ -1664,40 +2040,45 @@ func (s *Server) handleTranslatedNonStreamSuccessResponse(
 		}
 	}
 
-	parser := newJSONUsageParser(upstreamProtocol)
-	if err := parser.Feed(responseBody); err != nil {
-		return &fwResult{
-			Status:         resp.StatusCode,
-			UpstreamStatus: resp.StatusCode,
-			Header:         hdrClone,
-			Body:           rawBody,
-			FirstByteTime:  responseFirstByteSec(reqCtx, readStats),
-		}, reqCtx.Duration().Seconds(), err
+	var result *fwResult
+	if reqCtx.decision != nil {
+		result, _ = reasoningDecisionUsage(rawBody, reqCtx.decision.provider)
+		if result.ResponseModel == "" {
+			result.ResponseModel = reqCtx.transformPlan.RequestModel()
+		}
+	} else {
+		parser := newJSONUsageParser(upstreamProtocol)
+		if err := parser.Feed(responseBody); err != nil {
+			return &fwResult{
+				Status:         resp.StatusCode,
+				UpstreamStatus: resp.StatusCode,
+				Header:         hdrClone,
+				Body:           rawBody,
+				FirstByteTime:  responseFirstByteSec(reqCtx, readStats),
+			}, reqCtx.Duration().Seconds(), err
+		}
+		result = &fwResult{}
+		populateFWResultFromUsageParser(result, parser)
 	}
-	result := &fwResult{
-		Status:         resp.StatusCode,
-		UpstreamStatus: resp.StatusCode,
-		Header:         hdrClone,
-		FirstByteTime:  responseFirstByteSec(reqCtx, readStats),
-		BytesReceived:  readStats.totalBytes,
+	result.Status, result.UpstreamStatus = resp.StatusCode, resp.StatusCode
+	result.Header = hdrClone
+	result.FirstByteTime = responseFirstByteSec(reqCtx, readStats)
+	result.BytesReceived = readStats.totalBytes
+
+	if (reqCtx.decision != nil && checkSoftError(rawBody, resp.Header.Get("Content-Type"))) ||
+		(upstreamProtocol == util.ProtocolCodex && isErrorPayload(string(responseBody), true)) {
+		result.Status = classifySSEErrorStatus(responseBody)
+		result.Body = responseBody
+		return result, reqCtx.Duration().Seconds(), nil
 	}
-	result.InputTokens, result.OutputTokens, result.CacheReadInputTokens, result.CacheCreationInputTokens = parser.GetUsage()
-	result.ResponseModel = parser.GetResponseModel()
-	result.ReasoningTokens = parser.GetReasoningTokens()
-	result.Cache5mInputTokens = parser.Cache5mInputTokens
-	result.Cache1hInputTokens = parser.Cache1hInputTokens
-	result.ServiceTier = parser.ServiceTier
-	result.ToolCostUSD = parser.GetToolCostUSD()
-	result.ThinkingEffort = parser.GetThinkingEffort()
-	result.CodexHasCredits = parser.GetCodexHasCredits()
 
 	if blockErr := translatedGeminiPromptBlockError(reqCtx, responseBody); blockErr != nil {
 		result.Body = []byte(blockErr.Error())
 		return result, reqCtx.Duration().Seconds(), blockErr
 	}
 
-	if reqCtx.antigravityOAuth {
-		if errorBody := antigravityNonStreamResponseErrorBody(responseBody); len(errorBody) > 0 {
+	if upstreamProtocol == util.ProtocolGemini {
+		if errorBody := geminiNonStreamResponseErrorBody(responseBody, reqCtx.antigravityOAuth); len(errorBody) > 0 {
 			result.Status = http.StatusBadGateway
 			result.Body = errorBody
 			result.Header.Set("Content-Type", "application/json")
@@ -1713,7 +2094,9 @@ func (s *Server) handleTranslatedNonStreamSuccessResponse(
 	}
 
 	var translatedBody []byte
-	if reqCtx.antigravityOAuth {
+	if reqCtx.decision != nil {
+		translatedBody, err = reqCtx.decision.response(rawBody, result.ResponseModel)
+	} else if reqCtx.antigravityOAuth {
 		translatedBody, err = translateAntigravityResponseNonStream(
 			reqCtx.ctx,
 			reqCtx.transformPlan.ClientProtocol,
@@ -1744,8 +2127,11 @@ func (s *Server) handleTranslatedNonStreamSuccessResponse(
 			result.Body = []byte(err.Error())
 			return result, reqCtx.Duration().Seconds(), fmt.Errorf("%w: %w", util.ErrUpstreamInvalidResponse, err)
 		}
-		result.ResponsesTurnResult = responsesWebsocketTurnFromResponse(gjson.ParseBytes(translatedBody))
-		result.HasResponsesTurnResult = true
+	}
+	if reqCtx.transformPlan.ClientProtocol == protocol.Codex && reqCtx.transformPlan.RequestFamily == protocol.RequestFamilyResponses {
+		result.ResponsesTurnResult, result.HasResponsesTurnResult = responsesHTTPJSONTurn(translatedBody)
+		result.ResponsesTurnResult.localResponseID = result.HasResponsesTurnResult &&
+			(upstreamProtocol != util.ProtocolCodex || reqCtx.responsesCompaction != nil)
 	}
 
 	reqCtx.antigravityReplay.captureJSON(translatedBody)
@@ -1785,6 +2171,19 @@ func (s *Server) handleTranslatedNonStreamSuccessResponse(
 	return result, reqCtx.Duration().Seconds(), headerErr
 }
 
+/**
+ * @brief 转换上游生成流，按客户端协议传递正常终态或请求过滤错误
+ * @param reqCtx 当前请求及协议转换状态
+ * @param resp 上游 HTTP 响应
+ * @param hdrClone 原始响应头快照
+ * @param w 客户端响应写入端
+ * @param upstreamProtocol 实际上游协议
+ * @param readStats 上游读取统计
+ * @param observer 首字节及响应观测回调
+ * @return 响应状态、原始用量与客户端提交状态
+ * @return 当前请求耗时，单位秒
+ * @return 读取、转换、写入或提示词过滤错误；正常完成返回 nil
+ */
 func (s *Server) handleTranslatedStreamSuccessResponse(
 	reqCtx *requestContext,
 	resp *http.Response,
@@ -1801,10 +2200,10 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 	deferredWriter.WriteHeader(resp.StatusCode)
 
 	parser := newSSEUsageParser(upstreamProtocol)
+	parser.advisor = reqCtx.advisor
+	parser.antigravityFilter = reqCtx.antigravityOAuth
 	// Usage belongs to the upstream; continuation IDs and output belong to the
 	// Responses events actually sent to the client after translation.
-	var translatedTurn responsesWebsocketTurnResult
-	var hasTranslatedTurn bool
 	var responsesCursor responsesStreamCursor
 	var translatedComplete bool
 	var codeBuddyDone bool
@@ -1812,23 +2211,25 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 	var translatedError []byte
 	var translationErr error
 	var promptBlockErr error
+	var pendingGeminiFilterEvent []byte
+	codexClient := reqCtx.transformPlan.ClientProtocol == protocol.Codex
+	codexToChat := upstreamProtocol == util.ProtocolCodex && reqCtx.transformPlan.ClientProtocol == protocol.OpenAI
 	recordTranslatedOutput := func(chunks [][]byte) {
 		for _, chunk := range chunks {
 			eventType, data := parseSSEEventChunk(chunk)
-			if reqCtx.transformPlan.ClientProtocol == protocol.Codex {
-				responsesCursor.observe(data)
-				if isSuccessfulResponsesTerminal(eventType) || isSuccessfulResponsesTerminal(ssePayloadType(data)) {
-					if response := gjson.GetBytes(data, "response"); response.IsObject() {
-						translatedTurn = responsesWebsocketTurnFromResponse(response)
-						hasTranslatedTurn = true
-					}
-				}
+			event := parseJSONBytesNoCopy(data)
+			eventType = cmp.Or(event.Get("type").Str, eventType)
+			terminalType := responsesTerminalType(eventType, event)
+			if codexClient {
+				responsesCursor.observe(event, terminalType)
+				translatedComplete = translatedComplete || isSuccessfulResponsesTerminal(terminalType)
 			}
-			if eventType == "response.failed" || eventType == "error" || isErrorPayload(string(data)) {
+			if (terminalType == "response.failed" || eventType == "error" || isErrorPayload(string(data), upstreamProtocol == util.ProtocolCodex)) &&
+				(reqCtx.transformPlan.ClientProtocol != protocol.Gemini || !geminiSSEHasCandidates(event)) {
 				translatedError = bytes.Clone(data)
 			}
 		}
-		if !translatedComplete && translatedStreamChunksComplete(reqCtx.transformPlan.ClientProtocol, chunks) {
+		if !codexClient && !translatedComplete && translatedStreamChunksComplete(reqCtx.transformPlan.ClientProtocol, chunks) {
 			translatedComplete = true
 		}
 	}
@@ -1843,6 +2244,12 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 			if len(chunk) == 0 {
 				continue
 			}
+			if codexToChat && parser.GetLastError() != nil {
+				_, payload := parseSSEEventChunk(chunk)
+				if isErrorPayload(string(payload), true) {
+					continue
+				}
+			}
 			if err := deferredWriter.Commit(); err != nil {
 				return err
 			}
@@ -1852,6 +2259,13 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 		return nil
 	}
 	translateEvent := func(rawEvent []byte) ([][]byte, error) {
+		if parser.geminiAbnormalFinish != "" || parser.geminiErrorStatus != 0 ||
+			reqCtx.transformPlan.ClientProtocol == protocol.Gemini && parser.GetLastError() != nil {
+			return nil, nil
+		}
+		if upstreamProtocol == util.ProtocolGemini && len(rawEvent) != 0 && len(bytes.TrimSpace(rawEvent)) == 0 {
+			return nil, nil
+		}
 		if reqCtx.codeBuddyOAuth && len(rawEvent) > 0 {
 			rawEvent = normalizeCodeBuddySSEEvent(rawEvent)
 		}
@@ -1913,7 +2327,7 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 		}
 	}
 	streamBody := resp.Body
-	if reqCtx.antigravityOAuth {
+	if reqCtx.antigravityOAuth || upstreamProtocol == util.ProtocolGemini {
 		streamBody = terminateAntigravitySSE(streamBody)
 	}
 	streamErr := streamTransformSSEEventsUntil(
@@ -1921,6 +2335,7 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 		streamBody,
 		deferredWriter,
 		func(rawEvent []byte) error {
+			parser.geminiFilterEvent = false
 			parserEvent := rawEvent
 			if reqCtx.codeBuddyOAuth {
 				codeBuddyDone = bytes.Equal(sseEventData(parserEvent), sseDoneMarker)
@@ -1929,7 +2344,8 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 			if reqCtx.antigravityOAuth {
 				// 终态之后追加的后端错误不能把已完整送达的流改判为失败。
 				if parser.IsStreamComplete() {
-					if payload := antigravityEventPayload(rawEvent); isAntigravityErrorPayload(payload) {
+					payload := antigravityEventPayload(rawEvent)
+					if _, failure := geminiSSEErrorPayload(string(payload)); failure.Exists() || isAntigravityErrorPayload(payload) {
 						log.Printf("[WARN] ignored Antigravity error after stream completion: %s", payload)
 						return nil
 					}
@@ -1946,8 +2362,13 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 			if shouldMarkUpstreamFirstByte(parser) {
 				markFirstStreamResponse(reqCtx, readStats)
 			}
-			if !deferredWriter.Committed() && parser.GetLastError() != nil {
-				return errAbortStreamBeforeWrite
+			if !deferredWriter.Committed() && parser.GetLastError() != nil && parser.geminiAbnormalFinish == "" {
+				// Codex Chat may still hold text waiting for the message phase.
+				// Let the translator release it before deciding whether to fail over.
+				if (!codexToChat || !parser.HasStreamOutput()) &&
+					(!parser.responsesSSE || sseErrorHasDetail(parser.GetLastError()) || parser.HasStreamOutput()) {
+					return errAbortStreamBeforeWrite
+				}
 			}
 			if !deferredWriter.Committed() {
 				if promptBlockErr = translatedGeminiPromptBlockError(reqCtx, sseEventData(parserEvent)); promptBlockErr != nil {
@@ -1956,26 +2377,68 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 			}
 			return nil
 		},
-		translateEvent,
+		func(rawEvent []byte) ([][]byte, error) {
+			if parser.geminiFilterNotice != "" {
+				if parser.geminiFilterEvent {
+					pendingGeminiFilterEvent = bytes.Clone(rawEvent)
+				}
+				return nil, nil
+			}
+			pending := pendingGeminiFilterEvent
+			pendingGeminiFilterEvent = nil
+			if pending == nil || parser.GetLastError() != nil {
+				return translateEvent(rawEvent)
+			}
+			chunks, err := translateEvent(pending)
+			if err != nil {
+				return chunks, err
+			}
+			next, err := translateEvent(rawEvent)
+			return append(chunks, next...), err
+		},
 		func() bool {
+			if parser.geminiErrorStatus != 0 || parser.geminiErrorUsage || parser.isEmptyOpenAIStreamEnd() {
+				return true
+			}
+			if reqCtx.transformPlan.ClientProtocol == protocol.Gemini && parser.geminiAbnormalFinish == "" &&
+				parser.GetLastError() != nil && (!parser.responsesSSE || sseErrorHasDetail(parser.GetLastError())) {
+				return true
+			}
 			if reqCtx.codeBuddyOAuth {
 				return codeBuddyDone
 			}
-			terminalProtocol := reqCtx.transformPlan.UpstreamProtocol == protocol.Codex ||
-				reqCtx.transformPlan.UpstreamProtocol == protocol.Anthropic
-			return terminalProtocol && parser.IsStreamEnded() && translatedComplete
+			if parser.responsesSSE && reqCtx.transformPlan.ClientProtocol != protocol.Codex &&
+				sseErrorHasDetail(parser.GetLastError()) {
+				return true
+			}
+			terminalProtocol := parser.responsesSSE || reqCtx.transformPlan.UpstreamProtocol == protocol.Anthropic
+			ended := terminalProtocol && parser.IsStreamEnded()
+			if ended && parser.GetLastError() == nil && translatedComplete {
+				// 协议正常终止：响应处理返回后、关闭上游前排空剩余正文，让 HTTP/1.1
+				// 连接回到空闲池。错误事件、截断与取消不置位。
+				reqCtx.upstreamStreamTerminated = true
+			}
+			return ended && (translatedComplete || parser.GetLastError() != nil)
 		},
 	)
+	streamErr = parser.geminiFilterBlockError(streamErr)
+	if streamErr == nil {
+		parser.finalizeGeminiOutput()
+	}
 
 	// 上游已给出语义终态（如 finish_reason、stop_reason）时先补发终止事件，转换器据此完成收尾；
 	// 之后的 Finalize 只拦截真正缺少终态的截断流。
 	// 上游已报错时不替转换器伪造正常终态。
+	if pending, ok := state.(interface{ HasPendingFinish() bool }); ok && streamErr == nil && pending.HasPendingFinish() {
+		// 一个 Chat 候选已经结束时，其他 Gemini 候选仍可能有等待 usage 或 EOF 的结束原因。
+		translatedComplete = false
+	}
 	terminator := synthesizedStreamTerminator(
 		reqCtx.transformPlan.UpstreamProtocol,
 		reqCtx.transformPlan.ClientProtocol,
 		parser.IsStreamComplete(),
 		translatedComplete,
-		deferredWriter.Committed(),
+		deferredWriter.Committed() || upstreamProtocol == util.ProtocolGemini && parser.HasStreamOutput(),
 	)
 	if terminator != nil && protocol.ResponseToolInputError(state) == nil && parser.GetLastError() == nil {
 		chunks, doneErr := translateEvent(terminator)
@@ -2002,7 +2465,8 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 	}
 	toolInputErr := protocol.ResponseToolInputError(state)
 
-	abortedBeforeCommit := errors.Is(streamErr, errAbortStreamBeforeWrite)
+	abortedBeforeCommit := errors.Is(streamErr, errAbortStreamBeforeWrite) ||
+		(streamErr == nil && !deferredWriter.Committed() && parser.GetLastError() != nil)
 	if abortedBeforeCommit {
 		streamErr = nil
 	} else if !deferredWriter.Committed() {
@@ -2024,27 +2488,49 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 	result.ReasoningTokens = parser.GetReasoningTokens()
 	result.Cache5mInputTokens = parser.Cache5mInputTokens
 	result.Cache1hInputTokens = parser.Cache1hInputTokens
+	result.Cache30mInputTokens = parser.Cache30mInputTokens
+	result.Cache12hInputTokens = parser.Cache12hInputTokens
 	result.ServiceTier = parser.ServiceTier
 	result.ToolCostUSD = parser.GetToolCostUSD()
 	result.ThinkingEffort = parser.GetThinkingEffort()
 	result.CodexHasCredits = parser.GetCodexHasCredits()
+	if errors.Is(streamErr, util.ErrUpstreamPromptBlocked) {
+		if result.ResponseCommitted {
+			if writeErr := writeGeminiPromptBlockStreamError(w, reqCtx.transformPlan.ClientProtocol, responsesCursor, streamErr.Error()); writeErr != nil {
+				return result, reqCtx.Duration().Seconds(), writeErr
+			}
+		}
+		return result, reqCtx.Duration().Seconds(), streamErr
+	}
 	result.SSEErrorEvent = parser.GetLastError()
+	adoptGeminiSSEErrorStatus(result, parser)
 	if translatedError != nil && result.SSEErrorEvent == nil {
 		result.SSEErrorEvent = translatedError
 	}
+	if result.ResponseCommitted && result.SSEErrorEvent != nil && translatedError == nil && parser.geminiErrorStatus == 0 &&
+		parser.responsesSSE && reqCtx.ctx.Err() == nil {
+		if reqCtx.transformPlan.ClientProtocol == protocol.Anthropic {
+			writeAnthropicStreamErrorEvent(w, http.StatusInternalServerError, committedStreamFailureMessage(result.SSEErrorEvent))
+		}
+	}
 	result.ResponsesTurnResult, result.HasResponsesTurnResult = parser.GetResponsesTurnResult()
 	if reqCtx.transformPlan.ClientProtocol == protocol.Codex {
-		result.ResponsesTurnResult, result.HasResponsesTurnResult = translatedTurn, hasTranslatedTurn
+		result.ResponsesTurnResult, result.HasResponsesTurnResult = responsesCursor.turn, responsesCursor.turn.completedResponseID != ""
+		result.ResponsesTurnResult.localResponseID = result.HasResponsesTurnResult && upstreamProtocol != util.ProtocolCodex
 	}
 	if (reqCtx.transformPlan.ClientProtocol == protocol.Codex || reqCtx.transformPlan.ClientProtocol == protocol.OpenAI) &&
 		result.ResponseCommitted && !translatedComplete && translatedError == nil {
-		result.UnterminatedTranslatedStream = &responsesCursor
+		result.UnterminatedStream = &responsesCursor
 	}
-	streamComplete := translationErr == nil && toolInputErr == nil && (parser.IsStreamComplete() || translatedComplete)
+	// Responses 客户端只认转换后的终态：上游已结束但工具参数残缺时转换器不发终态，仍算截断。
+	upstreamComplete := parser.IsStreamComplete() &&
+		(reqCtx.transformPlan.ClientProtocol != protocol.Codex || result.UnterminatedStream == nil)
+	streamComplete := translationErr == nil && toolInputErr == nil && (upstreamComplete || translatedComplete)
+	result.codeBuddyStreamComplete = reqCtx.codeBuddyOAuth && parser.IsStreamComplete()
 
 	contentType := resp.Header.Get("Content-Type")
 	diagMsg := buildStreamDiagnostics(streamErr, readStats, streamComplete, upstreamProtocol, contentType)
-	if diagMsg == "" && streamErr == nil && !streamComplete {
+	if diagMsg == "" && streamErr == nil && !streamComplete && result.SSEErrorEvent == nil {
 		diagMsg = translatedStreamTruncationDiagnostics(reqCtx.transformPlan.ClientProtocol, readStats, upstreamProtocol, contentType)
 	}
 	if diagMsg != "" {
@@ -2058,6 +2544,48 @@ func (s *Server) handleTranslatedStreamSuccessResponse(
 	}
 
 	return result, reqCtx.Duration().Seconds(), streamErr
+}
+
+/**
+ * @brief 向已提交的生成流追加过滤请求错误，保留客户端协议的终态结构
+ * @param w 已提交的客户端响应
+ * @param client 客户端协议
+ * @param cursor Responses 流的 ID 与序号位置
+ * @param message 上游过滤原因
+ * @return JSON 编码或下游写入失败；成功返回 nil
+ */
+func writeGeminiPromptBlockStreamError(w http.ResponseWriter, client protocol.Protocol, cursor responsesStreamCursor, message string) error {
+	errorBody := map[string]any{"type": "invalid_request_error", "code": "content_filter", "message": message}
+	var payload any = map[string]any{"error": errorBody}
+	var event string
+	switch client {
+	case protocol.Anthropic:
+		event = "error"
+		payload = anthropicErrorBody(http.StatusBadRequest, message)
+	case protocol.Codex:
+		event = "response.failed"
+		payload = map[string]any{"type": event, "sequence_number": cursor.nextSequence, "response": map[string]any{
+			"id": cursor.responseID, "object": "response", "status": "failed", "error": errorBody,
+		}}
+	case protocol.Gemini:
+		return writeGeminiStreamError(w, http.StatusBadRequest, nil, message)
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if event != "" {
+		if _, err = fmt.Fprintf(w, "event: %s\n", event); err != nil {
+			return err
+		}
+	}
+	if _, err = fmt.Fprintf(w, "data: %s\n\n", encoded); err != nil {
+		return err
+	}
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	return nil
 }
 
 // translatedGeminiPromptBlockError 把 Gemini 拦截提示词的响应（没有 candidates，只有
@@ -2217,9 +2745,14 @@ func positiveDuration(d time.Duration) time.Duration {
 	return d
 }
 
+/**
+ * @brief 判断是否已收到有效上游响应以结束首字节等待。
+ * @param parser 当前尝试的响应解析器。
+ * @return 有错误、输出、终态或流元数据时为 true；单独心跳返回 false。
+ */
 func shouldMarkUpstreamFirstByte(parser usageParser) bool {
 	return parser.GetLastError() != nil || parser.HasStreamOutput() ||
-		parser.IsStreamComplete() || parser.HasResponsesMetadata()
+		parser.IsStreamComplete() || parser.HasStreamMetadata()
 }
 
 func shouldProbeSoftError(reqCtx *requestContext, resp *http.Response, upstreamProtocol string) bool {
@@ -2233,17 +2766,42 @@ func shouldProbeSoftError(reqCtx *requestContext, resp *http.Response, upstreamP
 	return strings.Contains(ct, "text/plain") || strings.Contains(ct, "application/json")
 }
 
-// classifySSEErrorStatus 根据响应体内容判定 SSE 错误的状态码：
-// 上下文超限 → 400；上游流中断 → 599；1308 配额超限 → 596；明确限流 → 429；其他 → 597。
+/**
+ * @brief 将 SSE 错误映射为代理失败状态，保留可重试零输出与明确上游状态。
+ * @param body 上游或本地合成的 SSE 错误 JSON。
+ * @return 对应 HTTP 状态或 596/597/599 内部错误状态。
+ */
 func classifySSEErrorStatus(body []byte) int {
-	if util.IsContextLengthExceededError(body) {
+	status, _ := websocketErrorStatusAndHeaders(body)
+	return classifySSEErrorStatusWithEmbeddedStatus(body, status)
+}
+
+/**
+ * @brief 应用通用 SSE 错误分类，同时保留已验证的上游业务状态。
+ * @param body 上游或本地合成的 SSE 错误 JSON。
+ * @param status 从错误帧提取的 HTTP 等价状态，未知时为 0。
+ * @return 对应 HTTP 状态或 596/597/599 内部错误状态。
+ */
+func classifySSEErrorStatusWithEmbeddedStatus(body []byte, status int) int {
+	if util.AccountQuotaErrorReason(body) != "" {
+		return http.StatusTooManyRequests
+	}
+	// 加密内容失效与 HTTP 400 同属请求语义错误：按 400 才能触发同渠道修复重试，
+	// 冷却也只限当前模型，而不是冷却整个 Key。内容拒绝按 400 才能让客户端看到请求错误。
+	if util.IsContextLengthExceededError(body) || util.IsRequestContentRejection(status, body) || isInvalidEncryptedContentError(body) {
 		return http.StatusBadRequest
 	}
 	if gjson.GetBytes(body, "error.code").String() == responsesWebsocketInterruptedCode {
 		return util.StatusStreamIncomplete
 	}
-	if status, _ := websocketErrorStatusAndHeaders(body); status >= 400 && status <= 599 {
+	if gjson.GetBytes(body, "error.code").String() == "gemini_zero_output" {
+		return http.StatusBadGateway
+	}
+	if status >= 400 && status <= 599 {
 		return status
+	}
+	if isResponsesForeignResourceError(body) {
+		return http.StatusBadRequest
 	}
 	// Google 风格错误帧（Gemini / Antigravity）用数字 error.code 携带 HTTP 状态，
 	// 以字符串 error.status 为结构特征；其他上游的数字 code 不可信，交给后面的分类。
@@ -2292,36 +2850,52 @@ func isRateLimitErrorType(value string) bool {
 	}
 }
 
+/**
+ * @brief 提取错误帧携带的 HTTP 状态与可转发响应头。
+ * @param body SSE 或原生 WebSocket 错误帧 JSON。
+ * @return 顶层 status/status_code 在 400–599 内的状态，否则为 0。
+ * @return 经白名单过滤的响应头；无可转发头或正文不是合法 JSON 时为 nil。
+ * @details 上游把 Retry-After、请求 ID、限流头放在不同层级，依次读 headers、body.headers、
+ * error.headers、body.error.headers、response.error.headers；外层一旦出现同名头（不区分大小写），
+ * 即使值为空也遮蔽内层。
+ */
 func websocketErrorStatusAndHeaders(body []byte) (int, http.Header) {
-	var payload struct {
-		Status     int            `json:"status"`
-		StatusCode int            `json:"status_code"`
-		Headers    map[string]any `json:"headers"`
-	}
-	if sonic.Unmarshal(body, &payload) != nil {
+	if !gjson.ValidBytes(body) {
 		return 0, nil
 	}
-	status := payload.Status
-	if status == 0 {
-		status = payload.StatusCode
+	status := 0
+	for _, path := range [...]string{"status", "status_code"} {
+		if value := gjson.GetBytes(body, path); value.Type == gjson.Number && value.Int() != 0 {
+			status = int(value.Int())
+			break
+		}
 	}
 	if status < 400 || status > 599 {
 		status = 0
 	}
 	headers := make(http.Header)
-	for name, raw := range payload.Headers {
-		name = strings.TrimSpace(name)
-		if !isForwardableWebsocketErrorHeader(name) {
-			continue
-		}
-		switch value := raw.(type) {
-		case string:
-			if value = strings.TrimSpace(value); value != "" {
-				headers.Set(name, value)
+	seen := make(map[string]struct{})
+	for _, path := range [...]string{"headers", "body.headers", "error.headers", "body.error.headers", "response.error.headers"} {
+		gjson.GetBytes(body, path).ForEach(func(key, value gjson.Result) bool {
+			name := strings.TrimSpace(key.String())
+			canonical := http.CanonicalHeaderKey(name)
+			if _, shadowed := seen[canonical]; shadowed || name == "" {
+				return true
 			}
-		case float64, bool:
-			headers.Set(name, fmt.Sprint(value))
-		}
+			seen[canonical] = struct{}{}
+			if !isForwardableWebsocketErrorHeader(name) {
+				return true
+			}
+			switch value.Type {
+			case gjson.String:
+				if v := strings.TrimSpace(value.Str); v != "" {
+					headers.Set(name, v)
+				}
+			case gjson.Number, gjson.True, gjson.False:
+				headers.Set(name, value.Raw)
+			}
+			return true
+		})
 	}
 	if len(headers) == 0 {
 		headers = nil
@@ -2332,7 +2906,7 @@ func websocketErrorStatusAndHeaders(body []byte) (int, http.Header) {
 func isForwardableWebsocketErrorHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "retry-after", "request-id", "x-request-id", "openai-request-id":
+	case "retry-after", "retry-after-ms", "request-id", "x-request-id", "openai-request-id":
 		return true
 	default:
 		return strings.HasPrefix(lower, "ratelimit-") || strings.HasPrefix(lower, "x-ratelimit-")
@@ -2363,7 +2937,7 @@ func (s *Server) probeSoftErrorResponse(
 		log.Printf("[WARN] [软错误检测] 渠道ID=%d, 响应200但疑似错误响应: %s", cfg.ID, truncateErr(safeBodyToString(validData)))
 		resp.StatusCode = classifySSEErrorStatus(validData)
 		prependToBody(resp, validData)
-		res, duration, err = s.handleErrorResponse(reqCtx, resp, hdrClone, readStats)
+		res, duration, err = s.handleErrorResponse(reqCtx, resp, hdrClone, readStats, nil)
 		if res != nil {
 			res.UpstreamStatus = http.StatusOK
 		}
@@ -2456,11 +3030,19 @@ func invalidHTMLSuccessResponseResult(
 	}, reqCtx.Duration().Seconds(), err
 }
 
-// handleResponse 处理 HTTP 响应（错误或成功）
-// 从proxy.go提取，遵循SRP原则
-// upstreamProtocol 用于精确识别上游 usage 格式。
-// cfg: 渠道配置,用于提取渠道ID
-// apiKey: 使用的API Key,用于日志记录
+/**
+ * @brief 处理上游响应，在下游提交前检测内置错误和显式成功响应冷却规则
+ * @param reqCtx 请求上下文及超时控制
+ * @param resp 上游响应，处理期间会包装 Body
+ * @param w 下游响应写入端
+ * @param upstreamProtocol 实际上游协议
+ * @param cfg 当前渠道配置
+ * @param _ 保留的 API Key 参数
+ * @param observer 读取与首字节观测回调
+ * @return 转发结果及未提交的错误结果
+ * @return 请求耗时，单位秒
+ * @return 读取、转换或写入错误；规则命中本身不返回 error
+ */
 func (s *Server) handleResponse(
 	reqCtx *requestContext,
 	resp *http.Response,
@@ -2472,11 +3054,28 @@ func (s *Server) handleResponse(
 ) (*fwResult, float64, error) {
 	hdrClone := resp.Header.Clone()
 	readStats := &streamReadStats{}
+	configuredRules, _ := s.effectiveChannelCooldownDetectionRules(cfg.CooldownDetectionRules)
+	rules := cooldown.SuccessResponseDetectionRules(configuredRules, resp.StatusCode)
+	if rules != nil && cfg.UsesOAuth() {
+		rules.Rules = slices.DeleteFunc(rules.Rules, func(rule model.CooldownDetectionRule) bool {
+			return rule.Scope == model.CooldownScopeKey
+		})
+		if rules.IsEmpty() {
+			rules = nil
+		}
+	}
+	var probeBody *successProbeBody
+	if rules != nil {
+		probeBody = &successProbeBody{ReadCloser: resp.Body}
+		// Cancellation closes only the upstream; probe state belongs to this goroutine.
+		resp.Body = readerWithCloser{Reader: probeBody, Closer: resp.Body}
+		defer func() { _ = probeBody.Close() }()
+	}
 
 	attachFirstByteDetector(reqCtx, resp, readStats, observer)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return s.handleErrorResponse(reqCtx, resp, hdrClone, readStats)
+		return s.handleErrorResponse(reqCtx, resp, hdrClone, readStats, configuredRules)
 	}
 	if looksLikeHTMLResponse(resp.Header.Get("Content-Type"), "") {
 		log.Printf(
@@ -2494,14 +3093,26 @@ func (s *Server) handleResponse(
 	if handled, res, duration, err := s.probeSoftErrorResponse(reqCtx, resp, hdrClone, cfg, upstreamProtocol, readStats); handled {
 		return res, duration, err
 	}
-
-	if !hideOAuthQuota(cfg) {
-		return s.handleSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats, observer)
+	var filtered *oauthQuotaResponseWriter
+	if hideOAuthQuota(cfg) {
+		filtered = &oauthQuotaResponseWriter{ResponseWriter: w, streaming: reqCtx.isStreaming}
+		w = filtered
 	}
-	filtered := &oauthQuotaResponseWriter{ResponseWriter: w, streaming: reqCtx.isStreaming}
-	result, duration, err := s.handleSuccessResponse(reqCtx, resp, hdrClone, filtered, upstreamProtocol, readStats, observer)
-	if finishErr := filtered.finish(); finishErr != nil && err == nil {
-		err = finishErr
+	if rules != nil {
+		if reqCtx.isStreaming {
+			w = wrapStreamResponseWriter(w, readStats, reqCtx.startTime)
+			prepareResponsesHTTPStream(reqCtx, resp, w, upstreamProtocol)
+		}
+		if res := probeConfiguredSuccessResponse(reqCtx, resp, probeBody, rules, readStats, upstreamProtocol); res != nil {
+			return res, reqCtx.Duration().Seconds(), nil
+		}
+	}
+
+	result, duration, err := s.handleSuccessResponse(reqCtx, resp, hdrClone, w, upstreamProtocol, readStats, observer)
+	if filtered != nil {
+		if finishErr := filtered.finish(); finishErr != nil && err == nil {
+			err = finishErr
+		}
 	}
 	return result, duration, err
 }
@@ -2514,10 +3125,36 @@ type nativeCodexWebsocketAttempt struct {
 	session                     *codexUpstreamWebsocketSession
 	incrementalBody             []byte
 	incrementalBodyRulesApplied bool
+	initialPrewarm              bool ///< 握手失败后改用下游本地预热，不发送 HTTP。
 }
 
-// forwardOnceAsyncWithNativeCodexWebsocket 异步流式转发，透明转发客户端原始请求
-// apiKey 为 KeySelector 已选中的 API Key；method 支持任意 HTTP 方法。
+/**
+ * @brief 首轮预热遇到原生 WebSocket 握手失败，HTTP 降级应由下游本地处理。
+ */
+var errResponsesWebsocketPrewarmHTTPFallback = errors.New("responses websocket prewarm needs local HTTP fallback")
+
+/**
+ * @brief 执行一次协议转换与上游转发，支持原生 Responses WebSocket 会话和已最终化的重试正文。
+ * @param ctx 请求上下文；取消时终止本次转发。
+ * @param cfg 本次选择的渠道配置。
+ * @param apiKey KeySelector 已选中的上游凭据。
+ * @param method 客户端 HTTP 方法。
+ * @param plan 包含调用方原文、实际转换输入与上下游协议的请求计划。
+ * @param hdr 调用方请求头。
+ * @param rawQuery 调用方原始查询参数。
+ * @param baseURL 本次选择的上游地址。
+ * @param w 下游响应写入器。
+ * @param observer 转发观测器；nil 表示不额外观测。
+ * @param native 原生 Codex WebSocket 尝试；nil 时使用 HTTP。
+ * @param executionIdentity 本轮工具与会话映射使用的执行身份。
+ * @param translatedRequestOverride 已生成的上游正文；nil 时按计划转换。
+ * @param replayBodyRulesApplied 是否重放已应用渠道规则的 wire 正文。
+ * @param wireAliases 重试沿用的工具别名映射。
+ * @return 转发结果；请求构造或转换失败时可能为 nil。
+ * @return 本次转发耗时，单位秒；发送前失败时为零。
+ * @return 转换、构造、传输或响应处理失败时返回错误；无法表示的跨协议请求包含 protocol.RequestTranslationError。
+ * @note 可能写入下游响应，转发结束时清理本次请求上下文。
+ */
 func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	ctx context.Context,
 	cfg *model.Config,
@@ -2534,6 +3171,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	translatedRequestOverride []byte,
 	replayBodyRulesApplied bool,
 	wireAliases upstreamWireAliases,
+	requireFastFallback bool,
 ) (*fwResult, float64, error) {
 	clientBody := plan.OriginalBody
 	var compaction *responsesCompactionRequest
@@ -2543,15 +3181,8 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 			return nil, 0, &protocol.RequestTranslationError{From: plan.ClientProtocol, To: plan.UpstreamProtocol, Err: err}
 		}
 		plan.TranslatedBody = expanded
-		if plan.NeedsTransform {
-			for _, item := range gjson.GetBytes(expanded, "input").Array() {
-				if typ := item.Get("type").String(); typ == "compaction" || typ == "compaction_summary" {
-					return nil, 0, &protocol.RequestTranslationError{
-						From: plan.ClientProtocol, To: plan.UpstreamProtocol,
-						Err: errors.New("cannot restore foreign compaction history for protocol conversion; use its original Responses provider or resend the full conversation"),
-					}
-				}
-			}
+		if plan.NeedsTransform && hasForeignResponsesCompaction(expanded) {
+			return nil, 0, &protocol.RequestTranslationError{From: plan.ClientProtocol, To: plan.UpstreamProtocol, Err: errForeignResponsesCompaction}
 		}
 		if native != nil {
 			incremental, err := expandResponsesCompaction(native.incrementalBody)
@@ -2586,7 +3217,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		strings.TrimSpace(gjson.GetBytes(plan.TranslatedBody, "previous_response_id").String()) != "" {
 		return nil, 0, &protocol.RequestTranslationError{
 			From: plan.ClientProtocol, To: plan.UpstreamProtocol,
-			Err: errors.New("previous response is not available for protocol conversion; resend the full conversation input without previous_response_id"),
+			Err: errResponsesPreviousResponseUnavailable,
 		}
 	}
 	// 1. 创建请求上下文（处理超时）
@@ -2604,9 +3235,14 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		}
 	}
 	openCodeFree := isOpenCodeFreeRequest(cfg, baseURL, plan.UpstreamProtocol, openCodePath, plan.RequestModel())
-	upstreamStreaming := isStreamingRequest(plan.UpstreamPath, plan.TranslatedBody) || isCodeBuddyChatRequest(cfg, plan.UpstreamProtocol) || openCodeFree
+	upstreamStreaming := isStreamingRequest(plan.UpstreamPath, plan.TranslatedBody) || isCodeBuddyChatRequest(cfg, plan.UpstreamProtocol) || isQoderChatRequest(cfg, plan.UpstreamProtocol) || isAccioChatRequest(cfg, plan.UpstreamProtocol) || openCodeFree
+	if cfg.UsesAntigravityOAuth() {
+		// Antigravity 的重放信封不含 stream 字段，流式意图保留在转换计划中。
+		upstreamStreaming = plan.Streaming
+	}
+	ctx = anthropicTranslationFor(cfg, baseURL, plan).apply(ctx)
 	reqCtx := newRequestContextForStreaming(ctx, upstreamStreaming, s.resolveProtocolTimeouts(plan))
-	if isCodeBuddyChatRequest(cfg, plan.UpstreamProtocol) || openCodeFree {
+	if isCodeBuddyChatRequest(cfg, plan.UpstreamProtocol) || isQoderChatRequest(cfg, plan.UpstreamProtocol) || isAccioChatRequest(cfg, plan.UpstreamProtocol) || openCodeFree {
 		reqCtx.isStreaming = plan.Streaming
 	}
 	reqCtx.openCodeFree = openCodeFree
@@ -2621,6 +3257,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	reqCtx.anthropicClaudeCodeWire = translatedRequestOverride != nil &&
 		isAnthropicClaudeCodeMessagesRequest(cfg, plan.UpstreamProtocol, plan.UpstreamPath)
 	reqCtx.replayBodyRulesApplied = replayBodyRulesApplied
+	reqCtx.requireFastFallback = requireFastFallback
 	reqCtx.openCodeResponses = wireAliases.openCode
 	reqCtx.xaiTools = wireAliases.xaiTools
 	reqCtx.anthropicToolAliases = wireAliases.anthropicTools
@@ -2649,11 +3286,11 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		plan.UpstreamPath = buildGeminiGeneratePath(plan.RequestModel(), plan.Streaming)
 		reqCtx.transformPlan = plan
 		reqCtx.translatedBody = translatedBody
-	} else if plan.NeedsTransform && (translatedRequestOverride != nil || s.protocolRegistry != nil) {
+	} else if plan.NeedsTransform {
 		translatedBody := plan.TranslatedBody
 		if translatedRequestOverride != nil {
 			translatedBody = translatedRequestOverride
-		} else if s.protocolRegistry != nil {
+		} else {
 			if plan.ClientProtocol == protocol.Codex && plan.UpstreamProtocol != protocol.Codex {
 				translatedBody = rewriteCodexMultiAgentV2Input(hdr, translatedBody)
 				if codexMultiAgentV2Enabled(hdr) && len(codexSpawnAgentToolPaths(translatedBody)) > 0 {
@@ -2662,8 +3299,10 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 					)
 				}
 			}
+			translationSource := translatedBody
 			var err error
-			translatedBody, err = s.protocolRegistry.TranslateRequest(
+			translatedBody, err = s.protocolRegistry.TranslateRequestWithContext(
+				reqCtx.ctx,
 				plan.ClientProtocol,
 				plan.UpstreamProtocol,
 				plan.RequestModel(),
@@ -2672,6 +3311,9 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 			)
 			if err != nil {
 				return nil, 0, fmt.Errorf("translate request for channel %d: %w", cfg.ID, err)
+			}
+			if plan.UpstreamProtocol == protocol.Anthropic {
+				translatedBody = preserveAnthropicConvertedEffort(translatedBody, translationSource, plan.RequestModel())
 			}
 		}
 		plan.TranslatedBody = translatedBody
@@ -2688,11 +3330,12 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		reqCtx.transformPlan = plan
 		reqCtx.translatedBody = translatedBody
 	}
+	reqCtx.accioOAuth = isAccioChatRequest(cfg, plan.UpstreamProtocol)
+	reqCtx.qoderOAuth = isQoderChatRequest(cfg, plan.UpstreamProtocol)
 	reqCtx.codeBuddyOAuth = isCodeBuddyChatRequest(cfg, plan.UpstreamProtocol)
 	reqCtx.responsesSSEUpstreamNonStream = !plan.Streaming &&
 		(isCodexOAuthResponsesRequest(cfg, plan.UpstreamProtocol, plan.UpstreamPath) ||
-			isXAIOAuthResponsesRequest(cfg, plan.UpstreamProtocol, plan.UpstreamPath) ||
-			isZedResponsesRequest(cfg, plan.UpstreamProtocol))
+			isXAIOAuthResponsesRequest(cfg, plan.UpstreamProtocol, plan.UpstreamPath))
 
 	// 2. 构建上游请求
 	replaySourceBody := bytes.Clone(reqCtx.transformPlan.TranslatedBody)
@@ -2705,10 +3348,20 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 
 	// 2.5 发送请求。原生 Codex WS 会在持锁后决定发送增量请求还是完整回放请求。
 	var resp *http.Response
+	var rawTransportBody io.ReadCloser
 	var sentBody []byte
+	var zaiRepairBody []byte
+	var wsReplayBody []byte
+	var nativeUsageEffort *codexWebsocketUsageEffort
 	usedNativeWebsocket := false
+	// HTTP 上游请求在返回前跟随 reqCtx 取消；读到终止事件后摘离，后台排空不被随后的取消打断。
+	// 从 req.Context() 派生，保留构建阶段挂上的请求值（如 Z.ai 套餐标记）。
+	upstreamCtx, detachUpstream := newDetachableUpstreamContext(req.Context())
+	if (reqCtx.codeBuddyOAuth || reqCtx.qoderOAuth) && reqCtx.streamIdleTimer != nil {
+		upstreamCtx = context.WithValue(upstreamCtx, inferenceProbeReadKey{}, reqCtx.touchStreamIdle)
+	}
 	if native != nil && native.session != nil {
-		wsReplayBody := stripInjectedCodexOAuthInstructionsForWebsocket(
+		wsReplayBody = stripInjectedCodexOAuthInstructionsForWebsocket(
 			cfg, replaySourceBody, replayBody,
 		)
 		replayReq := cloneRequestWithBody(httpReq, wsReplayBody)
@@ -2744,41 +3397,58 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 			cfg, incrementalSourceBody, reqCtx.transformPlan.TranslatedBody,
 		)
 		incrementalReq = cloneRequestWithBody(incrementalReq, incrementalBody)
+		nativeUsageEffort = new(codexWebsocketUsageEffort)
 		resp, req, sentBody, err = s.doCodexWebsocketRequest(
 			reqCtx.ctx, cfg, native.session,
 			replayReq, wsReplayBody, incrementalReq, incrementalBody,
-			baseURL,
+			baseURL, nativeUsageEffort,
 		)
-		if err != nil && isCodexWebsocketHandshakeFallbackError(err) {
-			log.Printf("[INFO] 渠道 %d WebSocket 握手协商失败 (%v)，同 Key/URL 回退 HTTP", cfg.ID, err)
-			sentBody = responsesBodyForHTTPTransport(cfg, plan, replayBody)
-			req = cloneRequestWithBody(httpReq.WithContext(reqCtx.ctx), sentBody)
-			resp, err = s.doUpstreamRequest(cfg, req)
-		} else {
-			usedNativeWebsocket = err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
-		}
-		if err == nil && resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		var handshakeFailure string
+		switch {
+		case err != nil && isCodexWebsocketHandshakeFallbackError(err):
+			handshakeFailure = err.Error()
+		case err == nil && resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300):
 			// A concrete HTTP response here is a rejected WebSocket handshake. The
 			// selected channel may still support the ordinary Responses HTTP endpoint.
 			s.persistCodexPassiveUsage(reqCtx.ctx, cfg, resp, gjson.GetBytes(sentBody, "model").String())
 			_ = resp.Body.Close()
-			log.Printf("[INFO] 渠道 %d WebSocket 握手返回 %d，同 Key/URL 回退 HTTP", cfg.ID, resp.StatusCode)
+			handshakeFailure = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		if handshakeFailure != "" {
+			nativeUsageEffort = nil
+			if cause := context.Cause(reqCtx.ctx); cause != nil {
+				return s.handleRequestError(reqCtx, cfg, cause)
+			}
+			if native.initialPrewarm {
+				return nil, 0, errResponsesWebsocketPrewarmHTTPFallback
+			}
+			log.Printf("[INFO] 渠道 %d WebSocket 握手失败 (%s)，同 Key/URL 回退 HTTP", cfg.ID, handshakeFailure)
 			sentBody = responsesBodyForHTTPTransport(cfg, plan, replayBody)
-			req = cloneRequestWithBody(httpReq.WithContext(reqCtx.ctx), sentBody)
+			req = cloneRequestWithBody(httpReq.WithContext(upstreamCtx), sentBody)
 			resp, err = s.doUpstreamRequest(cfg, req)
-			usedNativeWebsocket = false
+		} else {
+			usedNativeWebsocket = err == nil && resp != nil
 		}
 	} else {
 		sentBody = responsesBodyForHTTPTransport(cfg, plan, replayBody)
-		req = cloneRequestWithBody(req, sentBody)
+		req = cloneRequestWithBody(req.WithContext(upstreamCtx), sentBody)
 		resp, err = s.doUpstreamRequest(cfg, req)
 	}
+	// 后移的套餐最终化仍遵守隐私失败先于 Debug 与外发统计的契约。
+	if isPrivacyRequestError(err) {
+		return nil, reqCtx.Duration().Seconds(), err
+	}
+	req, sentBody, zaiRepairBody = captureZAIForwardRequest(cfg, resp, req, sentBody)
+
 	if observer != nil && observer.OnUpstreamWebsocket != nil {
 		observer.OnUpstreamWebsocket(usedNativeWebsocket)
 	}
 	if resp != nil {
-		if err == nil && cfg.UsesZedOAuth() {
-			err = prepareZedResponsesResponse(resp, reqCtx.zedWire, s.protocolRegistry)
+		// 原始 transport body 须在任何包装（Codex 额度采样、解压、Debug 捕获）之前留档：
+		// 终止事件后排空的是 HTTP 分帧层剩余字节，经包装层读不到 chunked 结尾。只有 HTTP/1.x
+		// 提前关闭会丢连接；HTTP/2 关闭只重置单个 stream，无需排空。
+		if !usedNativeWebsocket && resp.ProtoMajor == 1 {
+			rawTransportBody = resp.Body
 		}
 		s.persistCodexPassiveUsage(reqCtx.ctx, cfg, resp, gjson.GetBytes(sentBody, "model").String())
 		s.persistAnthropicPassiveUsage(cfg, resp)
@@ -2797,9 +3467,19 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 
 	// 2.6 Debug捕获：记录真正发出的请求，而不是未采用的 replay/incremental 候选。
 	debugReq := req
+	if cfg.UsesCodeBuddyOAuth() && resp != nil && resp.Request != nil {
+		debugReq = resp.Request
+	}
 	debugBody := sentBody
 	var websocketDebug codexWebsocketDebugSnapshot
 	debugEnabled := s.configService.GetBool("debug_log_enabled", false)
+	if debugEnabled && cfg.UsesAntigravityOAuth() && resp != nil && resp.Request != nil && antigravityauth.IsAICodeURL(resp.Request.URL.String()) {
+		debugReq = resp.Request
+		if wire, err := debugReq.GetBody(); err == nil {
+			debugBody, _ = io.ReadAll(io.LimitReader(wire, int64(config.DefaultMaxBodyBytes)))
+			_ = wire.Close()
+		}
+	}
 	if usedNativeWebsocket && req != nil && debugEnabled {
 		websocketDebug = native.session.debugSnapshot()
 		debugReq = req.Clone(req.Context())
@@ -2818,7 +3498,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	}
 	dc := s.captureDebugRequest(debugReq, debugBody)
 	dc.captureUpstreamError(err)
-	if reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth || cfg.UsesZedOAuth() || reqCtx.xaiResponses || reqCtx.openCodeResponses != nil {
+	if reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth || reqCtx.xaiResponses || reqCtx.openCodeResponses != nil {
 		originalReqURL := reqCtx.transformPlan.OriginalPath
 		if rawQuery != "" {
 			separator := "?"
@@ -2836,6 +3516,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	if err != nil && (errors.Is(err, ErrChannelRPMExceeded) || errors.Is(err, ErrChannelConcurrencyExceeded)) {
 		return nil, reqCtx.Duration().Seconds(), err
 	}
+	privacyMasked := privacySessionFromContext(ctx).CountSent(sentBody)
 
 	// [INFO] 修复（2025-12）：客户端取消时主动关闭 response body，立即中断上游传输
 	// 问题：streamCopy 中的 Read 阻塞时，无法立即响应 context 取消，上游继续生成完整响应
@@ -2852,8 +3533,15 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		body := &onceCloseReadCloser{ReadCloser: resp.Body}
 		resp.Body = body
 
-		// 正常返回时关闭（Close 幂等，允许与 AfterFunc 并发触发）
-		defer func() { _ = resp.Body.Close() }()
+		// 正常返回时关闭（Close 幂等，允许与 AfterFunc 并发触发）。此 defer 晚于 AfterFunc
+		// 注销执行；上游已终止且摘离成功时转后台排空，不推迟客户端收尾。
+		defer func() {
+			if reqCtx.upstreamStreamTerminated && rawTransportBody != nil && detachUpstream() {
+				go drainAndCloseTerminatedUpstreamBody(rawTransportBody, resp.Body)
+				return
+			}
+			_ = resp.Body.Close()
+		}()
 
 		// [INFO] 使用 context.AfterFunc 监听请求取消/超时（Go 1.21+，标准库保证无泄漏）
 		// 必须监听 reqCtx.ctx（而非父 ctx），否则 nonStreamTimeout/firstByteTimeout 触发时无法强制打断阻塞 Read。
@@ -2862,10 +3550,18 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	}
 
 	if err != nil {
+		// 请求取消时，出站传输可能先报连接错误，再观察到取消原因。
+		if cause := context.Cause(reqCtx.ctx); cause != nil {
+			err = cause
+		}
 		errRes, errDur, errErr := s.handleRequestError(reqCtx, cfg, err)
 		dc.captureUpstreamError(errErr)
 		if errRes != nil {
-			errRes.DebugData = dc.buildEntry(resp)
+			if errRes.ThinkingEffort == "" {
+				errRes.ThinkingEffort = nativeUsageEffort.get()
+			}
+			annotateZAIForwardResult(cfg, errRes, resp, sentBody, err)
+			errRes.DebugData, errRes.PrivacyMasked = dc.buildEntry(resp), privacyMasked
 			if usedNativeWebsocket {
 				annotateNativeWebsocketDebug(errRes.DebugData, websocketDebug)
 			}
@@ -2881,17 +3577,29 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	cancelableWriter, stopWrites := newCancelableResponseWriter(reqCtx.ctx, w)
 	defer stopWrites()
 	var responseWriter http.ResponseWriter = cancelableWriter
-	if (reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth || cfg.UsesZedOAuth() || reqCtx.xaiResponses || reqCtx.openCodeResponses != nil) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	if (reqCtx.transformPlan.NeedsTransform || reqCtx.antigravityOAuth || reqCtx.xaiResponses || reqCtx.openCodeResponses != nil) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		responseWriter = dc.wrapTranslatedResponseWriter(cancelableWriter)
 	}
 	res, duration, err = s.handleResponse(reqCtx, resp, responseWriter, string(reqCtx.upstreamProtocol), cfg, apiKey, observer)
 	if res != nil {
+		if usedNativeWebsocket && res.ThinkingEffort == "" {
+			res.ThinkingEffort = nativeUsageEffort.get()
+		}
 		res.RetryStrategy = reqCtx.anthropicThinkingOmitStrategy
+		annotateZAIForwardResult(cfg, res, resp, sentBody, nil)
 	}
 	reqCtx.antigravityReplay.finish(res, err)
 	if res != nil && (res.Status == http.StatusBadRequest || res.Status == http.StatusNotFound ||
+		res.Status == http.StatusBadGateway && isCodexEncryptedFunctionOutputError(res.Body) ||
 		!res.ResponseCommitted && len(res.SSEErrorEvent) > 0) {
-		res.upstreamRequestBody = bytes.Clone(sentBody)
+		repairBody := sentBody
+		if len(zaiRepairBody) > 0 {
+			repairBody = zaiRepairBody
+		}
+		res.upstreamRequestBody = bytes.Clone(repairBody)
+		if usedNativeWebsocket {
+			res.upstreamReplayBody = bytes.Clone(wsReplayBody)
+		}
 		res.wireAliases = upstreamWireAliases{openCode: reqCtx.openCodeResponses, xaiTools: reqCtx.xaiTools, anthropicTools: reqCtx.anthropicToolAliases}
 	}
 	if usedNativeWebsocket {
@@ -2901,15 +3609,18 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		websocketDebug = native.session.debugSnapshot()
 	}
 	var reconnectFallbackErr *codexWebsocketHTTPFallbackError
-	if err != nil && usedNativeWebsocket && res != nil && !res.ResponseCommitted &&
+	if err != nil && usedNativeWebsocket && res != nil && !res.ResponseCommitted && reqCtx.ctx.Err() == nil &&
 		errors.As(err, &reconnectFallbackErr) {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
+		if native.initialPrewarm {
+			return nil, duration, errResponsesWebsocketPrewarmHTTPFallback
+		}
 		log.Printf("[INFO] 渠道 %d WebSocket 重连握手失败，同 Key/URL 回退 HTTP: %v", cfg.ID, reconnectFallbackErr)
 		return s.forwardOnceAsyncWithNativeCodexWebsocket(
 			ctx, cfg, apiKey, method, plan, hdr, rawQuery, baseURL, w, observer, nil, executionIdentity, nil,
-			false, upstreamWireAliases{},
+			false, upstreamWireAliases{}, requireFastFallback,
 		)
 	}
 	if res != nil {
@@ -2943,11 +3654,9 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		}
 		log.Printf("[TIMEOUT] [流式请求超时-流传输中断] 渠道ID=%d: %v", cfg.ID, err)
 	} else if err != nil {
-		// Cancellation closes the response body to unblock a pending read. Depending
-		// on scheduling, that read may report io.ErrClosedPipe/net.ErrClosed before
-		// the transport returns ctx.Err(). Preserve the cause that controls retries.
-		// 保留管理员中断的控制信号，不能退化成客户端取消。
-		if cause := context.Cause(reqCtx.ctx); cause != nil {
+		// 取消关闭响应体时可能只读到 closed pipe，此时以取消原因为准。
+		// 已包装同一原因的错误还包含流时序，直接保留。
+		if cause := context.Cause(reqCtx.ctx); cause != nil && !errors.Is(err, cause) {
 			err = cause
 		}
 	}
@@ -2955,7 +3664,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	// 5. Debug捕获：构建完整的 debug 日志条目（响应体已通过 TeeReader 收集完毕）
 	dc.captureUpstreamError(err)
 	if res != nil {
-		res.DebugData = dc.buildEntry(resp)
+		res.DebugData, res.PrivacyMasked = dc.buildEntry(resp), privacyMasked
 		if usedNativeWebsocket {
 			annotateNativeWebsocketDebug(res.DebugData, websocketDebug)
 		}
@@ -3005,35 +3714,37 @@ func stripResponsesInputItemStatus(body []byte) []byte {
 		return body
 	}
 
-	type deletionRange struct {
-		start int
-		end   int
-	}
-	ranges := make([]deletionRange, 0, len(values))
-	deletedBytes := 0
+	ranges := make([][2]int, 0, len(values))
 	previousEnd := 0
 	for i, value := range values {
-		start, end, ok := jsonObjectMemberDeletionRange(body, statuses.Indexes[i], len(value.Raw))
+		start, end, ok := jsonObjectMemberDeletionRange(body, statuses.Indexes[i], len(value.Raw), "status")
 		if !ok || start < previousEnd {
 			return body
 		}
-		ranges = append(ranges, deletionRange{start: start, end: end})
-		deletedBytes += end - start
+		ranges = append(ranges, [2]int{start, end})
 		previousEnd = end
 	}
+	return deleteJSONRanges(body, ranges)
+}
 
-	stripped := make([]byte, 0, len(body)-deletedBytes)
-	previousEnd = 0
+// deleteJSONRanges 删除按升序排列、互不重叠的字节区间，一次复制剩余内容。
+func deleteJSONRanges(body []byte, ranges [][2]int) []byte {
+	deletedBytes := 0
 	for _, deletion := range ranges {
-		stripped = append(stripped, body[previousEnd:deletion.start]...)
-		previousEnd = deletion.end
+		deletedBytes += deletion[1] - deletion[0]
 	}
-	return append(stripped, body[previousEnd:]...)
+	updated := make([]byte, 0, len(body)-deletedBytes)
+	previousEnd := 0
+	for _, deletion := range ranges {
+		updated = append(updated, body[previousEnd:deletion[0]]...)
+		previousEnd = deletion[1]
+	}
+	return append(updated, body[previousEnd:]...)
 }
 
 // jsonObjectMemberDeletionRange 根据 gjson 给出的字段值位置，返回包含对象逗号的
 // 完整成员删除区间。调用方按升序一次复制未删除区间，避免反复移动整个 JSON body。
-func jsonObjectMemberDeletionRange(body []byte, valueStart, valueLength int) (int, int, bool) {
+func jsonObjectMemberDeletionRange(body []byte, valueStart, valueLength int, memberName string) (int, int, bool) {
 	valueEnd := valueStart + valueLength
 	if valueStart <= 0 || valueLength <= 0 || valueEnd > len(body) {
 		return 0, 0, false
@@ -3047,9 +3758,8 @@ func jsonObjectMemberDeletionRange(body []byte, valueStart, valueLength int) (in
 	if keyEnd < 0 || body[keyEnd] != '"' {
 		return 0, 0, false
 	}
-	const statusKey = `"status"`
-	keyStart := keyEnd + 1 - len(statusKey)
-	if keyStart < 0 || !bytes.Equal(body[keyStart:keyEnd+1], []byte(statusKey)) {
+	keyStart := bytes.LastIndexByte(body[:keyEnd], '"')
+	if keyStart < 0 || gjson.ParseBytes(body[keyStart:keyEnd+1]).String() != memberName {
 		return 0, 0, false
 	}
 
@@ -3111,10 +3821,36 @@ func cloneRequestWithBody(req *http.Request, body []byte) *http.Request {
 // 单次转发尝试
 // ============================================================================
 
+/**
+ * @brief 备用上游的实际出站正文无法携带 Fast 档位。
+ */
+var errFastFallbackUnsupported = errors.New("upstream cannot serve the requested fast tier")
+
+/**
+ * @brief 保留 Gemini SSE 业务错误的 HTTP 等价状态。
+ * @param res 尚待提交感知分类的 HTTP 转发结果。
+ * @param parser 当前响应的上游 SSE 解析器。
+ * @note 忽略外层成功响应的重试头，保留错误帧自己的重试提示。
+ */
+func adoptGeminiSSEErrorStatus(res *fwResult, parser *sseUsageParser) {
+	if parser.geminiErrorStatus != 0 {
+		res.UpstreamStatus = parser.geminiErrorStatus
+		res.Header.Del("Retry-After")
+		res.Header.Del("Retry-After-Ms")
+	}
+}
+
+/**
+ * @brief 将已检测的流内失败转换为现有 HTTP 错误路由可处理的结果。
+ * @param res 含 SSE 错误事件的转发结果，原地更新业务状态和错误正文。
+ */
 func markSSEErrorForwardResult(res *fwResult) {
 	res.Body = res.SSEErrorEvent
-	res.Status = classifySSEErrorStatus(res.SSEErrorEvent)
 	upstreamStatus, headers := websocketErrorStatusAndHeaders(res.SSEErrorEvent)
+	if res.UpstreamStatus >= 400 {
+		upstreamStatus = res.UpstreamStatus
+	}
+	res.Status = classifySSEErrorStatusWithEmbeddedStatus(res.SSEErrorEvent, upstreamStatus)
 	if upstreamStatus != 0 {
 		res.UpstreamStatus = upstreamStatus
 	}
@@ -3123,9 +3859,7 @@ func markSSEErrorForwardResult(res *fwResult) {
 		if res.Header == nil {
 			res.Header = make(http.Header)
 		}
-		for name, values := range headers {
-			res.Header[name] = values
-		}
+		maps.Copy(res.Header, headers)
 	}
 	if res.Header != nil && looksLikeJSON(res.Body) {
 		// 重试耗尽时 body 是错误事件的 JSON 负载，不能再沿用上游的 text/event-stream。
@@ -3148,6 +3882,21 @@ func markIncompleteStreamForwardResult(res *fwResult) {
 	}
 }
 
+/**
+ * @brief 按响应是否提交决定故障转移或协议内报错，已提交流不重放。
+ * @param ctx 请求上下文。
+ * @param cfg 本次渠道快照。
+ * @param keyIndex 当前凭据索引。
+ * @param actualModel 实际上游模型。
+ * @param selectedKey 本次凭据。
+ * @param res 上游失败与提交状态。
+ * @param duration 尝试耗时，单位秒。
+ * @param reqCtx 代理请求状态。
+ * @param w 客户端写入端。
+ * @param deferChannelCooldown 是否延迟渠道冷却。
+ * @return 已记录日志及部分用量的代理结果。
+ * @return 未提交时允许故障转移；已提交时返回客户端。
+ */
 func (s *Server) handleCommittedAwareProxyError(
 	ctx context.Context,
 	cfg *model.Config,
@@ -3174,21 +3923,36 @@ func (s *Server) handleCommittedAwareProxyError(
 	// 上游断流时客户端只看到半截流：没有终态也没有错误，Claude Code 与 OpenAI SDK
 	// 会把残缺回复当成完成。补一条协议内的错误终态让客户端报错并自行重试。
 	// Anthropic：上游已经发过 error 事件的不重复补；Antigravity 转换器不转发后端错误帧，按未发过处理。
-	// Responses/OpenAI Chat：只补转换输出里没有终态与错误的流；Responses WebSocket 回合改由
+	// Responses/OpenAI Chat：只补下游没有终态与错误的流；Responses WebSocket 回合改由
 	// close 1011 通知客户端重放，补终态会让客户端把回合当作失败结束。
 	if reqCtx.isStreaming && ctx.Err() == nil && w != nil {
 		message := committedStreamFailureMessage(res.SSEErrorEvent)
+		geminiZeroOutput := gjson.GetBytes(res.SSEErrorEvent, "error.code").String() == "gemini_zero_output"
 		switch {
 		case reqCtx.clientProtocol == protocol.Anthropic:
-			if len(res.SSEErrorEvent) == 0 || cfg.UsesAntigravityOAuth() {
-				writeAnthropicStreamErrorEvent(w, message)
+			if contextMessage := anthropicGoogleInputTokenLimitMessage(reqCtx, res.Status, res.SSEErrorEvent); contextMessage != "" {
+				writeAnthropicStreamErrorEvent(w, http.StatusBadRequest, contextMessage)
+			} else if len(res.SSEErrorEvent) == 0 || cfg.UsesAntigravityOAuth() || reqCtx.upstreamProtocol == protocol.Gemini || geminiZeroOutput {
+				status := http.StatusInternalServerError
+				if reqCtx.upstreamProtocol == protocol.Gemini && !geminiZeroOutput && len(res.SSEErrorEvent) > 0 {
+					status = res.Status
+				}
+				writeAnthropicStreamErrorEvent(w, status, message)
 			}
-		case res.UnterminatedTranslatedStream == nil:
+		case reqCtx.clientProtocol == protocol.Gemini &&
+			(len(res.SSEErrorEvent) > 0 || responseContentTypeIsSSE(&http.Response{Header: res.Header}, true)):
+			_ = writeGeminiStreamError(w, res.Status, res.SSEErrorEvent, message)
+		case reqCtx.clientProtocol == protocol.Codex && isResponsesWebsocketResponseWriter(w) &&
+			isAntigravityTOSViolation(cfg, res):
+			result, action := s.handleStreamingErrorNoRetry(ctx, cfg, keyIndex, actualModel, selectedKey, res, duration, reqCtx)
+			_ = writeSyntheticSSEFrame(w, responsesWebsocketAntigravityTOSError(res.SSEErrorEvent))
+			return result, action
+		case res.UnterminatedStream == nil:
 		case reqCtx.clientProtocol == protocol.OpenAI:
 			writeOpenAIStreamErrorEvent(w, message)
 		case reqCtx.clientProtocol == protocol.Codex:
-			if _, isWebsocket := w.(*responsesWebsocketBridgeWriter); !isWebsocket {
-				writeResponsesStreamFailedEvent(w, *res.UnterminatedTranslatedStream, message)
+			if !isResponsesWebsocketResponseWriter(w) {
+				writeResponsesStreamFailedEvent(w, *res.UnterminatedStream, res.SSEErrorEvent)
 			}
 		}
 	}
@@ -3247,8 +4011,12 @@ func (s *Server) forwardAttempt(
 	reqCtx.attemptStartTime = time.Now()
 	reqCtx.baseURL = baseURL
 	reqCtx.upstreamProtocol = upstreamProtocol
-	reqCtx.debugData = nil
+	reqCtx.debugData, reqCtx.privacyMasked = nil, privacy.Counts{}
 	actualModel, bodyToSend := s.prepareRequestBody(cfg, reqCtx, upstreamProtocol)
+	if upstreamProtocol == protocol.SystemOne {
+		billingModel := util.ResolveBillingModel(actualModel, reqCtx.originalModel)
+		reqCtx.attemptModelPrice = util.DecisionModelPrice(billingModel, reqCtx.attemptModelPrice)
+	}
 	if cfg.UsesAntigravityOAuth() && (wantsAntigravityWebSearch(reqCtx.body) || wantsAntigravityWebSearch(bodyToSend)) {
 		actualModel = antigravityWebSearchModel(actualModel)
 	}
@@ -3266,7 +4034,7 @@ func (s *Server) forwardAttempt(
 		}
 		actualModel = directModel
 		requestPath = strings.TrimPrefix(strings.TrimRight(reqCtx.requestPath, "/"), "/v1")
-		baseURL = codexImagesURL(baseURL, requestPath, "") + model.ExactUpstreamURLMarker
+		baseURL = codexImagesURL(baseURL, requestPath) + model.ExactUpstreamURLMarker
 		// Codex authentication serves the native OpenAI Images wire protocol.
 		upstreamProtocol = protocol.OpenAI
 		reqCtx.upstreamProtocol = upstreamProtocol
@@ -3367,8 +4135,9 @@ func (s *Server) forwardAttempt(
 		// the client's original body may contain only previous_response_id.
 		plan.OriginalBody = bodyToSend
 	}
+	plan.RequestedModel = reqCtx.requestedModel
 	var nativeAttempt *nativeCodexWebsocketAttempt
-	if reqCtx.nativeCodexWS != nil && cfg.Websockets && !cfg.UsesXAIOAuth() && !cfg.UsesZedOAuth() && upstreamProtocol == protocol.Codex &&
+	if reqCtx.nativeCodexWS != nil && cfg.Websockets && !cfg.UsesXAIOAuth() && upstreamProtocol == protocol.Codex &&
 		protocol.DetectRequestFamily(requestPath) == protocol.RequestFamilyResponses && !plan.NeedsTransform {
 		requestedModel := reqCtx.requestedModel
 		if requestedModel == "" {
@@ -3376,6 +4145,7 @@ func (s *Server) forwardAttempt(
 		}
 		incrementalBody := applyThinkingSuffixForModel(
 			reqCtx.nativeCodexBody,
+			protocol.Codex,
 			protocol.Codex,
 			requestedModel,
 			actualModel,
@@ -3387,7 +4157,11 @@ func (s *Server) forwardAttempt(
 			session:                     reqCtx.nativeCodexWS,
 			incrementalBody:             incrementalBody,
 			incrementalBodyRulesApplied: false,
+			initialPrewarm:              reqCtx.initialPrewarm,
 		}
+	} else if reqCtx.initialPrewarm {
+		result := localResponsesWebsocketPrewarmResult()
+		return result, result.nextAction, nil
 	} else if reqCtx.nativeCodexWS != nil {
 		// The conversation state belongs to the execution session, not the socket.
 		// Once this turn changes transport, the old upstream connection must not
@@ -3400,36 +4174,48 @@ func (s *Server) forwardAttempt(
 		ctx, cfg, selectedKey, reqCtx.requestMethod,
 		plan, forwardHeaders, reqCtx.rawQuery, baseURL, w, reqCtx.observer, nativeAttempt, executionIdentity,
 		translatedRequestOverride,
-		false, upstreamWireAliases{},
+		false, upstreamWireAliases{}, reqCtx.requireFastFallback,
 	)
-	// 传递 debug 数据到 proxyRequestContext（用于日志记录）
-	if res != nil && res.DebugData != nil {
-		reqCtx.debugData = res.DebugData
+	if isPrivacyRequestError(err) {
+		result := s.privacyRejectedResult(reqCtx, err)
+		return result, result.nextAction, nil
+	}
+	// 传递 debug 数据与脱敏计数到 proxyRequestContext（用于日志记录）
+	if res != nil {
+		reqCtx.privacyMasked = res.PrivacyMasked
+		if res.DebugData != nil {
+			reqCtx.debugData = res.DebugData
+		}
 	}
 
-	if err == nil && cfg.UsesAntigravityOAuth() && !cfg.AntigravityCredits && res != nil && !res.ResponseCommitted && res.Status == http.StatusTooManyRequests {
-		reason, delay := antigravityLimitDetails(res.Body)
-		if reason == "RATE_LIMIT_EXCEEDED" && delay > 0 && delay < 3*time.Second {
-			credential, parseErr := antigravityauth.ParseCredential([]byte(cfg.OAuthCredential))
-			if parseErr == nil && !antigravityCredentialAttempted(&reqCtx.antigravityRateRetried, cfg, credential) {
-				if waitErr := waitForChannelURLRetry(ctx, delay); waitErr != nil {
-					if errors.Is(context.Cause(ctx), errOperatorAbort) {
-						result := s.handleOperatorAbort(cfg, actualModel, selectedKey, res, duration, reqCtx)
-						return result, result.nextAction, nil
+	if err == nil && cfg.UsesAntigravityOAuth() && !cfg.AntigravityCredits && res != nil && !res.ResponseCommitted {
+		errorBody, status := forwardResultErrorPayload(res)
+		now := time.Now()
+		if status == http.StatusTooManyRequests && parseAntigravityLimit(errorBody).reason == "RATE_LIMIT_EXCEEDED" {
+			delay := antigravityAttemptRetryAt(res, now).Sub(now)
+			if delay >= 0 && delay < 3*time.Second {
+				credential, parseErr := antigravityauth.ParseCredential([]byte(cfg.OAuthCredential))
+				if parseErr == nil && !antigravityCredentialAttempted(&reqCtx.antigravityRateRetried, cfg, credential) {
+					if waitErr := waitForChannelURLRetry(ctx, delay); waitErr != nil {
+						if errors.Is(context.Cause(ctx), errOperatorAbort) {
+							result := s.handleOperatorAbort(cfg, actualModel, selectedKey, res, duration, reqCtx)
+							return result, result.nextAction, nil
+						}
+						return buildCtxDoneResult(cfg, waitErr), cooldown.ActionReturnClient, nil
 					}
-					return buildCtxDoneResult(cfg, waitErr), cooldown.ActionReturnClient, nil
+					s.activeRequests.Retry(reqCtx.activeReqID)
+					res, _, err = s.forwardOnceAsyncWithNativeCodexWebsocket(ctx, cfg, selectedKey, reqCtx.requestMethod,
+						plan, reqCtx.header, reqCtx.rawQuery, baseURL, w, reqCtx.observer, nativeAttempt, executionIdentity, translatedRequestOverride,
+						false, upstreamWireAliases{}, reqCtx.requireFastFallback)
+					duration = time.Since(reqCtx.attemptStartTime).Seconds()
 				}
-				s.activeRequests.Retry(reqCtx.activeReqID)
-				res, _, err = s.forwardOnceAsyncWithNativeCodexWebsocket(ctx, cfg, selectedKey, reqCtx.requestMethod,
-					plan, reqCtx.header, reqCtx.rawQuery, baseURL, w, reqCtx.observer, nativeAttempt, executionIdentity, translatedRequestOverride,
-					false, upstreamWireAliases{})
-				duration = time.Since(reqCtx.attemptStartTime).Seconds()
 			}
 		}
 	}
 	retryStrategies := make([]string, 0, 2)
 	missingStoredItemRetries := 0
 	bodyRepaired := false
+	unreadableAgentTask := false
 	// 只有主机名参与官方 Anthropic 判定，解析失败按非官方处理。
 	retryTarget, _ := url.Parse(strings.TrimSpace(baseURL))
 	for !cfg.AntigravityCredits && ctx.Err() == nil {
@@ -3442,9 +4228,31 @@ func (s *Server) forwardAttempt(
 			retrySourcePlan.TranslatedBody = res.upstreamRequestBody
 			retryBodyRulesApplied = true
 		}
+		// A state rejection closes the native WS connection. Repair the
+		// finalized full replay: the last send may only contain new input and a
+		// response ID scoped to the old socket. Keep other repairs on the actual
+		// wire body, since an input[N] error refers to its indexes.
+		if res != nil && res.UpstreamWebsocket && len(res.upstreamReplayBody) > 0 &&
+			(shouldRetryCodexInvalidEncryptedContent(upstreamProtocol, cfg, retrySourcePlan, res) ||
+				shouldRetryResponsesForeignResource(upstreamProtocol, res)) {
+			retrySourcePlan.TranslatedBody = res.upstreamReplayBody
+			retryBodyRulesApplied = true
+		}
 		retryBody, retryStrategy, ok := retryBodyForRejectedRequest(upstreamProtocol, cfg, retryTarget, retrySourcePlan, res)
 		if !ok || hasRetryStrategy(retryStrategies, retryStrategy) {
+			// 各级修复都保留 compaction 条目，其解码失败与当前任务无关。
+			errorBody, _ := forwardResultErrorPayload(res)
+			unreadableAgentTask = err == nil &&
+				shouldRetryCodexInvalidEncryptedContent(upstreamProtocol, cfg, retrySourcePlan, res) &&
+				!isCodexCompactionBlobMessage(codexErrorMessage(gjson.ParseBytes(errorBody))) &&
+				codexCurrentEncryptedAgentTaskIndex(gjson.GetBytes(retrySourcePlan.TranslatedBody, "input")) >= 0
 			break
+		}
+		if res.UpstreamWebsocket && len(res.upstreamReplayBody) > 0 && retryStrategy == stripUnknownInputParameterStrategy {
+			// Status is stripped from every item, so preserve the complete replay
+			// for this reconnect and any subsequent encrypted-content repair.
+			retryBody = stripResponsesInputItemStatus(res.upstreamReplayBody)
+			retryBodyRulesApplied = true
 		}
 		if strings.HasPrefix(retryStrategy, stripMissingStoredInputItemStrategy+":") {
 			if missingStoredItemRetries >= responsesMissingStoredItemRetryLimit {
@@ -3473,23 +4281,41 @@ func (s *Server) forwardAttempt(
 				session:                     nativeAttempt.session,
 				incrementalBody:             incrementalRetryBody,
 				incrementalBodyRulesApplied: incrementalBodyRulesApplied,
+				initialPrewarm:              nativeAttempt.initialPrewarm,
 			}
 		}
 		s.activeRequests.Retry(reqCtx.activeReqID)
+		var codeBuddySystemKey [32]byte
+		rememberCodeBuddyComma := false
+		if retryStrategy == pauseCodeBuddyIdentityStrategy {
+			codeBuddySystemKey = codeBuddyCommaKey(cfg, retryTarget, retrySourcePlan.TranslatedBody)
+			rememberCodeBuddyComma = codeBuddySystemKey != codeBuddyCommaKey(cfg, retryTarget, retryBody)
+		}
 		res, duration, err = s.forwardOnceAsyncWithNativeCodexWebsocket(
 			ctx, cfg, selectedKey, reqCtx.requestMethod,
 			retryPlan, reqCtx.header, reqCtx.rawQuery, baseURL, w, reqCtx.observer, retryAttempt, executionIdentity,
 			retryBody,
 			retryBodyRulesApplied,
 			res.wireAliases,
+			reqCtx.requireFastFallback,
 		)
+		if isPrivacyRequestError(err) {
+			result := s.privacyRejectedResult(reqCtx, err)
+			return result, result.nextAction, nil
+		}
 		bodyRepaired = true
 		plan = retryPlan
-		if res != nil && res.DebugData != nil {
-			reqCtx.debugData = res.DebugData
+		if res != nil {
+			reqCtx.privacyMasked = res.PrivacyMasked
+			if res.DebugData != nil {
+				reqCtx.debugData = res.DebugData
+			}
 		}
 		if err == nil && res != nil && res.Status >= 200 && res.Status < 300 {
 			if len(res.SSEErrorEvent) == 0 {
+				if rememberCodeBuddyComma && res.codeBuddyStreamComplete && res.StreamDiagMsg == "" {
+					s.codeBuddyCommas.remember(codeBuddySystemKey)
+				}
 				break
 			}
 			continue
@@ -3498,10 +4324,33 @@ func (s *Server) forwardAttempt(
 			break
 		}
 	}
+	if errors.Is(err, errResponsesWebsocketPrewarmHTTPFallback) {
+		result := localResponsesWebsocketPrewarmResult()
+		return result, result.nextAction, nil
+	}
+	// 未提交的 SSE 错误先归一，才能与 HTTP 错误共用修复终态和冷却判定。
+	if err == nil && res != nil && !res.ResponseCommitted && res.SSEErrorEvent != nil {
+		markSSEErrorForwardResult(res)
+	}
+	if unreadableAgentTask {
+		// 合成体只给客户端处置建议；上游原文留在日志诊断里。SSE 归一已写入原事件。
+		if res.StreamDiagMsg == "" {
+			res.StreamDiagMsg = "upstream error: " + safeBodyToString(res.Body)
+		}
+		res.Status = http.StatusBadRequest
+		res.Body = []byte(`{"error":{"type":"invalid_request_error","code":"unreadable_encrypted_agent_task","message":"The upstream cannot decrypt the current agent task. Use the same backend as the parent agent or resend the task as plaintext."}}`)
+		res.SSEErrorEvent = nil
+		res.Header = res.Header.Clone()
+		if res.Header == nil {
+			res.Header = make(http.Header)
+		}
+		res.Header.Set("Content-Type", "application/json")
+		res.Header.Del("Content-Length")
+	}
 	// 只看最后一次修复重试的结果：仍是通用请求拒绝时换渠也只会重放坏请求，直接返回；
 	// 其余结果按正常分类冷却和换渠。Anthropic 修复失败按契约用原请求换渠。
-	forceReturnClient := bodyRepaired && err == nil && upstreamProtocol != protocol.Anthropic &&
-		s.repairedRequestStillRejected(cfg, res)
+	forceReturnClient := unreadableAgentTask || (bodyRepaired && err == nil && upstreamProtocol != protocol.Anthropic &&
+		s.repairedRequestStillRejected(cfg, res))
 	// 请求中的 priority 是 Fast 模式计费下限；上游未回显或错误回显
 	// default/standard 都不能把它降档。resolveBillingServiceTier 仍允许更贵的
 	// ultrafast 以及非 priority 请求的真实终态覆盖请求值。
@@ -3524,7 +4373,7 @@ func (s *Server) forwardAttempt(
 		isAntigravityModelCapacityExhausted(res.Status, res.Body)
 	if modelCapacityRateLimited {
 		if antigravityCapacityRetries == 0 {
-			s.applyAntigravityModelCapacityCooldown(ctx, cfg, keyIndex, actualModel, res)
+			s.applyAntigravityModelCapacityCooldown(ctx, cfg, keyIndex, actualModel, reqCtx.attemptStartTime, res)
 		}
 		// 保留 UpstreamStatus=503 供诊断和自定义规则使用；网关侧按模型容量限流处理。
 		res.Status = http.StatusTooManyRequests
@@ -3542,8 +4391,13 @@ func (s *Server) forwardAttempt(
 		if errors.Is(err, errAntigravityCreditsUnavailable) {
 			return nil, cooldown.ActionRetryChannel, nil
 		}
-		var validationErr *requestValidationError
-		if errors.As(err, &validationErr) {
+		if errors.Is(err, errFastFallbackUnsupported) {
+			return &proxyResult{
+				status: http.StatusBadRequest, nextAction: cooldown.ActionRetryChannel,
+				protocolCapabilityMissing: true, requestScopedProtocolMiss: true, candidateSkipped: true,
+			}, cooldown.ActionRetryChannel, nil
+		}
+		if validationErr, ok := errors.AsType[*requestValidationError](err); ok {
 			return &proxyResult{
 				status:     http.StatusBadRequest,
 				body:       []byte(validationErr.Error()),
@@ -3552,8 +4406,7 @@ func (s *Server) forwardAttempt(
 				nextAction: cooldown.ActionReturnClient,
 			}, cooldown.ActionReturnClient, nil
 		}
-		var targetCooldownErr *codexWebsocketTargetCooldownError
-		if errors.As(err, &targetCooldownErr) {
+		if targetCooldownErr, ok := errors.AsType[*codexWebsocketTargetCooldownError](err); ok {
 			return &proxyResult{
 				status:                 util.StatusStreamIncomplete,
 				body:                   []byte(targetCooldownErr.Error()),
@@ -3563,8 +4416,7 @@ func (s *Server) forwardAttempt(
 				websocketTargetCooling: true,
 			}, cooldown.ActionRetryChannel, nil
 		}
-		var translationErr *protocol.RequestTranslationError
-		if errors.As(err, &translationErr) {
+		if _, ok := errors.AsType[*protocol.RequestTranslationError](err); ok {
 			// 无法表示当前请求不是上游故障，也不该当成最终客户端错误。
 			// auto/local 都要继续探下一个协议或渠道；否则 Codex compaction
 			// 这类专用状态会把整个请求钉死在第一个 Anthropic 候选上。
@@ -3587,6 +4439,7 @@ func (s *Server) forwardAttempt(
 			return nil, cooldown.ActionRetryChannel, err
 		}
 		if errors.Is(err, util.ErrUpstreamStreamTimeout) && res != nil {
+			res.streamLogMessage = "gateway: " + strings.TrimSuffix(err.Error(), ": "+util.ErrUpstreamStreamTimeout.Error())
 			res.StreamDiagMsg = err.Error()
 		}
 		if res != nil && res.StreamDiagMsg != "" {
@@ -3595,6 +4448,35 @@ func (s *Server) forwardAttempt(
 				ctx, cfg, keyIndex, actualModel, selectedKey, res, duration, reqCtx, w, deferChannelCooldown,
 			)
 			return result, action, nil
+		}
+		// 上游已发送的限频或容量错误在已提交流取消后仍有效，当前请求保留 499。
+		if errors.Is(err, context.Canceled) && res != nil && res.ResponseCommitted && len(res.SSEErrorEvent) > 0 {
+			rateLimit := *res
+			markSSEErrorForwardResult(&rateLimit)
+			codeBuddyModelLimit := false
+			if cfg.UsesCodeBuddyOAuth() && (rateLimit.Status == http.StatusTooManyRequests || rateLimit.Status == http.StatusServiceUnavailable) {
+				codeBuddyModelLimit, _ = codeBuddyFailureRecovery(rateLimit.Body, rateLimit.Header, rateLimit.Status, time.Now())
+			}
+			if !s.recordCodeBuddyQuotaState(ctx, cfg, &rateLimit, reqCtx.attemptStartTime) &&
+				(codeBuddyModelLimit || rateLimit.Status == http.StatusTooManyRequests) &&
+				!s.recordAntigravity429State(ctx, cfg, actualModel, &rateLimit, reqCtx.attemptStartTime) {
+				cooldownModel := actualModel
+				if cfg.UsesZAIOAuth() && res.zaiTrial {
+					cooldownModel = zaiTrialModelKey(actualModel)
+				}
+				input := cooldownInputForModel(httpErrorInput(cfg.ID, keyIndex, &rateLimit), cooldownModel)
+				input.StartedAt = reqCtx.attemptStartTime
+				var until time.Time
+				if cfg.UsesZAIOAuth() && isZAITrialModel(cooldownModel) {
+					until = s.evaluateZAITrialCooldown(cfg, input).Until
+				} else {
+					until = s.cooldownManager.Evaluate(s.completeCooldownInput(cfg, input)).Until
+				}
+				if codeBuddyModelLimit || until.After(time.Now()) {
+					// 请求已取消；冷却针对上游限流，ZCode 体验路径不能因取消跳过写入。
+					s.applyCooldownDecision(context.WithoutCancel(ctx), cfg, input)
+				}
+			}
 		}
 		result, action := s.handleNetworkError(
 			ctx, cfg, keyIndex, actualModel, selectedKey, reqCtx.tokenID, reqCtx.clientIP,
@@ -3617,9 +4499,12 @@ func (s *Server) forwardAttempt(
 
 	openCodeProtocolUnsupported := !res.ResponseCommitted &&
 		isOpenCodeModelProtocolUnsupported(cfg, baseURL, res.Status, res.Body)
+	messagesDispatchForbidden := !res.ResponseCommitted && upstreamProtocol == protocol.Anthropic &&
+		util.IsMessagesDispatchForbidden(res.Status, res.Body)
 	if openCodeProtocolUnsupported || (cfg.GetProtocolTransformMode() != model.ProtocolTransformModeUpstream &&
+		!res.zaiTrial && // 固定体验端点的拒绝不能用于推断配置 URL 的协议能力。
 		!isAntigravityModelNotFound(cfg, res.Status) &&
-		isProtocolEndpointMissing(res)) {
+		(messagesDispatchForbidden || isProtocolEndpointMissing(res))) {
 		logged := s.logProtocolCapabilityFallback(
 			reqCtx, cfg, actualModel, selectedKey, res.Status, duration, res,
 			fmt.Sprintf("upstream protocol %s rejected request", upstreamProtocol),
@@ -3634,15 +4519,11 @@ func (s *Server) forwardAttempt(
 			nextAction:                cooldown.ActionRetryChannel,
 			proxyLogWritten:           logged,
 			protocolCapabilityMissing: true,
+			requestScopedProtocolMiss: messagesDispatchForbidden,
 		}, cooldown.ActionRetryChannel, nil
 	}
 
 	// 处理错误响应
-	if !res.ResponseCommitted {
-		if result, handled := s.handleAntigravityQuotaFailure(ctx, cfg, actualModel, selectedKey, res, duration, reqCtx); handled {
-			return result, result.nextAction, nil
-		}
-	}
 	result, action := s.handleProxyErrorResponse(
 		ctx, cfg, keyIndex, actualModel, selectedKey, res, duration, reqCtx,
 		deferChannelCooldown, forceReturnClient, modelCapacityRateLimited,
@@ -3659,9 +4540,13 @@ func (s *Server) repairedRequestStillRejected(cfg *model.Config, res *fwResult) 
 	if res == nil || res.Status != http.StatusBadRequest {
 		return false
 	}
+	statusCode := res.UpstreamStatus
+	if statusCode == 0 {
+		statusCode = res.Status
+	}
 	rules, _ := s.effectiveChannelCooldownDetectionRules(cfg.CooldownDetectionRules)
 	detection := cooldown.EvaluateCooldownDetectionRules(rules, cooldown.DetectionInput{
-		StatusCode: res.Status,
+		StatusCode: statusCode,
 		ErrorBody:  res.Body,
 	}, time.Now())
 	if detection.Actionable {
@@ -3680,7 +4565,8 @@ func shouldRetryCodexInvalidEncryptedContent(
 		return false
 	}
 	errorBody, status := forwardResultErrorPayload(res)
-	if status != http.StatusBadRequest {
+	if status != http.StatusBadRequest &&
+		(status != http.StatusBadGateway || !isCodexEncryptedFunctionOutputError(errorBody)) {
 		return false
 	}
 	if !plan.NeedsTransform {
@@ -3692,26 +4578,44 @@ func shouldRetryCodexInvalidEncryptedContent(
 	return isInvalidEncryptedContentError(errorBody) || codexBodyHasEncryptedInputItems(plan.TranslatedBody)
 }
 
-func isInvalidEncryptedContentError(body []byte) bool {
+const codexEncryptedFunctionOutputError = "Encrypted function output content could not be decrypted or decoded."
+
+func isCodexEncryptedFunctionOutputError(body []byte) bool {
+	if strings.TrimSpace(string(body)) == codexEncryptedFunctionOutputError {
+		return true
+	}
 	if !gjson.ValidBytes(body) {
 		return false
 	}
 	root := gjson.ParseBytes(body)
-	code := strings.ToLower(strings.TrimSpace(root.Get("error.code").String()))
-	if code == "" {
-		code = strings.ToLower(strings.TrimSpace(root.Get("code").String()))
+	for _, path := range []string{"error.message", "response.error.message", "message", "error", "detail"} {
+		message := root.Get(path)
+		if message.Type == gjson.String && strings.TrimSpace(message.String()) == codexEncryptedFunctionOutputError {
+			return true
+		}
+	}
+	return false
+}
+
+func isInvalidEncryptedContentError(body []byte) bool {
+	if isCodexEncryptedFunctionOutputError(body) {
+		return true
+	}
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	// OpenAI Responses 的 response.failed 把错误放在 response.error。
+	code := ""
+	for _, path := range []string{"error.code", "response.error.code", "code"} {
+		if code = strings.ToLower(strings.TrimSpace(root.Get(path).String())); code != "" {
+			break
+		}
 	}
 	if code == "invalid_encrypted_content" {
 		return true
 	}
-	message := strings.TrimSpace(root.Get("error.message").String())
-	if message == "" && root.Get("error").Type == gjson.String {
-		message = root.Get("error").String()
-	}
-	if message == "" {
-		message = root.Get("message").String()
-	}
-	message = strings.ToLower(message)
+	message := codexErrorMessage(root)
 	if strings.Contains(message, "invalid_encrypted_content") {
 		return true
 	}
@@ -3734,6 +4638,24 @@ func isInvalidEncryptedContentError(body []byte) bool {
 			strings.Contains(message, "previous response")) {
 		return true
 	}
+	return isCodexCompactionBlobMessage(message)
+}
+
+func codexErrorMessage(root gjson.Result) string {
+	message := strings.TrimSpace(root.Get("error.message").String())
+	if message == "" && root.Get("error").Type == gjson.String {
+		message = root.Get("error").String()
+	}
+	if message == "" {
+		message = root.Get("response.error.message").String()
+	}
+	if message == "" {
+		message = root.Get("message").String()
+	}
+	return strings.ToLower(message)
+}
+
+func isCodexCompactionBlobMessage(message string) bool {
 	return strings.Contains(message, "compaction blob") &&
 		(strings.Contains(message, "could not decode") || strings.Contains(message, "unmodified from the compact response"))
 }
@@ -3765,6 +4687,17 @@ func isInvalidResponsesRequestError(body []byte) bool {
 	return strings.Contains(strings.ToLower(payload.Error.Message), "invalid_responses_request")
 }
 
+/**
+ * @brief 为可修复的上游拒绝生成重发正文；明确的 Trial 验证与风控拒绝不重放。
+ * @param upstreamProtocol 当前尝试的上游协议。
+ * @param cfg 当前渠道；允许为空的通用修复不依赖渠道配置。
+ * @param target 当前尝试的目标地址。
+ * @param plan 当前请求的正文修复基准。
+ * @param res 上游结果；为空或不可修复时不生成正文。
+ * @return 修复后的正文；没有修复时为 nil。
+ * @return 实际采用的修复策略；没有修复时为空。
+ * @return 允许按修复正文重发时为 true。
+ */
 func retryBodyForRejectedRequest(
 	upstreamProtocol protocol.Protocol,
 	cfg *model.Config,
@@ -3772,7 +4705,26 @@ func retryBodyForRejectedRequest(
 	plan protocol.TransformPlan,
 	res *fwResult,
 ) ([]byte, string, bool) {
+	if res != nil && res.zaiTrial {
+		body, _ := forwardResultErrorPayload(res)
+		// 业务终态优先于正文校验文案，避免修复器绕过账号风控或人机验证。
+		if isZAITrialVerificationError(body) {
+			return nil, "", false
+		}
+	}
+	if retryBody, ok := antigravityThinkingSignatureRetryBody(cfg, plan, res); ok {
+		return retryBody, stripAntigravityInvalidThinkingSignatureStrategy, true
+	}
+	if retryBody, strategy, ok := codeBuddyRetryBodyFor11128(upstreamProtocol, cfg, plan, res); ok {
+		return retryBody, strategy, true
+	}
+	if retryBody, ok := codeBuddyRetryBodyForNamedToolChoice(upstreamProtocol, cfg, plan, res); ok {
+		return retryBody, codeBuddyNamedToolChoiceStrategy, true
+	}
 	if retryBody, strategy, ok := anthropicRetryBodyFor400(upstreamProtocol, cfg, target, plan, res); ok {
+		return retryBody, strategy, true
+	}
+	if retryBody, strategy, ok := qoderRetryBodyForMaxTokens(upstreamProtocol, cfg, plan, res); ok {
 		return retryBody, strategy, true
 	}
 	if retryBody, strategy, ok := openAIRetryBodyForMaxTokens(upstreamProtocol, plan, res); ok {
@@ -3787,6 +4739,9 @@ func retryBodyForRejectedRequest(
 	if retryBody, strategy, ok := responsesRetryBodyForMissingStoredInputItem(plan, res); ok {
 		return retryBody, strategy, true
 	}
+	if retryBody, strategy, ok := responsesRetryBodyForForeignResource(upstreamProtocol, plan, res); ok {
+		return retryBody, strategy, true
+	}
 	return codexRetryBodyFor400(upstreamProtocol, cfg, plan, res)
 }
 
@@ -3799,6 +4754,10 @@ func codexRetryBodyFor400(
 	if shouldRetryCodexInvalidEncryptedContent(upstreamProtocol, cfg, plan, res) {
 		if retryBody, ok := codexBodyWithoutEncryptedInputItems(plan.TranslatedBody); ok {
 			return retryBody, "strip_codex_encrypted_input", true
+		}
+		// 上一级修复后仍被拒（或无可删的加密推理）时，加密片段本身无法解密。
+		if retryBody, ok := codexBodyWithEncryptedContentPartsReplaced(plan.TranslatedBody); ok {
+			return retryBody, "replace_codex_encrypted_parts", true
 		}
 	}
 	if shouldRetryAnyrouterCodexInvalidResponsesRequest(upstreamProtocol, cfg, res) {
@@ -3830,12 +4789,7 @@ func appendSendStrategy(strategies []string, res *fwResult) []string {
 }
 
 func hasRetryStrategy(strategies []string, strategy string) bool {
-	for _, existing := range strategies {
-		if existing == strategy {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strategies, strategy)
 }
 
 func shouldRetryCodexUnsupportedThinking(upstreamProtocol protocol.Protocol, res *fwResult) bool {
@@ -3891,28 +4845,91 @@ func codexBodyWithoutEncryptedInputItems(body []byte) ([]byte, bool) {
 	if !input.IsArray() {
 		return nil, false
 	}
+	updated, decoded := codexBodyWithRelayMessagesDecoded(body, input)
 	// Only encrypted reasoning is provider-private retry metadata. Keep
 	// compaction and tool call/output items so the replay retains its history.
 	removed := false
 	retainedHistory := false
 	for _, item := range input.Array() {
-		if item.IsObject() &&
-			item.Get("type").Type == gjson.String &&
-			item.Get("type").String() == "reasoning" &&
-			item.Get("encrypted_content").Exists() {
+		if isCodexEncryptedReasoningItem(item) {
 			removed = true
 			continue
 		}
 		retainedHistory = true
 	}
-	if !removed || !retainedHistory {
+	if removed && retainedHistory {
+		return deleteCodexInputItems(updated, isCodexEncryptedReasoningItem)
+	}
+	if !decoded {
 		return nil, false
 	}
-	return deleteCodexInputItems(body, func(item gjson.Result) bool {
-		return item.Get("type").Type == gjson.String &&
-			item.Get("type").String() == "reasoning" &&
-			item.Get("encrypted_content").Exists()
-	})
+	return updated, true
+}
+
+const codexEncryptedContentPlaceholder = "[encrypted content omitted: the upstream could not decrypt it]"
+
+// 当前 agent_message 携带本轮任务，不能像历史密文一样丢弃；尾部配置项不算新输入。
+func codexCurrentEncryptedAgentTaskIndex(input gjson.Result) int {
+	items := input.Array()
+	for index, item := range slices.Backward(items) {
+		switch item.Get("type").String() {
+		case "compaction_trigger", "additional_tools", "configuration_update":
+			continue
+		case "agent_message":
+			for _, part := range item.Get("content").Array() {
+				if part.Get("type").String() == "encrypted_content" && part.Get("encrypted_content").String() != "" {
+					return index
+				}
+			}
+		}
+		break
+	}
+	return -1
+}
+
+// codexBodyWithEncryptedContentPartsReplaced replaces historical encrypted
+// parts with placeholders, retaining the current agent task and call_id pairs.
+func codexBodyWithEncryptedContentPartsReplaced(body []byte) ([]byte, bool) {
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() {
+		return nil, false
+	}
+	updated := body
+	replaced := false
+	currentTask := codexCurrentEncryptedAgentTaskIndex(input)
+	for itemIndex, item := range input.Array() {
+		if itemIndex == currentTask {
+			continue
+		}
+		for _, field := range []string{"output", "content"} {
+			parts := item.Get(field)
+			if !parts.IsArray() {
+				continue
+			}
+			for partIndex, part := range parts.Array() {
+				if part.Get("type").String() != "encrypted_content" {
+					continue
+				}
+				next, err := sjson.SetBytes(updated, fmt.Sprintf("input.%d.%s.%d", itemIndex, field, partIndex), struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				}{Type: "input_text", Text: codexEncryptedContentPlaceholder})
+				if err != nil {
+					return nil, false
+				}
+				updated = next
+				replaced = true
+			}
+		}
+	}
+	return updated, replaced
+}
+
+func isCodexEncryptedReasoningItem(item gjson.Result) bool {
+	return item.IsObject() &&
+		item.Get("type").Type == gjson.String &&
+		item.Get("type").String() == "reasoning" &&
+		item.Get("encrypted_content").Exists()
 }
 
 func codexBodyHasEncryptedInputItems(body []byte) bool {
@@ -3949,9 +4966,9 @@ func codexBodyWithoutThinking(body []byte) ([]byte, bool) {
 				indices = append(indices, index)
 			}
 		}
-		for index := len(indices) - 1; index >= 0; index-- {
+		for _, indice := range slices.Backward(indices) {
 			var err error
-			updated, err = sjson.DeleteBytes(updated, fmt.Sprintf("include.%d", indices[index]))
+			updated, err = sjson.DeleteBytes(updated, fmt.Sprintf("include.%d", indice))
 			if err != nil {
 				return nil, false
 			}
@@ -3973,13 +4990,22 @@ func codexBodyWithoutThinking(body []byte) ([]byte, bool) {
 	return updated, true
 }
 
+/**
+ * @brief 规整发往 Codex Responses 上游的请求体。
+ * @param cfg 本次使用的渠道配置，可为空。
+ * @param upstreamProtocol 上游协议。
+ * @param requestPath 上游请求路径。
+ * @param body 待规整的请求体。
+ * @return 规整后的请求体，其他请求原样返回。
+ */
 func prepareCodexResponsesBodyForUpstream(cfg *model.Config, upstreamProtocol protocol.Protocol, requestPath string, body []byte) []byte {
 	if upstreamProtocol != protocol.Codex ||
 		protocol.DetectRequestFamily(requestPath) != protocol.RequestFamilyResponses {
 		return body
 	}
+	body = clampCodexMaxOutputTokens(body)
 	body = sanitizeCodexInputItemIDs(body)
-	body = normalizeCodexToolSchemas(body)
+	body = normalizeCodexToolSchemas(body, cfg.UsesCodexOAuth())
 	// Anyrouter rejects Codex's per-content classification metadata.
 	if cfg != nil && strings.Contains(strings.ToLower(cfg.Name), "anyrouter") {
 		for index, item := range gjson.GetBytes(body, "input").Array() {
@@ -3999,6 +5025,15 @@ func prepareCodexResponsesBodyForUpstream(cfg *model.Config, upstreamProtocol pr
 		if stripped, ok := codexBodyWithoutToolSearchOnlyInputItems(body); ok {
 			return stripped
 		}
+	}
+	return body
+}
+
+// clampCodexMaxOutputTokens raises a positive max_output_tokens below the
+// Responses minimum of 16; the upstream 400 would otherwise cool the model.
+func clampCodexMaxOutputTokens(body []byte) []byte {
+	if budget := gjson.GetBytes(body, "max_output_tokens"); budget.Type == gjson.Number && budget.Num > 0 && budget.Num < 16 {
+		body, _ = sjson.SetBytes(body, "max_output_tokens", 16)
 	}
 	return body
 }
@@ -4055,9 +5090,9 @@ func normalizeCodexToolSearchInputItems(body []byte) ([]byte, bool) {
 	if !changed {
 		return nil, false
 	}
-	for index := len(deleteIndexes) - 1; index >= 0; index-- {
+	for _, deleteIndexe := range slices.Backward(deleteIndexes) {
 		var err error
-		updated, err = sjson.DeleteBytes(updated, fmt.Sprintf("input.%d", deleteIndexes[index]))
+		updated, err = sjson.DeleteBytes(updated, fmt.Sprintf("input.%d", deleteIndexe))
 		if err != nil {
 			return nil, false
 		}
@@ -4089,9 +5124,9 @@ func deleteCodexInputItems(body []byte, shouldDrop func(gjson.Result) bool) ([]b
 		return nil, false
 	}
 	updated := body
-	for index := len(indices) - 1; index >= 0; index-- {
+	for _, indice := range slices.Backward(indices) {
 		var err error
-		updated, err = sjson.DeleteBytes(updated, fmt.Sprintf("input.%d", indices[index]))
+		updated, err = sjson.DeleteBytes(updated, fmt.Sprintf("input.%d", indice))
 		if err != nil {
 			return nil, false
 		}
@@ -4111,14 +5146,21 @@ func codexBodyWithoutEncryptedContent(body []byte) ([]byte, bool) {
 	// 无需按长度排序：collectJSONKeyPaths 命中目标键后不再下钻，
 	// 因此不会产出互相嵌套的路径；删除对象成员也不会移动兄弟数组下标。
 	updated := body
+	removed := false
+	currentTask := codexCurrentEncryptedAgentTaskIndex(gjson.GetBytes(body, "input"))
+	taskPath := sjsonPathJoin(sjsonObjectPathJoin("", "input"), fmt.Sprint(currentTask)) + "."
 	for _, path := range paths {
+		if currentTask >= 0 && strings.HasPrefix(path, taskPath) {
+			continue
+		}
 		var err error
 		updated, err = sjson.DeleteBytes(updated, path)
 		if err != nil {
 			return nil, false
 		}
+		removed = true
 	}
-	return updated, true
+	return updated, removed
 }
 
 func collectJSONKeyPaths(value gjson.Result, prefix, key string, depth int, paths *[]string) {
@@ -4173,6 +5215,19 @@ func buildCtxDoneResult(cfg *model.Config, ctxErr error) *proxyResult {
 		isClientCanceled: isClientCanceled,
 		nextAction:       cooldown.ActionReturnClient,
 	}
+}
+
+/**
+ * @brief 计算一次请求在当前渠道可尝试的 Key 数量。
+ * @param cfg 渠道配置；启用故障优先换 Key 时可尝试全部候选。
+ * @param count 当前模型允许的候选 Key 数量。
+ * @return 受候选数和全局 Key 尝试上限约束的次数。
+ */
+func (s *Server) channelKeyAttemptLimit(cfg *model.Config, count int) int {
+	if cfg.RetryOtherKeysOnFailure {
+		return count
+	}
+	return min(s.maxKeyRetries, count)
 }
 
 // selectKeyWithFallback 在 triedKeys 之外选 Key：先 SelectAvailableKey，
@@ -4248,12 +5303,22 @@ func recordSuccessTTFBToSelector(selector *URLSelector, channelID int64, urlStr 
 	}
 }
 
-// attemptKeyAcrossURLs 在选定 Key 上按 URL 顺序尝试上游：
-//   - immediate != nil 表示调用方需立即 `return immediate, nil`（成功 / ActionReturnClient / ctx 取消）
-//   - immediate == nil 时 urlLastFailure 给 Key 重试循环用于决定 continue/break
-//
-// 多URL场景下：只有真正的 URL/渠道级故障才会冷却 URL 并继续下一个 URL。
-// 模型级错误与 URL 无关，直接切换渠道。
+/**
+ * @brief 在选定 Key 上尝试兼容的 URL，跳过候选时保留已有请求失败。
+ * @param ctx 请求上下文；取消后停止尝试。
+ * @param cfg 当前渠道配置。
+ * @param urls 当前渠道的运行时 URL 列表。
+ * @param selector URL 排序与冷却状态；nil 时按配置顺序尝试。
+ * @param keyIndex 当前 Key 序号，OAuth 使用 cooldown.NoKeyIndex。
+ * @param selectedKey 本轮上游认证材料。
+ * @param selectedAPIKey 当前 Key 的模型范围；OAuth 可为 nil。
+ * @param reqCtx 本轮代理状态，随尝试更新。
+ * @param w 客户端响应写入器。
+ * @return 必须立即返回的结果；nil 时由调用方处理最后失败。
+ * @return 供 Key 重试决策的最后失败；尚无失败时为 nil。
+ * @return URL 配置无效或尝试无法执行时返回错误，正常完成尝试返回 nil。
+ * @note 可发送上游请求、写客户端响应、更新冷却和日志；模型级错误不触发同渠道 URL 回退。
+ */
 func (s *Server) attemptKeyAcrossURLs(
 	ctx context.Context,
 	cfg *model.Config,
@@ -4294,7 +5359,7 @@ func (s *Server) attemptKeyAcrossURLs(
 	capabilityModel := s.protocolCapabilityModel(cfg, reqCtx, requestFamily)
 	defer func() {
 		if deferredFallbackLog != nil {
-			s.AddLogAsync(deferredFallbackLog)
+			s.addProxyLog(reqCtx, deferredFallbackLog)
 		}
 	}()
 	for urlIdx, urlEntry := range sortedURLs {
@@ -4352,7 +5417,7 @@ func (s *Server) attemptKeyAcrossURLs(
 			declared = true
 		}
 		if cfg.IsSystemOne() {
-			// System One 渠道不声明聊天协议，只原样透传 /v1/systemone。
+			// 决策渠道按实际模型选择原生接口，不参与聊天协议探测。
 			protocolCandidates = []protocol.Protocol{protocol.SystemOne}
 			declared = true
 		}
@@ -4381,13 +5446,16 @@ func (s *Server) attemptKeyAcrossURLs(
 			protocolCandidates = eligible
 		}
 		if len(protocolCandidates) == 0 {
-			urlLastFailure = &proxyResult{
-				status:                    http.StatusNotFound,
-				body:                      []byte(`{"error":"upstream endpoint unsupported"}`),
-				channelID:                 &cfg.ID,
-				succeeded:                 false,
-				nextAction:                cooldown.ActionRetryChannel,
-				protocolCapabilityMissing: true,
+			if urlLastFailure == nil {
+				urlLastFailure = &proxyResult{
+					status:                    http.StatusNotFound,
+					body:                      []byte(`{"error":"upstream endpoint unsupported"}`),
+					channelID:                 &cfg.ID,
+					succeeded:                 false,
+					nextAction:                cooldown.ActionRetryChannel,
+					protocolCapabilityMissing: true,
+					candidateSkipped:          true,
+				}
 			}
 			if cfg.UsesAntigravityOAuth() {
 				break
@@ -4408,12 +5476,11 @@ func (s *Server) attemptKeyAcrossURLs(
 			if attemptErr != nil {
 				return nil, nil, attemptErr
 			}
-			if result != nil && result.operatorAborted {
+			if result != nil && (result.operatorAborted || result.localResponsesPrewarm) {
 				return result, nil, nil
 			}
 			if cfg.AntigravityCredits || result == nil || !result.protocolCapabilityMissing {
-				// 前一协议只是不适配本次请求时，回退结果不能代表端点能力：
-				// 写入会把同一渠道/模型的其他会话也钉到回退协议上。
+				// 仅影响本次请求形态或 Key 的拒绝不能代表端点能力。
 				if learnCapability && !requestScopedMiss {
 					s.protocolCapabilities.set(capabilityKey, upstreamProtocol)
 				}
@@ -4434,6 +5501,7 @@ func (s *Server) attemptKeyAcrossURLs(
 		}
 
 		if result != nil {
+			result.aicodeScopedUnauthorized = cfg.UsesAntigravityOAuth() && result.status == http.StatusUnauthorized && antigravityauth.IsAICodeURL(attemptBaseURL)
 			if result.deferredLog != nil {
 				deferredFallbackLog = result.deferredLog
 				result.deferredLog = nil
@@ -4453,12 +5521,17 @@ func (s *Server) attemptKeyAcrossURLs(
 		if result != nil {
 			urlLastFailure = result
 		}
+		if result != nil && result.status == http.StatusTooManyRequests && util.AnthropicFastModeCreditsRequired(result.body) {
+			reqCtx.requireFastFallback = true
+		}
+		if nextAction == cooldown.ActionSkipChannel {
+			return nil, urlLastFailure, nil
+		}
 		if cfg.AntigravityCredits {
 			return nil, urlLastFailure, nil
 		}
 		if cfg.UsesAntigravityOAuth() && result != nil && result.status == http.StatusTooManyRequests {
-			reason, _ := antigravityLimitDetails(result.body)
-			if reason != "" {
+			if parseAntigravityLimit(result.body).reason != "" {
 				// Typed quota failures skip URL fallback, so persist any cooldown
 				// deferred by the first URL before moving to another account.
 				if result.deferredCooldown != nil {
@@ -4506,8 +5579,8 @@ func (s *Server) attemptKeyAcrossURLs(
 			break
 		}
 
-		// Key级错误：换URL无意义，跳出URL循环
-		if nextAction == cooldown.ActionRetryKey {
+		// Key 冷却耗尽整个渠道时，也不能用已冷却的 Key 再换 URL。
+		if nextAction == cooldown.ActionRetryKey || (result != nil && result.keyCooldownPromoted) {
 			break
 		}
 		// 模型级错误与 URL 无关，不要在同渠道继续浪费请求。
@@ -4527,7 +5600,7 @@ func (s *Server) attemptKeyAcrossURLs(
 		// 渠道级错误 (ActionRetryChannel) 或网络错误：
 		// 在多URL场景下，默认先尝试下一个URL
 		if urlsCount > 1 {
-			// 5xx 先按模型冷却；若恰好耗尽所有模型，动作会升级为渠道级。
+			// 408/5xx 先按模型冷却；若恰好耗尽所有模型，动作会升级为渠道级。
 			// 无论是否升级，这种故障都与 URL 无关，不应改打同渠道的其他 URL。
 			if isModelScopedHTTPFailure(result) {
 				if result.deferredCooldown != nil {
@@ -4579,6 +5652,15 @@ func prioritizePinnedCodexWebsocketURL(
 	return urls
 }
 
+/**
+ * @brief 按渠道认证方式执行 Key、URL 尝试并统一取消与额度结果处理。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param reqCtx 已解析的下游请求及协议转换上下文。
+ * @param w 下游响应写入器。
+ * @return 返回代理结果及错误；全部候选耗尽返回 ErrAllKeysExhausted，操作员中断转换为专用结果。
+ * @note 可能提交下游响应及更新渠道状态；凭证渠道进入对应 OAuth 公共流程。
+ */
 func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqCtx *proxyRequestContext, w http.ResponseWriter) (result *proxyResult, err error) {
 	defer func() { filterOAuthQuotaResult(cfg, result) }()
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -4616,7 +5698,14 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 			return nil, fmt.Errorf("no API keys configured for channel %d", cfg.ID)
 		}
 	}
-	selectedModel, selectErr := s.selectChannelModelRow(ctx, cfg, reqCtx.originalModel, string(reqCtx.clientProtocol), reqCtx.routingSession, apiKeys)
+	// 仅本地排队的 Trial 复用原模型，唤醒不得推进模型组轮转。
+	selectedModel, pinned := zaiStartPinnedModel(reqCtx, cfg.ID)
+	var selectErr error
+	if reqCtx.cursorToolRoute.channelID == cfg.ID {
+		selectedModel = reqCtx.cursorToolRoute.model
+	} else if !pinned {
+		selectedModel, selectErr = s.selectChannelModelRow(ctx, cfg, reqCtx.originalModel, string(reqCtx.clientProtocol), reqCtx.routingSession, apiKeys, "")
+	}
 	if selectErr != nil {
 		return nil, selectErr
 	}
@@ -4629,6 +5718,15 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 	}
 	if cfg.UsesCodexOAuth() {
 		return s.tryCodexOAuthChannel(ctx, cfg, reqCtx, w)
+	}
+	if cfg.UsesLoomySession() {
+		return s.tryLoomyChannel(ctx, cfg, reqCtx, w)
+	}
+	if cfg.UsesAccioOAuth() {
+		return s.tryAccioOAuthChannel(ctx, cfg, reqCtx, w)
+	}
+	if cfg.UsesQoderOAuth() {
+		return s.tryQoderOAuthChannel(ctx, cfg, reqCtx, w)
 	}
 	if cfg.UsesCodeBuddyOAuth() {
 		return s.tryCodeBuddyOAuthChannel(ctx, cfg, reqCtx, w)
@@ -4648,9 +5746,6 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 	if cfg.UsesCursorOAuth() {
 		return s.tryCursorOAuthChannel(ctx, cfg, reqCtx, w)
 	}
-	if cfg.UsesZedOAuth() {
-		return s.tryZedOAuthChannel(ctx, cfg, reqCtx, w)
-	}
 	if cfg.UsesVertexOAuth() {
 		return s.tryVertexOAuthChannel(ctx, cfg, reqCtx, w)
 	}
@@ -4663,10 +5758,7 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 
 	// 计算实际重试次数
 	actualKeyCount := len(apiKeys)
-	maxKeyRetries := min(s.maxKeyRetries, actualKeyCount)
-	if cfg.RetryOtherKeysOnFailure {
-		maxKeyRetries = actualKeyCount
-	}
+	maxKeyRetries := s.channelKeyAttemptLimit(cfg, actualKeyCount)
 
 	triedKeys := make(map[int]bool) // 本次请求内已尝试过的Key
 
@@ -4761,6 +5853,20 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 
 const rejectedOAuthCredentialCooldown = 24 * time.Hour
 
+/**
+ * @brief 使用 OAuth 凭证转发请求，认证拒绝后刷新一次并按失败性质冷却或禁用渠道
+ * @param ctx 请求上下文；取消后停止转发且不施加凭证冷却
+ * @param cfg 当前渠道配置
+ * @param reqCtx 当前代理请求状态
+ * @param w 客户端响应写入器
+ * @param provider 用于诊断的提供商名称
+ * @param disableRejectedCredential 是否允许禁用被永久拒绝的凭证快照
+ * @param loadCredential 加载或刷新凭证；失败时可同时返回仍有效的旧令牌
+ * @param credentialRejected 判断转发结果是否表示访问令牌被拒绝
+ * @return 转发结果；没有可用凭证时返回可切换渠道的失败结果
+ * @return 渠道没有有效 URL 或尝试转发失败时返回错误
+ * @note 可刷新凭证、写入冷却或禁用渠道，并向客户端写响应。
+ */
 func (s *Server) tryOAuthChannel(
 	ctx context.Context,
 	cfg *model.Config,
@@ -4779,7 +5885,7 @@ func (s *Server) tryOAuthChannel(
 
 	var rejectedAccessToken string
 	var rejectedResult *proxyResult
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		runtimeCfg, accessToken, credentialErr := loadCredential(attempt == 1, rejectedAccessToken)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// 中断优先于取消：ctx.Err() 只给 context.Canceled，管理员信号只在 cause 里。
@@ -4798,11 +5904,22 @@ func (s *Server) tryOAuthChannel(
 			runtimeCfg = cfg
 		}
 		if credentialErr != nil {
+			if errors.Is(credentialErr, model.ErrChannelNotFound) {
+				if rejectedResult != nil {
+					rejectedResult.nextAction = cooldown.ActionRetryChannel
+				}
+				return rejectedResult, nil
+			}
+			if errors.Is(credentialErr, errZAICredentialSiteChanged) {
+				rejectedResult.nextAction = cooldown.ActionRetryChannel
+				return rejectedResult, nil
+			}
 			if errors.Is(credentialErr, errAntigravityCreditsUnavailable) {
 				return nil, nil
 			}
 			log.Printf("[WARN] %s OAuth credential refresh failed: channel_id=%d err=%v", provider, cfg.ID, credentialErr)
 			if errors.Is(credentialErr, antigravityauth.ErrProjectUnavailable) {
+				s.cooldownOAuthCredentialFailure(ctx, runtimeCfg, provider, credentialErr)
 				return oauthCredentialUnavailableResult(cfg, provider), nil
 			}
 			if accessToken == "" || (rejectedResult != nil && accessToken == rejectedAccessToken) {
@@ -4813,7 +5930,7 @@ func (s *Server) tryOAuthChannel(
 					}
 					return oauthCredentialUnavailableResult(cfg, provider), nil
 				}
-				s.cooldownRejectedOAuthCredential(ctx, cfg, provider)
+				s.cooldownOAuthCredentialFailure(ctx, runtimeCfg, provider, credentialErr)
 				if rejectedResult != nil {
 					rejectedResult.nextAction = cooldown.ActionRetryChannel
 					return rejectedResult, nil
@@ -4834,13 +5951,19 @@ func (s *Server) tryOAuthChannel(
 			result = lastFailure
 		}
 		if result != nil && credentialRejected(result) {
+			// Loomy has no refresh grant: disable only the rejected snapshot.
+			if cfg.UsesLoomySession() {
+				s.handleLoomyRejection(ctx, runtimeCfg, loomyauth.ErrSessionExpired)
+				result.nextAction = cooldown.ActionRetryChannel
+				return result, nil
+			}
 			if credentialErr != nil || attempt == 1 {
 				if disableRejectedCredential && credentialErr != nil &&
 					s.disableTerminalOAuthCredential(ctx, cfg, provider, credentialErr) {
 					result.nextAction = cooldown.ActionRetryChannel
 					return result, nil
 				}
-				s.cooldownRejectedOAuthCredential(ctx, cfg, provider)
+				s.cooldownOAuthCredentialFailure(ctx, runtimeCfg, provider, credentialErr)
 				result.nextAction = cooldown.ActionRetryChannel
 				return result, nil
 			}
@@ -4863,18 +5986,42 @@ func (s *Server) tryOAuthChannel(
 	return nil, ErrAllKeysExhausted
 }
 
+/**
+ * @brief 仅对已确认终态失效且认证材料仍匹配的快照尝试禁用。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param provider 用于错误摘要和日志的提供商名称。
+ * @param refreshErr 携带失败凭证快照的终态认证错误。
+ * @return 终态拒绝处理完成返回 true，包括凭证已更新而跳过禁用；非终态、缺失失败快照或写库失败返回 false。
+ * @note 纯额度或签到元数据变化允许重试条件更新；认证材料更新后绝不禁用新登录。
+ */
 func (s *Server) disableTerminalOAuthCredential(
 	ctx context.Context,
 	cfg *model.Config,
 	provider string,
 	refreshErr error,
 ) bool {
+	handled, _ := s.applyTerminalOAuthRejection(ctx, cfg, provider, refreshErr)
+	return handled
+}
+
+/**
+ * @brief 处理终态凭证拒绝，并分别报告已处理与本次实际禁用。
+ * @param ctx 持久化上下文，取消后使用有限时长的冷却写入上下文。
+ * @param cfg 失败请求对应的渠道快照。
+ * @param provider 日志中的提供商名称。
+ * @param refreshErr 携带认证类型及失败凭证的终态错误。
+ * @return 已处理终态拒绝时为 true；非终态、缺失凭证或写库失败时为 false。
+ * @return 仅本次 CAS 将渠道从启用改为禁用时为 true，跳过或失败时为 false。
+ * @note 重试仅合并元数据差异；不禁用已换认证材料的渠道，并失效相关缓存。
+ */
+func (s *Server) applyTerminalOAuthRejection(ctx context.Context, cfg *model.Config, provider string, refreshErr error) (bool, bool) {
 	if !oauthRefreshTokenRejected(refreshErr) {
-		return false
+		return false, false
 	}
 	var failedRefresh *codexCredentialRefreshError
 	if !errors.As(refreshErr, &failedRefresh) || strings.TrimSpace(failedRefresh.credential) == "" {
-		return false
+		return false, false
 	}
 
 	disableCtx, cancel := cooldownWriteContext(ctx)
@@ -4888,15 +6035,16 @@ func (s *Server) disableTerminalOAuthCredential(
 		)
 		if err != nil {
 			log.Printf("[ERROR] 禁用 OAuth 凭证失效渠道失败: provider=%s channel_id=%d err=%v", provider, cfg.ID, err)
-			return false
+			return false, false
 		}
 		if disabled || attempt == 2 {
 			break
 		}
 		// 指纹、被动额度等元数据写入也会改变凭证 blob；只有 token 变了才代表别人已刷新。
 		current, getErr := s.store.GetConfig(disableCtx, cfg.ID)
-		if getErr != nil || !current.Enabled || current.OAuthCredential == expected ||
-			!sameOAuthTokens(current.OAuthCredential, expected) {
+		if getErr != nil || current == nil || !current.Enabled || current.OAuthCredential == expected ||
+			current.GetAuthType() != failedRefresh.authType ||
+			!sameOAuthCredentialMaterial(failedRefresh.authType, current.OAuthCredential, expected) {
 			break
 		}
 		expected = current.OAuthCredential
@@ -4908,36 +6056,212 @@ func (s *Server) disableTerminalOAuthCredential(
 	}
 	s.invalidateChannelRelatedCache(cfg.ID)
 	s.InvalidateChannelListCache()
-	return true
+	return true, disabled
 }
 
-func sameOAuthTokens(a, b string) bool {
-	return gjson.Get(a, "access_token").String() == gjson.Get(b, "access_token").String() &&
-		gjson.Get(a, "refresh_token").String() == gjson.Get(b, "refresh_token").String()
+/**
+ * @brief 将已加载的 OAuth token 绑定到请求私有的配置，必要时保存实际凭证快照。
+ * @param cfg 路由选中的配置快照。
+ * @param credential 经过校验的实际凭证，用于编码快照且不做原地归一。
+ * @param accessToken 访问令牌。
+ * @param refreshToken 刷新令牌。
+ * @return 保留当前路由的独立配置，凭证与本次发送的令牌对应。
+ */
+func oauthConfigWithTokenSnapshot(cfg *model.Config, credential any, accessToken, refreshToken string) *model.Config {
+	runtimeCfg := cfg.Clone()
+	if gjson.Get(cfg.OAuthCredential, "access_token").String() != accessToken ||
+		gjson.Get(cfg.OAuthCredential, "refresh_token").String() != refreshToken {
+		payload, _ := json.Marshal(credential)
+		runtimeCfg.OAuthCredential = string(payload)
+	}
+	return runtimeCfg
 }
 
-func (s *Server) cooldownRejectedOAuthCredential(ctx context.Context, cfg *model.Config, provider string) {
+/**
+ * @brief 按凭证实测的恢复时间、指数退避或终态失败规则冷却渠道。
+ * @param ctx 已检查取消状态的请求上下文；写库使用独立的有界上下文
+ * @param cfg 当前尝试使用的渠道及凭证快照
+ * @param provider 用于诊断的提供商名称
+ * @param credentialErr 凭证加载错误；nil 表示刷新后的访问令牌仍被上游拒绝
+ * @note 写入渠道冷却并失效缓存；Codex 不确定结果只允许随后恢复回执，不允许重放 grant。
+ */
+func (s *Server) cooldownOAuthCredentialFailure(ctx context.Context, cfg *model.Config, provider string, credentialErr error) {
+	statusCode, _, _ := util.ClassifyError(credentialErr)
+	_, isTransportFailure := errors.AsType[net.Error](credentialErr)
+	retryable := isTransportFailure ||
+		errors.Is(credentialErr, io.EOF) || errors.Is(credentialErr, io.ErrUnexpectedEOF)
+	if endpointFailure, ok := errors.AsType[oauthTokenEndpointFailure](credentialErr); ok {
+		statusCode = endpointFailure.StatusCode()
+		retryable = statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
+	}
+	projectDiscoveryFailed := errors.Is(credentialErr, antigravityauth.ErrProjectUnavailable)
+	if projectDiscoveryFailed {
+		if metadataFailure, ok := errors.AsType[*antigravityauth.MetadataError](credentialErr); ok {
+			statusCode = metadataFailure.HTTPStatus
+			retryable = statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
+		}
+		if !retryable {
+			return
+		}
+	}
+	if cfg.UsesCodexOAuth() && codexauth.IsRefreshOutcomeUnknown(credentialErr) {
+		retryable = true
+		if statusCode != http.StatusTooManyRequests && statusCode < http.StatusInternalServerError {
+			statusCode = http.StatusServiceUnavailable
+		}
+	}
+	duration := rejectedOAuthCredentialCooldown
+	if retryable || cfg.UsesAccioOAuth() || cfg.UsesQoderOAuth() {
+		if suggested := oauthCredentialRetryAfterDuration(credentialErr, time.Now()); suggested > 0 || retryable {
+			duration = suggested
+		}
+	}
+	authType, expected := cfg.GetAuthType(), cfg.OAuthCredential
+	if failedRefresh, ok := errors.AsType[*codexCredentialRefreshError](credentialErr); ok {
+		authType, expected = failedRefresh.authType, failedRefresh.credential
+	}
+	scope := oauthCooldownCredential
+	if projectDiscoveryFailed {
+		scope = oauthCooldownAntigravityProjectDiscovery
+	}
+	s.applyOAuthCredentialCooldown(ctx, cfg.ID, provider, authType, expected, statusCode, duration, scope)
+}
+
+/**
+ * @brief 将令牌接口提供的未来恢复时间转换为存储冷却时长。
+ * @param err 凭证错误链，其中可能保留上游 Retry-After。
+ * @param now 计算冷却时长的起始时间。
+ * @return 保证不会提前解除的冷却时长；缺失或已过期返回零。
+ */
+func oauthCredentialRetryAfterDuration(err error, now time.Time) time.Duration {
+	var recovery interface{ RetryAfter() time.Time }
+	if errors.As(err, &recovery) {
+		if until := recovery.RetryAfter(); until.After(now) {
+			// Cooldown timestamps are stored in whole seconds. Round up so
+			// a subsecond fraction cannot release the credential early.
+			return until.Add(time.Second - time.Nanosecond).Truncate(time.Second).Sub(now)
+		}
+	}
+	return 0
+}
+
+/**
+ * @brief 限定 OAuth 冷却写入所依赖的凭证状态。
+ */
+type oauthCredentialCooldownScope uint8
+
+/**
+ * @brief 区分令牌、项目缺失和账号验证三种失败作用域。
+ */
+const (
+	oauthCooldownCredential                  oauthCredentialCooldownScope = iota ///< 认证材料不变时冷却。
+	oauthCooldownAntigravityProjectDiscovery                                     ///< 认证材料不变且仍缺少项目时冷却。
+	oauthCooldownAntigravityValidation                                           ///< 仍是同一 refresh token 的账号时冷却。
+)
+
+/**
+ * @brief 仅在失败认证材料仍有效于该渠道时写入冷却。
+ * @param ctx 当前请求上下文，存储写入使用独立的限时上下文。
+ * @param channelID 目标渠道。
+ * @param provider 用于日志的提供商名称。
+ * @param authType 失败凭证的认证类型。
+ * @param expected 失败尝试中的凭证快照。
+ * @param statusCode 指数退避使用的状态码。
+ * @param duration 固定冷却时长，零值使用指数退避。
+ * @param scope 决定哪些凭证变化使失败失效。
+ * @return 本次成功写入渠道冷却时为 true。
+ * @note 原子核对凭证原文；纯用量等元数据更新只需重取原文。
+ */
+func (s *Server) applyOAuthCredentialCooldown(ctx context.Context, channelID int64, provider, authType, expected string, statusCode int, duration time.Duration, scope oauthCredentialCooldownScope) bool {
 	cooldownCtx, cancel := cooldownWriteContext(ctx)
 	defer cancel()
 
-	until := time.Now().Add(rejectedOAuthCredentialCooldown)
-	if err := s.store.SetChannelCooldown(cooldownCtx, cfg.ID, until); err != nil {
-		log.Printf("[WARN] 设置 OAuth 凭证失效渠道冷却失败: provider=%s channel_id=%d err=%v", provider, cfg.ID, err)
-	} else {
-		log.Printf("[COOLDOWN] OAuth 凭证失效渠道冷却: provider=%s channel_id=%d 禁用至 %s (24小时)",
-			provider, cfg.ID, until.Format("2006-01-02 15:04:05"))
+	now := time.Now()
+	for attempt := range 3 {
+		if scope == oauthCooldownAntigravityProjectDiscovery && strings.TrimSpace(gjson.Get(expected, "project_id").String()) != "" {
+			return false
+		}
+		applied, err := s.store.CooldownChannelIfOAuthCredential(cooldownCtx, channelID, authType, expected, now, statusCode, duration)
+		if err != nil {
+			log.Printf("[WARN] 设置 OAuth 凭证不可用渠道冷却失败: provider=%s channel_id=%d err=%v", provider, channelID, err)
+			return false
+		}
+		if applied > 0 {
+			s.invalidateChannelRelatedCache(channelID)
+			log.Printf("[COOLDOWN] OAuth 凭证不可用渠道冷却: provider=%s channel_id=%d 冷却至 %s (%s)",
+				provider, channelID, now.Add(applied).Format("2006-01-02 15:04:05"), applied)
+			return true
+		}
+		if attempt == 2 {
+			break
+		}
+		current, getErr := s.store.GetConfig(cooldownCtx, channelID)
+		if getErr != nil || !current.Enabled || current.GetAuthType() != authType || current.OAuthCredential == expected {
+			return false
+		}
+		if scope == oauthCooldownAntigravityValidation {
+			if !sameAntigravityRefreshToken(current.OAuthCredential, expected) {
+				return false
+			}
+		} else if !sameOAuthCredentialMaterial(authType, current.OAuthCredential, expected) {
+			return false
+		}
+		expected = current.OAuthCredential
 	}
-	s.invalidateChannelRelatedCache(cfg.ID)
+	return false
+}
+
+/**
+ * @brief 判断两份不相同的凭证原文是否仅有非认证字段不同。
+ * @param authType 已知的 OAuth 认证类型。
+ * @param a 当前持久化凭证。
+ * @param b 失败尝试使用的凭证。
+ * @return 认证材料相同才允许用新原文重试条件写入。
+ */
+func sameOAuthCredentialMaterial(authType, a, b string) bool {
+	switch authType {
+	case model.AuthTypeVertexOAuth:
+		return false // Vertex 的短期 token 不持久化，凭证原文标识签发来源。
+	case model.AuthTypeZAIOAuth:
+		left, err := zaiauth.ParseCredential([]byte(a))
+		if err != nil {
+			return false
+		}
+		right, err := zaiauth.ParseCredential([]byte(b))
+		return err == nil && left.Site == right.Site && left.APIKey == right.APIKey &&
+			left.AccessToken == right.AccessToken && left.JWTToken == right.JWTToken
+	case model.AuthTypeAccioOAuth:
+		return accioauth.SameCredentialAuthentication(a, b)
+	case model.AuthTypeQoderOAuth:
+		left, err := qoderauth.ParseCredential([]byte(a))
+		if err != nil {
+			return false
+		}
+		right, err := qoderauth.ParseCredential([]byte(b))
+		return err == nil && sameQoderAuthentication(left, right)
+	case model.AuthTypeLoomySession:
+		left, err := loomyauth.ParseCredential([]byte(a))
+		if err != nil {
+			return false
+		}
+		right, err := loomyauth.ParseCredential([]byte(b))
+		return err == nil && left.UserID == right.UserID && left.Session == right.Session
+	}
+	left := gjson.GetMany(a, "access_token", "refresh_token", "api_key")
+	right := gjson.GetMany(b, "access_token", "refresh_token", "api_key")
+	return (left[0].String() != "" || left[1].String() != "") &&
+		left[0].String() == right[0].String() && left[1].String() == right[1].String() && left[2].String() == right[2].String()
 }
 
 func oauthCredentialUnavailableResult(cfg *model.Config, provider string) *proxyResult {
 	channelID := cfg.ID
 	return &proxyResult{
-		status:     http.StatusServiceUnavailable,
-		body:       fmt.Appendf(nil, `{"error":{"message":"%s channel credential is unavailable","type":"upstream_auth_error"}}`, provider),
-		channelID:  &channelID,
-		succeeded:  false,
-		nextAction: cooldown.ActionRetryChannel,
+		status:           http.StatusServiceUnavailable,
+		body:             fmt.Appendf(nil, `{"error":{"message":"%s channel credential is unavailable","type":"upstream_auth_error"}}`, provider),
+		channelID:        &channelID,
+		candidateSkipped: true,
+		succeeded:        false,
+		nextAction:       cooldown.ActionRetryChannel,
 	}
 }
 
@@ -4959,7 +6283,7 @@ func (s *Server) tryCodexOAuthChannel(
 		if credential == nil {
 			return cfg, "", err
 		}
-		runtimeCfg := cfg.Clone()
+		runtimeCfg := oauthConfigWithTokenSnapshot(cfg, credential, credential.AccessToken, credential.RefreshToken)
 		runtimeCfg.CodexAccessToken = credential.AccessToken
 		runtimeCfg.CodexAccountID = credential.AccountID
 		runtimeCfg.CodexUserID = credential.ChatGPTUserID
@@ -4989,7 +6313,7 @@ func (s *Server) tryXAIOAuthChannel(
 		if credential == nil {
 			return cfg, "", err
 		}
-		return cfg, credential.AccessToken, err
+		return oauthConfigWithTokenSnapshot(cfg, credential, credential.AccessToken, credential.RefreshToken), credential.AccessToken, err
 	}, func(result *proxyResult) bool {
 		return result != nil && !result.succeeded && xaiCredentialRejected(result.status, result.header, result.body)
 	})
@@ -5013,7 +6337,10 @@ func (s *Server) tryAnthropicOAuthChannel(
 		if credential == nil {
 			return cfg, "", err
 		}
-		return cfg, credential.AccessToken, err
+		runtimeCfg := cfg.Clone()
+		payload, _ := json.Marshal(credential)
+		runtimeCfg.OAuthCredential = string(payload)
+		return runtimeCfg, credential.AccessToken, err
 	}, func(result *proxyResult) bool {
 		return result != nil && !result.succeeded && result.status == http.StatusUnauthorized
 	})
@@ -5028,39 +6355,23 @@ func (s *Server) tryZAIOAuthChannel(
 	reqCtx *proxyRequestContext,
 	w http.ResponseWriter,
 ) (*proxyResult, error) {
+	if reqCtx.zaiStart == nil {
+		reqCtx.zaiStart = &zaiStartRequest{}
+	}
+	// 只给 ZAI 尝试附加身份，防止跨渠道重试重复计入全局忙拒绝窗口。
+	ctx = context.WithValue(ctx, zaiStartRequestKey{}, reqCtx.zaiStart)
 	return s.tryOAuthChannel(ctx, cfg, reqCtx, w, "Z.ai", false, func(forceRefresh bool, _ string) (*model.Config, string, error) {
 		credential, err := s.zaiCredentials.credential(ctx, cfg, forceRefresh)
 		if credential == nil {
 			return cfg, "", err
 		}
-		runtimeCfg := cfg.Clone()
-		runtimeCfg.ZAIDeviceID = credential.DeviceID
-		return runtimeCfg, credential.APIKey, err
-	}, func(result *proxyResult) bool {
-		return result != nil && !result.succeeded && zaiCredentialRejected(result.status)
-	})
-}
-
-func (s *Server) tryZedOAuthChannel(
-	ctx context.Context,
-	cfg *model.Config,
-	reqCtx *proxyRequestContext,
-	w http.ResponseWriter,
-) (*proxyResult, error) {
-	return s.tryOAuthChannel(ctx, cfg, reqCtx, w, "Zed", true, func(forceRefresh bool, rejectedAccessToken string) (*model.Config, string, error) {
-		var credential *zedauth.Credential
-		var err error
-		if forceRefresh {
-			credential, err = s.zedCredentials.credentialAfterUnauthorized(ctx, cfg, rejectedAccessToken)
-		} else {
-			credential, err = s.zedCredentials.credential(ctx, cfg, false)
+		runtimeCfg, key, encodeErr := zaiRuntimeConfig(cfg, credential)
+		if encodeErr != nil {
+			return cfg, "", encodeErr
 		}
-		if credential == nil {
-			return cfg, "", err
-		}
-		return cfg, credential.AccessToken, err
+		return runtimeCfg, key, err
 	}, func(result *proxyResult) bool {
-		return result != nil && !result.succeeded && zedCredentialRejected(result.status, result.body)
+		return result != nil && !result.succeeded && !result.zaiTrial && !isZAITrialModel(reqCtx.attemptModelOrOriginal()) && zaiCredentialRejected(result.status)
 	})
 }
 
@@ -5081,6 +6392,16 @@ func (s *Server) tryVertexOAuthChannel(
 	})
 }
 
+/**
+ * @brief Routes Antigravity through its broad Cloud Code grant or an independently downscoped AICode grant.
+ * @param ctx Request context.
+ * @param cfg Candidate channel, with paid attempts marked separately.
+ * @param reqCtx Proxy request and account-attempt state.
+ * @param w Client response writer.
+ * @return Attempt result; nil when spent credits are unavailable.
+ * @return Forwarding or channel configuration failure.
+ * @note Paid attempts always validate persisted quota and current account balance, even for AICode-only channels.
+ */
 func (s *Server) tryAntigravityOAuthChannel(
 	ctx context.Context,
 	cfg *model.Config,
@@ -5097,9 +6418,12 @@ func (s *Server) tryAntigravityOAuthChannel(
 			succeeded: true, nextAction: cooldown.ActionReturnClient,
 		}, nil
 	}
-	cfg = withAntigravityDefaultFallbackURLs(cfg)
 	cfg = s.withOAuthBaseURLOverride(cfg)
+	scopedOnly := usesOnlyAICodeURLs(cfg.URLs)
 	return s.tryOAuthChannel(ctx, cfg, reqCtx, w, "Antigravity", true, func(forceRefresh bool, rejectedAccessToken string) (*model.Config, string, error) {
+		if scopedOnly && !cfg.AntigravityCredits {
+			return cfg, "", nil
+		}
 		var credential *antigravityauth.Credential
 		var err error
 		if forceRefresh {
@@ -5110,7 +6434,7 @@ func (s *Server) tryAntigravityOAuthChannel(
 		if credential == nil {
 			return cfg, "", err
 		}
-		if cfg.AntigravityCredits {
+		if cfg.AntigravityCredits && credential.ProjectID != "" {
 			if err != nil {
 				if oauthRefreshTokenRejected(err) {
 					return cfg, "", err
@@ -5130,10 +6454,15 @@ func (s *Server) tryAntigravityOAuthChannel(
 		runtimeCfg := cfg.Clone()
 		runtimeCfg.AntigravityAccessToken = credential.AccessToken
 		runtimeCfg.AntigravityProjectID = credential.ProjectID
-		runtimeCfg.OAuthCredential, _ = credential.JSON()
+		payload, _ := json.Marshal(credential)
+		runtimeCfg.OAuthCredential = string(payload)
+		if credential.ProjectID == "" {
+			// A token without its project cannot be used as a fallback.
+			return runtimeCfg, "", err
+		}
 		return runtimeCfg, credential.AccessToken, err
 	}, func(result *proxyResult) bool {
-		return result != nil && !result.succeeded && result.status == http.StatusUnauthorized
+		return result != nil && !result.succeeded && result.status == http.StatusUnauthorized && !result.aicodeScopedUnauthorized
 	})
 }
 

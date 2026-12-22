@@ -1,3 +1,5 @@
+const { zaiGiftDisplayStatus } = require('./channels-zai.js');
+Object.assign(global, require('./channels-zai.js'));
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -6,6 +8,7 @@ const {
   buildOAuthUsageStatusHtml,
   toggleOAuthUsageWindows,
   buildChannelHealthHtml,
+  buildChannelReachabilityHtml,
   buildChannelModelListHtml,
   buildChannelModelPopoverHtml,
   copyChannelModelName,
@@ -13,8 +16,14 @@ const {
   initChannelEventDelegation,
   isOpenCodeGoChannel,
   isOpenCodeChannel,
-  channelShowsOAuthUsage
+  channelShowsOAuthUsage,
+  saveInlineChannelValue
 } = require('./channels-render.js');
+
+test('ZAI 停用状态不被本地到期时间覆盖', () => {
+  const gift = { status: 'inactive', expires_at: 1000 };
+  assert.equal(zaiGiftDisplayStatus(gift, 2000 * 1000), 'inactive');
+});
 
 test('OAuth 额度刷新失败时格式化结构化错误并转义内容', () => {
   const previousWindow = global.window;
@@ -593,25 +602,76 @@ test('OAuth 额度超过 2 个窗口时折叠其余窗口，展开状态跨重�
   }
 });
 
-test('OAuth 窗口累计成本不足 $0.1 时金额与预估都不显示', () => {
+test('OAuth 窗口金额和总额度预估按累计成本与已用比例门槛显示', () => {
   const saved = { window: global.window, state: global.getOAuthUsageState, readOnly: global.isTokenChannelsReadOnly };
-  global.window = { t: (key, values = {}) => [key, ...Object.values(values)].join('|') };
+  const translations = new Map();
+  global.window = {
+    /**
+     * @brief 记录并生成用于验证金额合同的展示文案
+     * @param key 翻译键
+     * @param values 展示参数
+     * @return 包含翻译键与参数的文案
+     */
+    t: (key, values = {}) => {
+      translations.set(key, values);
+      return [key, ...Object.values(values)].join('|');
+    }
+  };
   global.isTokenChannelsReadOnly = () => false;
   const channel = { id: 78, auth_type: 'codex_oauth' };
-  const render = window => {
-    global.getOAuthUsageState = () => ({ status: 'ready', data: { windows: [{ limit_name: 'codex', ...window }] } });
+  /**
+   * @brief 渲染上游窗口并捕获展示文案的翻译参数
+   * @param usageWindow 上游窗口数据
+   * @return 渲染后的额度状态 HTML
+   */
+  const render = usageWindow => {
+    translations.clear();
+    global.getOAuthUsageState = () => ({ status: 'ready', data: { windows: [{ limit_name: 'codex', ...usageWindow }] } });
     return buildOAuthUsageStatusHtml(channel);
   };
-  const amountOf = window => render(window).match(/<span class="ch-oauth-usage__amount">([^<]*)<\/span>/)?.[1] ?? null;
+  /**
+   * @brief 获取列表与悬浮明细实际使用的金额文案参数
+   * @param usageWindow 上游窗口数据
+   * @return 金额翻译键及其参数；不展示金额时为空数组
+   */
+  const amountsOf = usageWindow => {
+    render(usageWindow);
+    return [...translations].filter(([, values]) => 'used' in values);
+  };
   try {
     for (const cost of [400, 30_000, 99_999]) {
-      const html = render({ remaining_percent: 50, standard_cost_microusd: cost });
-      assert.doesNotMatch(html, /ch-oauth-usage__amount/);
-      assert.doesNotMatch(html, /channels\.oauth\.usageDetail(Used|Amount)/, '悬浮明细同样不显示金额');
+      assert.deepEqual(amountsOf({ remaining_percent: 50, standard_cost_microusd: cost }), []);
     }
-    assert.equal(amountOf({ remaining_percent: 100, standard_cost_microusd: 100_000 }), 'channels.oauth.usageCompactUsed|$0.1');
-    assert.equal(amountOf({ remaining_percent: 50, standard_cost_microusd: 100_000 }), 'channels.oauth.usageCompactAmount|$0.1|$0.2');
-    assert.equal(amountOf({ remaining_percent: 41, standard_cost_microusd: 5_697_691 }), 'channels.oauth.usageCompactAmount|$5.7|$9.7');
+    assert.deepEqual(amountsOf({ remaining_percent: 100, standard_cost_microusd: 100_000 }), [
+      ['channels.oauth.usageCompactUsed', { used: '$0.1' }],
+      ['channels.oauth.usageDetailUsed', { used: '$0.1' }]
+    ]);
+    assert.deepEqual(amountsOf({ remaining_percent: 50, standard_cost_microusd: 100_000 }), [
+      ['channels.oauth.usageCompactAmount', { used: '$0.1', estimated: '$0.2' }],
+      ['channels.oauth.usageDetailAmount', { used: '$0.1', estimated: '$0.2' }]
+    ]);
+    assert.deepEqual(amountsOf({ remaining_percent: 41, standard_cost_microusd: 5_697_691 }), [
+      ['channels.oauth.usageCompactAmount', { used: '$5.7', estimated: '$9.7' }],
+      ['channels.oauth.usageDetailAmount', { used: '$5.7', estimated: '$9.7' }]
+    ]);
+
+    const resetAt = new Date(2026, 10, 11, 18).getTime() / 1000;
+    for (const remaining of [99.99232, 99.000001]) {
+      assert.deepEqual(amountsOf({ remaining_percent: remaining, standard_cost_microusd: 65_640_711, reset_at: resetAt }), [
+        ['channels.oauth.usageCompactUsed', { used: '$65.6' }],
+        ['channels.oauth.usageDetailUsed', { used: '$65.6' }]
+      ]);
+      const percent = remaining === 99.99232 ? '100' : '99';
+      assert.deepEqual(translations.get('channels.oauth.usageCompactRemaining'), { percent });
+      assert.deepEqual(translations.get('channels.oauth.usageDetailRemaining'), { percent });
+      assert.deepEqual(translations.get('channels.oauth.usageReset'), { time: '11/11 18:00' });
+    }
+    for (const [remaining, estimated] of [[99, '$6564.1'], [98, '$3282.0']]) {
+      assert.deepEqual(amountsOf({ remaining_percent: remaining, standard_cost_microusd: 65_640_711 }), [
+        ['channels.oauth.usageCompactAmount', { used: '$65.6', estimated }],
+        ['channels.oauth.usageDetailAmount', { used: '$65.6', estimated }]
+      ]);
+    }
   } finally {
     global.window = saved.window;
     global.getOAuthUsageState = saved.state;
@@ -731,5 +791,268 @@ test('点击额度文字先确认，确认后才刷新对应渠道', async () =>
       if (descriptor) Object.defineProperty(global, name, descriptor);
       else delete global[name];
     }
+  }
+});
+
+test('点击连通性状态按渠道 ID 手动检测，并更新列表快照', async () => {
+  const handlers = {};
+  const requests = [];
+  const errors = [];
+  const reachability = { urls: [{
+    url: 'https://example.test', status: 'reachable', latency_ms: 156,
+    checked_at: '2026-12-13T04:11:00Z', consecutive_failures: 0
+  }] };
+  const channel = { id: 7, auth_type: 'api_key', reachability_enabled: true };
+  let readOnly = true;
+  let response = { success: true, data: reachability };
+  const globals = {
+    channels: [channel],
+    document: {
+      getElementById: () => ({ dataset: {}, addEventListener: (type, handler) => { handlers[type] = handler; } }),
+      querySelector: () => null,
+      addEventListener() {}
+    },
+    window: { t: key => key, showError: message => errors.push(message) },
+    isTokenChannelsReadOnly: () => readOnly,
+    fetchAPIWithAuth: async (url, options) => {
+      requests.push({ url, options });
+      return response;
+    }
+  };
+  const previous = new Map(Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(global, name)]));
+  Object.assign(global, globals);
+  try {
+    initChannelEventDelegation();
+    const button = { dataset: { action: 'check-channel-reachability', channelId: '7' } };
+    const click = async () => {
+      handlers.click({ target: { closest: selector => selector === '.channel-action-btn' ? button : null } });
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await click();
+    assert.deepEqual(requests, []);
+
+    readOnly = false;
+    await click();
+    assert.deepEqual(requests, [{ url: '/admin/channels/7/reachability', options: { method: 'POST' } }]);
+    assert.deepEqual(channel.reachability, reachability);
+
+    response = { success: false, error: 'upstream check failed' };
+    await click();
+    assert.deepEqual(errors, ['upstream check failed']);
+    assert.deepEqual(channel.reachability, reachability);
+  } finally {
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, name, descriptor);
+      else delete global[name];
+    }
+  }
+});
+
+test('连通性状态区分部分可达和服务异常，且转义各 URL 的悬停详情', t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-13T04:13:00Z'));
+  const previousWindow = global.window;
+  const previousReadOnly = global.isTokenChannelsReadOnly;
+  let readOnly = false;
+  global.isTokenChannelsReadOnly = () => readOnly;
+  global.window = {
+    t: (key, { count, total, ms, status } = {}) => ({
+      pending: '待检测',
+      reachable: '可达',
+      partial: `${count}/${total} 可达`,
+      unavailable: '不可达',
+      service_error: '服务异常',
+      latency: `${ms} ms`,
+      failures: `连续失败 ${count} 次`,
+      longTerm: '持续失败至少 3 天',
+      secondsAgo: `${count} 秒前`,
+      minutesAgo: `${count} 分钟前`,
+      checkStatus: `${status}。立即检测`,
+      checkNow: '立即检测'
+    })[key.split('.').at(-1)]
+  };
+  const channel = { id: 7, auth_type: 'api_key', reachability_enabled: true };
+  const latest = '2026-12-13T04:11:00Z';
+  const reachable = { url: 'https://reachable.test', status: 'reachable', latency_ms: 156, checked_at: latest };
+  const unavailable = {
+    url: 'https://unavailable.test/<url>', status: 'unavailable', latency_ms: 20, checked_at: latest,
+    consecutive_failures: 3, unavailable_since: '2026-12-10T04:13:00Z', error: 'Timeout "<reason>"'
+  };
+  const serviceError = {
+    url: 'https://service.test', status: 'service_error', latency_ms: 100, checked_at: latest,
+    consecutive_failures: 4, unavailable_since: '2026-12-10T04:13:00Z', error: '503 Service Unavailable'
+  };
+
+  try {
+    assert.equal(buildChannelReachabilityHtml({ ...channel, reachability_enabled: false }), '');
+    assert.match(buildChannelReachabilityHtml(channel), /待检测/);
+    const render = (...urls) => buildChannelReachabilityHtml({ ...channel, reachability: { urls } });
+    assert.match(render(reachable), /可达 · 156 ms · 2 分钟前/);
+    const serviceErrorHtml = render(serviceError);
+    assert.match(serviceErrorHtml, /aria-label="服务异常 · 连续失败 4 次 · 2 分钟前 · 持续失败至少 3 天。立即检测"/);
+    assert.match(serviceErrorHtml, /title="[^"]*https:\/\/service.test[^"]*503 Service Unavailable/);
+    assert.match(render(serviceError, unavailable), /aria-label="服务异常 · 连续失败 3 次 · 2 分钟前 · 持续失败至少 3 天。立即检测"/);
+    assert.match(render(unavailable), /不可达 · 连续失败 3 次 · 2 分钟前 · 持续失败至少 3 天/);
+    const partial = render(reachable, { ...reachable, url: 'https://another.test' }, unavailable);
+    assert.match(partial, /aria-label="2\/3 可达 · 2 分钟前 · 持续失败至少 3 天。立即检测"/);
+    assert.match(render(reachable, serviceError), /aria-label="1\/2 可达 · 2 分钟前 · 持续失败至少 3 天。立即检测"/);
+    assert.match(partial, /title="[^"]*https:\/\/unavailable.test\/&lt;url&gt;[^"]*Timeout &quot;&lt;reason&gt;&quot;/);
+    assert.doesNotMatch(partial, /<url>|<reason>/);
+    readOnly = true;
+    assert.doesNotMatch(render(reachable), /<button|立即检测/);
+  } finally {
+    global.window = previousWindow;
+    global.isTokenChannelsReadOnly = previousReadOnly;
+  }
+});
+
+test('Codex 可用重置券包含永久券，并按最早到期日显示', () => {
+  const previousWindow = global.window;
+  global.window = { t: (key, values = {}) => ({
+    'channels.oauth.resetCredits': `${values.count} 次`,
+    'channels.oauth.resetCreditExpires': `过期 ${values.time}`,
+    'channels.oauth.resetCreditNoExpiry': '无到期时间'
+  }[key] ?? key) };
+  const render = credits => buildOAuthUsageStatusHtml({
+    id: 93, auth_type: 'codex_oauth',
+    oauth_usage: { windows: [], rate_limit_reset_credits: { available_count: credits.length, credits } }
+  });
+  try {
+    const permanent = { expires_at: null };
+    const first = { expires_at: new Date(2099, 0, 3, 4, 5).toISOString() };
+    const second = { expires_at: new Date(2099, 0, 4, 5, 6).toISOString() };
+    const mixed = render([permanent, second, {}, { expires_at: '2000-01-01T00:00:00Z' }, first]);
+    assert.match(mixed, /3 次/);
+    assert.match(mixed, /过期 01\/03 04:05、01\/04 05:06/);
+    assert.match(mixed, /无到期时间/);
+    const permanentOnly = render([permanent, { expires_at: 'invalid' }]);
+    assert.match(permanentOnly, /1 次/);
+    assert.match(permanentOnly, /无到期时间/);
+  } finally {
+    global.window = previousWindow;
+  }
+});
+
+test('Qoder quota keeps accessible progress and escapes plan and bucket data', () => {
+  const previousWindow = global.window;
+  const previousUsage = global.getOAuthUsageState;
+  const previousReadOnly = global.isTokenChannelsReadOnly;
+  global.window = { t: key => key };
+  global.isTokenChannelsReadOnly = () => false;
+  global.getOAuthUsageState = () => ({ status: 'ready', data: {
+    provider: 'qoder', windows: [], qoder_credits: {
+      plan: '<img src=x onerror=alert(1)>', unit: 'credits', total: 100, remaining: 75, used: 25,
+      buckets: [{ kind: '<script>alert(1)</script>', remaining: 75, unit: 'credits' }]
+    }
+  } });
+  try {
+    const channel = { id: 9184, auth_type: 'qoder_oauth' };
+    assert.equal(channelShowsOAuthUsage(channel), true);
+    const html = buildOAuthUsageStatusHtml(channel);
+    assert.match(html, /role="progressbar"/);
+    assert.match(html, /aria-valuenow="75"/);
+    assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    assert.doesNotMatch(html, /<img|<script/);
+    global.isTokenChannelsReadOnly = () => true;
+    assert.equal(buildOAuthUsageStatusHtml(channel), '');
+  } finally { global.window = previousWindow; global.getOAuthUsageState = previousUsage; global.isTokenChannelsReadOnly = previousReadOnly; }
+});
+
+test('Accio accessible progress follows credits rather than quota percentage', () => {
+  const previousWindow = global.window;
+  const previousUsage = global.getOAuthUsageState;
+  const previousReadOnly = global.isTokenChannelsReadOnly;
+  global.window = { t: (key, values = {}) => `${key} ${Object.values(values).join(' ')}`.trim() };
+  global.isTokenChannelsReadOnly = () => false;
+  const data = {
+    provider: 'accio', plan_type: 'Pro', windows: [{
+      kind: 'accio', limit_name: 'Accio', used_percent: 0, remaining_percent: 100,
+      reset_at: '2027-01-01T00:00:00Z', limit_window_seconds: 0
+    }],
+    accio_usage: { subscription: { remaining_quota: 5, total_quota: 20 } }
+  };
+  global.getOAuthUsageState = () => ({ status: 'ready', data });
+  try {
+    const channel = { id: 9202, auth_type: 'accio_oauth' };
+    assert.equal(channelShowsOAuthUsage(channel), true);
+    for (const [remain, percent] of [[5, 25], [0, 0], [20, 100]]) {
+      data.accio_usage.subscription.remaining_quota = remain;
+      const html = buildOAuthUsageStatusHtml(channel);
+      assert.equal((html.match(/role="progressbar"/g) || []).length, 1);
+      assert.match(html, new RegExp(`aria-valuenow="${percent}"`));
+    }
+    delete data.accio_usage.subscription.total_quota;
+    assert.doesNotMatch(buildOAuthUsageStatusHtml(channel), /role="progressbar"/);
+    delete data.accio_usage.subscription;
+    assert.doesNotMatch(buildOAuthUsageStatusHtml(channel), /role="progressbar"/);
+    global.isTokenChannelsReadOnly = () => true;
+    assert.equal(buildOAuthUsageStatusHtml(channel), '');
+  } finally {
+    global.window = previousWindow;
+    global.getOAuthUsageState = previousUsage;
+    global.isTokenChannelsReadOnly = previousReadOnly;
+  }
+});
+
+test('渠道列表行内编辑权重：提交 batch-advanced，清空即恢复自动权重 0', async () => {
+  const saved = {
+    window: global.window,
+    fetchDataWithAuth: global.fetchDataWithAuth,
+    isTokenChannelsReadOnly: global.isTokenChannelsReadOnly,
+    channels: global.channels,
+    filterChannels: global.filterChannels
+  };
+  const requests = [];
+  const errors = [];
+  let response = {};
+  const channel = { id: 7, priority: 10, weight: 0 };
+  global.window = { t: key => key, showSuccess() {}, showError: message => errors.push(message) };
+  global.fetchDataWithAuth = async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    return response;
+  };
+  global.isTokenChannelsReadOnly = () => false;
+  global.channels = [channel];
+  global.filterChannels = () => {};
+  const makeInput = (value, original, badInput = false) => ({
+    value,
+    validity: { badInput },
+    dataset: { channelId: '7', field: 'weight', originalValue: original },
+    classList: { remove() {} },
+    closest: () => null
+  });
+
+  try {
+    const input = makeInput('4', '0');
+    await saveInlineChannelValue(input);
+    assert.deepEqual(requests.pop(), { url: '/admin/channels/batch-advanced', body: { channel_ids: [7], weight: 4 } });
+    assert.equal(channel.weight, 4);
+    assert.equal(input.value, '4');
+
+    const cleared = makeInput('', '4');
+    await saveInlineChannelValue(cleared);
+    assert.deepEqual(requests.pop(), { url: '/admin/channels/batch-advanced', body: { channel_ids: [7], weight: 0 } });
+    assert.equal(channel.weight, 0);
+    assert.equal(cleared.value, '', 'auto weight shows the placeholder');
+
+    await saveInlineChannelValue(makeInput('', '0'));
+    assert.equal(requests.length, 0, 'unchanged value does not submit');
+
+    for (const invalid of [makeInput('4.8', '3'), makeInput('-5', '3'), makeInput('20000', '3'), makeInput('', '3', true)]) {
+      await saveInlineChannelValue(invalid);
+      assert.equal(invalid.value, '3', `invalid input ${invalid.value} rolls back`);
+      assert.equal(errors.pop(), 'channels.weightInvalid');
+    }
+    assert.equal(requests.length, 0, 'invalid values do not submit');
+
+    response = { updated: 0, not_found_count: 1 };
+    const deleted = makeInput('6', '0');
+    await saveInlineChannelValue(deleted);
+    assert.equal(requests.length, 1);
+    assert.equal(channel.weight, 0, 'missing channel keeps the local value');
+    assert.equal(deleted.value, '', 'missing channel rolls back the input');
+    assert.equal(errors.pop(), 'channels.inlineUpdateNotFound');
+  } finally {
+    Object.assign(global, saved);
   }
 });

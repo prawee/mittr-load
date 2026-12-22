@@ -167,22 +167,6 @@ func TestAnthropicRetryBodyFor400SkipsThinkingStripOnNonAnthropicOAuth(t *testin
 	}
 }
 
-func TestAnthropicRetryBodyFor400UnsupportedThinkingStillDisablesControls(t *testing.T) {
-	t.Parallel()
-	body := []byte(`{"model":"claude-opus-4-6","thinking":{"type":"adaptive"},"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"keep this"}]}]}`)
-	res := &fwResult{
-		Status: http.StatusBadRequest,
-		Body:   []byte(`{"error":{"type":"invalid_request_error","message":"thinking blocks are not supported"}}`),
-	}
-	got, strategy, ok := anthropicRetryBodyFor400(protocol.Anthropic, nil, nil, protocol.TransformPlan{TranslatedBody: body}, res)
-	if !ok || strategy != "downgrade_anthropic_thinking" {
-		t.Fatalf("retry = (%q, %v), body=%s", strategy, ok, got)
-	}
-	if gjson.GetBytes(got, "thinking").Exists() {
-		t.Fatalf("unsupported-thinking retry must drop thinking controls: %s", got)
-	}
-}
-
 func TestRejectedAnthropicToolPathIgnoresInvalidThinkingSignature(t *testing.T) {
 	t.Parallel()
 	body := []byte(`{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}]}]}`)
@@ -389,7 +373,6 @@ func TestCloakOfficialAnthropicThinkingHistorySkipsOtherAuthTypes(t *testing.T) 
 		{AuthType: model.AuthTypeAntigravityOAuth, URLs: channelURLsForTest("https://daily-cloudcode-pa.googleapis.com")},
 		{AuthType: model.AuthTypeCodexOAuth},
 		{AuthType: model.AuthTypeCodeBuddyOAuth, URLs: channelURLsForTest("https://www.workbuddy.ai/v2/chat/completions")},
-		{AuthType: model.AuthTypeZedOAuth},
 		{AuthType: model.AuthTypeAPIKey, URLs: channelURLsForTest("https://open.bigmodel.cn/api/paas/v4")},
 		{AuthType: model.AuthTypeAPIKey, URLs: channelURLsForTest("https://api.deepseek.com")},
 		{AuthType: model.AuthTypeAPIKey, URLs: channelURLsForTest("https://api.openai.com/v1")},

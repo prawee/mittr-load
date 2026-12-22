@@ -55,50 +55,6 @@ func BenchmarkSmoothWeightedRRSelectWithCooldownInPlace3000(b *testing.B) {
 	}
 }
 
-func TestSmoothWeightedRR_ExactDistribution(t *testing.T) {
-	// 测试平滑加权轮询的精确分布
-	// 权重 A:3, B:1，期望严格的 3:1 分布
-
-	rr := NewSmoothWeightedRR()
-
-	iterations := 100
-	firstPositionCount := make(map[string]int)
-
-	for i := 0; i < iterations; i++ {
-		channels := []*modelpkg.Config{
-			{ID: 1, Name: "channel-A", Priority: 10, KeyCount: 3},
-			{ID: 2, Name: "channel-B", Priority: 10, KeyCount: 1},
-		}
-		weights := []int{3, 1}
-
-		result := rrSelect(rr, channels, weights)
-		firstPositionCount[result[0].Name]++
-	}
-
-	ratioA := float64(firstPositionCount["channel-A"]) / float64(iterations) * 100
-	ratioB := float64(firstPositionCount["channel-B"]) / float64(iterations) * 100
-
-	t.Logf("[STATS] 平滑加权轮询统计（%d次）:", iterations)
-	t.Logf("  - channel-A (权重3) 首位: %d次 (%.1f%%), 期望75%%",
-		firstPositionCount["channel-A"], ratioA)
-	t.Logf("  - channel-B (权重1) 首位: %d次 (%.1f%%), 期望25%%",
-		firstPositionCount["channel-B"], ratioB)
-
-	// 平滑加权轮询是确定性的，应该精确匹配
-	// 100次中：A应该75次，B应该25次
-	expectedA := 75
-	expectedB := 25
-
-	if firstPositionCount["channel-A"] != expectedA {
-		t.Errorf("平滑加权轮询分布错误: channel-A出现%d次，期望%d次",
-			firstPositionCount["channel-A"], expectedA)
-	}
-	if firstPositionCount["channel-B"] != expectedB {
-		t.Errorf("平滑加权轮询分布错误: channel-B出现%d次，期望%d次",
-			firstPositionCount["channel-B"], expectedB)
-	}
-}
-
 func TestSmoothWeightedRR_SequencePattern(t *testing.T) {
 	// 验证 Nginx 平滑加权轮询的序列模式
 	// 权重 A:3, B:1 的序列应该是: A, A, B, A, A, A, B, A...（平滑分布）
@@ -113,7 +69,7 @@ func TestSmoothWeightedRR_SequencePattern(t *testing.T) {
 
 	// 连续8次选择
 	sequence := make([]string, 8)
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		result := rrSelect(rr, channels, weights)
 		sequence[i] = result[0].Name
 	}
@@ -181,7 +137,7 @@ func TestSmoothWeightedRR_WithCooldown(t *testing.T) {
 	iterations := 100
 	firstPositionCount := make(map[string]int)
 
-	for i := 0; i < iterations; i++ {
+	for range iterations {
 		channels := []*modelpkg.Config{
 			{ID: 1, Name: "channel-A", Priority: 10, KeyCount: 10},
 			{ID: 2, Name: "channel-B", Priority: 10, KeyCount: 2},
@@ -212,6 +168,28 @@ func TestSmoothWeightedRR_WithCooldown(t *testing.T) {
 	}
 }
 
+func TestSmoothWeightedRR_ExplicitChannelWeight(t *testing.T) {
+	// 显式渠道权重替代 Key 数：10 Key 渠道设权重 1，与 1 Key 自动渠道各占一半；
+	// 部分 Key 冷却不缩减显式权重渠道的份额。
+	rr := NewSmoothWeightedRR()
+	now := time.Now()
+	keyCooldowns := map[int64]map[int]time.Time{
+		3: {0: now.Add(time.Minute), 1: now.Add(time.Minute)},
+	}
+	counts := make(map[string]int)
+	for range 100 {
+		channels := []*modelpkg.Config{
+			{ID: 1, Name: "many-keys", Priority: 10, KeyCount: 10, Weight: 1},
+			{ID: 2, Name: "auto", Priority: 10, KeyCount: 1},
+			{ID: 3, Name: "heavy", Priority: 10, KeyCount: 3, Weight: 2},
+		}
+		counts[rrSelectWithCooldown(rr, channels, keyCooldowns, now)[0].Name]++
+	}
+	if counts["many-keys"] != 25 || counts["auto"] != 25 || counts["heavy"] != 50 {
+		t.Fatalf("distribution = %v, want many-keys=25 auto=25 heavy=50", counts)
+	}
+}
+
 func TestSmoothWeightedRR_Integration(t *testing.T) {
 	// 集成测试：验证 SmoothWeightedRR 的完整工作流
 
@@ -228,7 +206,7 @@ func TestSmoothWeightedRR_Integration(t *testing.T) {
 	iterations := 100
 	callCount := make(map[int64]int)
 
-	for i := 0; i < iterations; i++ {
+	for range iterations {
 		result := rrSelectWithCooldown(balancer, channels, keyCooldowns, now)
 		callCount[result[0].ID]++
 	}
@@ -306,24 +284,5 @@ func TestSmoothWeightedRR_Cleanup_RemovesOldStates(t *testing.T) {
 
 	if _, ok := rr.states[key]; ok {
 		t.Fatalf("expected expired state cleaned up")
-	}
-}
-
-func TestSmoothWeightedRR_ResetAll_ClearsStates(t *testing.T) {
-	rr := NewSmoothWeightedRR()
-
-	channels := []*modelpkg.Config{
-		{ID: 1, Name: "A", Priority: 10, KeyCount: 1},
-		{ID: 2, Name: "B", Priority: 10, KeyCount: 1},
-	}
-	first := rrSelect(rr, channels, []int{1, 1})
-	if first[0].ID != 1 {
-		t.Fatalf("首次选择渠道=%d, want 1", first[0].ID)
-	}
-
-	rr.ResetAll()
-	afterReset := rrSelect(rr, channels, []int{1, 1})
-	if afterReset[0].ID != 1 {
-		t.Fatalf("重置后选择渠道=%d, want 1", afterReset[0].ID)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,6 +20,67 @@ func newJSONTime(t time.Time) model.JSONTime {
 	return model.JSONTime{Time: t}
 }
 
+/**
+ * @brief 日志列表和总数使用相同的来源筛选，检测筛选包含三类检测日志。
+ * @param t 测试上下文
+ */
+func TestLog_ListRangeWithCountFiltersSources(t *testing.T) {
+	t.Parallel()
+
+	store := newTestStore(t)
+	ctx := context.Background()
+	channelID := createTestChannel(t, ctx, store, "log-source-channel")
+	now := time.Now()
+	for _, source := range []string{
+		model.LogSourceProxy,
+		model.LogSourceScheduledCheck,
+		model.LogSourceManualTest,
+		model.LogSourceManualChat,
+		model.LogSourceCheckin,
+	} {
+		entry := &model.LogEntry{
+			Time:       newJSONTime(now),
+			ChannelID:  channelID,
+			Model:      "gpt-4o",
+			StatusCode: 200,
+			LogSource:  source,
+		}
+		if err := store.AddLog(ctx, entry); err != nil {
+			t.Fatalf("add %s log: %v", source, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		filter *model.LogFilter
+		want   []string
+	}{
+		{"nil filter", nil, []string{model.LogSourceProxy}},
+		{"empty filter", &model.LogFilter{}, []string{model.LogSourceProxy}},
+		{"scheduled check", &model.LogFilter{LogSource: model.LogSourceScheduledCheck}, []string{model.LogSourceScheduledCheck}},
+		{"checkin", &model.LogFilter{LogSource: model.LogSourceCheckin}, []string{model.LogSourceCheckin}},
+		{"detection", &model.LogFilter{LogSource: model.LogSourceDetection}, []string{
+			model.LogSourceScheduledCheck, model.LogSourceManualTest, model.LogSourceManualChat,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs, total, err := store.ListLogsRangeWithCount(ctx, now.Add(-time.Minute), now.Add(time.Minute), 10, 0, tc.filter)
+			if err != nil {
+				t.Fatalf("list logs: %v", err)
+			}
+			got := make([]string, 0, len(logs))
+			for _, entry := range logs {
+				got = append(got, entry.LogSource)
+			}
+			slices.Sort(got)
+			slices.Sort(tc.want)
+			if !slices.Equal(got, tc.want) || total != len(tc.want) {
+				t.Fatalf("log sources = %v, total = %d, want %v, %d", got, total, tc.want, len(tc.want))
+			}
+		})
+	}
+}
+
 func TestLog_AddAndList(t *testing.T) {
 	t.Parallel()
 
@@ -29,17 +91,18 @@ func TestLog_AddAndList(t *testing.T) {
 
 	now := time.Now()
 	log := &model.LogEntry{
-		Time:           newJSONTime(now),
-		Model:          "gpt-4",
-		ActualModel:    "gpt-4-sent",
-		ResponseModel:  "gpt-4-served",
-		ChannelID:      channelID,
-		ClientProtocol: "openai",
-		StatusCode:     200,
-		Message:        "success",
-		Duration:       1.5,
-		IsStreaming:    false,
-		APIKeyUsed:     "abcd...efgh",
+		Time:            newJSONTime(now),
+		Model:           "gpt-4",
+		ActualModel:     "gpt-4-sent",
+		ResponseModel:   "gpt-4-served",
+		ChannelID:       channelID,
+		ClientProtocol:  "openai",
+		StatusCode:      200,
+		Message:         "success",
+		Duration:        1.5,
+		IsStreaming:     false,
+		ReasoningTokens: 1234,
+		APIKeyUsed:      "abcd...efgh",
 	}
 	if err := store.AddLog(ctx, log); err != nil {
 		t.Fatalf("add log: %v", err)
@@ -56,6 +119,9 @@ func TestLog_AddAndList(t *testing.T) {
 	}
 	if len(logs) > 0 && logs[0].Model != "gpt-4" {
 		t.Errorf("model: got %q, want %q", logs[0].Model, "gpt-4")
+	}
+	if len(logs) > 0 && logs[0].ReasoningTokens != 1234 {
+		t.Errorf("reasoning_tokens: got %d, want 1234", logs[0].ReasoningTokens)
 	}
 	if len(logs) > 0 && logs[0].ClientProtocol != "openai" {
 		t.Errorf("client_protocol: got %q, want openai", logs[0].ClientProtocol)
@@ -295,14 +361,6 @@ func TestLog_BatchAccumulatesOAuthQuotaStandardCostByPeriod(t *testing.T) {
 		return got
 	}
 	assertCosts(now.Add(5*time.Second), 20_000_000)
-	// GPT-5.3-Codex-Spark 使用独立额度，不能污染 Codex 主周/月窗口。
-	if err := store.AddLog(ctx, &model.LogEntry{
-		Time: newJSONTime(now.Add(4 * time.Second)), Model: "gpt-5.3-codex-spark",
-		ChannelID: created.ID, StatusCode: http.StatusOK, Cost: 1.5,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	assertCosts(now.Add(5*time.Second), 20_000_000)
 
 	if err := store.AddLog(ctx, &model.LogEntry{
 		Time: newJSONTime(resetAt), ChannelID: created.ID, StatusCode: http.StatusOK, Cost: 0.5,
@@ -370,39 +428,6 @@ func TestLog_BatchAccumulatesOAuthQuotaStandardCostByPeriod(t *testing.T) {
 	}
 }
 
-func TestLog_AddAndListPersistsReasoningTokens(t *testing.T) {
-	t.Parallel()
-
-	store := newTestStore(t)
-
-	ctx := context.Background()
-	channelID := createTestChannel(t, ctx, store, "log-reasoning-token-channel")
-
-	now := time.Now()
-	if err := store.AddLog(ctx, &model.LogEntry{
-		Time:            newJSONTime(now),
-		Model:           "gpt-5-codex",
-		ChannelID:       channelID,
-		StatusCode:      200,
-		Message:         "success",
-		ThinkingEffort:  "xhigh",
-		ReasoningTokens: 1234,
-	}); err != nil {
-		t.Fatalf("add log: %v", err)
-	}
-
-	logs, err := store.ListLogs(ctx, now.Add(-time.Hour), 10, 0, nil)
-	if err != nil {
-		t.Fatalf("list logs: %v", err)
-	}
-	if len(logs) != 1 {
-		t.Fatalf("len(logs)=%d, want 1", len(logs))
-	}
-	if logs[0].ReasoningTokens != 1234 {
-		t.Fatalf("reasoning_tokens=%d, want 1234", logs[0].ReasoningTokens)
-	}
-}
-
 func TestLog_AddLogPersistsDebugData(t *testing.T) {
 	t.Parallel()
 
@@ -434,6 +459,7 @@ func TestLog_AddLogPersistsDebugData(t *testing.T) {
 			TranslatedRespStatus:  http.StatusOK,
 			TranslatedRespHeaders: `{"Content-Type":"application/json"}`,
 			TranslatedRespBody:    []byte(`{"choices":[{"message":{"content":"ok"}}]}`),
+			SessionReqBody:        []byte(`{"input":[{"role":"user"},{"role":"assistant"}]}`),
 		},
 	}); err != nil {
 		t.Fatalf("add log with debug data: %v", err)
@@ -476,6 +502,9 @@ func TestLog_AddLogPersistsDebugData(t *testing.T) {
 	}
 	if string(debugLog.TranslatedRespBody) != `{"choices":[{"message":{"content":"ok"}}]}` {
 		t.Fatalf("debug translated resp body=%q", string(debugLog.TranslatedRespBody))
+	}
+	if string(debugLog.SessionReqBody) != `{"input":[{"role":"user"},{"role":"assistant"}]}` {
+		t.Fatalf("debug session req body=%q", string(debugLog.SessionReqBody))
 	}
 }
 
@@ -669,11 +698,11 @@ func TestLog_BatchAdd(t *testing.T) {
 	// BatchAddLogs 方法不返回 ID，不需要检查
 
 	since := now.Add(-1 * time.Hour)
-	count, err := store.CountLogs(ctx, since, nil)
+	listed, err := store.ListLogs(ctx, since, 100, 0, nil)
 	if err != nil {
-		t.Fatalf("count logs: %v", err)
+		t.Fatalf("list logs: %v", err)
 	}
-	if count != 3 {
+	if count := len(listed); count != 3 {
 		t.Errorf("expected 3 logs, got %d", count)
 	}
 }
@@ -724,14 +753,6 @@ func TestLog_ListRange(t *testing.T) {
 	if len(rangeLogs) > 0 && rangeLogs[0].Model != "recent-model" {
 		t.Errorf("model: got %q, want %q", rangeLogs[0].Model, "recent-model")
 	}
-
-	rangeCount, err := store.CountLogsRange(ctx, startTime, endTime, nil)
-	if err != nil {
-		t.Fatalf("count logs range: %v", err)
-	}
-	if rangeCount != 1 {
-		t.Errorf("expected 1 log in range count, got %d", rangeCount)
-	}
 }
 
 func TestLog_Pagination(t *testing.T) {
@@ -744,7 +765,7 @@ func TestLog_Pagination(t *testing.T) {
 
 	now := time.Now()
 	logs := make([]*model.LogEntry, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		logs[i] = &model.LogEntry{
 			Time:       newJSONTime(now),
 			Model:      "gpt-4",

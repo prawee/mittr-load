@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,11 +29,15 @@ const (
 	codexOAuthTimeout            = 5 * time.Minute
 	codexOAuthStatusTTL          = 10 * time.Minute
 	codexUpstreamURL             = "https://chatgpt.com/backend-api/codex/responses"
-	codexAlphaSearchURL          = "https://chatgpt.com/backend-api/codex/alpha/search"
 )
 
-// 导入凭证和模型获取必须共享这一份 Codex 模型目录，并按订阅计划过滤。
+/**
+ * @brief 凭证导入和模型获取共享的 Codex 模型目录，使用前按订阅计划过滤
+ */
 var codexOAuthDefaultModels = []string{
+	"gpt-6.3-astra",
+	"gpt-6.2-astra",
+	"gpt-6.2-sol",
 	"gpt-6-astra",
 	"gpt-6.1-sol",
 	"gpt-6-sol",
@@ -46,10 +51,19 @@ var codexOAuthDefaultModels = []string{
 	"gpt-image-2.5",
 	"gpt-image-2.5-flare",
 	"gpt-image-2.5-sunburst",
+	"gpt-image-2.6",
+	"gpt-image-2.6-flare",
+	"gpt-image-2.6-sunburst",
 }
 
+/**
+ * @brief 按 Codex 订阅计划排除不可用模型
+ */
 var codexOAuthExcludedModelsByPlan = map[string]map[string]struct{}{
 	"free": {
+		"gpt-6.3-astra":          {},
+		"gpt-6.2-astra":          {},
+		"gpt-6.2-sol":            {},
 		"gpt-6-astra":            {},
 		"gpt-6.1-sol":            {},
 		"gpt-6-sol":              {},
@@ -59,6 +73,9 @@ var codexOAuthExcludedModelsByPlan = map[string]map[string]struct{}{
 		"gpt-image-2.5":          {},
 		"gpt-image-2.5-flare":    {},
 		"gpt-image-2.5-sunburst": {},
+		"gpt-image-2.6":          {},
+		"gpt-image-2.6-flare":    {},
+		"gpt-image-2.6-sunburst": {},
 	},
 }
 
@@ -79,7 +96,6 @@ type codexOAuthSession struct {
 	status           string
 	errorMsg         string
 	channelID        int64
-	createdAt        time.Time
 	finished         time.Time
 	callbackReceived bool
 	result           chan codexOAuthResult
@@ -175,14 +191,19 @@ func (o oauthLoginOptions) clientOr(fallback *http.Client) *http.Client {
 	return fallback
 }
 
-// oauthLoginOptions resolves the session egress. A proxy that cannot be built
-// fails the login instead of silently going direct.
-func (s *Server) oauthLoginOptions(request oauthLoginStartRequest, antigravityHTTP11Only bool) (oauthLoginOptions, error) {
+/**
+ * @brief 解析 OAuth 登录的出站代理，代理无效时中止登录。
+ * @param request 包含登录参数与出站代理 URL 的已验证请求。
+ * @param antigravity 是否采用 Antigravity 的传输契约。
+ * @return 登录选项，未指定代理时沿用服务自身的客户端。
+ * @return 代理配置无效或客户端池关闭时返回错误。
+ */
+func (s *Server) oauthLoginOptions(request oauthLoginStartRequest, antigravity bool) (oauthLoginOptions, error) {
 	options := oauthLoginOptions{proxyURL: request.ProxyURL}
 	if options.proxyURL == "" {
 		return options, nil
 	}
-	client, err := s.proxyHTTPClient(options.proxyURL, antigravityHTTP11Only)
+	client, err := s.proxyHTTPClient(options.proxyURL, antigravity)
 	if err != nil {
 		return oauthLoginOptions{}, fmt.Errorf("oauth login proxy: %w", err)
 	}
@@ -198,7 +219,6 @@ type codexOAuthManager struct {
 	redirectURI          string
 	prepare              func(string, oauthLoginOptions) (string, string, func(context.Context, string) (any, error), func(context.Context, any) (int64, error), error)
 	parseCallbackRequest func(*http.Request, string) (codexOAuthResult, error)
-	parseSubmittedURL    func(string, string) (codexOAuthResult, error)
 	listenAddr           string
 	timeout              time.Duration
 	now                  func() time.Time
@@ -213,9 +233,6 @@ func newCodexOAuthManager(service *codexauth.Service, store storage.Store, inval
 		timeout: codexOAuthTimeout, now: time.Now,
 		sessions: make(map[string]*codexOAuthSession), invalidate: invalidate,
 		prepare: func(redirectURI string, options oauthLoginOptions) (string, string, func(context.Context, string) (any, error), func(context.Context, any) (int64, error), error) {
-			if service == nil || store == nil {
-				return "", "", nil, nil, errors.New("oauth: Codex is unavailable")
-			}
 			state, err := codexauth.GenerateState()
 			if err != nil {
 				return "", "", nil, nil, err
@@ -250,15 +267,19 @@ func newCodexOAuthManager(service *codexauth.Service, store storage.Store, inval
 	}
 }
 
+/**
+ * @brief Creates a loopback OAuth manager for Antigravity and binds custom-client consent to PKCE.
+ * @param service Antigravity OAuth and account discovery service.
+ * @param store Channel persistence.
+ * @param invalidate Channel cache notification after a committed login.
+ * @return OAuth manager with the Antigravity callback and login flow.
+ */
 func newAntigravityOAuthManager(service *antigravityauth.Service, store storage.Store, invalidate func(int64)) *codexOAuthManager {
 	return &codexOAuthManager{
 		provider: "Antigravity", callbackPath: "/oauth-callback", listenAddr: antigravityOAuthCallbackAddr,
 		timeout: codexOAuthTimeout, now: time.Now,
 		sessions: make(map[string]*codexOAuthSession), invalidate: invalidate,
 		prepare: func(redirectURI string, options oauthLoginOptions) (string, string, func(context.Context, string) (any, error), func(context.Context, any) (int64, error), error) {
-			if service == nil || store == nil {
-				return "", "", nil, nil, errors.New("oauth: Antigravity is unavailable")
-			}
 			state, err := antigravityauth.GenerateState()
 			if err != nil {
 				return "", "", nil, nil, err
@@ -266,12 +287,19 @@ func newAntigravityOAuthManager(service *antigravityauth.Service, store storage.
 			flowService := *service
 			flowService.RedirectURI = redirectURI
 			flowService.Client = options.clientOr(flowService.Client)
-			authURL, err := flowService.AuthorizationLink(state)
+			var verifier string
+			if flowService.UsesCustomOAuthClient() {
+				verifier, err = antigravityauth.GenerateState()
+				if err != nil {
+					return "", "", nil, nil, err
+				}
+			}
+			authURL, err := flowService.AuthorizationLink(state, verifier)
 			if err != nil {
 				return "", "", nil, nil, err
 			}
 			exchange := func(ctx context.Context, code string) (any, error) {
-				return flowService.ExchangeCode(ctx, code)
+				return flowService.ExchangeCode(ctx, code, verifier)
 			}
 			commit := func(ctx context.Context, raw any) (int64, error) {
 				credential, ok := raw.(*antigravityauth.Credential)
@@ -292,9 +320,6 @@ func newAntigravityOAuthManager(service *antigravityauth.Service, store storage.
 }
 
 func (m *codexOAuthManager) start(options oauthLoginOptions) (string, string, error) {
-	if m == nil || m.prepare == nil {
-		return "", "", errors.New("oauth is unavailable")
-	}
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 
@@ -345,7 +370,7 @@ func (m *codexOAuthManager) start(options oauthLoginOptions) (string, string, er
 
 	sessionCtx, cancelSession := context.WithCancel(context.Background())
 	session := &codexOAuthSession{
-		state: state, exchange: exchange, commit: commit, status: "pending", createdAt: m.now(),
+		state: state, exchange: exchange, commit: commit, status: "pending",
 		ctx: sessionCtx, cancelContext: cancelSession, result: make(chan codexOAuthResult, 1),
 	}
 	if listener != nil {
@@ -432,23 +457,6 @@ func (m *codexOAuthManager) deliverCallback(session *codexOAuthSession, result c
 }
 
 func (m *codexOAuthManager) submitCallbackURL(rawURL string) (string, error) {
-	if m != nil && m.parseSubmittedURL != nil {
-		m.mu.Lock()
-		m.pruneLocked()
-		session := m.active
-		m.mu.Unlock()
-		if session == nil {
-			return "", fmt.Errorf("%s OAuth session not found", m.provider)
-		}
-		result, err := m.parseSubmittedURL(rawURL, session.state)
-		if err != nil {
-			return "", err
-		}
-		if err := m.deliverCallback(session, result); err != nil {
-			return "", err
-		}
-		return result.state, nil
-	}
 	result, err := parseOAuthCallbackURL(rawURL, m.callbackPath, m.provider)
 	if err != nil {
 		return "", err
@@ -855,11 +863,9 @@ func codexOAuthModelAllowed(name, planType string) bool {
 	// Only explicitly restricted plans alter the fallback catalog. Preserve SKU
 	// identity: an unknown or newly introduced plan is not a Pro subscription.
 	excluded := codexOAuthExcludedModelsByPlan[strings.ToLower(strings.TrimSpace(planType))]
-	for _, supported := range codexOAuthDefaultModels {
-		if name == supported {
-			_, blocked := excluded[name]
-			return !blocked
-		}
+	if slices.Contains(codexOAuthDefaultModels, name) {
+		_, blocked := excluded[name]
+		return !blocked
 	}
 	return false
 }
@@ -969,10 +975,6 @@ func (s *Server) HandleCancelCodexOAuth(c *gin.Context) {
 		RespondError(c, http.StatusBadRequest, err)
 		return
 	}
-	if s.codexOAuth == nil {
-		RespondErrorMsg(c, http.StatusServiceUnavailable, "Codex OAuth is unavailable")
-		return
-	}
 	if err := s.codexOAuth.cancel(request.State); err != nil {
 		RespondError(c, http.StatusConflict, err)
 		return
@@ -986,10 +988,6 @@ func (s *Server) HandleSubmitCodexOAuthCallback(c *gin.Context) {
 	var request codexOAuthCallbackRequest
 	if err := BindAndValidate(c, &request); err != nil {
 		RespondError(c, http.StatusBadRequest, err)
-		return
-	}
-	if s.codexOAuth == nil {
-		RespondErrorMsg(c, http.StatusServiceUnavailable, "Codex OAuth is unavailable")
 		return
 	}
 	state, err := s.codexOAuth.submitCallbackURL(request.CallbackURL)
@@ -1006,10 +1004,6 @@ func (s *Server) HandleCreateCodexPersonalAccessToken(c *gin.Context) {
 	var request codexPersonalAccessTokenRequest
 	if err := BindAndValidate(c, &request); err != nil {
 		RespondError(c, http.StatusBadRequest, err)
-		return
-	}
-	if s.codexService == nil || s.store == nil {
-		RespondErrorMsg(c, http.StatusServiceUnavailable, "Codex personal access token authorization is unavailable")
 		return
 	}
 	options, err := s.oauthLoginOptions(request.oauthLoginStartRequest, false)
@@ -1036,9 +1030,7 @@ func (s *Server) HandleCreateCodexPersonalAccessToken(c *gin.Context) {
 		RespondError(c, http.StatusInternalServerError, err)
 		return
 	}
-	if s.codexCredentials != nil {
-		s.codexCredentials.invalidate(channel.ID)
-	}
+	s.codexCredentials.invalidate(channel.ID)
 	s.clearCodexRejectedCredentialCooldown(c.Request.Context(), channel.ID)
 	s.InvalidateChannelListCache()
 	RespondJSON(c, http.StatusOK, gin.H{
@@ -1047,10 +1039,8 @@ func (s *Server) HandleCreateCodexPersonalAccessToken(c *gin.Context) {
 }
 
 func (s *Server) clearCodexRejectedCredentialCooldown(ctx context.Context, channelID int64) {
-	if s.cooldownManager != nil {
-		if err := s.cooldownManager.ClearChannelCooldown(ctx, channelID); err != nil {
-			log.Printf("[WARN] 清除 Codex 失效凭据渠道冷却失败 (channel=%d): %v", channelID, err)
-		}
+	if err := s.cooldownManager.ClearChannelCooldown(ctx, channelID, time.Now()); err != nil {
+		log.Printf("[WARN] 清除 Codex 失效凭据渠道冷却失败 (channel=%d): %v", channelID, err)
 	}
 	s.invalidateChannelRelatedCache(channelID)
 }
@@ -1079,10 +1069,6 @@ func (s *Server) HandleRefreshCodexCredential(c *gin.Context) {
 	}
 	if storedCredential.IsPersonalAccessToken() {
 		RespondErrorMsg(c, http.StatusConflict, "Codex personal access token cannot be refreshed")
-		return
-	}
-	if s.codexCredentials == nil {
-		RespondErrorMsg(c, http.StatusServiceUnavailable, "Codex credential refresh is unavailable")
 		return
 	}
 

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"ccLoad/internal/model"
@@ -113,8 +114,7 @@ func prioritizeDeclaredProtocolURLs(sorted []sortedURL, configured model.Channel
 	return prioritizeProtocolURLs(sorted, configured, false)
 }
 
-// orderURLsWithSelector 返回用于故障切换的URL尝试顺序。
-// 当 selector 可用且存在多个URL时，优先用加权随机选首跳，其余URL按排序结果兜底。
+// orderURLsWithSelector 返回用于故障切换的URL尝试顺序：首跳加权随机，其余按排序结果兜底。
 // 单 URL 和多 URL 全禁用时均保留原候选兜底；Antigravity 使用独立的严格过滤路径。
 func orderURLsWithSelector(selector *URLSelector, channelID int64, urls []string) []sortedURL {
 	if len(urls) == 0 {
@@ -131,33 +131,16 @@ func orderURLsWithSelector(selector *URLSelector, channelID int64, urls []string
 		return ordered
 	}
 
-	sortedURLs := selector.SortURLs(channelID, urls)
-	if len(sortedURLs) <= 1 {
-		return sortedURLs
-	}
-
-	preferredURL, _ := selector.SelectURL(channelID, urls)
-	for i, entry := range sortedURLs {
-		if entry.url != preferredURL {
-			continue
-		}
-		if i == 0 {
-			return sortedURLs
-		}
-
-		reordered := make([]sortedURL, 0, len(sortedURLs))
-		reordered = append(reordered, entry)
-		reordered = append(reordered, sortedURLs[:i]...)
-		reordered = append(reordered, sortedURLs[i+1:]...)
-		return reordered
-	}
-
-	return sortedURLs
+	return selector.SortURLs(channelID, urls)
 }
 
-// orderChannelAttemptURLs is the single ordering policy used by proxy and
-// admin test traffic. Antigravity provider priority is fixed; other channels
-// keep latency-aware selection.
+/**
+ * @brief 为代理和管理测试排序，跳过探活冷却中的地址，全冷却时保留兜底候选。
+ * @param selector 提供延迟与地址状态，nil 时沿用传入顺序。
+ * @param cfg 渠道配置，nil 时不应用渠道专属策略。
+ * @param urls 本次请求可用的地址。
+ * @return 按尝试顺序排列的地址，Antigravity 使用配置顺序。
+ */
 func orderChannelAttemptURLs(selector *URLSelector, cfg *model.Config, urls []string) []sortedURL {
 	if cfg != nil && cfg.UsesAntigravityOAuth() {
 		return orderURLsInConfiguredOrder(selector, cfg.ID, urls)
@@ -166,7 +149,15 @@ func orderChannelAttemptURLs(selector *URLSelector, cfg *model.Config, urls []st
 	if cfg != nil {
 		channelID = cfg.ID
 	}
-	return orderURLsWithSelector(selector, channelID, urls)
+	ordered := orderURLsWithSelector(selector, channelID, urls)
+	if cfg != nil && cfg.ReachabilityEnabled && selector != nil {
+		view := selector.reachabilityFor(cfg)
+		now := time.Now()
+		if view != nil && len(view.cooled) > 0 && !view.cooldownUntil().After(now) {
+			ordered = slices.DeleteFunc(ordered, func(u sortedURL) bool { return view.cooled[u.url].After(now) })
+		}
+	}
+	return ordered
 }
 
 // orderURLsInConfiguredOrder preserves provider-defined fallback priority while

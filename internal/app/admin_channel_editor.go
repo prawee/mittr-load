@@ -2,20 +2,11 @@ package app
 
 import (
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 
-	"ccLoad/internal/anthropicauth"
-	"ccLoad/internal/antigravityauth"
-	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
-	"ccLoad/internal/cursorauth"
 	"ccLoad/internal/model"
-	"ccLoad/internal/vertexauth"
-	"ccLoad/internal/xaiauth"
-	"ccLoad/internal/zaiauth"
-	"ccLoad/internal/zedauth"
 
 	"github.com/gin-gonic/gin"
 )
@@ -26,8 +17,7 @@ type channelEditorModelStats struct {
 }
 
 type channelEditorURLStats struct {
-	Available bool      `json:"available"`
-	Items     []URLStat `json:"items"`
+	Items []URLStat `json:"items"`
 }
 
 // channelManagementEditorView is returned only by the authenticated channel
@@ -50,10 +40,14 @@ type channelEditorData struct {
 	OAuthCredentialInfo *codexauth.IDTokenInfo       `json:"oauth_credential_info,omitempty"`
 	ModelStats          channelEditorModelStats      `json:"model_stats"`
 	URLStats            channelEditorURLStats        `json:"url_stats"`
+	Version             string                       `json:"version"` ///< 编辑版本，保存时加引号作为强 ETag 放入 If-Match；只放响应体，代理压缩会弱化或删除 ETag 头
 }
 
-// HandleChannelEditor 聚合编辑器首次打开所需的数据，避免前端拼装多个快照。
-// GET /admin/channels/:id/editor
+/**
+ * @brief 聚合渠道编辑器的配置、凭证与统计，避免前端拼装不同时间的快照。
+ * @param c 携带路由参数、管理员身份和响应写入器的 HTTP 上下文。
+ * @note 处理 GET /admin/channels/:id/editor；私有凭证的可见性由访问权限决定，列表摘要不替代此接口。
+ */
 func (s *Server) HandleChannelEditor(c *gin.Context) {
 	id, err := ParseInt64Param(c, "id")
 	if err != nil {
@@ -61,87 +55,34 @@ func (s *Server) HandleChannelEditor(c *gin.Context) {
 		return
 	}
 
-	cfg, err := s.store.GetConfig(c.Request.Context(), id)
+	cfg, apiKeys, version, err := s.store.GetChannelEditSnapshot(c.Request.Context(), id)
 	if err != nil {
-		RespondError(c, http.StatusNotFound, fmt.Errorf("channel not found"))
+		respondChannelEditError(c, err)
 		return
 	}
-	detail, apiKeys, err := s.buildChannelDetail(c.Request.Context(), id, cfg)
+	detail, err := s.buildChannelDetail(c.Request.Context(), cfg, apiKeys)
 	if err != nil {
 		RespondError(c, http.StatusInternalServerError, err)
 		return
 	}
+	// 凭证合法性由 channelKeysForAdmin 解析合成 Key 时校验；Session 等原始凭证仅在管理员编辑器返回。
 	var oauthCredential json.RawMessage
 	var oauthCredentialInfo *codexauth.IDTokenInfo
+	if cfg.UsesOAuth() {
+		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
+	}
 	if cfg.UsesCodexOAuth() {
 		credential, parseErr := codexauth.ParseCredential([]byte(cfg.OAuthCredential))
 		if parseErr != nil {
 			RespondError(c, http.StatusInternalServerError, parseErr)
 			return
 		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
 		oauthCredentialInfo = credential.DecodedIDToken()
-	} else if cfg.UsesAntigravityOAuth() {
-		_, parseErr := antigravityauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
-	} else if cfg.UsesXAIOAuth() {
-		if _, parseErr := xaiauth.ParseCredential([]byte(cfg.OAuthCredential)); parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
-	} else if cfg.UsesAnthropicOAuth() {
-		_, parseErr := anthropicauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
-	} else if cfg.UsesZAIOAuth() {
-		_, parseErr := zaiauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
-	} else if cfg.UsesCursorOAuth() {
-		_, parseErr := cursorauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
-	} else if cfg.UsesCodeBuddyOAuth() {
-		if _, parseErr := codebuddyauth.ParseCredential([]byte(cfg.OAuthCredential)); parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
-	} else if cfg.UsesZedOAuth() {
-		_, parseErr := zedauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
-	} else if cfg.UsesVertexOAuth() {
-		if _, parseErr := vertexauth.ParseCredential([]byte(cfg.OAuthCredential)); parseErr != nil {
-			RespondError(c, http.StatusInternalServerError, parseErr)
-			return
-		}
-		oauthCredential = append(json.RawMessage(nil), cfg.OAuthCredential...)
 	}
-	if cfg.UsesOAuth() {
-		// 编辑器与普通 Key 端点共用同一份 OAuth 合成行：凭证掩码、备注和当前倍率必须一致。
-		apiKeys, err = channelKeysForAdmin(cfg, nil)
-		if err != nil {
-			RespondError(c, http.StatusInternalServerError, err)
-			return
-		}
+	apiKeys, err = channelKeysForAdmin(cfg, apiKeys)
+	if err != nil {
+		RespondError(c, http.StatusInternalServerError, err)
+		return
 	}
 
 	modelStats := channelEditorModelStats{Available: true, Items: make([]ChannelModelStats, 0)}
@@ -152,11 +93,7 @@ func (s *Server) HandleChannelEditor(c *gin.Context) {
 		modelStats.Items = stats
 	}
 
-	urlStats := channelEditorURLStats{Items: make([]URLStat, 0)}
-	if s.urlSelector != nil {
-		urlStats.Available = true
-		urlStats.Items = s.urlSelector.GetURLStats(id, cfg.GetURLs())
-	}
+	urlStats := channelEditorURLStats{Items: s.urlSelector.GetURLStats(id, cfg.GetURLs())}
 
 	var managementAccount *channelManagementEditorView
 	if detail.ManagementAccount != nil {
@@ -179,6 +116,7 @@ func (s *Server) HandleChannelEditor(c *gin.Context) {
 		}
 	}
 
+	c.Header("Cache-Control", "no-store")
 	RespondJSON(c, http.StatusOK, channelEditorData{
 		Channel:             detail,
 		Keys:                apiKeys,
@@ -187,5 +125,6 @@ func (s *Server) HandleChannelEditor(c *gin.Context) {
 		OAuthCredentialInfo: oauthCredentialInfo,
 		ModelStats:          modelStats,
 		URLStats:            urlStats,
+		Version:             version,
 	})
 }

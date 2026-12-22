@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+// 与页面相同，编辑器使用公共认证能力判断。
+global.isCredentialChannelAuthType = require('./channels-render.js').isCredentialChannelAuthType;
 
 const {
   normalizeInlineKeyRow,
@@ -21,12 +23,26 @@ const { applyURLStats, normalizeInlineURLConfigs } = require('./channels-urls.js
 const { isOpenCodeChannel } = require('./channels-render.js');
 const ModelEntryParser = require('./model-entry-parser.js');
 
-function installFetchModelsGlobals({ rows, states, onFetch, onError, onWarning, channelId = null, authType = 'api_key', proxyURL = '' }) {
+/**
+ * @brief 为模型发现请求安装当前渠道编辑草稿及网络替身。
+ * @param rows 当前 Key 草稿。
+ * @param states Key 冷却和禁用状态。
+ * @param onFetch 发现请求的响应替身。
+ * @param onError 错误提示回调。
+ * @param onWarning 警告提示回调。
+ * @param channelId 已保存渠道 ID，null 表示新建渠道。
+ * @param authType 当前渠道认证类型。
+ * @param proxyURL 当前代理地址草稿。
+ * @param customRules 当前未保存的请求改写规则，null 表示未配置。
+ * @return 恢复原有全局状态的函数。
+ */
+function installFetchModelsGlobals({ rows, states, onFetch, onError, onWarning, channelId = null, authType = 'api_key', proxyURL = '', customRules = null }) {
 	const globals = {
 		window: {
 			t: key => key,
       showError: onError,
-      showWarning: onWarning
+      showWarning: onWarning,
+      collectCustomRulesForSubmit: () => customRules
     },
     document: {
       querySelector: () => null,
@@ -98,7 +114,7 @@ test('inline Key rows preserve and normalize model scopes', () => {
     note: 'primary',
     allowed_models: ['GPT-5', 'Claude-4'],
     model_scope_auto: false,
-    priority: 0, cost_multiplier: 1
+    priority: 0, weight: 0, cost_multiplier: 1
   });
   assert.deepEqual(normalizeInlineKeyRow('legacy-key').allowed_models, []);
   assert.equal(normalizeInlineKeyRow('legacy-key').model_scope_auto, false);
@@ -149,6 +165,33 @@ test('editing Key credentials clears automatic model detection only when the cre
   }
 });
 
+test('filling and clearing a second Key updates whether the editor can sort Keys', () => {
+  const sortButton = { disabled: true };
+  const globals = {
+    inlineKeyTableData: [{ api_key: 'sk-first' }, { api_key: '' }],
+    editingChannelAuthType: 'api_key',
+    document: { getElementById: id => id === 'sortKeysBtn' ? sortButton : null },
+    markChannelFormDirty: () => {}
+  };
+  const previous = new Map();
+  for (const [name, value] of Object.entries(globals)) {
+    previous.set(name, Object.getOwnPropertyDescriptor(global, name));
+    Object.defineProperty(global, name, { configurable: true, writable: true, value });
+  }
+  try {
+    updateInlineKey(1, ' sk-second ');
+    assert.equal(sortButton.disabled, false);
+
+    updateInlineKey(1, '  ');
+    assert.equal(sortButton.disabled, true);
+  } finally {
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, name, descriptor);
+      else delete global[name];
+    }
+  }
+});
+
 test('removing configured models prunes every restricted Key scope', () => {
   const rows = [
     { api_key: 'sk-primary', model_scope_auto: true, allowed_models: ['GPT-5', 'claude-opus'] },
@@ -156,16 +199,16 @@ test('removing configured models prunes every restricted Key scope', () => {
   ];
 
   assert.deepEqual(pruneKeyAllowedModels(rows, [{ model: 'gpt-5' }]), [
-    { api_key: 'sk-primary', note: '', model_scope_auto: true, allowed_models: ['GPT-5'], priority: 0, cost_multiplier: 1 },
-    { api_key: 'sk-unrestricted', note: '', model_scope_auto: false, allowed_models: [], priority: 0, cost_multiplier: 1 }
+    { api_key: 'sk-primary', note: '', model_scope_auto: true, allowed_models: ['GPT-5'], priority: 0, weight: 0, cost_multiplier: 1 },
+    { api_key: 'sk-unrestricted', note: '', model_scope_auto: false, allowed_models: [], priority: 0, weight: 0, cost_multiplier: 1 }
   ]);
   assert.deepEqual(pruneKeyAllowedModels(
     [{ api_key: 'sk-thinking', allowed_models: ['gpt-5'] }],
     [{ model: 'gpt-5(max)' }]
-  ), [{ api_key: 'sk-thinking', note: '', model_scope_auto: false, allowed_models: ['gpt-5'], priority: 0, cost_multiplier: 1 }]);
+  ), [{ api_key: 'sk-thinking', note: '', model_scope_auto: false, allowed_models: ['gpt-5'], priority: 0, weight: 0, cost_multiplier: 1 }]);
   assert.deepEqual(pruneKeyAllowedModels(rows, []), [
-    { api_key: 'sk-primary', note: '', model_scope_auto: true, allowed_models: [], model_scope_empty: true, priority: 0, cost_multiplier: 1 },
-    { api_key: 'sk-unrestricted', note: '', model_scope_auto: false, allowed_models: [], priority: 0, cost_multiplier: 1 }
+    { api_key: 'sk-primary', note: '', model_scope_auto: true, allowed_models: [], model_scope_empty: true, priority: 0, weight: 0, cost_multiplier: 1 },
+    { api_key: 'sk-unrestricted', note: '', model_scope_auto: false, allowed_models: [], priority: 0, weight: 0, cost_multiplier: 1 }
   ]);
 });
 
@@ -200,7 +243,7 @@ test('single and batch model deletion use the same Key scope reconciliation', ()
       allowed_models: [],
       model_scope_empty: true,
       model_scope_auto: false,
-      priority: 0, cost_multiplier: 1
+      priority: 0, weight: 0, cost_multiplier: 1
     }]);
     assert.deepEqual([...global.selectedModelIndices], []);
   } finally {
@@ -209,43 +252,6 @@ test('single and batch model deletion use the same Key scope reconciliation', ()
       else delete global[name];
     }
   }
-});
-
-test('model discovery preserves duplicate Key rows for exact scope mapping', () => {
-  assert.deepEqual(selectModelFetchKeyEntries([
-    { api_key: 'same-key' },
-    { api_key: 'same-key' }
-  ], []), [
-    { keyIndex: 0, apiKey: 'same-key' },
-    { keyIndex: 1, apiKey: 'same-key' }
-  ]);
-  assert.equal(countConfiguredInlineKeys([{ api_key: 'same-key' }, { api_key: 'same-key' }]), 2);
-});
-
-test('model fetch selection excludes scope-auto-disabled Keys unless allowed', () => {
-  const rows = [
-    { api_key: 'sk-manual-off' },
-    { api_key: 'sk-scope-empty', model_scope_empty: true },
-    { api_key: 'sk-normal' }
-  ];
-  const states = [
-    { key_index: 0, disabled: true },
-    { key_index: 1, disabled: true },
-    { key_index: 2, disabled: false }
-  ];
-  assert.deepEqual(selectModelFetchKeyEntries(rows, states, true), [
-    { keyIndex: 2, apiKey: 'sk-normal' }
-  ]);
-  assert.deepEqual(selectModelFetchKeyEntries(rows, states, true, true), [
-    { keyIndex: 2, apiKey: 'sk-normal' },
-    { keyIndex: 1, apiKey: 'sk-scope-empty' }
-  ]);
-  assert.deepEqual(selectModelFetchKeyEntries([
-    { api_key: 'sk-scope-empty', model_scope_empty: true }
-  ], [], false), []);
-  assert.deepEqual(selectModelFetchKeyEntries([
-    { api_key: 'sk-scope-empty', model_scope_empty: true }
-  ], [{ key_index: 0, disabled: false }], false), []);
 });
 
 test('directly enabling a scope-auto-disabled Key clears the stale editor marker', async () => {
@@ -326,18 +332,26 @@ test('manually disabling a scope-auto-disabled Key clears the stale editor marke
   }
 });
 
-test('fetchModelsFromAPI includes scope-auto-disabled keys for discovery', async () => {
+test('model fetch excludes empty scopes by default even without a disabled flag', () => {
+  const rows = [{ api_key: 'scope-empty-key', model_scope_empty: true }];
+  assert.deepEqual(selectModelFetchKeyEntries(rows, []), []);
+  assert.deepEqual(selectModelFetchKeyEntries(rows, [{ key_index: 0, disabled: false }]), []);
+});
+
+test('fetchModelsFromAPI includes scope-auto-disabled keys and preserves duplicate Key rows', async () => {
   let requestBody;
   const restore = installFetchModelsGlobals({
     rows: [
       { api_key: 'scope-empty-key', model_scope_empty: true },
       { api_key: 'manual-off-key' },
+      { api_key: 'enabled-key' },
       { api_key: 'enabled-key' }
     ],
     states: [
       { key_index: 0, disabled: true },
       { key_index: 1, disabled: true },
-      { key_index: 2, disabled: false }
+      { key_index: 2, disabled: false },
+      { key_index: 3, disabled: false }
     ],
     onFetch: async (_url, options) => {
       requestBody = JSON.parse(options.body);
@@ -352,7 +366,7 @@ test('fetchModelsFromAPI includes scope-auto-disabled keys for discovery', async
     restore();
   }
 
-  assert.deepEqual(requestBody.api_keys, ['enabled-key', 'scope-empty-key']);
+  assert.deepEqual(requestBody.api_keys, ['enabled-key', 'enabled-key', 'scope-empty-key']);
   assert.equal(requestBody.per_key, true);
 });
 
@@ -524,7 +538,7 @@ test('per-Key model detection handles stale sessions, model variants, redirect m
   const detectedBodies = [];
   const modals = loadChannelsModals();
   const globals = {
-    window: { t: key => key },
+    window: { t: key => key, collectCustomRulesForSubmit: () => null },
     document: {
       activeElement: { focus() {} },
       addEventListener() {},
@@ -570,9 +584,13 @@ test('per-Key model detection handles stale sessions, model variants, redirect m
     assert.equal(openKeyModelScopeModal(0), true);
     const staleDetection = detectKeyModelScope();
     assert.equal(detectedBodies[0]?.proxy_url, 'socks5://127.0.0.1:1080');
+    assert.equal(detectedBodies[0].custom_request_rules, null);
     closeKeyModelScopeModal(false);
     assert.equal(openKeyModelScopeModal(0), true);
+    const customRules = { headers: [{ action: 'override', name: 'User-Agent', value: 'unsaved-client/1.0' }] };
+    global.window.collectCustomRulesForSubmit = () => customRules;
     const currentDetection = detectKeyModelScope();
+    assert.deepEqual(detectedBodies[1].custom_request_rules, customRules);
 
     pending[0]({
       success: true,
@@ -772,6 +790,9 @@ function installBatchProtocolModeGlobals(response) {
     batchPriority: makeNumericInput('9999999'),
     batchApplyPriorityBtn: makeButton(),
     batchPriorityError: { textContent: '', hidden: true },
+    batchWeight: makeNumericInput('7'),
+    batchApplyWeightBtn: makeButton(),
+    batchWeightError: { textContent: '', hidden: true },
     batchCostMultiplier: makeNumericInput('0.5'),
     batchApplyCostMultiplierBtn: makeButton(),
     batchCostMultiplierError: { textContent: '', hidden: true },
@@ -947,6 +968,7 @@ function installFetchKeyRateGlobals({
 
 function installEditChannelGlobals(channel, {
   editorError = null,
+  editorVersion = 'channel-edit-initial',
   editorKeys = [],
   codexCredential = null,
   codexCredentialInfo = null
@@ -1015,11 +1037,15 @@ function installEditChannelGlobals(channel, {
     redirectTableData: [],
     selectedModelIndices: new Set(),
     currentModelFilter: '',
-    fetchDataWithAuth: async url => {
+    fetchAPIWithAuthRaw: async (url, options) => {
+      if (options?.method === 'PUT') {
+        const payload = await global.fetchAPIWithAuth(url, options);
+        return { res: { status: payload.success ? 200 : 400 }, payload };
+      }
       requests.push(url);
       if (url === `/admin/channels/${channel.id}/editor`) {
         if (editorError) throw editorError;
-        return {
+        const data = {
           channel,
           keys: editorKeys,
           oauth_credential: codexCredential,
@@ -1029,7 +1055,9 @@ function installEditChannelGlobals(channel, {
             available: true,
             items: [{ url: channel.urls[0].url, latency_ms: 125, requests: 1, failures: 0 }]
           },
+          version: editorVersion,
         };
+        return { res: {}, payload: { success: true, data } };
       }
       throw new Error(`unexpected fetch: ${url}`);
     },
@@ -1051,7 +1079,9 @@ function installEditChannelGlobals(channel, {
       authEditorCalls.push({ authType, credential, channel, credentialInfo });
     },
     renderRedirectTable() {},
+    markChannelFormDirty() { global.channelFormDirty = true; },
     resetChannelFormDirty() {},
+    channelFormDirty: false,
     syncChannelEditorTableSizing() {},
     scheduleChannelEditorTableSizingSync() {},
     console: { ...console, error() {} }
@@ -1128,6 +1158,7 @@ function installModelRequestTestGlobals({ dirty = false } = {}) {
     redirectTableData: [{ model: 'requested-model', redirect_model: 'upstream-model', disabled: false }],
     editingChannelId: 7,
     editingChannelAuthType: 'api_key',
+    getValidInlineURLConfigs: () => [{ url: 'https://upstream.test', exact: false, protocols: ['codex'] }],
     channelFormDirty: dirty,
     document: { getElementById: id => id === 'channelName' ? { value: 'test-channel' } : null },
     channels: [],
@@ -1330,40 +1361,91 @@ test('editing a Codex channel loads its AT row and full credential into read-onl
   }
 });
 
-test('editing an xAI channel loads its full credential into read-only mode and keeps keys empty', async () => {
+test('Loomy copy saves an independent session channel by source ID and ordinary editing clears the copy draft', async () => {
   const channel = {
-    id: 76,
-    name: 'xai-oauth',
-    auth_type: 'xai_oauth',
-    xai_email: 'safe@example.com',
-    xai_subscription_tier: 'pro',
-    urls: [{ url: 'https://cli-chat-proxy.grok.com/v1', exact: false, protocols: ['codex'] }],
-    models: [],
-    priority: 0,
-    enabled: true,
-    protocol_transform_mode: 'local'
+    id: 91, name: 'Loomy', auth_type: 'loomy_session', enabled: true,
+    urls: [{ url: 'https://api.loomy.com/api/v1/chat/completions', exact: true, protocols: ['openai'] }],
+    models: [{ model: 'chat', redirect_model: '' }], protocol_transform_mode: 'local',
+    priority: 12, max_concurrency: 3, proxy_url: 'http://127.0.0.1:7890'
   };
-  const credential = {
-    type: 'xai', auth_kind: 'oauth', access_token: 'xai-at', refresh_token: 'xai-rt', id_token: 'xai-id'
+  const fixture = installEditChannelGlobals(channel, { codexCredential: { session: 'private-session', user_id: 'verified-user' } });
+  const requests = [];
+  const previous = new Map();
+  const setGlobal = (key, value) => {
+    previous.set(key, Object.getOwnPropertyDescriptor(global, key));
+    Object.defineProperty(global, key, { configurable: true, writable: true, value });
   };
-  const fixture = installEditChannelGlobals(channel, {
-    editorKeys: [],
-    codexCredential: credential,
-    codexCredentialInfo: null
-  });
-
   try {
-    const { editChannel } = loadChannelsModals();
-    await editChannel(channel.id);
-
-    assert.deepEqual(fixture.loadedKeys, []);
-    assert.deepEqual(fixture.authEditorCalls.at(-1), {
-      authType: 'xai_oauth',
-      credential,
-      channel,
-      credentialInfo: null
+    global.channels = [channel];
+    setGlobal('getValidInlineURLConfigs', () => channel.urls);
+    setGlobal('getValidInlineKeyRows', () => { throw new Error('session channel must not collect API keys'); });
+    setGlobal('fetchAPIWithAuth', async (url, options) => {
+      requests.push({ url, method: options.method, headers: options.headers, body: JSON.parse(options.body) });
+      return { success: false, error: 'captured' };
     });
+    const { copyChannel, editChannel, saveChannel } = loadChannelsModals();
+    // 复制真实模型配置会走非空表格分支，补齐该分支依赖的 DOM 容器。
+    global.document.createDocumentFragment = () => ({ appendChild() {} });
+    await copyChannel(channel.id, channel.name);
+    assert.equal(global.editingChannelId, null);
+    assert.equal(global.editingChannelAuthType, 'loomy_session');
+    assert.notEqual(fixture.getElement('channelName').value, channel.name);
+    await saveChannel({ preventDefault() {} });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, '/admin/channels/91/loomy-copy');
+    assert.equal(requests[0].method, 'POST');
+    assert.equal(requests[0].headers['If-Match'], undefined);
+    assert.equal(requests[0].body.auth_type, 'loomy_session');
+    assert.deepEqual(requests[0].body.urls, channel.urls);
+    assert.equal(requests[0].body.max_concurrency, 3);
+    assert.equal(requests[0].body.proxy_url, channel.proxy_url);
+    assert.equal(requests[0].body.api_key, '');
+    assert.deepEqual(requests[0].body.api_keys, []);
+    for (const key of ['oauth_credential', 'session', 'user_id', 'management_account']) {
+      assert.equal(Object.hasOwn(requests[0].body, key), false);
+    }
+    await editChannel(channel.id);
+    await saveChannel({ preventDefault() {} });
+    assert.equal(requests[1].url, '/admin/channels/91');
+    assert.equal(requests[1].method, 'PUT');
+    assert.equal(requests[1].headers['If-Match'], '"channel-edit-initial"');
   } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, key, descriptor);
+      else delete global[key];
+    }
+    fixture.restore();
+  }
+});
+
+test('saving a ZAI account without models still submits its configuration', async () => {
+  const channel = {
+    id: 92, name: 'zai-pending', auth_type: 'zai_oauth', models: [], enabled: true,
+    urls: [{ url: 'https://zcode.z.ai/api/v1/ultra-zai/anthropic', protocols: ['anthropic'] }]
+  };
+  const fixture = installEditChannelGlobals(channel, { editorKeys: [] });
+  const previous = new Map(['getValidInlineURLConfigs', 'fetchAPIWithAuth'].map(key => [key, Object.getOwnPropertyDescriptor(global, key)]));
+  let submitted;
+  try {
+    const { editChannel, saveChannel } = loadChannelsModals();
+    await editChannel(channel.id);
+    fixture.getElement('channelName').value = 'renamed';
+    global.getValidInlineURLConfigs = () => channel.urls;
+    global.fetchAPIWithAuth = async (url, options) => {
+      submitted = { url, method: options.method, body: JSON.parse(options.body) };
+      return { success: false, error: 'captured' };
+    };
+    await saveChannel({ preventDefault() {} });
+    assert.equal(submitted.url, '/admin/channels/92');
+    assert.equal(submitted.method, 'PUT');
+    assert.equal(submitted.body.name, 'renamed');
+    assert.equal(submitted.body.auth_type, 'zai_oauth');
+    assert.deepEqual(submitted.body.models, []);
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, key, descriptor);
+      else delete global[key];
+    }
     fixture.restore();
   }
 });
@@ -1415,6 +1497,9 @@ test('saving an xAI editor preserves xai_oauth and submits no key material', asy
     assert.equal(submitted.scheduled_check_enabled, true);
     assert.equal(submitted.scheduled_check_interval_minutes, 37);
     assert.equal(submitted.scheduled_check_start_time, '08:30');
+    assert.equal(fixture.getElement('channelReachabilityGroup').hidden, true);
+    assert.equal(Object.hasOwn(submitted, 'reachability_enabled'), false);
+    assert.equal(Object.hasOwn(submitted, 'reachability_interval_minutes'), false);
     assert.equal(submitted.api_key, '');
     assert.deepEqual(submitted.api_keys, []);
     assert.equal(submitted.key_strategy, undefined);
@@ -1485,7 +1570,7 @@ test('quota output refills and submits booleans without leaking the previous cha
     await showAddModal();
     assert.equal(checkbox.checked, false);
 
-    setGlobal('getValidInlineKeyRows', () => [{ api_key: 'test-key', priority: 0 }]);
+    setGlobal('getValidInlineKeyRows', () => [{ api_key: 'test-key', priority: 0, weight: 0 }]);
     for (const [entry, authType] of [[undefined, 'api_key'], ['system_one', 'system_one']]) {
       await showAddModal(entry);
       fixture.getElement('channelName').value = 'new-channel';
@@ -1652,6 +1737,91 @@ test('OpenCode chooser resets to Zen, cancels without changes, and creates the s
   }
 });
 
+test('decision chooser prefills the system_one editor with URL, key and decision-auto mapping', async () => {
+  const fixture = installEditChannelGlobals({ id: 1, urls: [] });
+  const previous = new Map();
+  const setGlobal = (name, value) => {
+    previous.set(name, Object.getOwnPropertyDescriptor(global, name));
+    Object.defineProperty(global, name, { configurable: true, writable: true, value });
+  };
+  const submitted = [];
+  try {
+    const dialog = fixture.getElement('decisionChannelDialog');
+    dialog.open = false;
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    dialog.addEventListener = () => {};
+    const formEvents = {};
+    fixture.getElement('decisionChannelForm').addEventListener = (name, handler) => { formEvents[name] = handler; };
+    const selection = fixture.getElement('decisionChannelPreset');
+    const keyInput = fixture.getElement('decisionChannelKey');
+    fixture.getElement('channelForm').reset = () => {};
+    setGlobal('emptyInlineURLConfig', () => ({ url: '', exact: false, protocols: [] }));
+    setGlobal('makeInlineKeyRow', apiKey => normalizeInlineKeyRow({ api_key: apiKey }));
+    setGlobal('getValidInlineURLConfigs', () => normalizeInlineURLConfigs(global.inlineURLTableData));
+    setGlobal('getValidInlineKeyRows', () => global.inlineKeyTableData.filter(row => row.api_key).map(normalizeInlineKeyRow));
+    setGlobal('getInlineKeyRows', () => global.inlineKeyTableData);
+    setGlobal('countConfiguredInlineKeys', countConfiguredInlineKeys);
+    setGlobal('isOpenCodeChannel', isOpenCodeChannel);
+    setGlobal('fetchAPIWithAuth', async (url, options) => {
+      if (url === '/admin/channels/check-duplicate') return { success: true, data: { duplicates: [] } };
+      submitted.push({ url, body: JSON.parse(options.body) });
+      return { success: false, error: 'captured' };
+    });
+    const { saveChannel, openDecisionChannelDialog, closeDecisionChannelDialog, continueDecisionChannel } = loadChannelsModals();
+    // 预设带 decision-auto 行，走非空模型表格分支。
+    global.document.createDocumentFragment = () => ({ appendChild() {} });
+
+    fixture.getElement('channelName').value = 'existing draft';
+    openDecisionChannelDialog();
+    selection.value = 'gemini';
+    keyInput.value = 'typed';
+    closeDecisionChannelDialog();
+    await continueDecisionChannel({ preventDefault() {} });
+    assert.equal(fixture.getElement('channelName').value, 'existing draft');
+
+    for (const [preset, name, url, target] of [
+      ['typesafe', 'TypeSafe', 'https://api.typesafe.ai', 'jev-1.14.0'],
+      ['gemini', 'Gemini-Decision', 'https://generativelanguage.googleapis.com', 'gemini-decision-1'],
+      ['openai', 'OpenAI-Decision', 'https://api.openai.com', 'gpt-6-luna'],
+      ['aliyun', 'Aliyun-Decision', 'https://dashscope.aliyuncs.com', 'decision-model'],
+      ['vllm_sr', 'vllm-sr', 'https://app.vllm-sr.ai', 'vllm-sr/d3-ultra']
+    ]) {
+      openDecisionChannelDialog();
+      assert.equal(selection.value, 'typesafe');
+      assert.equal(keyInput.value, '');
+      selection.value = preset;
+      keyInput.value = ' sk-decision ';
+      await formEvents.submit({ preventDefault() {} });
+      assert.equal(dialog.open, false);
+      await saveChannel({ preventDefault() {} });
+      const request = submitted.at(-1);
+      assert.equal(request.url, '/admin/channels');
+      assert.equal(request.body.name, name);
+      assert.equal(request.body.auth_type, 'system_one');
+      assert.deepEqual(request.body.urls.map(entry => entry.url), [url]);
+      assert.equal(request.body.api_keys[0].api_key, 'sk-decision');
+      assert.deepEqual(request.body.models.map(({ model, redirect_model }) => ({ model, redirect_model })),
+        [{ model: 'decision-auto', redirect_model: target }]);
+    }
+
+    openDecisionChannelDialog();
+    selection.value = 'custom';
+    keyInput.value = 'sk-custom';
+    await formEvents.submit({ preventDefault() {} });
+    assert.equal(fixture.getElement('channelName').value, '');
+    assert.equal(global.inlineURLTableData[0].url, '');
+    assert.equal(global.inlineKeyTableData[0].api_key, 'sk-custom');
+    assert.deepEqual(global.redirectTableData, [{ model: 'decision-auto', redirect_model: '' }]);
+  } finally {
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, name, descriptor);
+      else delete global[name];
+    }
+    fixture.restore();
+  }
+});
+
 test('saving rejects invalid daily schedules and focuses the field with an inline error', async () => {
   const channel = { id: 80, name: 'invalid-schedule', auth_type: 'api_key', urls: [{ url: 'https://example.com' }], models: [] };
   const fixture = installEditChannelGlobals(channel, { editorKeys: [] });
@@ -1678,6 +1848,64 @@ test('saving rejects invalid daily schedules and focuses the field with an inlin
     }
     assert.deepEqual(fixture.requests, ['/admin/channels/80/editor']);
   } finally {
+    fixture.restore();
+  }
+});
+
+test('API Key 渠道独立保存连通性检测设置，并校验检测间隔', async () => {
+  const channel = {
+    id: 80, name: 'probe', auth_type: 'api_key', enabled: true,
+    urls: [{ url: 'https://example.com' }], models: []
+  };
+  const fixture = installEditChannelGlobals(channel);
+  const previous = new Map(['getValidInlineURLConfigs', 'getValidInlineKeyRows', 'fetchAPIWithAuth'].map(
+    name => [name, Object.getOwnPropertyDescriptor(global, name)]
+  ));
+  const submitted = [];
+  try {
+    global.getValidInlineURLConfigs = () => channel.urls;
+    global.getValidInlineKeyRows = () => [{ api_key: 'sk-example', priority: 0, weight: 0 }];
+    global.fetchAPIWithAuth = async (_url, options) => {
+      submitted.push(JSON.parse(options.body));
+      return { success: false, error: 'captured' };
+    };
+
+    const { editChannel, saveChannel } = loadChannelsModals();
+    await editChannel(channel.id);
+    global.redirectTableData.push({ model: 'gpt-test' });
+    const checkbox = fixture.getElement('channelReachabilityEnabled');
+    const interval = fixture.getElement('channelReachabilityIntervalMinutes');
+    assert.equal(checkbox.checked, false);
+    assert.equal(Number(interval.value), 15);
+    await saveChannel({ preventDefault() {} });
+    assert.equal(submitted[0].reachability_enabled, false);
+    assert.equal(submitted[0].reachability_interval_minutes, 15);
+    assert.equal(submitted[0].scheduled_check_interval_minutes, 300);
+
+    checkbox.checked = true;
+    interval.focus = () => {};
+    for (const value of ['', '0', '1.5', '1441']) {
+      interval.value = value;
+      await saveChannel({ preventDefault() {} });
+      assert.equal(fixture.getElement('channelReachabilityIntervalMinutesError').hidden, false);
+    }
+    assert.equal(submitted.length, 1);
+    interval.value = '37';
+    await saveChannel({ preventDefault() {} });
+    assert.equal(submitted[1].reachability_enabled, true);
+    assert.equal(submitted[1].reachability_interval_minutes, 37);
+    assert.equal(submitted[1].scheduled_check_enabled, false);
+
+    channel.reachability_enabled = true;
+    channel.reachability_interval_minutes = 37;
+    await editChannel(channel.id);
+    assert.equal(checkbox.checked, true);
+    assert.equal(Number(interval.value), 37);
+  } finally {
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(global, name, descriptor);
+      else delete global[name];
+    }
     fixture.restore();
   }
 });
@@ -1802,8 +2030,8 @@ test('saving an API Key channel submits per-Key model scopes', async () => {
     ]) fixture.getElement(id).value = '0';
     setGlobal('getValidInlineURLConfigs', () => channel.urls);
     setGlobal('getValidInlineKeyRows', () => [
-      { api_key: 'sk-scoped', note: 'primary', allowed_models: ['gpt-5'], model_scope_auto: true, priority: -7, cost_multiplier: 2 },
-      { api_key: 'sk-emptied', note: '', allowed_models: [], model_scope_empty: true, priority: 0, cost_multiplier: 1 }
+      { api_key: 'sk-scoped', note: 'primary', allowed_models: ['gpt-5'], model_scope_auto: true, priority: -7, weight: 3, cost_multiplier: 2 },
+      { api_key: 'sk-emptied', note: '', allowed_models: [], model_scope_empty: true, priority: 0, weight: 0, cost_multiplier: 1 }
     ]);
     setGlobal('fetchAPIWithAuth', async (_url, options) => {
       submitted = JSON.parse(options.body);
@@ -1812,17 +2040,32 @@ test('saving an API Key channel submits per-Key model scopes', async () => {
 
     await saveChannel({ preventDefault() {} });
 	assert.deepEqual(submitted.api_keys, [
-		{ api_key: 'sk-scoped', note: 'primary', allowed_models: ['gpt-5'], detected_models: [], model_scope_empty: false, model_scope_auto: true, priority: -7, cost_multiplier: 2 },
-      { api_key: 'sk-emptied', note: '', allowed_models: [], detected_models: [], model_scope_empty: true, model_scope_auto: false, priority: 0, cost_multiplier: 1 }
+		{ api_key: 'sk-scoped', note: 'primary', allowed_models: ['gpt-5'], detected_models: [], model_scope_empty: false, model_scope_auto: true, priority: -7, weight: 3, cost_multiplier: 2 },
+      { api_key: 'sk-emptied', note: '', allowed_models: [], detected_models: [], model_scope_empty: true, model_scope_auto: false, priority: 0, weight: 0, cost_multiplier: 1 }
     ]);
+    assert.equal(submitted.weight, 0, 'empty channel weight submits auto (0)');
     for (const priority of [1.5, -100000, 10000000, NaN]) {
       submitted = undefined;
-      setGlobal('getValidInlineKeyRows', () => [{ api_key: 'sk-test', priority }]);
+      setGlobal('getValidInlineKeyRows', () => [{ api_key: 'sk-test', priority, weight: 0 }]);
       await saveChannel({ preventDefault() {} });
       assert.equal(submitted, undefined, `invalid priority ${priority} must not be submitted`);
     }
-    setGlobal('getValidInlineKeyRows', () => [{ api_key: 'sk-test', priority: 0 }]);
+    for (const weight of [1.5, -1, 10001, NaN]) {
+      submitted = undefined;
+      setGlobal('getValidInlineKeyRows', () => [{ api_key: 'sk-test', priority: 0, weight }]);
+      await saveChannel({ preventDefault() {} });
+      assert.equal(submitted, undefined, `invalid key weight ${weight} must not be submitted`);
+    }
+    setGlobal('getValidInlineKeyRows', () => [{ api_key: 'sk-test', priority: 0, weight: 0 }]);
+    for (const weight of ['-1', '10001', '1.5']) {
+      submitted = undefined;
+      fixture.getElement('channelWeight').value = weight;
+      await saveChannel({ preventDefault() {} });
+      assert.equal(submitted, undefined, `invalid channel weight ${weight} must not be submitted`);
+    }
+    fixture.getElement('channelWeight').value = '10000';
     await saveChannel({ preventDefault() {} });
+    assert.equal(submitted.weight, 10000);
     assert.equal(submitted.api_keys[0].priority, 0);
     assert.equal(submitted.key_strategy, undefined);
 
@@ -1850,6 +2093,79 @@ test('editing a channel does not open a partial editor when bootstrap fails', as
     assert.deepEqual(fixture.errors, ['channels.loadChannelsFailed']);
     assert.equal(fixture.getElement('channelModal').classList.contains('show'), false);
   } finally {
+    fixture.restore();
+  }
+});
+
+test('editing requires a version from the same editor response', async () => {
+  const channel = {
+    id: 78,
+    name: 'no-version',
+    urls: [{ url: 'https://unversioned.test', protocols: ['openai'] }]
+  };
+  const fixture = installEditChannelGlobals(channel, { editorVersion: '' });
+
+  try {
+    const { editChannel } = loadChannelsModals();
+    await editChannel(channel.id);
+    assert.deepEqual(fixture.errors, ['channels.loadChannelsFailed']);
+    assert.equal(fixture.getElement('channelModal').classList.contains('show'), false);
+  } finally {
+    fixture.restore();
+  }
+});
+
+test('a stale editor retains its draft until it is closed and reopened', async () => {
+  const channel = {
+    id: 79, name: 'initial', auth_type: 'zai_oauth', enabled: true,
+    urls: [{ url: 'https://upstream.test/v1/messages', protocols: ['anthropic'] }],
+    models: []
+  };
+  const fixture = installEditChannelGlobals(channel);
+  const captured = [];
+  const descriptor = Object.getOwnPropertyDescriptor(global, 'getValidInlineURLConfigs');
+  let version = 'initial';
+  try {
+    global.getValidInlineURLConfigs = () => channel.urls;
+    global.fetchAPIWithAuthRaw = async (url, options) => {
+      if (!options) {
+        assert.equal(url, `/admin/channels/${channel.id}/editor`);
+        return {
+          res: {},
+          payload: { success: true, data: { channel, keys: [], version } }
+        };
+      }
+      captured.push({ url, headers: options.headers, body: JSON.parse(options.body) });
+      return {
+        res: { status: 412 },
+        payload: { success: false, error: 'channel edit conflict' }
+      };
+    };
+    global.window.showConfirm = async () => true;
+    const { editChannel, saveChannel, closeModal } = loadChannelsModals();
+    await editChannel(channel.id);
+    fixture.getElement('channelName').value = 'draft';
+    await saveChannel({ preventDefault() {} });
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].url, `/admin/channels/${channel.id}`);
+    assert.equal(captured[0].headers['If-Match'], '"initial"');
+    assert.equal(captured[0].body.name, 'draft');
+    assert.equal(fixture.getElement('channelName').value, 'draft');
+    assert.equal(fixture.getElement('channelModal').classList.contains('show'), true);
+    assert.deepEqual(fixture.errors, ['channels.editorSaveConflict']);
+    await saveChannel({ preventDefault() {} });
+    assert.equal(captured.length, 1, 'conflict must not blindly adopt the current version');
+
+    await closeModal();
+    version = 'refreshed';
+    channel.name = 'saved by another editor';
+    await editChannel(channel.id);
+    assert.equal(fixture.getElement('channelName').value, channel.name);
+    await saveChannel({ preventDefault() {} });
+    assert.equal(captured[1].headers['If-Match'], '"refreshed"');
+  } finally {
+    if (descriptor) Object.defineProperty(global, 'getValidInlineURLConfigs', descriptor);
+    else delete global.getValidInlineURLConfigs;
     fixture.restore();
   }
 });
@@ -1945,6 +2261,9 @@ test('common models add every selected type and ignore existing names case-insen
     assert.ok(result.addedCount > 0);
     assert.equal(rows.length, result.addedCount + 1);
     assert.equal(rows.filter(row => row.model.toLowerCase() === 'gpt-6-luna').length, 1);
+    assert.deepEqual(rows.find(row => row.model === 'gpt-6.3-astra'), {
+      model: 'gpt-6.3-astra', redirect_model: ''
+    });
     assert.equal(rows.some(row => row.model.toLowerCase() === 'gpt-5.5'), false);
     assert.ok(rows.some(row => row.model.startsWith('claude-')));
     assert.equal(rows[0].redirect_model, 'custom-upstream-model');
@@ -2032,6 +2351,7 @@ test('model row test opens the test dialog for the current model without running
       { type: 'open', args: [{
         id: 7,
         name: 'test-channel',
+        urls: [{ url: 'https://upstream.test', exact: false, protocols: ['codex'] }],
         models: [{ model: 'requested-model', redirect_model: 'upstream-model', disabled: false }]
       }, 'requested-model', 'upstream-model'] }
     ]);
@@ -2082,35 +2402,25 @@ test('model submit payload includes disabled state', () => {
   ]);
 });
 
-test('model rows keep channel pricing through fetch merge and submit', () => {
-  const previousWindow = global.window;
-  global.window = { ChannelModelPricing: require('./channels-model-pricing.js') };
-  try {
-    const { areModelRowsEqual, collectModelsForSubmit, mergeModelRowsWithFetchedModels } = loadChannelsModals();
-    const pricing = { input_price: 1, output_price: 2 };
-    const merged = mergeModelRowsWithFetchedModels([{ model: 'priced', pricing }], [{ model: 'priced' }, { model: 'fresh' }]);
-    assert.deepEqual(collectModelsForSubmit(merged.rows), [
-      { model: 'fresh', redirect_model: 'fresh', disabled: false },
-      { model: 'priced', redirect_model: '', disabled: false, pricing }
-    ]);
-    assert.equal(areModelRowsEqual(merged.rows, merged.rows.map(row => ({ ...row, pricing: null }))), false);
-  } finally {
-    global.window = previousWindow;
-  }
-});
-
 test('fetch merge keeps both targets in one model group with their state and price', () => {
   const previousWindow = global.window;
   global.window = { ChannelModelPricing: require('./channels-model-pricing.js') };
   try {
-    const { collectModelsForSubmit, mergeModelRowsWithFetchedModels } = loadChannelsModals();
+    const { areModelRowsEqual, collectModelsForSubmit, mergeModelRowsWithFetchedModels } = loadChannelsModals();
     const current = [
       { model: 'auto', redirect_model: 'target-b', disabled: true, pricing: { input_price: 1, output_price: 2 } },
-      { model: 'auto', redirect_model: 'target-a', disabled: false, pricing: { input_price: 3, output_price: 4 } }
+      { model: 'auto', redirect_model: 'target-a', disabled: false, pricing: { input_price: 3, output_price: 4 } },
+      { model: 'priced', redirect_model: '', disabled: false, pricing: { input_price: 5, output_price: 6 } }
     ];
-    const merged = mergeModelRowsWithFetchedModels(current, [{ model: 'AUTO' }, { model: 'fresh' }]);
+    const merged = mergeModelRowsWithFetchedModels(current, [{ model: 'AUTO' }, { model: 'priced' }, { model: 'fresh' }]);
     assert.equal(merged.added, 1);
-    assert.deepEqual(collectModelsForSubmit(merged.rows).filter(row => row.model === 'auto'), current);
+    assert.deepEqual(collectModelsForSubmit(merged.rows), [
+      current[0],
+      current[1],
+      { model: 'fresh', redirect_model: 'fresh', disabled: false },
+      current[2]
+    ]);
+    assert.equal(areModelRowsEqual(merged.rows, merged.rows.map(row => ({ ...row, pricing: null }))), false);
   } finally {
     global.window = previousWindow;
   }
@@ -2167,7 +2477,34 @@ test('fetchModelsFromAPI sends every available API key', async () => {
   assert.equal(requestBody.api_key, undefined);
   assert.equal(requestBody.per_key, true);
   assert.equal(requestBody.proxy_url, undefined);
+  assert.equal(requestBody.custom_request_rules, null);
   assert.deepEqual(requestBody.urls, [{ url: 'https://upstream.test', exact: false, protocols: ['openai'] }]);
+});
+
+test('fetchModelsFromAPI submits the current unsaved request rules', async () => {
+  let requestBody;
+  const customRules = {
+    headers: [{ action: 'override', name: 'User-Agent', value: 'unsaved-client/2.0' }],
+    body: [{ action: 'override', path: 'model', value: 'forced-model' }]
+  };
+  const restore = installFetchModelsGlobals({
+    rows: [{ api_key: 'enabled-key' }],
+    states: [],
+    customRules,
+    onFetch: async (_url, options) => {
+      requestBody = JSON.parse(options.body);
+      return { success: false, error: 'stop after request capture' };
+    },
+    onError: () => {}
+  });
+
+  try {
+    await loadFetchModelsFromAPI()();
+  } finally {
+    restore();
+  }
+
+  assert.deepEqual(requestBody.custom_request_rules, customRules);
 });
 
 test('fetchModelsFromAPI sends the channel proxy', async () => {
@@ -2225,9 +2562,10 @@ test('fetchModelsFromAPI uses the earliest recovery key when all enabled keys ar
   assert.deepEqual(requestBody.urls, [{ url: 'https://upstream.test', exact: false, protocols: ['openai'] }]);
 });
 
-test('per-Key discovery proposals map out-of-order results back to original Key rows', () => {
+test('per-Key discovery maps out-of-order results from compact request indices to the original Key rows', () => {
   const { proposeFetchedKeyModelScopes } = loadChannelsModals();
   const result = proposeFetchedKeyModelScopes([
+    { api_key: 'sk-disabled', allowed_models: ['old'] },
     { api_key: 'sk-a', note: '', allowed_models: [] },
     { api_key: 'sk-b', note: '', allowed_models: [] }
   ], [
@@ -2238,16 +2576,18 @@ test('per-Key discovery proposals map out-of-order results back to original Key 
     { key_index: 1, models: [{ model: 'upstream-b' }, { model: 'common' }] },
     { key_index: 0, models: [{ model: 'upstream-a' }, { model: 'common' }] }
   ], [
-    { keyIndex: 0, apiKey: 'sk-a' },
-    { keyIndex: 1, apiKey: 'sk-b' }
+    { keyIndex: 1, apiKey: 'sk-a' },
+    { keyIndex: 2, apiKey: 'sk-b' }
   ]);
 
   assert.equal(result.changedCount, 2);
   assert.equal(result.matchedCount, 2);
   assert.equal(result.unmatchedCount, 0);
   assert.equal(result.complete, true);
-  assert.deepEqual(result.rows.map(row => row.model_scope_auto), [true, true]);
-  assert.deepEqual(result.rows.map(row => row.allowed_models), [
+  assert.deepEqual(result.rows[0], { api_key: 'sk-disabled', allowed_models: ['old'] });
+  assert.deepEqual(result.rows.slice(1).map(row => row.model_scope_auto), [true, true]);
+  assert.deepEqual(result.rows.slice(1).map(row => row.model_scope_empty), [undefined, undefined]);
+  assert.deepEqual(result.rows.slice(1).map(row => row.allowed_models), [
     ['logical-a', 'common'],
     ['common', 'logical-b']
   ]);
@@ -2296,7 +2636,6 @@ test('per-Key discovery applies each provider scope independently', () => {
     ] },
     { key_index: 0, models: [
       { model: 'codex-auto-review' },
-      { model: 'gpt-5.3-codex-spark' },
       { model: 'gpt-5.4' },
       { model: 'gpt-5.4-mini' },
       { model: 'gpt-5.5' },
@@ -2414,52 +2753,6 @@ test('per-Key discovery marks a successful Key with no matching model as empty',
   });
 });
 
-test('per-Key discovery keeps skipped manual Keys unchanged', () => {
-  const { proposeFetchedKeyModelScopes } = loadChannelsModals();
-  const result = proposeFetchedKeyModelScopes([
-    { api_key: 'sk-disabled', note: '', allowed_models: ['keep-disabled'] },
-    { api_key: 'sk-a', note: '', allowed_models: [] }
-  ], [
-    { model: 'logical-a', redirect_model: 'upstream-a' }
-  ], [
-    { key_index: 0, models: [{ model: 'upstream-a' }] }
-  ], [
-    { keyIndex: 1, apiKey: 'sk-a' }
-  ]);
-
-  assert.deepEqual(result.rows.map(row => row.allowed_models), [
-    ['keep-disabled'],
-    ['logical-a']
-  ]);
-});
-
-test('per-Key discovery maps compact request indices to original Key rows', () => {
-  const { proposeFetchedKeyModelScopes } = loadChannelsModals();
-  const result = proposeFetchedKeyModelScopes([
-    { api_key: 'sk-disabled', allowed_models: ['old'] },
-    { api_key: 'sk-a', allowed_models: [] },
-    { api_key: 'sk-b', allowed_models: [] }
-  ], [
-    { model: 'a' }, { model: 'b' }
-  ], [
-    { key_index: 1, models: [{ model: 'b' }] },
-    { key_index: 0, models: [{ model: 'a' }] }
-  ], [
-    { keyIndex: 1, apiKey: 'sk-a' },
-    { keyIndex: 2, apiKey: 'sk-b' }
-  ]);
-
-  assert.deepEqual(result.rows.map(row => ({
-    api_key: row.api_key,
-    allowed_models: row.allowed_models,
-    model_scope_empty: row.model_scope_empty
-  })), [
-    { api_key: 'sk-disabled', allowed_models: ['old'], model_scope_empty: undefined },
-    { api_key: 'sk-a', allowed_models: ['a'], model_scope_empty: undefined },
-    { api_key: 'sk-b', allowed_models: ['b'], model_scope_empty: undefined }
-  ]);
-});
-
 test('per-Key discovery keeps final targets separate for chained variants', () => {
   const { proposeFetchedKeyModelScopes } = loadChannelsModals();
   const result = proposeFetchedKeyModelScopes([
@@ -2531,32 +2824,6 @@ test('fetchModelsFromAPI uses the saved Antigravity channel without submitting i
 
   assert.deepEqual(requests, [{
     url: '/admin/channels/42/models/fetch',
-    options: undefined
-  }]);
-});
-
-test('fetchModelsFromAPI uses the saved Codex channel without submitting its OAuth token', async () => {
-  const requests = [];
-  const restore = installFetchModelsGlobals({
-    rows: [{ api_key: 'codex-access-token-that-must-not-be-submitted' }],
-    states: [{ key_index: 0, disabled: false }],
-    channelId: 43,
-    authType: 'codex_oauth',
-    onFetch: async (url, options) => {
-      requests.push({ url, options });
-      return { success: false, error: 'stop after request capture' };
-    },
-    onError: () => {}
-  });
-
-  try {
-    await loadFetchModelsFromAPI()();
-  } finally {
-    restore();
-  }
-
-  assert.deepEqual(requests, [{
-    url: '/admin/channels/43/models/fetch',
     options: undefined
   }]);
 });
@@ -2777,6 +3044,13 @@ for (const testCase of [
     field: 'priority',
     value: 9999999,
     summaryKey: 'channels.batchPrioritySummary'
+  },
+  {
+    name: 'weight',
+    exportName: 'batchSetSelectedChannelsWeight',
+    field: 'weight',
+    value: 7,
+    summaryKey: 'channels.batchWeightSummary'
   },
   {
     name: 'RPM',
@@ -3221,6 +3495,27 @@ test('quick add falls back from OpenAI to Anthropic model discovery', async () =
   ]);
 });
 
+test('quick add model discovery omits request rules from the existing channel editor', async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(global, 'window');
+  global.window = {
+    collectCustomRulesForSubmit: () => ({
+      headers: [{ action: 'override', name: 'User-Agent', value: 'stale-client/1.0' }]
+    })
+  };
+  let requestBody;
+  try {
+    const { discoverQuickAddChannelSetup } = loadChannelsModals();
+    await discoverQuickAddChannelSetup('URL=https://gateway.example.com\nAPI_KEY=sk-new', async (_url, options) => {
+      requestBody = JSON.parse(options.body);
+      return { success: true, data: { models: [{ model: 'new-model' }] } };
+    });
+  } finally {
+    if (previousWindow) Object.defineProperty(global, 'window', previousWindow);
+    else delete global.window;
+  }
+  assert.equal(Object.hasOwn(requestBody, 'custom_request_rules'), false);
+});
+
 test('quick add rejects invalid discovery without producing partial setup', async () => {
   const { discoverQuickAddChannelSetup } = loadChannelsModals();
 
@@ -3364,26 +3659,6 @@ test('渠道保存载荷仅在 API Key 渠道携带 management_account，且绝�
   }
 });
 
-test('multi-Key channel asks for confirmation even when a single Key changed', async () => {
-  const previousWindow = Object.getOwnPropertyDescriptor(global, 'window');
-  const prompts = [];
-  Object.defineProperty(global, 'window', {
-    configurable: true,
-    value: {
-      t: (key, params) => `${key}:${params?.count ?? ''}`,
-      showConfirm: async message => { prompts.push(message); return true; }
-    }
-  });
-  try {
-    const { fetchedKeyModelApplyAccepted } = loadChannelsModals();
-    assert.equal(await fetchedKeyModelApplyAccepted(1), true);
-    assert.deepEqual(prompts, ['channels.applyFetchedKeyModelsConfirm:1']);
-  } finally {
-    if (previousWindow) Object.defineProperty(global, 'window', previousWindow);
-    else delete global.window;
-  }
-});
-
 test('multi Key model scope detection asks for confirmation with the changed count', async () => {
   const previousWindow = Object.getOwnPropertyDescriptor(global, 'window');
   const prompts = [];
@@ -3466,12 +3741,13 @@ test('Key sorting confirms priorities without rebuilding keys, cancels drafts, a
     close() { this.open = false; dialogEvents.close(); }
   };
   const rows = [
-    { api_key: 'sk-duplicate', note: 'first', allowed_models: ['gpt-5'], priority: -4, cost_multiplier: 2 },
-    { api_key: '', note: '', allowed_models: [], priority: 0, cost_multiplier: 1 },
-    { api_key: 'sk-duplicate', note: 'second', allowed_models: [], model_scope_empty: true, priority: 20, cost_multiplier: 0 }
+    { api_key: 'sk-duplicate', note: 'first', allowed_models: ['gpt-5'], priority: -4, weight: 5, cost_multiplier: 2 },
+    { api_key: '', note: '', allowed_models: [], priority: 0, weight: 0, cost_multiplier: 1 },
+    { api_key: 'sk-duplicate', note: 'second', allowed_models: [], model_scope_empty: true, priority: 20, weight: 0, cost_multiplier: 0 }
   ].map(row => ({ ...row, model_scope_auto: false }));
   const states = [{ key_index: 0, disabled: true }, { key_index: 2, cooldown_remaining_ms: 30000 }];
   const context = vm.createContext({
+    isCredentialChannelAuthType: global.isCredentialChannelAuthType,
     inlineKeyTableData: structuredClone(rows), currentChannelKeyCooldowns: structuredClone(states),
     editingChannelAuthType: 'api_key', currentKeyStatusFilter: 'all',
     document: { getElementById: id => id === 'keySortModal' ? dialog : list },

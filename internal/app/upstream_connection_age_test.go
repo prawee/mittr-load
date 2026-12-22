@@ -1,23 +1,30 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/config"
 	"ccLoad/internal/model"
 	"ccLoad/internal/storage"
@@ -27,6 +34,255 @@ import (
 type closeIdleTrackingRoundTripper struct {
 	mu     sync.Mutex
 	closes int
+}
+
+/**
+ * @brief 检查渠道代理日志与配置错误不含凭据，实际 HTTP 请求仍能通过代理验证。
+ * @param t 测试上下文。
+ */
+func TestChannelProxyDiagnosticsRedactCredentials(t *testing.T) {
+	const username = "proxy-fixture-user"
+	const password = "proxy-fixture-pass@word"
+	const pathSecret = "proxy-fixture-path"
+	const querySecret = "proxy-fixture-query"
+	const fragmentSecret = "proxy-fixture-fragment"
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != wantAuth || r.URL.Host != "upstream.example" {
+			http.Error(w, "expected proxy authentication", http.StatusProxyAuthRequired)
+			return
+		}
+		_, _ = io.WriteString(w, "proxied")
+	}))
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL.User = url.UserPassword(username, password)
+	proxyURL.Path = "/" + pathSecret
+	proxyURL.RawQuery = "token=" + querySecret
+	proxyURL.Fragment = fragmentSecret
+	malformed := "socks5h://" + username + ":proxy-fixture-pass%ZZ@proxy.example:1080"
+
+	server := newTestServer(&Server{
+		client: newUpstreamHTTPClient(buildHTTPTransport(false, 1), 0),
+	})
+	t.Cleanup(func() {
+		closeUpstreamHTTPClient(server.client)
+		server.credentialTransports.closeAll()
+	})
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	normalized, err := normalizeChannelProxyURL(proxyURL.String())
+	if err != nil || normalized != proxyURL.String() {
+		t.Fatal("valid proxy config or its credentials were modified")
+	}
+	client := server.getClientForChannel(&model.Config{ID: 11, ProxyURL: normalized})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://upstream.example", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("proxy response status = %d", resp.StatusCode)
+	}
+
+	server.getClientForChannel(&model.Config{ID: 12, ProxyURL: malformed})
+	server.getClientForChannel(&model.Config{
+		ID: 13, ProxyURL: malformed, AuthType: model.AuthTypeCodexOAuth,
+		OAuthCredential: `{"type":"codex","account_id":"test-account","access_token":"test-token"}`,
+	})
+	server.codexWebsocketDialer(&model.Config{ID: 14, ProxyURL: malformed})
+	log.SetOutput(previous)
+
+	for _, expected := range []string{
+		"使用独立代理: " + proxy.URL,
+		"渠道 12 代理", "渠道 13 代理", "渠道 14 WebSocket 代理", "invalid proxy_url",
+	} {
+		if !strings.Contains(logs.String(), expected) {
+			t.Errorf("expected diagnostic %q, logs: %s", expected, logs.String())
+		}
+	}
+	diagnostics := logs.String()
+	for _, secret := range []string{username, "proxy-fixture-pass", pathSecret, querySecret, fragmentSecret, wantAuth} {
+		if strings.Contains(diagnostics, secret) {
+			t.Errorf("proxy diagnostic exposed %q: %s", secret, diagnostics)
+		}
+	}
+}
+
+/**
+ * @brief 验证 Antigravity 订阅元数据超时会回收卡住的 SOCKS5 握手。
+ * @param t 测试上下文。
+ */
+func TestAntigravityMetadataTimeoutClosesSOCKS5Handshake(t *testing.T) {
+	t.Parallel()
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxy.Close() }()
+	if err := proxy.(*net.TCPListener).SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	store := newCodexAuthTestStore(t)
+	ctx := t.Context()
+	const upstream = "http://antigravity.test"
+	credential := &antigravityauth.Credential{
+		Type: antigravityauth.ChannelType, AccessToken: "fixture-at", RefreshToken: "fixture-rt",
+		Expired: time.Now().Add(time.Hour).Format(time.RFC3339), ProjectID: "fixture-project",
+	}
+	raw, err := credential.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := newAntigravityOAuthChannel("SOCKS5 metadata", raw, antigravityCatalogModels())
+	cfg.ProxyURL = "socks5://" + proxy.Addr().String()
+	cfg, err = store.CreateConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(store)
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	})
+	server.antigravityService.DailyAPIBaseURL = upstream
+	// 用虚拟时钟验证订阅本身的超时预算，真实 TCP 握手只需验证任务到期后的连接隔离。
+	synctest.Test(t, func(t *testing.T) {
+		client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		manager := newAntigravityCredentialManager(antigravityauth.NewService(client), store, nil, nil)
+		start := time.Now()
+		_, err := manager.credentialWithMetadata(t.Context(), cfg)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 5*time.Second {
+			t.Fatalf("subscription timeout after %v: %v", time.Since(start), err)
+		}
+	})
+	taskCtx, cancelTask := context.WithTimeout(ctx, time.Second)
+	defer cancelTask()
+	manager := newAntigravityCredentialManager(server.antigravityService, store, server.getClientForChannel, nil)
+	manager.refreshTracker = &oauthCredentialRefreshTracker{ctx: taskCtx, cancel: cancelTask}
+	waiterCtx, cancelWaiter := context.WithCancel(ctx)
+	defer cancelWaiter()
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := manager.credentialWithMetadata(waiterCtx, cfg)
+		waiterDone <- err
+	}()
+	taskConn, err := proxy.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = taskConn.Close() }()
+	if err := taskConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var greeting [3]byte
+	if _, err := io.ReadFull(taskConn, greeting[:]); err != nil || greeting != [3]byte{5, 1, 0} {
+		t.Fatalf("SOCKS5 greeting = %x, err=%v", greeting, err)
+	}
+
+	taskDone := make(chan error, 1)
+	go func() {
+		_, err := manager.credentialWithMetadata(ctx, cfg)
+		taskDone <- err
+	}()
+	cancelWaiter()
+	select {
+	case err := <-waiterDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter err=%v, want context canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiter did not return")
+	}
+	if err := taskConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskConn.Read(greeting[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("connection closed while metadata task was still active: %v", err)
+	}
+
+	// Start a second request through the same client while both dials are active.
+	otherService := *server.antigravityService
+	otherService.Client = server.getClientForChannel(cfg)
+	otherDone := make(chan error, 1)
+	otherCtx, cancelOther := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelOther()
+	go func() {
+		models, err := otherService.FetchAvailableModels(otherCtx, upstream, credential)
+		if err == nil && !slices.Equal(models, []string{"fixture-model"}) {
+			err = fmt.Errorf("models=%v", models)
+		}
+		otherDone <- err
+	}()
+	otherConn, err := proxy.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = otherConn.Close() }()
+	if err := otherConn.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(otherConn, greeting[:]); err != nil || greeting != [3]byte{5, 1, 0} {
+		t.Fatalf("second SOCKS5 greeting = %x, err=%v", greeting, err)
+	}
+
+	select {
+	case err := <-taskDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("metadata err=%v, want context deadline", err)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("metadata task did not finish")
+	}
+	if err := taskConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskConn.Read(greeting[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("SOCKS5 connection remained open after metadata deadline: %v", err)
+	}
+
+	if _, err := otherConn.Write([]byte{5, 0}); err != nil {
+		t.Fatal(err)
+	}
+	connect := make([]byte, 5+len("antigravity.test")+2)
+	if _, err := io.ReadFull(otherConn, connect); err != nil {
+		t.Fatalf("second SOCKS5 handshake did not survive metadata cancellation: %v", err)
+	}
+	if _, err := otherConn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.ReadRequest(bufio.NewReader(otherConn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(io.Discard, req.Body)
+	_ = req.Body.Close()
+	if err != nil || req.URL.Path != "/v1internal:fetchAvailableModels" {
+		t.Fatalf("second request path=%q body read err=%v", req.URL.Path, err)
+	}
+	body := `{"models":{"fixture-model":{}}}`
+	if _, err := fmt.Fprintf(otherConn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-otherDone; err != nil {
+		t.Fatalf("second request failed: %v", err)
+	}
 }
 
 func (t *closeIdleTrackingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
@@ -46,6 +302,7 @@ func (t *closeIdleTrackingRoundTripper) closeCount() int {
 }
 
 func TestServerUsesStandardHTTP11OnlyForAntigravity(t *testing.T) {
+	t.Parallel()
 	type observedRequest struct {
 		path     string
 		protocol int
@@ -69,12 +326,13 @@ func TestServerUsesStandardHTTP11OnlyForAntigravity(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	base := buildHTTPTransport(true, 1)
-	maxAge := 100 * time.Millisecond
-	server := &Server{
+	// Long enough for the first TLS handshake and the reuse request under a loaded race run.
+	maxAge := time.Second
+	server := newTestServer(&Server{
 		client:                   newUpstreamHTTPClient(base, maxAge),
 		skipTLSVerify:            true,
 		upstreamConnectionMaxAge: maxAge,
-	}
+	})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.client)
 		if server.credentialTransports != nil {
@@ -140,10 +398,10 @@ func TestServerUsesStandardHTTP11OnlyForAntigravity(t *testing.T) {
 }
 
 func TestServerIsolatesAntigravityHTTP11PoolByRefreshCredential(t *testing.T) {
-	server := &Server{
+	server := newTestServer(&Server{
 		client:            http.DefaultClient,
 		antigravityClient: newAntigravityHTTPClient(buildHTTPTransport(true, 1), 0),
-	}
+	})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.antigravityClient)
 		if server.credentialTransports != nil {
@@ -173,15 +431,23 @@ func TestServerIsolatesAntigravityHTTP11PoolByRefreshCredential(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 Cloud Code 和 OAuth token 连接都按账号隔离，同账号可复用连接。
+ * @param t 测试上下文。
+ */
 func TestServerDoesNotReuseAntigravityConnectionAcrossCredentials(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_, _ = io.WriteString(w, `{"access_token":"new-access","expires_in":3600}`)
+			return
+		}
 		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(upstream.Close)
-	server := &Server{
+	server := newTestServer(&Server{
 		client:            http.DefaultClient,
 		antigravityClient: newAntigravityHTTPClient(buildHTTPTransport(false, 1), 0),
-	}
+	})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.antigravityClient)
 		if server.credentialTransports != nil {
@@ -194,17 +460,26 @@ func TestServerDoesNotReuseAntigravityConnectionAcrossCredentials(t *testing.T) 
 	firstCredential := &model.Config{ID: 1, AuthType: model.AuthTypeAntigravityOAuth, OAuthCredential: credential("refresh-a")}
 	secondCredential := &model.Config{ID: 2, AuthType: model.AuthTypeAntigravityOAuth, OAuthCredential: credential("refresh-b")}
 
-	request := func(cfg *model.Config) httptrace.GotConnInfo {
+	request := func(t *testing.T, cfg *model.Config, token bool) httptrace.GotConnInfo {
 		t.Helper()
 		gotConn := make(chan httptrace.GotConnInfo, 1)
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, upstream.URL, nil)
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { gotConn <- info },
+		})
+		client := server.getClientForChannel(cfg)
+		if token {
+			service := antigravityauth.NewService(client)
+			service.TokenURL = upstream.URL + "/token"
+			if _, err := service.Refresh(ctx, "refresh"); err != nil {
+				t.Fatal(err)
+			}
+			return <-gotConn
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-			GotConn: func(info httptrace.GotConnInfo) { gotConn <- info },
-		}))
-		resp, err := server.getClientForChannel(cfg).Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -213,14 +488,24 @@ func TestServerDoesNotReuseAntigravityConnectionAcrossCredentials(t *testing.T) 
 		return <-gotConn
 	}
 
-	first := request(firstCredential)
-	reused := request(firstCredential)
-	other := request(secondCredential)
-	if !reused.Reused || reused.Conn != first.Conn {
-		t.Fatalf("same credential did not reuse its HTTP/1.1 connection: reused=%t same=%t", reused.Reused, reused.Conn == first.Conn)
-	}
-	if other.Conn == first.Conn {
-		t.Fatal("different Antigravity credentials reused the same physical connection")
+	for _, endpoint := range []struct {
+		name  string
+		token bool
+	}{
+		{name: "Cloud Code"},
+		{name: "OAuth token", token: true},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			first := request(t, firstCredential, endpoint.token)
+			reused := request(t, firstCredential, endpoint.token)
+			other := request(t, secondCredential, endpoint.token)
+			if !reused.Reused || reused.Conn != first.Conn {
+				t.Fatalf("same credential did not reuse its HTTP/1.1 connection: reused=%t same=%t", reused.Reused, reused.Conn == first.Conn)
+			}
+			if other.Conn == first.Conn {
+				t.Fatal("different Antigravity credentials reused the same physical connection")
+			}
+		})
 	}
 }
 
@@ -274,10 +559,10 @@ func TestServerIsolatesAnthropicConnectionByAccountAndProxy(t *testing.T) {
 	}
 	proxy := newProxy()
 
-	server := &Server{
+	server := newTestServer(&Server{
 		client:        newUpstreamHTTPClient(buildHTTPTransport(true, 2), 0),
 		skipTLSVerify: true,
-	}
+	})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.client)
 		if server.credentialTransports != nil {
@@ -344,7 +629,7 @@ func TestServerDoesNotReuseAnthropicDirectConnectionAcrossAccounts(t *testing.T)
 		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(upstream.Close)
-	server := &Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)}
+	server := newTestServer(&Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.client)
 		if server.credentialTransports != nil {
@@ -404,8 +689,6 @@ func TestServerIsolatesOtherOAuthConnectionsByAccountAndProxy(t *testing.T) {
 			return fmt.Sprintf(`{"type":"zai","user_id":%q,"api_key":"key","access_token":%q}`, account, access)
 		case model.AuthTypeCursorOAuth:
 			return fmt.Sprintf(`{"type":"cursor","user_id":%q,"access_token":%q}`, account, access)
-		case model.AuthTypeZedOAuth:
-			return fmt.Sprintf(`{"type":"zed","user_id":%q,"access_token":%q}`, account, access)
 		case model.AuthTypeCodeBuddyOAuth:
 			return fmt.Sprintf(`{"type":"codebuddy","uid":%q,"access_token":%q}`, account, access)
 		default:
@@ -419,7 +702,6 @@ func TestServerIsolatesOtherOAuthConnectionsByAccountAndProxy(t *testing.T) {
 		model.AuthTypeXAIOAuth,
 		model.AuthTypeZAIOAuth,
 		model.AuthTypeCursorOAuth,
-		model.AuthTypeZedOAuth,
 		model.AuthTypeCodeBuddyOAuth,
 	} {
 		for _, useProxy := range []bool{false, true} {
@@ -428,16 +710,12 @@ func TestServerIsolatesOtherOAuthConnectionsByAccountAndProxy(t *testing.T) {
 				name = authType + "/proxy"
 			}
 			t.Run(name, func(t *testing.T) {
-				server := &Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)}
+				server := newTestServer(&Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)})
 				t.Cleanup(func() {
 					closeUpstreamHTTPClient(server.client)
 					if server.credentialTransports != nil {
 						server.credentialTransports.closeAll()
 					}
-					server.proxyTransports.Range(func(_, value any) bool {
-						closeUpstreamHTTPClient(value.(*http.Client))
-						return true
-					})
 				})
 				first := &model.Config{ID: 1, AuthType: authType, OAuthCredential: credential(authType, "account-a", "access-a")}
 				rotated := first.Clone()
@@ -496,18 +774,14 @@ func TestServerClosedCredentialCacheDoesNotUseSharedClient(t *testing.T) {
 	proxy := httptest.NewServer(respond)
 	t.Cleanup(proxy.Close)
 
-	server := &Server{
+	server := newTestServer(&Server{
 		client:               newUpstreamHTTPClient(buildHTTPTransport(false, 1), 0),
 		antigravityClient:    newAntigravityHTTPClient(buildHTTPTransport(false, 1), 0),
 		credentialTransports: newCredentialHTTPClientCache(1),
-	}
+	})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.client)
 		closeUpstreamHTTPClient(server.antigravityClient)
-		server.proxyTransports.Range(func(_, value any) bool {
-			closeUpstreamHTTPClient(value.(*http.Client))
-			return true
-		})
 	})
 	server.credentialTransports.closeAll()
 
@@ -517,6 +791,7 @@ func TestServerClosedCredentialCacheDoesNotUseSharedClient(t *testing.T) {
 		credential string
 		proxyURL   string
 	}{
+		{name: "API Key proxy", authType: model.AuthTypeAPIKey, proxyURL: proxy.URL},
 		{name: "Anthropic direct", authType: model.AuthTypeAnthropicOAuth,
 			credential: `{"type":"anthropic","account_uuid":"account-a","access_token":"access","expired":"2099-01-01T00:00:00Z"}`},
 		{name: "Anthropic proxy", authType: model.AuthTypeAnthropicOAuth, proxyURL: proxy.URL,
@@ -535,14 +810,14 @@ func TestServerClosedCredentialCacheDoesNotUseSharedClient(t *testing.T) {
 			credential: `{"type":"zai","user_id":"account-a","api_key":"key"}`},
 		{name: "Cursor direct", authType: model.AuthTypeCursorOAuth,
 			credential: `{"type":"cursor","user_id":"account-a","access_token":"access"}`},
-		{name: "Zed direct", authType: model.AuthTypeZedOAuth,
-			credential: `{"type":"zed","user_id":"account-a","access_token":"access"}`},
 		{name: "CodeBuddy direct", authType: model.AuthTypeCodeBuddyOAuth,
 			credential: `{"type":"codebuddy","uid":"account-a","access_token":"access"}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &model.Config{ID: 1, AuthType: tt.authType, OAuthCredential: tt.credential, ProxyURL: tt.proxyURL}
-			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, upstream.URL, nil)
+			body := newDataThenBlockReadCloser(nil, 0)
+			t.Cleanup(func() { _ = body.Close() })
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, upstream.URL, body)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -553,6 +828,11 @@ func TestServerClosedCredentialCacheDoesNotUseSharedClient(t *testing.T) {
 			if !errors.Is(err, errCredentialHTTPClientCacheClosed) {
 				t.Fatalf("request after credential cache close: response=%v err=%v", resp, err)
 			}
+			select {
+			case <-body.closed:
+			default:
+				t.Error("closed cache client did not close the rejected request body")
+			}
 		})
 	}
 	if got := requests.Load(); got != 0 {
@@ -561,7 +841,7 @@ func TestServerClosedCredentialCacheDoesNotUseSharedClient(t *testing.T) {
 }
 
 func TestServerCodexOAuthCloudflareCookiesPerAccountSharedWithWebsocket(t *testing.T) {
-	server := &Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)}
+	server := newTestServer(&Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.client)
 		if server.credentialTransports != nil {
@@ -643,7 +923,7 @@ func TestServerCodexOAuthPoolOmitsAcceptEncoding(t *testing.T) {
 	proxy := httptest.NewServer(respond)
 	t.Cleanup(proxy.Close)
 
-	server := &Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)}
+	server := newTestServer(&Server{client: newUpstreamHTTPClient(buildHTTPTransport(false, 2), 0)})
 	t.Cleanup(func() {
 		closeUpstreamHTTPClient(server.client)
 		if server.credentialTransports != nil {
@@ -715,20 +995,17 @@ func TestCredentialHTTPClientCacheIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agingTransport, ok := agingClient.Transport.(*upstreamConnectionAgeTransport)
-	if !ok {
-		t.Fatalf("aging transport type=%T", agingClient.Transport)
-	}
 	if _, err = agingCache.getOrCreate(upstreamHTTPClientCacheKey{credentialScope: "evict-aging"}, func() (*http.Client, error) {
 		return &http.Client{Transport: &closeIdleTrackingRoundTripper{}}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	agingTransport.mu.Lock()
-	agingClosed := agingTransport.closed
-	agingTransport.mu.Unlock()
-	if !agingClosed {
-		t.Fatal("LRU eviction did not stop the connection-age transport lifecycle")
+	response, err := agingClient.Get("http://upstream.invalid/retired")
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	if !errors.Is(err, errUpstreamConnectionAgeTransportClosed) {
+		t.Fatalf("evicted aging client accepted a request: %v", err)
 	}
 	agingCache.closeAll()
 	cache.closeAll()
@@ -762,6 +1039,165 @@ func TestCredentialHTTPClientCacheIsBounded(t *testing.T) {
 	}
 }
 
+func TestServerBoundsSharedProxyHTTPClients(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "proxied")
+	}))
+	t.Cleanup(proxy.Close)
+	server := newTestServer(&Server{credentialTransports: newCredentialHTTPClientCache(2)})
+	t.Cleanup(server.credentialTransports.closeAll)
+	// Proxy credentials distinguish three pools at the same local endpoint.
+	proxyURL := func(identity string) string {
+		return strings.Replace(proxy.URL, "http://", "http://"+identity+"@", 1)
+	}
+	request := func(client *http.Client) httptrace.GotConnInfo {
+		t.Helper()
+		gotConn := make(chan httptrace.GotConnInfo, 1)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://upstream.invalid/resource", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { gotConn <- info },
+		}))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return <-gotConn
+	}
+	firstConfig := &model.Config{ID: 1, ProxyURL: proxyURL("first")}
+	firstClient := server.getClientForChannel(firstConfig)
+	firstConn := request(firstClient)
+	secondClient := server.getClientForChannel(&model.Config{ID: 2, ProxyURL: proxyURL("second")})
+	request(secondClient)
+	// API Key channels on the same proxy keep sharing the existing pool and
+	// refresh its LRU position, so the second pool must be the next eviction.
+	sharedConn := request(server.getClientForChannel(&model.Config{ID: 3, ProxyURL: firstConfig.ProxyURL}))
+	if !sharedConn.Reused || sharedConn.Conn != firstConn.Conn {
+		t.Fatal("API Key channels with the same proxy stopped sharing connections")
+	}
+	request(server.getClientForChannel(&model.Config{ID: 4, ProxyURL: proxyURL("third")}))
+	resp, err := secondClient.Get("http://upstream.invalid/retired")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, errUpstreamConnectionAgeTransportClosed) {
+		t.Fatalf("least-recently-used proxy client accepted a request after eviction: %v", err)
+	}
+	if got := request(firstClient); !got.Reused || got.Conn != firstConn.Conn {
+		t.Fatal("proxy eviction closed the recently used shared connection")
+	}
+}
+
+func TestUpstreamHTTPClientRetirementDrainsActiveResponses(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		factory     func(*http.Transport, time.Duration) *http.Client
+		enableHTTP2 bool
+	}{
+		{name: "default-http1", factory: newUpstreamHTTPClient},
+		{name: "default-http2", factory: newUpstreamHTTPClient, enableHTTP2: true},
+		{name: "antigravity-http1", factory: newAntigravityHTTPClient},
+	} {
+		for _, maxAge := range []time.Duration{0, time.Hour} {
+			for _, retirement := range []string{"eviction", "close"} {
+				t.Run(fmt.Sprintf("%s/max-age-%s/%s", tt.name, maxAge, retirement), func(t *testing.T) {
+					releaseResponse := make(chan struct{})
+					var releaseOnce sync.Once
+					closed := make(chan struct{}, 1)
+					upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path == "/active" {
+							_, _ = io.WriteString(w, "before retirement;")
+							w.(http.Flusher).Flush()
+							<-releaseResponse
+						}
+						_, _ = io.WriteString(w, "after retirement")
+					}))
+					upstream.EnableHTTP2 = tt.enableHTTP2
+					upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+						if state == http.StateClosed {
+							select {
+							case closed <- struct{}{}:
+							default:
+							}
+						}
+					}
+					upstream.StartTLS()
+					t.Cleanup(upstream.Close)
+					t.Cleanup(func() { releaseOnce.Do(func() { close(releaseResponse) }) })
+					cache := newCredentialHTTPClientCache(1)
+					t.Cleanup(cache.closeAll)
+					client, err := cache.getOrCreate(upstreamHTTPClientCacheKey{credentialScope: "first"}, func() (*http.Client, error) {
+						return tt.factory(buildHTTPTransport(true, 1), maxAge), nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					active, err := client.Get(upstream.URL + "/active")
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = active.Body.Close() })
+					wantProtocol := 1
+					if tt.enableHTTP2 {
+						wantProtocol = 2
+					}
+					if active.ProtoMajor != wantProtocol {
+						t.Fatalf("active response protocol=HTTP/%d, want HTTP/%d", active.ProtoMajor, wantProtocol)
+					}
+					if retirement == "close" {
+						cache.closeAll()
+					} else if _, err = cache.getOrCreate(upstreamHTTPClientCacheKey{credentialScope: "second"}, func() (*http.Client, error) {
+						return tt.factory(buildHTTPTransport(true, 1), maxAge), nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					lateBody := newDataThenBlockReadCloser(nil, 0)
+					t.Cleanup(func() { _ = lateBody.Close() })
+					lateRequest, err := http.NewRequestWithContext(context.Background(), http.MethodPost, upstream.URL+"/late", lateBody)
+					if err != nil {
+						t.Fatal(err)
+					}
+					late, lateErr := client.Do(lateRequest)
+					if late != nil {
+						_, _ = io.Copy(io.Discard, late.Body)
+						_ = late.Body.Close()
+					}
+					if !errors.Is(lateErr, errUpstreamConnectionAgeTransportClosed) {
+						t.Errorf("retired client accepted a new request: %v", lateErr)
+					}
+					select {
+					case <-lateBody.closed:
+					default:
+						t.Error("retired client did not close the rejected request body")
+					}
+					releaseOnce.Do(func() { close(releaseResponse) })
+					body, readErr := io.ReadAll(active.Body)
+					_ = active.Body.Close()
+					if readErr != nil || string(body) != "before retirement;after retirement" {
+						t.Fatalf("retirement interrupted the active response: body=%q err=%v", body, readErr)
+					}
+					select {
+					case <-closed:
+					case <-time.After(2 * time.Second):
+						t.Fatal("retired connection remained open after the response drained")
+					}
+				})
+			}
+		}
+	}
+}
+
+/**
+ * @brief 验证 Antigravity 两种连接池都继承上游空闲连接策略。
+ * @param t 测试上下文。
+ */
 func TestAntigravityPoolMatchesSharedTransportPolicy(t *testing.T) {
 	base := &http.Transport{
 		MaxIdleConns:        1000,
@@ -770,16 +1206,15 @@ func TestAntigravityPoolMatchesSharedTransportPolicy(t *testing.T) {
 	}
 	client := newAntigravityHTTPClient(base, 0)
 	t.Cleanup(func() { closeUpstreamHTTPClient(client) })
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("transport type = %T, want *http.Transport", client.Transport)
-	}
-	if transport.DisableKeepAlives != base.DisableKeepAlives ||
-		transport.MaxIdleConns != base.MaxIdleConns ||
-		transport.MaxIdleConnsPerHost != base.MaxIdleConnsPerHost ||
-		transport.IdleConnTimeout != base.IdleConnTimeout {
-		t.Fatalf("Antigravity pool policy = keepalive-disabled %t, idle %d, per-host %d, timeout %v",
-			transport.DisableKeepAlives, transport.MaxIdleConns, transport.MaxIdleConnsPerHost, transport.IdleConnTimeout)
+	transport := client.Transport.(*upstreamConnectionAgeTransport).current.transport.(*antigravityUpstreamRoundTripper)
+	for _, pool := range []*http.Transport{transport.cloudCode, transport.oauth} {
+		if pool.DisableKeepAlives != base.DisableKeepAlives ||
+			pool.MaxIdleConns != base.MaxIdleConns ||
+			pool.MaxIdleConnsPerHost != base.MaxIdleConnsPerHost ||
+			pool.IdleConnTimeout != base.IdleConnTimeout {
+			t.Fatalf("Antigravity pool policy = keepalive-disabled %t, idle %d, per-host %d, timeout %v",
+				pool.DisableKeepAlives, pool.MaxIdleConns, pool.MaxIdleConnsPerHost, pool.IdleConnTimeout)
+		}
 	}
 	if base.MaxIdleConns != 1000 || base.MaxIdleConnsPerHost != config.HTTPMaxIdleConnsPerHost || base.IdleConnTimeout != 90*time.Second {
 		t.Fatal("Antigravity client mutated the shared base transport")
@@ -811,31 +1246,58 @@ func TestBuildHTTPTransportSizesIdlePoolByChannelCount(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证模型发现与 OAuth token 刷新直连及经 CONNECT 时的实际 HTTP 协议和 User-Agent。
+ * @param t 测试上下文。
+ */
 func TestServerSeparatesAntigravityHTTP11FromDefaultClientThroughSameProxy(t *testing.T) {
+	const probePath = "/v1internal:fetchAvailableModels"
+	const tokenPath = "/token"
+	const probeModel = "gemini-3.8-flash-high"
 	type observedRequest struct {
-		path     string
-		protocol int
+		path       string
+		protocol   string
+		negotiated string
+		userAgent  string
 	}
-	observed := make(chan observedRequest, 2)
+	observed := make(chan observedRequest, 5)
+	offered := make(chan []string, 5)
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		observed <- observedRequest{path: r.URL.Path, protocol: r.ProtoMajor}
-		_, _ = io.WriteString(w, "ok")
+		observed <- observedRequest{path: r.URL.Path, protocol: r.Proto, negotiated: r.TLS.NegotiatedProtocol, userAgent: r.UserAgent()}
+		if r.URL.Path == tokenPath {
+			if err := r.ParseForm(); err != nil || r.Form.Get("grant_type") != "refresh_token" || r.Form.Get("refresh_token") != "refresh" {
+				t.Error("token endpoint did not receive the saved refresh grant")
+			}
+			_, _ = io.WriteString(w, `{"access_token":"new-access","expires_in":3600}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"models":{%q:{}}}`, probeModel)
 	}))
 	upstream.EnableHTTP2 = true
+	upstream.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			offered <- slices.Clone(hello.SupportedProtos)
+			return nil, nil
+		},
+	}
 	upstream.StartTLS()
 	t.Cleanup(upstream.Close)
 
-	connectTargets := make(chan string, 2)
-	proxyAuthorizations := make(chan string, 2)
-	proxyErrors := make(chan error, 2)
+	proxyErrors := make(chan error, 3)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			proxyErrors <- fmt.Errorf("proxy method = %s, want CONNECT", r.Method)
 			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
 			return
 		}
-		connectTargets <- r.Host
-		proxyAuthorizations <- r.Header.Get("Proxy-Authorization")
+		if got := r.Host; got != "upstream.example:443" {
+			t.Errorf("CONNECT target = %q, want upstream.example:443", got)
+		}
+		if got := r.Header.Get("Proxy-Authorization"); got != "Basic cHJveHk6c2VjcmV0" {
+			t.Errorf("Proxy-Authorization = %q, want proxy credentials", got)
+		}
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
 			proxyErrors <- fmt.Errorf("proxy response writer cannot hijack")
@@ -873,53 +1335,88 @@ func TestServerSeparatesAntigravityHTTP11FromDefaultClientThroughSameProxy(t *te
 	}))
 	t.Cleanup(proxy.Close)
 
-	server := &Server{skipTLSVerify: true}
+	store, err := storage.CreateSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	server := newTestServer(&Server{
+		skipTLSVerify:     true,
+		antigravityClient: newAntigravityHTTPClient(buildHTTPTransport(true, 1), 0),
+	})
+	server.antigravityService = antigravityauth.NewService(server.antigravityClient)
+	server.antigravityCredentials = newAntigravityCredentialManager(server.antigravityService, store, server.getClientForChannel, nil)
 	t.Cleanup(func() {
-		server.proxyTransports.Range(func(_, value any) bool {
-			closeUpstreamHTTPClient(value.(*http.Client))
-			return true
-		})
+		closeUpstreamHTTPClient(server.antigravityClient)
+		if server.credentialTransports != nil {
+			server.credentialTransports.closeAll()
+		}
 	})
 	proxyURL := strings.Replace(proxy.URL, "http://", "http://proxy:secret@", 1)
-	request := func(config *model.Config, path string) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(
-			context.Background(), http.MethodPost, "https://upstream.example"+path, bytes.NewBufferString(`{"request":{}}`),
-		)
-		if err != nil {
-			t.Fatalf("build request: %v", err)
-		}
-		resp, err := server.getClientForChannel(config).Do(req)
-		if err != nil {
-			t.Fatalf("POST %s through proxy: %v", path, err)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		if err = resp.Body.Close(); err != nil {
-			t.Fatalf("close %s response: %v", path, err)
-		}
+	client := server.getClientForChannel(&model.Config{ID: 1, ProxyURL: proxyURL})
+	resp, err := client.Post("https://upstream.example/default", "application/json", strings.NewReader(`{"request":{}}`))
+	if err != nil {
+		t.Fatalf("default request through proxy: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("close default response: %v", err)
+	}
+	if got := <-observed; got.path != "/default" || got.protocol != "HTTP/2.0" || got.negotiated != "h2" {
+		t.Fatalf("default proxied request = %+v, want /default over HTTP/2", got)
+	}
+	if got := <-offered; !slices.Contains(got, "h2") {
+		t.Fatalf("default ClientHello protocols = %q, want h2 offered", got)
 	}
 
-	request(&model.Config{ID: 1, ProxyURL: proxyURL}, "/default")
-	request(&model.Config{ID: 2, AuthType: model.AuthTypeAntigravityOAuth, ProxyURL: proxyURL}, "/antigravity")
+	for _, tt := range []struct {
+		name     string
+		upstream string
+		proxy    string
+	}{
+		{name: "direct", upstream: upstream.URL},
+		{name: "CONNECT", upstream: "https://upstream.example", proxy: proxyURL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &model.Config{
+				ID:              2,
+				AuthType:        model.AuthTypeAntigravityOAuth,
+				OAuthCredential: `{"type":"antigravity","access_token":"access","refresh_token":"refresh","project_id":"project","expired":"2099-01-01T00:00:00Z"}`,
+				URLs:            model.ChannelURLs{{URL: tt.upstream, Protocols: []string{"gemini"}}},
+				ProxyURL:        tt.proxy,
+			}
+			result, err := server.fetchModelsForChannel(t.Context(), cfg, "", modelFetchFirstAvailableKey)
+			if err != nil {
+				t.Fatalf("Antigravity model discovery: %v", err)
+			}
+			if len(result.Models) != 1 || result.Models[0].Model != probeModel {
+				t.Errorf("Antigravity models = %+v, want %s", result.Models, probeModel)
+			}
+			if got := <-observed; got.path != probePath || got.protocol != "HTTP/1.1" || got.negotiated != "" {
+				t.Errorf("Antigravity probe request = %+v, want %s over HTTP/1.1 without negotiated ALPN", got, probePath)
+			}
+			if got := <-offered; len(got) != 0 {
+				t.Errorf("Antigravity ClientHello protocols = %q, want no ALPN", got)
+			}
 
-	protocols := make(map[string]int, 2)
-	for range 2 {
-		got := <-observed
-		protocols[got.path] = got.protocol
-	}
-	if got := protocols["/default"]; got != 2 {
-		t.Fatalf("default proxied protocol = HTTP/%d, want HTTP/2", got)
-	}
-	if got := protocols["/antigravity"]; got != 1 {
-		t.Fatalf("Antigravity proxied protocol = HTTP/%d, want HTTP/1.1", got)
-	}
-	for range 2 {
-		if got := <-connectTargets; got != "upstream.example:443" {
-			t.Fatalf("CONNECT target = %q, want upstream.example:443", got)
-		}
-		if got := <-proxyAuthorizations; got != "Basic cHJveHk6c2VjcmV0" {
-			t.Fatalf("Proxy-Authorization = %q, want proxy credentials", got)
-		}
+			cfg.ID = 0
+			cfg.Name = tt.name
+			stored, err := store.CreateConfig(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.antigravityService.TokenURL = tt.upstream + tokenPath
+			credential, err := server.antigravityCredentials.credential(t.Context(), stored, true)
+			if err != nil || credential.AccessToken != "new-access" {
+				t.Fatalf("Antigravity channel did not obtain a refreshed token: %v", err)
+			}
+			if got := <-observed; got.path != tokenPath || got.protocol != "HTTP/2.0" || got.negotiated != "h2" || got.userAgent != "Go-http-client/2.0" {
+				t.Fatalf("Antigravity token request = %+v, want %s over HTTP/2 with the default Go HTTP/2 User-Agent", got, tokenPath)
+			}
+			if got := <-offered; !slices.Contains(got, "h2") {
+				t.Errorf("token ClientHello protocols = %q, want h2 offered", got)
+			}
+		})
 	}
 	select {
 	case err := <-proxyErrors:
@@ -1197,14 +1694,13 @@ func TestServerAppliesUpstreamConnectionMaxAgeToChannelProxy(t *testing.T) {
 	proxy.Start()
 	defer proxy.Close()
 
-	server := &Server{upstreamConnectionMaxAge: 50 * time.Millisecond}
+	server := newTestServer(&Server{upstreamConnectionMaxAge: 50 * time.Millisecond})
 	config := &model.Config{ID: 1, ProxyURL: proxy.URL}
 	client := server.getClientForChannel(config)
 	t.Cleanup(func() {
-		server.proxyTransports.Range(func(_, value any) bool {
-			closeUpstreamHTTPClient(value.(*http.Client))
-			return true
-		})
+		if server.credentialTransports != nil {
+			server.credentialTransports.closeAll()
+		}
 	})
 
 	resp, err := client.Get("http://upstream.invalid/test")

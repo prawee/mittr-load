@@ -30,18 +30,23 @@ type requestContext struct {
 	nonStreamTimeout              time.Duration
 	responsesSSEUpstreamNonStream bool
 	responsesCompaction           *responsesCompactionRequest
+	decision                      *systemOneTranslation ///< 本次原生 Decisions 请求与下游题名的对应关系。
 	openCodeFree                  bool
+	accioOAuth                    bool
+	qoderOAuth                    bool
 	codeBuddyOAuth                bool
 	antigravityOAuth              bool
 	antigravityReplay             *antigravityReplay
 	anthropicClaudeCodeWire       bool
 	replayBodyRulesApplied        bool // 完整回放体已经过 applyBodyRules；增量体单独判定
-	zedWire                       *zedWirePlan
+	requireFastFallback           bool ///< 备用上游的最终出站请求必须保留 Fast 档位。
 	openCodeResponses             *openCodeResponsesPlan
 	xaiResponses                  bool
 	xaiTools                      *xaiResponsesToolsPlan
 	anthropicToolAliases          anthropicMCPToolAliases
-	anthropicThinkingOmitStrategy string // 本次发送前删除历史 thinking 的策略，写入日志
+	advisor                       *anthropicAdvisorAttempt ///< 当前 Messages 尝试的 advisor 历史归属。
+	anthropicThinkingOmitStrategy string                   // 本次发送前删除历史 thinking 的策略，写入日志
+	upstreamStreamTerminated      bool                     ///< 上游 SSE 已在无错误事件时读到终止事件并停止读取；关闭前排空剩余正文以复用连接。
 	executionIdentity             string
 	firstByteTimer                *time.Timer
 	streamTimer                   *time.Timer

@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"ccLoad/internal/util"
+
+	"github.com/tidwall/gjson"
 )
 
 func TestNativeImagesUsageAndCompletion(t *testing.T) {
@@ -188,10 +190,108 @@ func TestMarkSSEErrorForwardResultRejectsNonErrorWebsocketStatus(t *testing.T) {
 	}
 }
 
-func TestClassifySSEErrorStatusTreatsWebsocketConnectionLimitAsRateLimit(t *testing.T) {
-	body := []byte(`{"type":"error","error":{"code":"websocket_connection_limit_reached"}}`)
-	if got := classifySSEErrorStatus(body); got != http.StatusTooManyRequests {
-		t.Fatalf("status=%d, want 429", got)
+/**
+ * @brief 验证缺少 type 的错误帧被识别为错误，显式类型的正常事件不被误判。
+ * @param t 测试上下文。
+ */
+func TestIsErrorPayloadRecognizesUntypedErrorFrames(t *testing.T) {
+	for _, tc := range []struct {
+		payload string
+		want    bool
+	}{
+		{`{"error":{"code":"bio_policy","message":"blocked"},"sequence_number":7}`, true},
+		{`{"type":"error","body":{"error":{"code":"bio_policy","message":" "}},"sequence_number":7}`, true},
+		{`{"body":{"error":{"code":"bio_policy"}},"sequence_number":7}`, true},
+		{`{"status":400,"body":{"error":{"code":"bio_policy"}},"sequence_number":7}`, true},
+		{`{"type":"response.failed","body":{"error":{"code":"bio_policy"}},"sequence_number":7}`, true},
+		{`{"response":{"error":{"code":"bio_policy"}},"sequence_number":7}`, true},
+		{`{"code":"bio_policy","message":"blocked","sequence_number":7}`, true},
+		{`{"status":400,"code":"bio_policy","message":"blocked","sequence_number":7}`, true},
+		{`{"body":{"error":"blocked"}}`, true},
+		{`{"error":null}`, false},
+		{`{"id":"chatcmpl-1","choices":[{"delta":{"content":"hi"}}],"error":{}}`, false},
+		{`{"body":{"error":{}}}`, false},
+		{`{"error":" "}`, false},
+		{`{"body":{"error":null}}`, false},
+		{`{"response":{"error":null,"status":"completed"}}`, false},
+		{`{"message":"This content was flagged for possible biological risk."}`, false},
+		{`{"code":"bio_policy"}`, false},
+		{`{"type":"response.metadata","body":{"error":{"code":"bio_policy"}}}`, false},
+		{`{"type":"response.created","response":{"id":"resp-1","status":"in_progress","error":null}}`, false},
+		{`{"type":"response.output_text.delta","delta":"code and message","item_id":"msg-1"}`, false},
+		{`{"error":{"code":"bio_policy"}}trailing data`, false},
+	} {
+		t.Run(tc.payload, func(t *testing.T) {
+			if got := isErrorPayload(tc.payload, true); got != tc.want {
+				t.Fatalf("isErrorPayload()=%v, want %v", got, tc.want)
+			}
+		})
+	}
+	// code+message 兜底仅在 Codex 上游启用，非 Codex 流的每 chunk 成功帧不能被误判。
+	for _, payload := range []string{
+		`{"code":"bio_policy","message":"blocked","sequence_number":7}`,
+		`{"status":400,"code":"bio_policy","message":"blocked","sequence_number":7}`,
+		`{"code":0,"message":"success"}`,
+	} {
+		t.Run(payload, func(t *testing.T) {
+			if isErrorPayload(payload, false) {
+				t.Fatalf("isErrorPayload(%q, false)=true", payload)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证解析器把只在 body.error 携带详情的无 type 帧记为带详情的错误。
+ * @param t 测试上下文。
+ */
+func TestSSEUsageParserRecordsUntypedBodyError(t *testing.T) {
+	parser := newSSEUsageParser("codex")
+	frame := `{"body":{"error":{"code":"bio_policy","message":"blocked"}},"sequence_number":7}`
+	if err := parser.Feed([]byte("data: " + frame + "\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	lastErr := parser.GetLastError()
+	if got := gjson.GetBytes(lastErr, "body.error.code").String(); got != "bio_policy" {
+		t.Fatalf("last error=%s, want body.error.code=bio_policy", lastErr)
+	}
+	if !sseErrorHasDetail(lastErr) {
+		t.Fatalf("last error=%s, want classifiable detail", lastErr)
+	}
+	if got := classifySSEErrorStatus(lastErr); got != http.StatusBadRequest {
+		t.Fatalf("status=%d, want 400", got)
+	}
+}
+
+/**
+ * @brief 验证 Gemini 音频转录 part 计入可见输出，空白或非字符串文本不计。
+ * @param t 测试上下文。
+ */
+func TestGeminiPayloadOutputCountsAudioTranscription(t *testing.T) {
+	for _, tc := range []struct {
+		payload     string
+		wantVisible bool
+		wantThought bool
+	}{
+		{`{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"hello world"}}]},"finishReason":"STOP"}]}`, true, false},
+		{`{"candidates":[{"content":{"parts":[{"audio_transcription":{"text":"hello world"}}]},"finishReason":"STOP"}]}`, true, false},
+		{`{"candidates":[{"content":{"parts":[{"text":""},{"audioTranscription":{"text":"hello world"}}]}}]}`, true, false},
+		{`{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"   "}}]}}]}`, false, false},
+		{`{"candidates":[{"content":{"parts":[{"audio_transcription":{}}]}}]}`, false, false},
+		{`{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":{}}}]}}]}`, false, false},
+		{`{"candidates":[{"content":{"parts":[{"audioTranscription":"hello"}]}}]}`, false, false},
+		{`{"candidates":[{"content":{"parts":[{"thought":true,"audioTranscription":{"text":"thinking"}}]}}]}`, false, true},
+	} {
+		t.Run(tc.payload, func(t *testing.T) {
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(tc.payload), &payload); err != nil {
+				t.Fatal(err)
+			}
+			visible, thought := geminiPayloadOutput(payload)
+			if visible != tc.wantVisible || thought != tc.wantThought {
+				t.Fatalf("visible=%v thought=%v, want %v/%v", visible, thought, tc.wantVisible, tc.wantThought)
+			}
+		})
 	}
 }
 
@@ -259,6 +359,20 @@ func TestUsageParsersExtractResponseModel(t *testing.T) {
 			parser:    newJSONUsageParser("anthropic"),
 			payload:   `{"type":"message","model":"claude-opus-5-served","content":[]}`,
 			wantModel: "claude-opus-5-served",
+		},
+		{
+			name:   "Anthropic SSE fallback 块切换服务模型",
+			parser: newSSEUsageParser("anthropic"),
+			payload: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n" +
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"fallback\",\"from\":{\"model\":\"claude-opus-5-5\"},\"to\":{\"model\":\"claude-opus-4-8\"}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+			wantModel: "claude-opus-4-8",
+		},
+		{
+			name:      "Anthropic JSON fallback iterations 优先于顶层 model",
+			parser:    newJSONUsageParser("anthropic"),
+			payload:   `{"type":"message","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":1,"output_tokens":1,"iterations":[{"type":"message","model":"claude-opus-5-5"},{"type":"fallback_message","model":"claude-opus-4-8"}]}}`,
+			wantModel: "claude-opus-4-8",
 		},
 		{
 			name:      "Gemini JSON modelVersion",
@@ -457,6 +571,29 @@ func TestSSEUsageParser_ResponseFailedEvent(t *testing.T) {
 	}
 	if !strings.Contains(string(lastErr), "rate_limit_exceeded") {
 		t.Fatalf("lastError should preserve nested rate_limit payload, got: %s", lastErr)
+	}
+}
+
+// 中转站会在带错误码的 error 事件前后补发不带 error 的 response.failed（字段按字母序、
+// null 被省略）。无论顺序如何，记录的错误都必须保留错误码。
+func TestSSEUsageParser_DetailLessResponseFailedKeepsErrorDetail(t *testing.T) {
+	const (
+		failed   = "event: response.failed\n" + `data: {"response":{"id":"resp_relay","model":"gpt-5.5","object":"response","output":[],"status":"failed"},"type":"response.failed"}` + "\n\n"
+		detailed = "event: error\n" + `data: {"type":"error","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded.","param":null},"sequence_number":1}` + "\n\n"
+	)
+	for name, stream := range map[string]string{
+		"failed_before_error": failed + detailed,
+		"failed_after_error":  detailed + failed,
+	} {
+		t.Run(name, func(t *testing.T) {
+			parser := newSSEUsageParser("codex")
+			if err := parser.Feed([]byte(stream)); err != nil {
+				t.Fatalf("Feed失败: %v", err)
+			}
+			if got := gjson.GetBytes(parser.GetLastError(), "error.code").String(); got != "invalid_encrypted_content" {
+				t.Fatalf("lastError lost the error code: %s", parser.GetLastError())
+			}
+		})
 	}
 }
 
@@ -772,6 +909,108 @@ data: {"type":"message_delta","usage":{"cache_creation_input_tokens":80}}
 	}
 }
 
+func TestUsageParser_AnthropicCacheCreationIterations(t *testing.T) {
+	tests := []struct {
+		name       string
+		fields     string
+		iterations string
+		want5m     int
+		want1h     int
+	}{
+		{
+			name:       "recover mixed lifetimes",
+			fields:     `"cache_creation_input_tokens":8846`,
+			iterations: `[{"type":"message","cache_creation_input_tokens":3036,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":3036}},{"type":"message","cache_creation_input_tokens":5810,"cache_creation":{"ephemeral_5m_input_tokens":5810,"ephemeral_1h_input_tokens":0}}]`,
+			want5m:     5810, want1h: 3036,
+		},
+		{name: "explicit zero iteration needs no split", iterations: `[{"cache_creation_input_tokens":0},{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want1h: 80},
+		{name: "complete split needs no iteration aggregate", iterations: `[{"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":60}}]`, want5m: 20, want1h: 60},
+		{name: "non-message iterations excluded", iterations: `[{"type":"compaction","cache_creation_input_tokens":999},{"type":"message","cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want1h: 80},
+		{name: "missing iteration count is not zero", iterations: `[{}, {"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "positive iteration missing split", iterations: `[{"cache_creation_input_tokens":1},{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "partial split without iteration aggregate", iterations: `[{"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "iteration sum differs from aggregate", iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":79}}]`, want5m: 80},
+		{name: "global sum differs from aggregate", iterations: `[{"cache_creation_input_tokens":79,"cache_creation":{"ephemeral_1h_input_tokens":79}}]`, want5m: 80},
+		{name: "negative bucket is invalid", iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_5m_input_tokens":-1,"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "negative iteration aggregate is invalid", iterations: `[{"cache_creation_input_tokens":-1,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "fractional bucket is invalid", iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_5m_input_tokens":0.5,"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "overflow bucket is invalid", iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_5m_input_tokens":1e30,"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "sum cannot overflow", iterations: `[{"cache_creation":{"ephemeral_5m_input_tokens":8e18,"ephemeral_1h_input_tokens":8e18}}]`, want5m: 80},
+		{name: "unknown ttl is not a known bucket", iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80,"ephemeral_12h_input_tokens":10}}]`, want5m: 80},
+		{name: "string count is invalid", iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_5m_input_tokens":"0","ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "malformed iteration is invalid", iterations: `[null,{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "malformed zero split is invalid", iterations: `[{"cache_creation_input_tokens":0,"cache_creation":null},{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "empty iterations", iterations: `[]`, want5m: 80},
+		{name: "top split wins", fields: `"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":50}`, iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 30, want1h: 50},
+		{name: "top zero split is present", fields: `"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}`, iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+		{name: "missing aggregate prevents recovery", fields: `"output_tokens":2`, iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`},
+		{name: "zero aggregate prevents recovery", fields: `"cache_creation_input_tokens":0`, iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`},
+		{name: "invalid aggregate prevents recovery", fields: `"cache_creation_input_tokens":1e30`, iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`},
+		{name: "fractional aggregate prevents recovery", fields: `"cache_creation_input_tokens":80.5`, iterations: `[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]`, want5m: 80},
+	}
+	for _, tt := range tests {
+		for _, kind := range []string{"json", "sse"} {
+			t.Run(tt.name+"/"+kind, func(t *testing.T) {
+				fields := tt.fields
+				if fields == "" {
+					fields = `"cache_creation_input_tokens":80`
+				}
+				body := `{"usage":{"input_tokens":1,` + fields + `,"iterations":` + tt.iterations + `}}`
+				var parser usageParser = newJSONUsageParser("anthropic")
+				if kind == "sse" {
+					parser = newSSEUsageParser("anthropic")
+					body = "event: message_delta\ndata: " + body + "\n\n"
+				}
+				if err := parser.Feed([]byte(body)); err != nil {
+					t.Fatal(err)
+				}
+				input, output, cacheRead, total := parser.GetUsage()
+				cache5m, cache1h, _ := parser.GetCacheBreakdown()
+				if total != tt.want5m+tt.want1h || cache5m != tt.want5m || cache1h != tt.want1h {
+					t.Fatalf("cache total/5m/1h = %d/%d/%d, want %d/%d/%d", total, cache5m, cache1h, tt.want5m+tt.want1h, tt.want5m, tt.want1h)
+				}
+				res := &fwResult{InputTokens: input, OutputTokens: output, CacheReadInputTokens: cacheRead, Cache5mInputTokens: cache5m, Cache1hInputTokens: cache1h}
+				// 自定义输入价 $1/MTok：5m 写入 1.25 倍，1h 写入 2 倍。
+				priceValue := 1.0
+				price := &util.CustomModelPrice{InputPrice: &priceValue, OutputPrice: &priceValue}
+				wantCost := (float64(input+output) + 1.25*float64(tt.want5m) + 2*float64(tt.want1h)) / 1_000_000
+				if cost := computeRequestCostWithPrice("claude-sonnet-4-6", "", price, res); !floatEquals(cost, wantCost) {
+					t.Fatalf("cost = %g, want %g", cost, wantCost)
+				}
+			})
+		}
+	}
+}
+
+func TestSSEUsageParser_AnthropicCacheCreationIterationSnapshots(t *testing.T) {
+	parser := newSSEUsageParser("anthropic")
+	steps := []struct {
+		usage  string
+		want5m int
+		want1h int
+	}{
+		{`{"cache_creation_input_tokens":3036,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":3036}}`, 0, 3036},
+		{`{"cache_creation_input_tokens":8846,"iterations":[{"cache_creation_input_tokens":3036,"cache_creation":{"ephemeral_1h_input_tokens":3036}},{"cache_creation_input_tokens":5810,"cache_creation":{"ephemeral_5m_input_tokens":5810}}]}`, 5810, 3036},
+		{`{"cache_creation_input_tokens":8846,"iterations":[{"cache_creation_input_tokens":3036,"cache_creation":{"ephemeral_1h_input_tokens":3036}},{"cache_creation_input_tokens":5810,"cache_creation":{"ephemeral_5m_input_tokens":5810}}]}`, 5810, 3036},
+		{`{"cache_creation_input_tokens":50,"iterations":[{"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":30}}]}`, 20, 30},
+		{`{"cache_creation_input_tokens":50,"iterations":[{"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":50}}]}`, 0, 50},
+		{`{"cache_creation_input_tokens":0,"iterations":[{"cache_creation_input_tokens":80,"cache_creation":{"ephemeral_1h_input_tokens":80}}]}`, 0, 50},
+		{`{"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}`, 0, 50},
+		{`{"cache_creation_input_tokens":50}`, 0, 50},
+	}
+	for i, step := range steps {
+		body := "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":" + step.usage + "}\n\n"
+		if err := parser.Feed([]byte(body)); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		_, _, _, total := parser.GetUsage()
+		cache5m, cache1h, _ := parser.GetCacheBreakdown()
+		if total != step.want5m+step.want1h || cache5m != step.want5m || cache1h != step.want1h {
+			t.Fatalf("step %d: total/5m/1h = %d/%d/%d, want %d/%d/%d", i, total, cache5m, cache1h, step.want5m+step.want1h, step.want5m, step.want1h)
+		}
+	}
+}
+
 func TestSSEUsageParser_AnthropicPlaceholderZerosInOversizedEvent(t *testing.T) {
 	parser := newSSEUsageParser("anthropic")
 	start := `event: message_start
@@ -866,16 +1105,6 @@ func TestSSEUsageParser_OversizedEvent(t *testing.T) {
 	input, output, _, _ := parser.GetUsage()
 	if input != 12 || output != 73 {
 		t.Fatalf("oversized后应继续解析usage，实际 input=%d output=%d", input, output)
-	}
-}
-
-func TestSSEUsageParser_EmptyInput(t *testing.T) {
-	parser := newSSEUsageParser("anthropic") // 测试使用默认平台
-	if err := parser.Feed([]byte("")); err != nil {
-		t.Fatalf("空输入不应失败: %v", err)
-	}
-	if err := parser.Feed(nil); err != nil {
-		t.Fatalf("nil输入不应失败: %v", err)
 	}
 }
 
@@ -998,6 +1227,56 @@ func TestSSEUsageParser_RecoversAfterOversizedEvent(t *testing.T) {
 	if input != 7765 || output != 379 || cacheRead != 0 || cacheCreation != 0 {
 		t.Fatalf("oversized event后未提取最终usage: input=%d output=%d cacheRead=%d cacheCreation=%d",
 			input, output, cacheRead, cacheCreation)
+	}
+}
+
+/**
+ * @brief 多行 SSE 中的正式用量优先于后续临时用量，分片方式不能改变计费。
+ * @param t 测试上下文。
+ */
+func TestSSEUsageParser_GeminiMultilineUsage(t *testing.T) {
+	parser := newSSEUsageParser("gemini")
+	for _, frame := range []string{
+		"data: {\"usageMetadata\":{\ndata: \"promptTokenCount\":12,\"candidatesTokenCount\":5}}\n\n",
+		`data: {"cpaUsageMetadata":{"promptTokenCount":100,"candidatesTokenCount":2}}` + "\n\n",
+		`data: {"usageMetadata":{"cachedContentTokenCount":4}}` + "\n\n",
+	} {
+		if err := parser.Feed([]byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if input, output, cached, _ := parser.GetUsage(); input != 8 || output != 5 || cached != 4 {
+		t.Fatalf("input/output/cache = %d/%d/%d, want 8/5/4", input, output, cached)
+	}
+}
+
+/**
+ * @brief 超限分片只能采信 Gemini 响应顶层用量，工具参数不能改变计费。
+ * @param t 测试上下文。
+ */
+func TestGeminiOversizedUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix, key string
+		parser            usageParser
+	}{
+		{"JSON", "", "usageMetadata", newJSONUsageParser("gemini")},
+		{"SSE", "data: ", "usageMetadata", newSSEUsageParser("gemini")},
+		{"filtered SSE", "data: ", "cpaUsageMetadata", newSSEUsageParser("gemini")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, chunk := range []string{
+				tc.prefix + `{"candidates":[{"content":{"parts":[{"functionCall":{"args":{"text":"`,
+				strings.Repeat("a", max(maxUsageBodySize, maxSSEEventSize)+1),
+				`","usage":{"candidatesTokenCount":500}}}}]}}],"` + tc.key + `":{"promptTokenCount":10,"totalTokenCount":15}}` + "\n\n",
+			} {
+				if err := tc.parser.Feed([]byte(chunk)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if input, output, _, _ := tc.parser.GetUsage(); input != 10 || output != 5 {
+				t.Fatalf("input/output = %d/%d, want 10/5", input, output)
+			}
+		})
 	}
 }
 
@@ -1192,6 +1471,17 @@ func TestSSEUsageParser_StreamComplete(t *testing.T) {
 			upstreamProtocol: "gemini",
 			sseData:          "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
 		},
+		{
+			name:             "Gemini placeholder finish reason",
+			upstreamProtocol: "gemini",
+			sseData:          "data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"},{\"finish_reason\":\"CONTINUATION\"}]}\n\n",
+		},
+		{
+			name:             "Gemini later candidate supplies terminal",
+			upstreamProtocol: "gemini",
+			sseData:          "data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"},{\"finish_reason\":\"STOP\"}]}\n\n",
+			want:             true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1262,27 +1552,6 @@ data: [DONE]
 	feedAndAssertUsage(t, newSSEUsageParser("openai"), sseData, 100, 50, 100, 0)
 }
 
-func TestSSEUsageParser_GeminiFormat(t *testing.T) {
-	// 测试Gemini SSE格式（无event类型，只有data行，使用usageMetadata字段）
-	sseData := `data: {"candidates": [{"content": {"parts": [{"text": "测试文本"}],"role": "model"}}],"usageMetadata": {"promptTokenCount": 772,"candidatesTokenCount": 430,"totalTokenCount": 2332},"modelVersion": "gemini-2.5-pro"}
-
-`
-
-	parser := newSSEUsageParser("gemini") // Gemini平台测试
-	if err := parser.Feed([]byte(sseData)); err != nil {
-		t.Fatalf("Feed失败: %v", err)
-	}
-
-	input, output, _, _ := parser.GetUsage()
-
-	if input != 772 {
-		t.Errorf("InputTokens = %d, 期望 772 (Gemini promptTokenCount)", input)
-	}
-	if output != 430 {
-		t.Errorf("OutputTokens = %d, 期望 430 (Gemini candidatesTokenCount)", output)
-	}
-}
-
 func TestSSEUsageParser_GeminiMultipleChunks(t *testing.T) {
 	// 测试Gemini多个SSE消息（usageMetadata在每个chunk中递增）
 	chunks := []string{
@@ -1307,38 +1576,6 @@ func TestSSEUsageParser_GeminiMultipleChunks(t *testing.T) {
 	if output != 120 {
 		t.Errorf("OutputTokens = %d, 期望 120 (最终值)", output)
 	}
-}
-
-func TestSSEUsageParser_OpenAIChatCompletionsFormat(t *testing.T) {
-	// 测试OpenAI Chat Completions API格式（使用prompt_tokens/completion_tokens）
-	// 注意：Chat Completions通常返回普通JSON而非SSE，但这里测试解析器的兼容性
-	sseData := `data: {"id":"chatcmpl-123","object":"chat.completion","created":1677652288,"model":"gpt-4o","usage":{"prompt_tokens":150,"completion_tokens":80,"total_tokens":230}}
-
-`
-
-	parser := newSSEUsageParser("openai") // OpenAI平台测试
-	if err := parser.Feed([]byte(sseData)); err != nil {
-		t.Fatalf("Feed失败: %v", err)
-	}
-
-	input, output, _, _ := parser.GetUsage()
-
-	if input != 150 {
-		t.Errorf("InputTokens = %d, 期望 150 (OpenAI prompt_tokens)", input)
-	}
-	if output != 80 {
-		t.Errorf("OutputTokens = %d, 期望 80 (OpenAI completion_tokens)", output)
-	}
-}
-
-func TestSSEUsageParser_OpenAIChatCompletionsWithCache(t *testing.T) {
-	// 测试OpenAI Chat Completions API带缓存的格式（prompt_tokens_details.cached_tokens）
-	// [INFO] 重构后：GetUsage()返回归一化的billable input (300-200=100)
-	sseData := `data: {"id":"chatcmpl-456","object":"chat.completion","created":1677652288,"model":"gpt-4o","usage":{"prompt_tokens":300,"completion_tokens":120,"total_tokens":420,"prompt_tokens_details":{"cached_tokens":200,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0}}}
-
-	`
-
-	feedAndAssertUsage(t, newSSEUsageParser("openai"), sseData, 100, 120, 200, 0)
 }
 
 func TestJSONUsageParser_OpenAIChatCompletionsFormat(t *testing.T) {
@@ -1751,19 +1988,6 @@ data: {"id":"chatcmpl-1","service_tier":"priority","usage":{"prompt_tokens":100,
 	}
 }
 
-func TestSSEUsageParser_ServiceTierFlex(t *testing.T) {
-	sseData := `data: {"id":"chatcmpl-2","service_tier":"flex","usage":{"prompt_tokens":200,"completion_tokens":100}}
-
-`
-	parser := newSSEUsageParser("openai")
-	if err := parser.Feed([]byte(sseData)); err != nil {
-		t.Fatalf("Feed失败: %v", err)
-	}
-	if parser.ServiceTier != "flex" {
-		t.Errorf("ServiceTier = %q, 期望 %q", parser.ServiceTier, "flex")
-	}
-}
-
 func TestSSEUsageParser_ServiceTierDefault(t *testing.T) {
 	// 没有 service_tier 字段时应为空
 	sseData := `data: {"id":"chatcmpl-3","usage":{"prompt_tokens":50,"completion_tokens":25}}
@@ -1824,20 +2048,6 @@ func TestSSEUsageParser_ResponsesServiceTierUsesTerminalEvent(t *testing.T) {
 	}
 	if parser.ServiceTier != "default" {
 		t.Fatalf("ServiceTier=%q, want default", parser.ServiceTier)
-	}
-}
-
-func TestSSEUsageParser_ResponsesServiceTierAuto(t *testing.T) {
-	t.Parallel()
-
-	parser := newSSEUsageParser("codex")
-	completed := "event: response.completed\n" +
-		`data: {"type":"response.completed","response":{"model":"gpt-5.6-sol","service_tier":"auto","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
-	if err := parser.Feed([]byte(completed)); err != nil {
-		t.Fatalf("Feed response.completed: %v", err)
-	}
-	if parser.ServiceTier != "auto" {
-		t.Fatalf("ServiceTier=%q, want auto", parser.ServiceTier)
 	}
 }
 
@@ -1989,9 +2199,9 @@ func TestSSEUsageParser_ResponsesMetadataDoesNotCommitStreamOutput(t *testing.T)
 				t.Errorf("HasStreamOutput() = %v after %q, want %v",
 					parser.HasStreamOutput(), tt.payloadType, tt.wantStreamOut)
 			}
-			if parser.HasResponsesMetadata() != tt.wantMetadata {
-				t.Errorf("HasResponsesMetadata() = %v after %q, want %v",
-					parser.HasResponsesMetadata(), tt.payloadType, tt.wantMetadata)
+			if parser.HasStreamMetadata() != tt.wantMetadata {
+				t.Errorf("HasStreamMetadata() = %v after %q, want %v",
+					parser.HasStreamMetadata(), tt.payloadType, tt.wantMetadata)
 			}
 		})
 	}
@@ -2010,8 +2220,8 @@ func TestSSEUsageParser_ErrorAfterMetadataAllowsRetry(t *testing.T) {
 	if parser.HasStreamOutput() {
 		t.Fatal("HasStreamOutput() should be false after response.created")
 	}
-	if !parser.HasResponsesMetadata() {
-		t.Fatal("HasResponsesMetadata() should be true after response.created")
+	if !parser.HasStreamMetadata() {
+		t.Fatal("HasStreamMetadata() should be true after response.created")
 	}
 
 	errEvent := `data: {"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"overloaded"}}` + "\n\n"
@@ -2036,8 +2246,8 @@ func TestSSEUsageParser_ResponsesMetadataEventLineWithoutPayloadType(t *testing.
 	if parser.HasStreamOutput() {
 		t.Fatal("HasStreamOutput() should be false when only the SSE event line names response.created")
 	}
-	if !parser.HasResponsesMetadata() {
-		t.Fatal("HasResponsesMetadata() should be true when only the SSE event line names response.created")
+	if !parser.HasStreamMetadata() {
+		t.Fatal("HasStreamMetadata() should be true when only the SSE event line names response.created")
 	}
 
 	delta := `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
@@ -2193,6 +2403,92 @@ func TestCodexCreditsUsageProtocol(t *testing.T) {
 				if input != 100 || output != 20 || parser.GetCodexHasCredits() != tc.want {
 					t.Fatalf("usage=%d/%d credit=%t, want 100/20 credit=%t", input, output, parser.GetCodexHasCredits(), tc.want)
 				}
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 JSON/SSE 的 OpenAI 写入 TTL 完整性、普通输入归一化及独立分桶。
+ * @param t 测试上下文。
+ */
+func TestOpenAICacheWriteTTLUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, details string
+		short, long   int
+	}{
+		{"30m", `{"ttl_30m_tokens":100,"ttl_12h_tokens":0}`, 100, 0},
+		{"12h", `{"ttl_30m_tokens":0,"ttl_12h_tokens":100}`, 0, 100},
+		{"mixed", `{"ttl_30m_tokens":30,"ttl_12h_tokens":70}`, 30, 70},
+		{"partial", `{"ttl_12h_tokens":100}`, 0, 0},
+		{"inconsistent", `{"ttl_30m_tokens":30,"ttl_12h_tokens":100}`, 0, 0},
+		{"negative", `{"ttl_30m_tokens":-1,"ttl_12h_tokens":101}`, 0, 0},
+		{"fractional", `{"ttl_30m_tokens":0.5,"ttl_12h_tokens":99.5}`, 0, 0},
+		{"overflow", `{"ttl_30m_tokens":1e30,"ttl_12h_tokens":0}`, 0, 0},
+		{"string", `{"ttl_30m_tokens":"0","ttl_12h_tokens":100}`, 0, 0},
+		{"null", `null`, 0, 0},
+	} {
+		for _, route := range []string{"responses-json", "responses-sse", "chat-json", "chat-sse"} {
+			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				usage := `"input_tokens":130,"output_tokens":1,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":100,"cache_write_tokens_details":` + tc.details + `}`
+				proto := "codex"
+				if strings.HasPrefix(route, "chat") {
+					usage = strings.NewReplacer("input_tokens", "prompt_tokens", "output_tokens", "completion_tokens").Replace(usage)
+					proto = "openai"
+				}
+				body := `{"usage":{` + usage + `}}`
+				var p usageParser = newJSONUsageParser(proto)
+				if strings.HasSuffix(route, "sse") {
+					p = newSSEUsageParser(proto)
+					body = "data: " + body + "\n\n"
+				}
+				if err := p.Feed([]byte(body)); err != nil {
+					t.Fatal(err)
+				}
+				input, output, read, total := p.GetUsage()
+				short, long := p.GetOpenAICacheBreakdown()
+				five, hour, _ := p.GetCacheBreakdown()
+				wantFive := 0
+				if tc.short+tc.long == 0 {
+					wantFive = 100
+				}
+				if input != 10 || output != 1 || read != 20 || total != 100 || short != tc.short || long != tc.long || five != wantFive || hour != 0 {
+					t.Fatalf("usage=%d/%d/%d/%d TTL=%d/%d fallback=%d/%d", input, output, read, total, short, long, five, hour)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 相同总量的无明细重发保留已知 TTL，变更或显式非法明细使其失效。
+ * @param t 测试上下文。
+ */
+func TestOpenAICacheWriteTTLSSESnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name, tail               string
+		short, long, five, total int
+	}{
+		{"aggregate-only", `"cache_write_tokens":100`, 0, 100, 0, 100},
+		{"placeholder-zero", `"cache_write_tokens":0`, 0, 100, 0, 100},
+		{"corrected-total", `"cache_write_tokens":80`, 0, 0, 80, 80},
+		{"invalid-details", `"cache_write_tokens":100,"cache_write_tokens_details":{"ttl_12h_tokens":100}`, 0, 0, 100, 100},
+		{"new-snapshot", `"cache_write_tokens":100,"cache_write_tokens_details":{"ttl_30m_tokens":100,"ttl_12h_tokens":0}`, 100, 0, 0, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newSSEUsageParser("codex")
+			initial := `data: {"usage":{"input_tokens":110,"output_tokens":1,"input_tokens_details":{"cache_write_tokens":100,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":100}}}}` + "\n\n"
+			tail := `data: {"type":"response.completed","response":{"usage":{"input_tokens":110,"output_tokens":1,"input_tokens_details":{` + tc.tail + `}}}}` + "\n\n"
+			for _, frame := range []string{initial, tail} {
+				if err := p.Feed([]byte(frame)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			short, long := p.GetOpenAICacheBreakdown()
+			five, _, _ := p.GetCacheBreakdown()
+			_, _, _, total := p.GetUsage()
+			if short != tc.short || long != tc.long || five != tc.five || total != tc.total {
+				t.Fatalf("TTL=%d/%d fallback=%d total=%d", short, long, five, total)
 			}
 		})
 	}

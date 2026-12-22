@@ -8,22 +8,26 @@ package chat_completions
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	translatorcommon "ccLoad/internal/protocol/cliproxy/common"
 	corechat "ccLoad/internal/protocol/cliproxy/gemini/openai/chat-completions"
+	antigravitygemini "ccLoad/internal/protocol/cliproxy/providers/antigravity/gemini"
 	"ccLoad/internal/protocol/cliproxy/util"
 
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 // convertCliResponseToOpenAIChatParams holds parameters for response conversion.
 type convertCliResponseToOpenAIChatParams struct {
+	translatorcommon.ApplyPatchErrorState
 	UnixTimestamp        int64
 	FunctionIndex        int
+	ImageIndex           int
 	SawResponse          bool   // Tracks whether any upstream response chunk was seen
 	SawToolCall          bool   // Tracks if any tool call was seen in the entire stream
 	SawFinishReason      bool   // Tracks whether finish_reason has been emitted
@@ -31,7 +35,16 @@ type convertCliResponseToOpenAIChatParams struct {
 	ModelVersion         string
 	ResponseID           string
 	PendingUsageMetadata []byte
+	LastUsageMetadata    string
 	SanitizedNameMap     map[string]string
+	ActiveToolCalls      map[string]*antigravityChatToolCall
+}
+
+type antigravityChatToolCall struct {
+	RawName    string
+	Index      int
+	Assembler  *translatorcommon.VertexPartialArgsAssembler
+	ObjectOpen bool
 }
 
 // functionCallIDCounter provides a process-wide unique counter for function call identifiers.
@@ -63,87 +76,94 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 	if params.SanitizedNameMap == nil {
 		params.SanitizedNameMap = util.DisambiguatedToolNameMap(originalRequestRawJSON)
 	}
+	if params.ToolInputError() != nil {
+		return nil
+	}
 
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
+		params.FinalizeToolInput()
+		if params.ToolInputError() != nil {
+			return nil
+		}
 		// Never finalize a stream that produced no response at all: an empty
 		// upstream body must stay detectable as a failure rather than be reported
 		// as a successful empty completion.
 		if params.SawResponse && !params.SawFinishReason {
-			params.SawFinishReason = true
-			finishReason, nativeFinishReason := resolveOpenAIFinishReason(params)
-			template := []byte(`{"id":"","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{},"finish_reason":"stop","native_finish_reason":"stop"}]}`)
-			template, _ = sjson.SetBytes(template, "created", params.UnixTimestamp)
-			if params.ModelVersion != "" {
-				template, _ = sjson.SetBytes(template, "model", params.ModelVersion)
-			}
-			if params.ResponseID != "" {
-				template, _ = sjson.SetBytes(template, "id", params.ResponseID)
-			}
+			template := params.finishChunk()
 			if len(params.PendingUsageMetadata) > 0 {
-				template = setOpenAIUsageMetadata(template, gjson.ParseBytes(params.PendingUsageMetadata))
+				template = setOpenAIUsageMetadata(template, ojson.ParseBytes(params.PendingUsageMetadata))
 			}
-			template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
-			template, _ = sjson.SetBytes(template, "choices.0.native_finish_reason", nativeFinishReason)
 			return [][]byte{template}
 		}
 		return [][]byte{}
 	}
 
 	if !params.SawResponse {
-		params.SawResponse = hasAntigravityResponsePayload(rawJSON)
+		params.SawResponse = translatorcommon.HasAntigravityResponsePayload(rawJSON)
 	}
 
-	// Initialize the OpenAI SSE template.
-	template := []byte(`{"id":"","object":"chat.completion.chunk","created":12345,"model":"model","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null},"finish_reason":null,"native_finish_reason":null}]}`)
-
-	// Extract and set the model version.
-	if modelVersionResult := gjson.GetBytes(rawJSON, "response.modelVersion"); modelVersionResult.Exists() {
+	// Carry the response metadata forward when sparse frames omit it.
+	if modelVersionResult := ojson.GetBytes(rawJSON, "response.modelVersion"); modelVersionResult.Exists() {
 		params.ModelVersion = modelVersionResult.String()
-		template, _ = sjson.SetBytes(template, "model", params.ModelVersion)
 	}
-
-	// Extract and set the creation timestamp.
-	if createTimeResult := gjson.GetBytes(rawJSON, "response.createTime"); createTimeResult.Exists() {
+	if createTimeResult := ojson.GetBytes(rawJSON, "response.createTime"); createTimeResult.Exists() {
 		t, err := time.Parse(time.RFC3339Nano, createTimeResult.String())
 		if err == nil {
 			params.UnixTimestamp = t.Unix()
 		}
-		template, _ = sjson.SetBytes(template, "created", params.UnixTimestamp)
-	} else {
-		template, _ = sjson.SetBytes(template, "created", params.UnixTimestamp)
 	}
-
-	// Extract and set the response ID.
-	if responseIDResult := gjson.GetBytes(rawJSON, "response.responseId"); responseIDResult.Exists() {
+	if responseIDResult := ojson.GetBytes(rawJSON, "response.responseId"); responseIDResult.Exists() {
 		params.ResponseID = responseIDResult.String()
-		template, _ = sjson.SetBytes(template, "id", params.ResponseID)
+	}
+	template := params.newChunk()
+
+	usageResult := ojson.GetBytes(rawJSON, "response.usageMetadata")
+	if !usageResult.IsObject() {
+		usageResult = ojson.GetBytes(rawJSON, "response.usage_metadata")
+	}
+	hasUsage := usageResult.IsObject()
+	if params.SawFinishReason {
+		if !hasUsage || usageResult.Raw == params.LastUsageMetadata {
+			return nil
+		}
+		params.LastUsageMetadata = strings.Clone(usageResult.Raw)
+		template, _ = ojson.SetRawBytes(template, "choices", []byte(`[]`))
+		return [][]byte{setOpenAIUsageMetadata(template, usageResult)}
 	}
 
-	// Cache the finish reason - do NOT set it in output yet (will be set on final chunk)
-	if finishReasonResult := gjson.GetBytes(rawJSON, "response.candidates.0.finishReason"); finishReasonResult.Exists() {
-		params.UpstreamFinishReason = strings.ToUpper(finishReasonResult.String())
+	// Sparse tool continuations can carry a non-terminal reason after a terminal notice.
+	if reason, ok := translatorcommon.AntigravityTerminalFinishReason(rawJSON); ok {
+		params.UpstreamFinishReason = strings.Clone(reason)
 	}
 
-	// Extract and set usage metadata (token counts). FilterSSEUsageMetadata renames
+	// FilterSSEUsageMetadata renames
 	// non-terminal usage to cpaUsageMetadata, so retain the latest copy for [DONE]
 	// instead of treating an intermediate chunk as terminal.
-	usageResult := gjson.GetBytes(rawJSON, "response.usageMetadata")
-	if !usageResult.Exists() {
-		if pendingUsage := gjson.GetBytes(rawJSON, "response.cpaUsageMetadata"); pendingUsage.Exists() {
+	if !hasUsage {
+		pendingUsage := ojson.GetBytes(rawJSON, "response.cpaUsageMetadata")
+		if !pendingUsage.IsObject() {
+			pendingUsage = ojson.GetBytes(rawJSON, "response.cpa_usage_metadata")
+		}
+		if pendingUsage.IsObject() {
 			params.PendingUsageMetadata = append(params.PendingUsageMetadata[:0], pendingUsage.Raw...)
 		}
-	} else {
-		template = setOpenAIUsageMetadata(template, usageResult)
 	}
 
 	// Process the main content part of the response.
-	partsResult := gjson.GetBytes(rawJSON, "response.candidates.0.content.parts")
+	hasDeltaContent := false
+	hasNonEmptyDelta := false
+	partsResult := ojson.GetBytes(rawJSON, "response.candidates.0.content.parts")
 	if partsResult.IsArray() {
 		partResults := partsResult.Array()
+		var textContent strings.Builder
+		var reasoningContent strings.Builder
+		hasTextContent := false
+		hasReasoningContent := false
+		unsupportedMedia := false
 		for i := 0; i < len(partResults); i++ {
 			partResult := partResults[i]
 			partTextResult := partResult.Get("text")
-			functionCallResult := partResult.Get("functionCall")
+			functionCallResult := translatorcommon.GeminiPartFunctionCall(partResult)
 			thoughtSignatureResult := partResult.Get("thoughtSignature")
 			if !thoughtSignatureResult.Exists() {
 				thoughtSignatureResult = partResult.Get("thought_signature")
@@ -154,7 +174,8 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 			}
 
 			hasThoughtSignature := thoughtSignatureResult.Exists() && thoughtSignatureResult.String() != ""
-			hasContentPayload := partTextResult.Exists() || functionCallResult.Exists() || inlineDataResult.Exists()
+			hasTextPayload := partTextResult.Exists() && partTextResult.String() != ""
+			hasContentPayload := hasTextPayload || functionCallResult.Exists() || inlineDataResult.Exists()
 
 			// Ignore encrypted thoughtSignature but keep any actual content in the same part.
 			if hasThoughtSignature && !hasContentPayload {
@@ -162,64 +183,74 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 			}
 
 			if partTextResult.Exists() {
-				textContent := partTextResult.String()
+				text := partTextResult.String()
+				if text != "" && len(params.ActiveToolCalls) > 0 {
+					params.SetToolInputError(errors.New("upstream Antigravity content interrupted incomplete tool arguments"))
+					return nil
+				}
 
 				// Handle text content, distinguishing between regular content and reasoning/thoughts.
 				if partResult.Get("thought").Bool() {
-					template, _ = sjson.SetBytes(template, "choices.0.delta.reasoning_content", textContent)
+					hasReasoningContent = true
+					reasoningContent.WriteString(text)
 				} else {
-					template, _ = sjson.SetBytes(template, "choices.0.delta.content", textContent)
+					hasTextContent = true
+					textContent.WriteString(text)
 				}
-				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
+				template, _ = ojson.SetBytes(template, "choices.0.delta.role", "assistant")
 			} else if functionCallResult.Exists() {
-				// Handle function call content.
-				(*param).(*convertCliResponseToOpenAIChatParams).SawToolCall = true // Persist across chunks
-				toolCallsResult := gjson.GetBytes(template, "choices.0.delta.tool_calls")
-				functionCallIndex := (*param).(*convertCliResponseToOpenAIChatParams).FunctionIndex
-				(*param).(*convertCliResponseToOpenAIChatParams).FunctionIndex++
-				if !toolCallsResult.IsArray() {
-					template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
+				call, err := params.convertToolCall(functionCallResult)
+				if err != nil {
+					params.SetToolInputError(err)
+					return nil
 				}
-
-				functionCallTemplate := []byte(`{"id": "","index": 0,"type": "function","function": {"name": "","arguments": ""}}`)
-				fcName := util.RestoreSanitizedToolName((*param).(*convertCliResponseToOpenAIChatParams).SanitizedNameMap, functionCallResult.Get("name").String())
-				fcID := strings.TrimSpace(functionCallResult.Get("id").String())
-				if fcID == "" {
-					fcID = fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1))
-				}
-				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "id", fcID)
-				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "index", functionCallIndex)
-				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.name", fcName)
-				if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-					functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.arguments", fcArgsResult.Raw)
-				}
-				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-				template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallTemplate)
-			} else if inlineDataResult.Exists() {
-				data := inlineDataResult.Get("data").String()
-				if data == "" {
+				if len(call) == 0 {
 					continue
 				}
-				mimeType := inlineDataResult.Get("mimeType").String()
-				if mimeType == "" {
-					mimeType = inlineDataResult.Get("mime_type").String()
+				hasDeltaContent = true
+				if !ojson.GetBytes(template, "choices.0.delta.tool_calls").IsArray() {
+					template, _ = ojson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
 				}
-				if mimeType == "" {
-					mimeType = "image/png"
+				template, _ = ojson.SetBytes(template, "choices.0.delta.role", "assistant")
+				template, _ = ojson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", call)
+			} else if inlineDataResult.Exists() {
+				if partResult.Get("thought").Bool() {
+					continue
+				}
+				data := inlineDataResult.Get("data").Str
+				mimeType := antigravitygemini.AntigravityResponseMediaMIMEType(inlineDataResult)
+				if data == "" || mimeType == "" {
+					unsupportedMedia = true
+					continue
 				}
 				imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
-				imagesResult := gjson.GetBytes(template, "choices.0.delta.images")
+				imagesResult := ojson.GetBytes(template, "choices.0.delta.images")
 				if !imagesResult.Exists() || !imagesResult.IsArray() {
-					template, _ = sjson.SetRawBytes(template, "choices.0.delta.images", []byte(`[]`))
+					template, _ = ojson.SetRawBytes(template, "choices.0.delta.images", []byte(`[]`))
 				}
-				imageIndex := len(gjson.GetBytes(template, "choices.0.delta.images").Array())
 				imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-				imagePayload, _ = sjson.SetBytes(imagePayload, "index", imageIndex)
-				imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
-				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-				template, _ = sjson.SetRawBytes(template, "choices.0.delta.images.-1", imagePayload)
+				imagePayload, _ = ojson.SetBytes(imagePayload, "index", params.ImageIndex)
+				params.ImageIndex++
+				imagePayload, _ = ojson.SetBytes(imagePayload, "image_url.url", imageURL)
+				hasDeltaContent = true
+				template, _ = ojson.SetBytes(template, "choices.0.delta.role", "assistant")
+				template, _ = ojson.SetRawBytes(template, "choices.0.delta.images.-1", imagePayload)
 			}
 		}
+		if hasTextContent {
+			template, _ = ojson.SetBytes(template, "choices.0.delta.content", textContent.String())
+		}
+		if hasReasoningContent {
+			template, _ = ojson.SetBytes(template, "choices.0.delta.reasoning_content", reasoningContent.String())
+		}
+		if unsupportedMedia {
+			doc := ojson.NewDoc(template)
+			translatorcommon.SetInlineMediaWarning(doc)
+			template = doc.Bytes()
+			hasDeltaContent = true
+		}
+		hasNonEmptyDelta = hasDeltaContent || textContent.Len() > 0 || reasoningContent.Len() > 0
+		hasDeltaContent = hasDeltaContent || hasTextContent || hasReasoningContent
 	}
 
 	// Determine finish_reason only on the final chunk, which upstream marks with
@@ -228,41 +259,194 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 	// across chunks and keep streaming afterwards, and finalizing early would make
 	// strict clients drop the remaining content. When upstream never sends
 	// finishReason at all, the [DONE] branch synthesizes the terminal chunk.
-	usageMetadata := gjson.GetBytes(rawJSON, "response.usageMetadata")
-	isFinalChunk := params.UpstreamFinishReason != "" && usageMetadata.Exists()
+	if params.UpstreamFinishReason != "" && hasUsage && len(params.ActiveToolCalls) > 0 {
+		// A tool explicitly marked as incomplete can have continuations after this frame.
+		params.PendingUsageMetadata = append(params.PendingUsageMetadata[:0], usageResult.Raw...)
+		hasUsage = false
+	}
+	if params.UpstreamFinishReason != "" && hasUsage {
+		params.LastUsageMetadata = strings.Clone(usageResult.Raw)
+		terminal := setOpenAIUsageMetadata(params.finishChunk(), usageResult)
+		if hasNonEmptyDelta {
+			return [][]byte{template, terminal}
+		}
+		return [][]byte{terminal}
+	}
 
-	if isFinalChunk {
-		finishReason, nativeFinishReason := resolveOpenAIFinishReason(params)
-		template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
-		template, _ = sjson.SetBytes(template, "choices.0.native_finish_reason", nativeFinishReason)
-		params.SawFinishReason = true
+	if !hasDeltaContent && !hasUsage {
+		return [][]byte{}
+	}
+	if hasUsage {
+		template = setOpenAIUsageMetadata(template, usageResult)
 	}
 
 	return [][]byte{template}
 }
 
-// hasAntigravityResponsePayload reports whether a chunk carries actual generated
-// content or token accounting. Presence alone is not enough: an envelope such as
-// `{}`, `{"response":{}}` or `{"response":{"candidates":[]}}` must not count as a
-// started stream, otherwise a keepalive or malformed event would be enough to
-// finalize a stream that produced nothing.
-func hasAntigravityResponsePayload(rawJSON []byte) bool {
-	for _, path := range []string{"response.candidates", "candidates"} {
-		if candidates := gjson.GetBytes(rawJSON, path); candidates.IsArray() && len(candidates.Array()) > 0 {
-			return true
-		}
+func (p *convertCliResponseToOpenAIChatParams) convertToolCall(fc ojson.Result) ([]byte, error) {
+	rawName := strings.TrimSpace(fc.Get("name").String())
+	id := strings.TrimSpace(translatorcommon.VertexFunctionCallID(fc))
+	args := fc.Get("args")
+	streaming := translatorcommon.IsVertexStreamingFunctionCall(fc)
+	marked := streaming || fc.Get("willContinue").Type == ojson.False || fc.Get("will_continue").Type == ojson.False
+	if rawName == "" && id == "" && !marked && (!args.IsObject() || strings.TrimSpace(args.Raw[1:len(args.Raw)-1]) == "") {
+		return nil, nil // An empty placeholder carries no continuation information.
 	}
-	// FilterSSEUsageMetadata renames non-terminal usage to cpaUsageMetadata before
-	// the translator sees it, so both spellings must be accepted.
-	for _, path := range []string{
-		"response.usageMetadata", "response.cpaUsageMetadata",
-		"usageMetadata", "cpaUsageMetadata",
-	} {
-		if usage := gjson.GetBytes(rawJSON, path); usage.IsObject() && len(usage.Map()) > 0 {
-			return true
-		}
+	activeID, active, err := p.findActiveToolCall(id, rawName, marked)
+	if err != nil {
+		return nil, err
 	}
-	return false
+	if active != nil {
+		delta, done, err := active.pushArguments(fc)
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			delete(p.ActiveToolCalls, activeID)
+		}
+		if delta == "" {
+			return nil, nil
+		}
+		call, _ := ojson.SetBytes([]byte(`{"index":0,"function":{"arguments":""}}`), "index", active.Index)
+		return translatorcommon.SetStringWithoutHTMLEscape(call, "function.arguments", delta)
+	}
+	if rawName == "" {
+		if !streaming && !args.Exists() {
+			return nil, nil // Empty placeholder, unrelated to any in-progress tool call.
+		}
+		return nil, errors.New("upstream Antigravity function arguments have no matching tool call")
+	}
+
+	name := util.RestoreSanitizedToolName(p.SanitizedNameMap, rawName)
+	if id == "" {
+		id = fmt.Sprintf("%s-%d-%d", name, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1))
+	}
+	call := []byte(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":"{}"}}`)
+	call, _ = ojson.SetBytes(call, "id", id)
+	call, _ = ojson.SetBytes(call, "index", p.FunctionIndex)
+	call, _ = ojson.SetBytes(call, "function.name", name)
+	if streaming {
+		active := &antigravityChatToolCall{RawName: rawName, Index: p.FunctionIndex}
+		delta, done, err := active.pushArguments(fc)
+		if err != nil {
+			return nil, err
+		}
+		if !done {
+			if p.ActiveToolCalls == nil {
+				p.ActiveToolCalls = make(map[string]*antigravityChatToolCall)
+			}
+			p.ActiveToolCalls[id] = active
+		}
+		call, _ = translatorcommon.SetStringWithoutHTMLEscape(call, "function.arguments", delta)
+	} else if args.IsObject() {
+		call, _ = ojson.SetBytes(call, "function.arguments", args.Raw)
+	}
+	p.FunctionIndex++
+	p.SawToolCall = true
+	return call, nil
+}
+
+func (p *convertCliResponseToOpenAIChatParams) findActiveToolCall(id, rawName string, marked bool) (string, *antigravityChatToolCall, error) {
+	if id != "" {
+		call := p.ActiveToolCalls[id]
+		if call != nil && rawName != "" && call.RawName != rawName {
+			return "", nil, errors.New("upstream Antigravity changed the name of an in-progress tool call")
+		}
+		return id, call, nil
+	}
+	if rawName != "" && !marked {
+		return "", nil, nil
+	}
+	var matchID string
+	var match *antigravityChatToolCall
+	for id, call := range p.ActiveToolCalls {
+		if rawName != "" && rawName != call.RawName {
+			continue
+		}
+		if match != nil {
+			return "", nil, errors.New("upstream Antigravity tool arguments without a call ID match multiple active calls")
+		}
+		matchID, match = id, call
+	}
+	return matchID, match, nil
+}
+
+func (c *antigravityChatToolCall) pushArguments(fc ojson.Result) (string, bool, error) {
+	args := fc.Get("args")
+	var members string
+	if args.IsObject() {
+		members = strings.TrimSpace(args.Raw[1 : len(args.Raw)-1])
+	}
+	partial := fc.Get("partialArgs")
+	if !partial.Exists() {
+		partial = fc.Get("partial_args")
+	}
+	hasPartialArgs := partial.Exists() && (!partial.IsArray() || len(partial.Array()) > 0)
+	if c.Assembler != nil || hasPartialArgs {
+		if c.ObjectOpen || c.Assembler != nil && !hasPartialArgs && args.Exists() && (!args.IsObject() || members != "") {
+			return "", false, errors.New("upstream Antigravity switched tool argument formats mid-call")
+		}
+		if c.Assembler == nil {
+			c.Assembler = translatorcommon.NewVertexPartialArgsAssembler()
+		}
+		delta, done := c.Assembler.PushFunctionCall(fc)
+		return delta, done, c.Assembler.Err()
+	}
+
+	// Ordinary args fragments are objects. Join their members into a single
+	// object so Chat clients can safely concatenate the argument deltas.
+	done := !translatorcommon.VertexFunctionCallWillContinue(fc)
+	delta := ""
+	if args.Exists() && !args.IsObject() {
+		return "", false, errors.New("upstream Antigravity tool argument fragment must be an object")
+	}
+	if members != "" {
+		prefix := "{"
+		if c.ObjectOpen {
+			prefix = ","
+		}
+		delta = prefix + members
+		c.ObjectOpen = true
+	}
+	if done {
+		if !c.ObjectOpen {
+			return "{}", true, nil
+		}
+		delta += "}"
+	}
+	return delta, done, nil
+}
+
+// FinalizeToolInput reports a truncated tool call before emitting a success terminal.
+func (p *convertCliResponseToOpenAIChatParams) FinalizeToolInput() [][]byte {
+	if p.ToolInputError() == nil && len(p.ActiveToolCalls) > 0 {
+		p.SetToolInputError(errors.New("upstream Antigravity tool call ended before complete arguments"))
+	}
+	return nil
+}
+
+// newChunk creates a stream chunk using the most recent response metadata.
+func (p *convertCliResponseToOpenAIChatParams) newChunk() []byte {
+	chunk := []byte(`{"id":"","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null},"finish_reason":null,"native_finish_reason":null}]}`)
+	chunk, _ = ojson.SetBytes(chunk, "created", p.UnixTimestamp)
+	if p.ModelVersion != "" {
+		chunk, _ = ojson.SetBytes(chunk, "model", p.ModelVersion)
+	}
+	if p.ResponseID != "" {
+		chunk, _ = ojson.SetBytes(chunk, "id", p.ResponseID)
+	}
+	return chunk
+}
+
+// finishChunk emits the terminal reason with an empty delta.
+func (p *convertCliResponseToOpenAIChatParams) finishChunk() []byte {
+	p.SawFinishReason = true
+	finishReason, nativeFinishReason := resolveOpenAIFinishReason(p)
+	chunk := p.newChunk()
+	chunk, _ = ojson.SetRawBytes(chunk, "choices.0.delta", []byte(`{}`))
+	chunk, _ = ojson.SetBytes(chunk, "choices.0.finish_reason", finishReason)
+	chunk, _ = ojson.SetBytes(chunk, "choices.0.native_finish_reason", nativeFinishReason)
+	return chunk
 }
 
 // resolveOpenAIFinishReason maps the cached upstream state to the OpenAI
@@ -273,7 +457,7 @@ func resolveOpenAIFinishReason(params *convertCliResponseToOpenAIChatParams) (fi
 	case params.SawToolCall:
 		finishReason = "tool_calls"
 	case params.UpstreamFinishReason == "MAX_TOKENS":
-		finishReason = "max_tokens"
+		finishReason = "length"
 	case isAntigravityContentFilterFinishReason(params.UpstreamFinishReason):
 		finishReason = "content_filter"
 	default:
@@ -295,22 +479,30 @@ func isAntigravityContentFilterFinishReason(reason string) bool {
 	}
 }
 
-func setOpenAIUsageMetadata(template []byte, usageResult gjson.Result) []byte {
-	cachedTokenCount := usageResult.Get("cachedContentTokenCount").Int()
-	template, _ = sjson.SetBytes(template, "usage.completion_tokens", usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int())
-	if totalTokenCountResult := usageResult.Get("totalTokenCount"); totalTokenCountResult.Exists() {
-		template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokenCountResult.Int())
+func setOpenAIUsageMetadata(template []byte, usageResult ojson.Result) []byte {
+	cachedTokenCount := antigravityUsageField(usageResult, "cachedContentTokenCount", "cached_content_token_count").Int()
+	candidatesTokenCount := antigravityUsageField(usageResult, "candidatesTokenCount", "candidates_token_count").Int()
+	thoughtsTokenCount := antigravityUsageField(usageResult, "thoughtsTokenCount", "thoughts_token_count").Int()
+	template, _ = ojson.SetBytes(template, "usage.completion_tokens", candidatesTokenCount+thoughtsTokenCount)
+	if totalTokenCountResult := antigravityUsageField(usageResult, "totalTokenCount", "total_token_count"); totalTokenCountResult.Type != ojson.Null {
+		template, _ = ojson.SetBytes(template, "usage.total_tokens", totalTokenCountResult.Int())
 	}
-	promptTokenCount := usageResult.Get("promptTokenCount").Int()
-	thoughtsTokenCount := usageResult.Get("thoughtsTokenCount").Int()
-	template, _ = sjson.SetBytes(template, "usage.prompt_tokens", promptTokenCount)
+	promptTokenCount := antigravityUsageField(usageResult, "promptTokenCount", "prompt_token_count").Int()
+	template, _ = ojson.SetBytes(template, "usage.prompt_tokens", promptTokenCount)
 	if thoughtsTokenCount > 0 {
-		template, _ = sjson.SetBytes(template, "usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)
+		template, _ = ojson.SetBytes(template, "usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)
 	}
 	if cachedTokenCount > 0 {
-		template, _ = sjson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokenCount)
+		template, _ = ojson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokenCount)
 	}
 	return template
+}
+
+func antigravityUsageField(usage ojson.Result, camel, snake string) ojson.Result {
+	if value := usage.Get(camel); value.Type != ojson.Null {
+		return value
+	}
+	return usage.Get(snake)
 }
 
 // ConvertAntigravityResponseToOpenAINonStream converts a non-streaming Antigravity response to a non-streaming OpenAI response.
@@ -326,11 +518,12 @@ func setOpenAIUsageMetadata(template []byte, usageResult gjson.Result) []byte {
 //
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
-func ConvertAntigravityResponseToOpenAINonStream(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
-	responseResult := gjson.GetBytes(rawJSON, "response")
+func ConvertAntigravityResponseToOpenAINonStream(_ context.Context, modelName string, originalRequestRawJSON, _ []byte, rawJSON []byte, _ *any) []byte {
+	responseResult := ojson.GetBytes(rawJSON, "response")
 	if responseResult.Exists() {
 		responseJSON := restoreAntigravityOpenAIFunctionNames([]byte(responseResult.Raw), originalRequestRawJSON)
-		return corechat.ConvertGeminiResponseToOpenAINonStream(ctx, modelName, originalRequestRawJSON, requestRawJSON, responseJSON, param)
+		// Antigravity restores its own aliases before invoking the Gemini converter.
+		return corechat.ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(modelName, nil, responseJSON, antigravitygemini.AntigravityResponseMediaMIMEType)
 	}
 	return []byte{}
 }
@@ -340,7 +533,7 @@ func restoreAntigravityOpenAIFunctionNames(rawJSON, originalRequestRawJSON []byt
 	if len(nameMap) == 0 {
 		return rawJSON
 	}
-	candidates := gjson.GetBytes(rawJSON, "candidates")
+	candidates := ojson.GetBytes(rawJSON, "candidates")
 	for candidateIndex, candidate := range candidates.Array() {
 		for partIndex, part := range candidate.Get("content.parts").Array() {
 			for _, field := range []string{"functionCall", "functionResponse"} {
@@ -350,11 +543,11 @@ func restoreAntigravityOpenAIFunctionNames(rawJSON, originalRequestRawJSON []byt
 					continue
 				}
 				restoredName := util.RestoreSanitizedToolName(nameMap, name)
-				if nameResult.Type == gjson.String && restoredName == name {
+				if nameResult.Type == ojson.String && restoredName == name {
 					continue
 				}
 				path := fmt.Sprintf("candidates.%d.content.parts.%d.%s.name", candidateIndex, partIndex, field)
-				rawJSON, _ = sjson.SetBytes(rawJSON, path, restoredName)
+				rawJSON, _ = ojson.SetBytes(rawJSON, path, restoredName)
 			}
 		}
 	}

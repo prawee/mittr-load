@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +14,7 @@ import (
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
 	"ccLoad/internal/testutil"
+	"ccLoad/internal/thinktag"
 	"ccLoad/internal/util"
 
 	"github.com/bytedance/sonic"
@@ -21,11 +22,11 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// HandleChannelChat 对话端点：流式上游实时透传，非流式上游归一化为前端 SSE。
-// POST /admin/channels/:id/chat
-// 请求体与 /test 完全一致，stream=false 时上游走非流式请求。
-// 响应始终为 text/event-stream，每条事件包含 delta 文本，结束时发送 [DONE]。
-// 错误时发送 data: {"error":"..."} 事件。
+/**
+ * @brief 渠道对话端点，将流式或非流式上游响应归一化为前端 SSE。
+ * @param c POST /admin/channels/:id/chat 上下文，请求体与 /test 一致。
+ * @note stream=false 时上游走非流式请求；前端接收 delta、[DONE] 或 error 事件，并保存检测日志。
+ */
 func (s *Server) HandleChannelChat(c *gin.Context) {
 	id, err := ParseInt64Param(c, "id")
 	if err != nil {
@@ -55,7 +56,7 @@ func (s *Server) HandleChannelChat(c *gin.Context) {
 	}
 
 	persistedCfg := cfg
-	cfg, err = s.selectChannelTestModel(cfg, &testReq, false)
+	cfg, err = s.selectChannelTestModel(cfg, &testReq)
 	if err != nil {
 		writeChatErrorEvent(c, err.Error())
 		return
@@ -121,10 +122,12 @@ func (s *Server) HandleChannelChat(c *gin.Context) {
 			cfg, configuredURLAt(cfg, entry.idx, entry.url), clientProtocol,
 		)
 		if len(upstreamProtocols) == 0 {
-			lastResult = map[string]any{
-				"success":  false,
-				"error":    fmt.Sprintf("URL 不支持当前协议 %s", clientProtocol),
-				"base_url": entry.url,
+			if lastResult == nil {
+				lastResult = map[string]any{
+					"success":  false,
+					"error":    fmt.Sprintf("URL 不支持当前协议 %s", clientProtocol),
+					"base_url": entry.url,
+				}
 			}
 			continue
 		}
@@ -151,7 +154,7 @@ func (s *Server) HandleChannelChat(c *gin.Context) {
 				return
 			}
 			lastResult = attempt.result
-			if !isChannelTestProtocolEndpointMissing(cfg, lastResult) {
+			if (cfg.UsesZAIOAuth() && testReq.ZAI.Trial) || !isChannelTestProtocolEndpointMissing(cfg, lastResult) {
 				break
 			}
 			capabilityExhausted = protocolIdx == len(upstreamProtocols)-1
@@ -177,11 +180,14 @@ func (s *Server) HandleChannelChat(c *gin.Context) {
 		if !hasNextURL {
 			break
 		}
+		if cfg.UsesZAIOAuth() && testReq.ZAI.Trial {
+			// 体验使用固定端点，不能因协议能力回退而重复发送。
+			break
+		}
 		if capabilityExhausted && cfg.GetProtocolTransformMode() != model.ProtocolTransformModeUpstream {
 			continue
 		}
-
-		continueFallback, shouldCooldown := shouldFallbackToNextURL(lastResult)
+		continueFallback, shouldCooldown := shouldFallbackToNextURL(cfg, lastResult)
 		if shouldCooldown && selector != nil {
 			selector.CooldownURL(cfg.ID, entry.url)
 		}
@@ -192,7 +198,7 @@ func (s *Server) HandleChannelChat(c *gin.Context) {
 
 	if lastResult != nil {
 		writeChatErrorEvent(c, chatErrorMessageFromResult(lastResult))
-		if capacity, _ := lastResult["antigravity_model_capacity"].(bool); capacity {
+		if capacity, _ := lastResult["antigravity_model_capacity"].(bool); capacity || (cfg.UsesZAIOAuth() && testReq.ZAI.Trial) {
 			lastResult = s.applyChannelTestResultCooldown(
 				c.Request.Context(), cfg, keySelection.keyIndex, &testReq,
 				keySelection.updatePersistedCooldown, lastResult,
@@ -213,7 +219,9 @@ type chatURLAttemptResult struct {
 	streamResult *chatStreamResult
 }
 
-// chatStreamResult collects timing and usage from a chat stream for the summary event.
+/**
+ * @brief 保存聊天展示用量、真实 SDK 用量与请求时序。
+ */
 type chatStreamResult struct {
 	start            time.Time
 	firstContentTime time.Time
@@ -226,16 +234,26 @@ type chatStreamResult struct {
 	capacityRetries  int
 	errorResult      map[string]any
 	debugData        *model.DebugLogEntry
+	forwarded        *fwResult ///< Cursor 的真实转发用量；nil 表示尚未发送或提前失败。
 
 	// requestedServiceTier 是上游请求体声明的计费档位，与上游回显合并后参与计费。
 	requestedServiceTier string
 }
 
-// costUSD 与非流式测试、代理同一口径计算本次流式测试成本；ok=false 表示无可计费用量。
+/**
+ * @brief 按真实上游用量计算聊天成本，Cursor 的客户端估算不参与计费。
+ * @param testReq 已绑定渠道价格的测试请求。
+ * @return 本次聊天的标准成本。
+ * @return 存在可计费用量时为 true，否则为 false。
+ */
 func (sr *chatStreamResult) costUSD(testReq *testutil.TestChannelRequest) (float64, bool) {
 	actualModel := sr.model
 	if actualModel == "" {
 		actualModel = testReq.Model
+	}
+	if sr.upstreamProtocol == "cursor-sdk-bridge" {
+		cost, _, ok := channelTestCostFromUsage(testReq, actualModel, sr.requestedServiceTier, sr.forwarded)
+		return cost, ok
 	}
 	return channelTestCostUSD(testReq, actualModel, sr.requestedServiceTier, sr.usageParser)
 }
@@ -263,11 +281,6 @@ func chatSummaryEventChunk(sr *chatStreamResult, testReq *testutil.TestChannelRe
 		summary["cache_read"] = cacheRead
 		summary["cache_create"] = cacheCreation
 
-		if output > 0 && durationMs > 0 {
-			speed := float64(output) / (float64(durationMs) / 1000.0)
-			summary["speed"] = math.Round(speed*10) / 10
-		}
-
 		if cost, ok := sr.costUSD(testReq); ok {
 			summary["cost_usd"] = cost
 		}
@@ -280,10 +293,16 @@ func chatSummaryEventChunk(sr *chatStreamResult, testReq *testutil.TestChannelRe
 	return []byte("data: " + string(jsonBytes) + "\n\n")
 }
 
-// streamCursorChannelChat keeps the admin chat endpoint on the same SDK path
-// as normal Cursor proxy requests. Cursor's configured URL is a control-plane
-// address, not an OpenAI/Anthropic chat endpoint, so HTTP forwarding it can
-// only produce a misleading 404.
+/**
+ * @brief 通过 SDK 执行 Cursor 管理聊天，展示响应用量并单独记录真实消费。
+ * @param c 管理聊天的 HTTP 上下文。
+ * @param persistedCfg 用于写日志的持久化渠道。
+ * @param cfg 实际执行的渠道和凭证快照。
+ * @param keySelection 当前测试凭证及计费倍率。
+ * @param testReq 已绑定价格的管理聊天请求。
+ * @param originalModel 重定向前的请求模型。
+ * @param clientProtocol 客户端协议，用于解码展示 SSE。
+ */
 func (s *Server) streamCursorChannelChat(
 	c *gin.Context,
 	persistedCfg, cfg *model.Config,
@@ -368,7 +387,7 @@ func (s *Server) streamCursorChannelChat(
 	writer := &cursorChatResponseWriter{
 		c:     c,
 		usage: sr.usageParser,
-		state: &chatFrontendStreamState{},
+		state: &thinktag.Parser{},
 		onOutput: func() {
 			if sr.firstContentTime.IsZero() {
 				sr.firstContentTime = time.Now()
@@ -385,6 +404,11 @@ func (s *Server) streamCursorChannelChat(
 		skipProxyLog:   true,
 	}
 	result, forwardErr := s.forwardCursorAgent(c.Request.Context(), cfg, credential, proxyReq, writer)
+	finalChunks := chatChunksFromTextParts(writer.state.Flush())
+	if chatFrontendChunksHaveVisibleContent(finalChunks) {
+		writer.onOutput()
+	}
+	writeChatFrontendChunks(c, finalChunks...)
 	sr.debugData = proxyReq.debugData
 	if forwardErr != nil {
 		fail(http.StatusBadGateway, forwardErr.Error())
@@ -394,6 +418,7 @@ func (s *Server) streamCursorChannelChat(
 		fail(http.StatusBadGateway, "Cursor SDK Bridge 未返回结果")
 		return
 	}
+	sr.forwarded = result.forwarded
 	sr.statusCode = result.status
 	if result.status < http.StatusOK || result.status >= http.StatusMultipleChoices || !result.succeeded {
 		message := extractChatUpstreamError(result.status, result.body)
@@ -418,12 +443,13 @@ func (s *Server) streamCursorChannelChat(
 	s.writeChatStreamLog(c, persistedCfg, &attemptReq, keySelection, sr, originalModel)
 }
 
-// cursorChatResponseWriter converts the client-protocol SSE produced by
-// forwardCursorAgent into the small event contract consumed by model-test.js.
+/**
+ * @brief 将 Cursor 客户端协议 SSE 转为管理聊天使用的正文、思考和终态事件。
+ */
 type cursorChatResponseWriter struct {
 	c        *gin.Context
 	usage    *sseUsageParser
-	state    *chatFrontendStreamState
+	state    *thinktag.Parser ///< 当前响应独占的跨分片思考标签解析状态。
 	onOutput func()
 }
 
@@ -464,6 +490,19 @@ func (w *cursorChatResponseWriter) Unwrap() http.ResponseWriter {
 	return w.c.Writer
 }
 
+/**
+ * @brief 对指定 URL 执行一次聊天请求，保留真实套餐身份用于外层处理。
+ * @param c 管理聊天请求及事件输出上下文。
+ * @param cfg 待检测的渠道配置。
+ * @param keySelection 本次认证材料及持久化冷却目标。
+ * @param testReq 检测参数，会回传实际套餐标记。
+ * @param clientProtocol 聊天输入协议。
+ * @param upstreamProtocol 本次上游协议。
+ * @param selectedURL 已选定的上游地址。
+ * @param originalModel 原始路由模型名。
+ * @return 本次尝试结果；handled 为 true 时已输出响应，不再回退。
+ * @note 发送聊天事件并清理本次超时和响应体。
+ */
 func (s *Server) streamChatWithURLForProtocol(
 	c *gin.Context,
 	cfg *model.Config,
@@ -473,10 +512,13 @@ func (s *Server) streamChatWithURLForProtocol(
 	originalModel string,
 ) (out chatURLAttemptResult) {
 	attemptReq := *testReq
+	callerReq := testReq
+	attemptReq.ZAI = testutil.ZAITestOutcome{}
 	selected, _ := s.firstModelRow(cfg, originalModel)
 	attemptReq.Model = s.resolveFinalUpstreamModel(cfg, selected, upstreamProtocol)
 	testReq = &attemptReq
 	defer func() {
+		callerReq.ZAI = attemptReq.ZAI
 		out.actualModel = attemptReq.Model
 		if out.result == nil {
 			return
@@ -484,7 +526,7 @@ func (s *Server) streamChatWithURLForProtocol(
 		out.result["client_protocol"] = clientProtocol
 		out.result["upstream_protocol"] = upstreamProtocol
 		out.result["actual_model"] = attemptReq.Model
-		markOpenCodeProtocolCapabilityMissing(cfg, selectedURL, out.result)
+		markChannelTestProtocolCapabilityMissing(cfg, selectedURL, out.result)
 	}()
 
 	req, requestPlan, cancel, err := s.buildTestUpstreamRequestForProtocol(
@@ -506,6 +548,7 @@ func (s *Server) streamChatWithURLForProtocol(
 
 	start := time.Now()
 	resp, err := s.doUpstreamRequest(cfg, req)
+	s.syncZAIChannelTestRequest(cfg, requestPlan, req, resp, testReq, err)
 	if err != nil {
 		result := chatRequestErrorResult(start, testReq, requestPlan.timeout, err)
 		if requestThinking != "" {
@@ -579,6 +622,9 @@ func (s *Server) streamChatWithURLForProtocol(
 	}
 
 	var streamErr error
+	if requestPlan.upstreamProtocol == util.ProtocolGemini && !requestPlan.antigravityOAuth {
+		resp.Body = terminateAntigravitySSE(resp.Body)
+	}
 	if clientProtocol == requestPlan.upstreamProtocol && !requestPlan.antigravityOAuth {
 		// 原生协议：直接透传 SSE，提取 delta 文本
 		streamErr = streamChatNativeWithFirstContent(c, resp.Body, markFirstContent, sr)
@@ -595,6 +641,9 @@ func (s *Server) streamChatWithURLForProtocol(
 		writeChatErrorEvent(c, chatErrorMessageFromResult(result))
 	} else if errorEvent := sr.usageParser.GetLastError(); len(errorEvent) > 0 {
 		sr.errorResult = chatSSEErrorResult(start, resp.StatusCode, errorEvent)
+		if applyGeminiTestSSEError(sr.errorResult, sr.usageParser, resp.StatusCode) {
+			writeChatErrorEvent(c, chatErrorMessageFromResult(sr.errorResult))
+		}
 	}
 
 	// Write summary event after stream ends
@@ -630,6 +679,14 @@ func chatSSEErrorResult(start time.Time, upstreamStatus int, errorEvent []byte) 
 	}
 }
 
+/**
+ * @brief 归一化聊天网络错误，体验传输失败保留分类、取消不冷却。
+ * @param start 请求开始时间，用于计算耗时。
+ * @param testReq 检测参数及套餐标记，允许 nil。
+ * @param timeout 协议超时状态，允许 nil。
+ * @param err 实际请求错误，必须非 nil。
+ * @return 统一的网络、限流、取消或超时结果，不写入冷却。
+ */
 func chatRequestErrorResult(start time.Time, testReq *testutil.TestChannelRequest, timeout *channelTestTimeout, err error) map[string]any {
 	isStream := testReq != nil && testReq.Stream
 
@@ -682,6 +739,7 @@ func chatRequestErrorResult(start time.Time, testReq *testutil.TestChannelReques
 	if statusCode > 0 {
 		result["status_code"] = statusCode
 	}
+	annotateZAITrialTestError(result, testReq, err)
 	return result
 }
 
@@ -698,6 +756,21 @@ func chatErrorMessageFromResult(result map[string]any) string {
 	return "渠道测试失败"
 }
 
+/**
+ * @brief 将非流式结果输出为聊天事件，体验结果同步更新对应模型冷却。
+ * @param c 聊天事件输出上下文。
+ * @param resp 待读取的上游响应。
+ * @param requestPlan 响应解析、超时及调试计划。
+ * @param testReq 检测参数及实际套餐标记。
+ * @param contentType 响应媒体类型。
+ * @param start 请求开始时间，用于计算耗时。
+ * @param cfg 待检测的渠道配置。
+ * @param keySelection 本次认证材料及持久化冷却目标。
+ * @param requestThinking 请求的思考等级。
+ * @param originalModel 原始路由模型名。
+ * @return 是否成功取得可显示文本；错误或空内容时为 false。
+ * @note 读取响应体、输出事件并记录日志，Trial 失败可写模型冷却；响应体由调用方关闭。
+ */
 func (s *Server) streamChatNonStreamResponse(
 	c *gin.Context,
 	resp *http.Response,
@@ -712,6 +785,10 @@ func (s *Server) streamChatNonStreamResponse(
 ) bool {
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if cfg.UsesZAIOAuth() && testReq.ZAI.Trial {
+			failure := chatRequestErrorResult(start, testReq, requestPlan.timeout, err)
+			s.applyChannelTestResultCooldown(c.Request.Context(), cfg, keySelection.keyIndex, testReq, keySelection.updatePersistedCooldown, failure)
+		}
 		errorMsg := "读取响应失败: " + err.Error()
 		if _, timeoutMsg, ok := s.describeChannelTestTimeoutError(start, testReq, requestPlan.timeout, err); ok {
 			errorMsg = timeoutMsg
@@ -731,6 +808,9 @@ func (s *Server) streamChatNonStreamResponse(
 		result["thinking_effort"] = requestThinking
 	}
 	result = s.parseTestNonStreamResponse(c.Request.Context(), requestPlan, testReq, resp, contentType, start, respBody, result)
+	if cfg.UsesZAIOAuth() && testReq.ZAI.Trial {
+		result = s.applyChannelTestResultCooldown(c.Request.Context(), cfg, keySelection.keyIndex, testReq, keySelection.updatePersistedCooldown, result)
+	}
 	result = attachTestDebugData(requestPlan, resp, result)
 	succeeded, _ := result["success"].(bool)
 	responseText, _ := result["response_text"].(string)
@@ -748,6 +828,11 @@ func (s *Server) streamChatNonStreamResponse(
 	return succeeded
 }
 
+/**
+ * @brief 将完整聊天响应拆成前端正文、思考和终态事件，保留末尾未闭合的标签片段。
+ * @param c 管理聊天请求上下文。
+ * @param result 已解析的上游响应；失败时仅输出错误事件。
+ */
 func writeChatNonStreamResult(c *gin.Context, result map[string]any) {
 	if success, ok := result["success"].(bool); ok && !success {
 		msg, _ := result["error"].(string)
@@ -768,8 +853,9 @@ func writeChatNonStreamResult(c *gin.Context, result map[string]any) {
 		return
 	}
 
-	state := &chatFrontendStreamState{}
-	writeChatFrontendChunks(c, chatChunksFromTextDelta(responseText, state)...)
+	state := &thinktag.Parser{}
+	writeChatFrontendChunks(c, chatChunksFromTextParts(state.Push(responseText))...)
+	writeChatFrontendChunks(c, chatChunksFromTextParts(state.Flush())...)
 	writeChatFrontendChunks(c, chatDoneEventChunk())
 }
 
@@ -805,15 +891,6 @@ func writeChatNonStreamSummary(c *gin.Context, result map[string]any) {
 	if v, ok := result["cost_usd"]; ok {
 		summary["cost_usd"] = v
 	}
-	durationMs, _ := result["duration_ms"].(int64)
-	outputTokens := 0
-	if usage, ok := result["usage"].(map[string]any); ok {
-		outputTokens = usageInt(usage, "output_tokens")
-	}
-	if outputTokens > 0 && durationMs > 0 {
-		speed := float64(outputTokens) / (float64(durationMs) / 1000.0)
-		summary["speed"] = math.Round(speed*10) / 10
-	}
 
 	jsonBytes, err := sonic.Marshal(map[string]any{"summary": summary})
 	if err != nil {
@@ -822,6 +899,15 @@ func writeChatNonStreamSummary(c *gin.Context, result map[string]any) {
 	writeChatFrontendChunks(c, []byte("data: "+string(jsonBytes)+"\n\n"))
 }
 
+/**
+ * @brief 持久化管理聊天日志，Cursor 使用真实消费并独立保存展示估算。
+ * @param c 管理聊天 HTTP 上下文。
+ * @param cfg 日志所属的持久化渠道。
+ * @param testReq 已绑定模型价格的测试请求。
+ * @param keySelection 当前凭证及成本倍率。
+ * @param sr 已收集的聊天结果；nil 时不写日志。
+ * @param originalModel 重定向前的请求模型。
+ */
 func (s *Server) writeChatStreamLog(c *gin.Context, cfg *model.Config, testReq *testutil.TestChannelRequest, keySelection channelTestKeySelection, sr *chatStreamResult, originalModel string) {
 	if sr == nil {
 		return
@@ -844,14 +930,20 @@ func (s *Server) writeChatStreamLog(c *gin.Context, cfg *model.Config, testReq *
 	}
 	result["client_protocol"] = sr.clientProtocol
 	result["upstream_protocol"] = sr.upstreamProtocol
+	if cfg.UsesZAIOAuth() && testReq.ZAI.Trial {
+		result = s.applyChannelTestResultCooldown(c.Request.Context(), cfg, keySelection.keyIndex, testReq, keySelection.updatePersistedCooldown, result)
+	}
 	annotateChannelTestCapacityRetries(result, sr.capacityRetries)
 	if !sr.firstContentTime.IsZero() {
 		result["first_byte_duration_ms"] = sr.firstContentTime.Sub(sr.start).Milliseconds()
 	}
-	if sr.usageParser != nil {
+	if sr.upstreamProtocol == "cursor-sdk-bridge" {
+		populateCursorTestUsageAndCost(result, testReq, sr.requestedServiceTier, sr.forwarded)
+	} else if sr.usageParser != nil {
 		input, output, cacheRead, cacheCreation := sr.usageParser.GetUsage()
 		result["codex_has_credits"] = sr.usageParser.GetCodexHasCredits()
 		cache5m, cache1h, _ := sr.usageParser.GetCacheBreakdown()
+		cache30m, cache12h := sr.usageParser.GetOpenAICacheBreakdown()
 		reasoningTokens := sr.usageParser.GetReasoningTokens()
 		if input+output+cacheRead+cacheCreation+reasoningTokens > 0 {
 			result["usage"] = map[string]any{
@@ -859,6 +951,7 @@ func (s *Server) writeChatStreamLog(c *gin.Context, cfg *model.Config, testReq *
 				"reasoning_tokens":        reasoningTokens,
 				"cache_read_input_tokens": cacheRead, "cache_creation_input_tokens": cacheCreation,
 				"cache_5m_input_tokens": cache5m, "cache_1h_input_tokens": cache1h,
+				"cache_30m_input_tokens": cache30m, "cache_12h_input_tokens": cache12h,
 			}
 		}
 		if cost, ok := sr.costUSD(testReq); ok {
@@ -879,10 +972,18 @@ func (s *Server) writeChatStreamLog(c *gin.Context, cfg *model.Config, testReq *
 	s.persistDetectionLog(c.Request.Context(), detectionLogFromResult(cfg, model.LogSourceManualChat, logModel, model.RoutingModelName(actualModel), keySelection, c.ClientIP(), logThinking, result))
 }
 
-// streamChatNativeWithFirstContent 原生协议时把上游 SSE 实时透传给前端（提取 delta 文本）。
+/**
+ * @brief 将原生上游 SSE 归一化为前端事件，结束或中断时排空标签解析缓冲。
+ * @param c 管理聊天请求上下文。
+ * @param body 原生协议的上游 SSE 响应。
+ * @param onFirstContent 输出可见正文或思考时调用；nil 时不通知。
+ * @param sr 用量收集状态；nil 时不收集。
+ * @return 读取、取消或写入失败时返回相应错误；正常 EOF 返回 nil。
+ */
 func streamChatNativeWithFirstContent(c *gin.Context, body io.Reader, onFirstContent func(), sr *chatStreamResult) error {
-	frontendState := &chatFrontendStreamState{}
-	return streamTransformSSEEvents(c.Request.Context(), body, c.Writer,
+	frontendState := &thinktag.Parser{}
+	hasGeminiError := func() bool { return sr != nil && sr.usageParser != nil && sr.usageParser.geminiErrorStatus != 0 }
+	streamErr := streamTransformSSEEventsUntil(c.Request.Context(), body, c.Writer,
 		func(rawEvent []byte) error {
 			// Feed raw SSE bytes to usage parser as side-channel
 			if sr != nil && sr.usageParser != nil {
@@ -891,27 +992,51 @@ func streamChatNativeWithFirstContent(c *gin.Context, body io.Reader, onFirstCon
 			return nil
 		},
 		func(rawEvent []byte) ([][]byte, error) {
+			if hasGeminiError() {
+				return nil, nil
+			}
 			chunks := chatFrontendChunksFromSSEEventWithState(rawEvent, frontendState)
 			if chatFrontendChunksHaveVisibleContent(chunks) && onFirstContent != nil {
 				onFirstContent()
 			}
 			return chunks, nil
 		},
+		hasGeminiError,
 	)
+	chunks := chatChunksFromTextParts(frontendState.Flush())
+	if chatFrontendChunksHaveVisibleContent(chunks) && onFirstContent != nil {
+		onFirstContent()
+	}
+	flushErr := writeSSEChunks(c.Writer, chunks)
+	if streamErr != nil {
+		return streamErr
+	}
+	return flushErr
 }
 
-// streamChatTranslated 协议转换时：翻译 SSE 事件后再提取 delta 写给前端。
+/**
+ * @brief 将转换后的上游 SSE 归一化为前端事件，结束或中断时排空标签解析缓冲。
+ * @param c 管理聊天请求上下文。
+ * @param resp 待转换的上游响应。
+ * @param requestPlan 上游与客户端协议及调试捕获配置。
+ * @param testReq 当前测试请求及模型。
+ * @param s 提供协议转换注册表的服务实例。
+ * @param onFirstContent 输出可见正文或思考时调用；nil 时不通知。
+ * @param sr 用量收集状态；nil 时不收集。
+ * @return 读取、转换、取消或写入失败时返回相应错误；正常 EOF 返回 nil。
+ */
 func streamChatTranslated(c *gin.Context, resp *http.Response, requestPlan *channelTestRequestPlan, testReq *testutil.TestChannelRequest, s *Server, onFirstContent func(), sr *chatStreamResult) error {
 	var state any
-	frontendState := &chatFrontendStreamState{}
-	ctx := c.Request.Context()
+	frontendState := &thinktag.Parser{}
+	ctx := requestPlan.anthropicTranslation.apply(c.Request.Context())
 	requestPlan.debugCapture.captureTranslatedResponseMeta(resp.StatusCode, resp.Header)
 
 	src := resp.Body
 	if requestPlan.antigravityOAuth {
 		src = terminateAntigravitySSE(src)
 	}
-	return streamTransformSSEEvents(ctx, src, c.Writer,
+	hasGeminiError := func() bool { return sr != nil && sr.usageParser != nil && sr.usageParser.geminiErrorStatus != 0 }
+	streamErr := streamTransformSSEEventsUntil(ctx, src, c.Writer,
 		func(rawEvent []byte) error {
 			parserEvent := rawEvent
 			if requestPlan.antigravityOAuth {
@@ -927,6 +1052,9 @@ func streamChatTranslated(c *gin.Context, resp *http.Response, requestPlan *chan
 			return nil
 		},
 		func(rawEvent []byte) ([][]byte, error) {
+			if hasGeminiError() {
+				return nil, nil
+			}
 			translatedRequestBody := requestPlan.requestBody
 			if requestPlan.antigravityOAuth {
 				// 与代理链路一致：后端错误帧只交给 usage parser，不进转换器。
@@ -968,19 +1096,26 @@ func streamChatTranslated(c *gin.Context, resp *http.Response, requestPlan *chan
 			}
 			return chunks, nil
 		},
+		hasGeminiError,
 	)
+	chunks := chatChunksFromTextParts(frontendState.Flush())
+	if chatFrontendChunksHaveVisibleContent(chunks) && onFirstContent != nil {
+		onFirstContent()
+	}
+	flushErr := writeSSEChunks(c.Writer, chunks)
+	if streamErr != nil {
+		return streamErr
+	}
+	return flushErr
 }
 
-type chatFrontendStreamState struct {
-	thinkTagOpen bool
-}
-
-type chatTextDeltaPart struct {
-	kind string
-	text string
-}
-
-func chatFrontendChunksFromSSEEventWithState(rawEvent []byte, state *chatFrontendStreamState) [][]byte {
+/**
+ * @brief 提取前端增量事件，跨 SSE 事件保留标签状态，在终态或错误前排空残留文本。
+ * @param rawEvent 一个上游 SSE 事件。
+ * @param state 当前响应专用的标签解析器。
+ * @return 按原始顺序排列的前端事件；无可显示增量时为空。
+ */
+func chatFrontendChunksFromSSEEventWithState(rawEvent []byte, state *thinktag.Parser) [][]byte {
 	lines := strings.Split(string(rawEvent), "\n")
 	chunks := make([][]byte, 0, 1)
 	for _, line := range lines {
@@ -993,6 +1128,7 @@ func chatFrontendChunksFromSSEEventWithState(rawEvent []byte, state *chatFronten
 			continue
 		}
 		if payload == "[DONE]" {
+			chunks = append(chunks, chatChunksFromTextParts(state.Flush())...)
 			chunks = append(chunks, chatDoneEventChunk())
 			continue
 		}
@@ -1001,15 +1137,39 @@ func chatFrontendChunksFromSSEEventWithState(rawEvent []byte, state *chatFronten
 		if err := sonic.Unmarshal([]byte(payload), &obj); err != nil {
 			continue
 		}
-		if thinking := extractSSEThinkingDelta(obj); thinking != "" {
-			chunks = append(chunks, chatThinkingEventChunk(thinking))
-			continue
+		if candidates, ok := obj["candidates"].([]any); ok && len(candidates) > 0 {
+			candidate, _ := candidates[0].(map[string]any)
+			content, _ := candidate["content"].(map[string]any)
+			parts, _ := content["parts"].([]any)
+			for _, value := range parts {
+				part, _ := value.(map[string]any)
+				if _, toolCall := part["functionCall"]; toolCall {
+					chunks = append(chunks, chatChunksFromTextParts(state.Flush())...)
+				}
+				text, _ := part["text"].(string)
+				if thought, _ := part["thought"].(bool); thought {
+					if text != "" {
+						chunks = append(chunks, chatChunksFromTextParts(state.Flush())...)
+						chunks = append(chunks, chatThinkingEventChunk(text))
+					}
+				} else {
+					chunks = append(chunks, chatChunksFromTextParts(state.Push(text))...)
+				}
+			}
+		} else {
+			if thinking := extractSSEThinkingDelta(obj); thinking != "" {
+				chunks = append(chunks, chatChunksFromTextParts(state.Flush())...)
+				chunks = append(chunks, chatThinkingEventChunk(thinking))
+			}
+			if delta := extractSSEDeltaText(obj); delta != "" {
+				chunks = append(chunks, chatChunksFromTextParts(state.Push(delta))...)
+			}
 		}
-		if delta := extractSSEDeltaText(obj); delta != "" {
-			chunks = append(chunks, chatChunksFromTextDelta(delta, state)...)
-			continue
+		if isChatContentBoundary(obj) {
+			chunks = append(chunks, chatChunksFromTextParts(state.Flush())...)
 		}
 		if isChatStopEvent(obj) {
+			chunks = append(chunks, chatChunksFromTextParts(state.Flush())...)
 			chunks = append(chunks, chatDoneEventChunk())
 			continue
 		}
@@ -1017,23 +1177,51 @@ func chatFrontendChunksFromSSEEventWithState(rawEvent []byte, state *chatFronten
 			if errMsg == "" {
 				errMsg = "上游返回错误"
 			}
+			chunks = append(chunks, chatChunksFromTextParts(state.Flush())...)
 			chunks = append(chunks, chatErrorEventChunk(errMsg))
 		}
 	}
 	return chunks
 }
 
-func chatFrontendChunksHaveVisibleContent(chunks [][]byte) bool {
-	for _, chunk := range chunks {
-		if chatFrontendChunkHasVisibleContent(chunk) {
+/**
+ * @brief 识别隔断连续正文的工具调用、内容块结束与 Responses 消息结束事件。
+ * @param obj 已解析的单个上游 SSE 事件。
+ * @return 当前事件结束连续文本段时为 true；普通文本增量为 false。
+ */
+func isChatContentBoundary(obj map[string]any) bool {
+	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
+		choice, _ := choices[0].(map[string]any)
+		delta, _ := choice["delta"].(map[string]any)
+		if calls, _ := delta["tool_calls"].([]any); len(calls) > 0 {
 			return true
 		}
+	}
+	typ, _ := obj["type"].(string)
+	switch typ {
+	case "content_block_start":
+		block, _ := obj["content_block"].(map[string]any)
+		return block["type"] == "tool_use"
+	case "content_block_delta":
+		delta, _ := obj["delta"].(map[string]any)
+		return delta["type"] == "input_json_delta"
+	case "content_block_stop":
+		return true
+	case "response.output_item.added", "response.output_item.done":
+		item, _ := obj["item"].(map[string]any)
+		return item["type"] == "function_call" || item["type"] == "custom_tool_call" || (typ == "response.output_item.done" && item["type"] == "message")
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+		return true
 	}
 	return false
 }
 
+func chatFrontendChunksHaveVisibleContent(chunks [][]byte) bool {
+	return slices.ContainsFunc(chunks, chatFrontendChunkHasVisibleContent)
+}
+
 func chatFrontendChunkHasVisibleContent(chunk []byte) bool {
-	for _, line := range strings.Split(string(chunk), "\n") {
+	for line := range strings.SplitSeq(string(chunk), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "data:") {
 			continue
@@ -1056,100 +1244,21 @@ func chatFrontendChunkHasVisibleContent(chunk []byte) bool {
 	return false
 }
 
-func chatChunksFromTextDelta(delta string, state *chatFrontendStreamState) [][]byte {
-	chunks := make([][]byte, 0, 1)
-	for _, part := range splitChatTextDeltaParts(delta, state) {
-		if part.kind == "thinking" {
-			chunks = appendNonEmptyThinkingChunk(chunks, part.text)
+/**
+ * @brief 将已分离且非空的正文与思考片段编码为前端 SSE。
+ * @param parts 按原始顺序排列的标签解析结果。
+ * @return 对应的正文或思考事件；parts 为空时返回空切片。
+ */
+func chatChunksFromTextParts(parts []thinktag.Part) [][]byte {
+	chunks := make([][]byte, 0, len(parts))
+	for _, part := range parts {
+		if part.Thinking {
+			chunks = append(chunks, chatThinkingEventChunk(part.Text))
 		} else {
-			chunks = appendNonEmptyDeltaChunk(chunks, part.text)
+			chunks = append(chunks, chatDeltaEventChunk(part.Text))
 		}
 	}
 	return chunks
-}
-
-func splitChatTextDeltaParts(delta string, state *chatFrontendStreamState) []chatTextDeltaPart {
-	if state == nil {
-		if thinking, text := splitThinkTaggedText(delta); thinking != "" {
-			parts := []chatTextDeltaPart{{kind: "thinking", text: thinking}}
-			if text != "" {
-				parts = append(parts, chatTextDeltaPart{kind: "text", text: text})
-			}
-			return parts
-		}
-		return []chatTextDeltaPart{{kind: "text", text: delta}}
-	}
-
-	parts := make([]chatTextDeltaPart, 0, 1)
-	remaining := delta
-	for remaining != "" {
-		if state.thinkTagOpen {
-			closeIdx, closeLen := findThinkCloseTag(remaining)
-			if closeIdx < 0 {
-				parts = appendNonEmptyChatTextPart(parts, "thinking", remaining)
-				return parts
-			}
-			parts = appendNonEmptyChatTextPart(parts, "thinking", remaining[:closeIdx])
-			remaining = remaining[closeIdx+closeLen:]
-			state.thinkTagOpen = false
-			continue
-		}
-
-		openIdx, openLen := findThinkOpenTag(remaining)
-		if openIdx < 0 {
-			parts = appendNonEmptyChatTextPart(parts, "text", remaining)
-			return parts
-		}
-		parts = appendNonEmptyChatTextPart(parts, "text", remaining[:openIdx])
-		remaining = remaining[openIdx+openLen:]
-		state.thinkTagOpen = true
-	}
-	return parts
-}
-
-func appendNonEmptyChatTextPart(parts []chatTextDeltaPart, kind, text string) []chatTextDeltaPart {
-	if text == "" {
-		return parts
-	}
-	return append(parts, chatTextDeltaPart{kind: kind, text: text})
-}
-
-func appendNonEmptyThinkingChunk(chunks [][]byte, text string) [][]byte {
-	if text == "" {
-		return chunks
-	}
-	return append(chunks, chatThinkingEventChunk(text))
-}
-
-func appendNonEmptyDeltaChunk(chunks [][]byte, text string) [][]byte {
-	if text == "" {
-		return chunks
-	}
-	return append(chunks, chatDeltaEventChunk(text))
-}
-
-func findThinkOpenTag(text string) (idx int, length int) {
-	return findFirstTag(text, []string{"<think>", "<thinking>"})
-}
-
-func findThinkCloseTag(text string) (idx int, length int) {
-	return findFirstTag(text, []string{"</think>", "</thinking>"})
-}
-
-func findFirstTag(text string, tags []string) (idx int, length int) {
-	bestIdx := -1
-	bestLen := 0
-	for _, tag := range tags {
-		pos := strings.Index(text, tag)
-		if pos < 0 {
-			continue
-		}
-		if bestIdx < 0 || pos < bestIdx {
-			bestIdx = pos
-			bestLen = len(tag)
-		}
-	}
-	return bestIdx, bestLen
 }
 
 func extractSSEThinkingDelta(obj map[string]any) string {
@@ -1192,25 +1301,6 @@ func extractSSEThinkingDelta(obj map[string]any) string {
 		}
 	}
 	return ""
-}
-
-func splitThinkTaggedText(text string) (thinking string, answer string) {
-	trimmed := strings.TrimSpace(text)
-	for _, tag := range []string{"think", "thinking"} {
-		openTag := "<" + tag + ">"
-		closeTag := "</" + tag + ">"
-		if !strings.HasPrefix(trimmed, openTag) || !strings.Contains(trimmed, closeTag) {
-			continue
-		}
-		end := strings.Index(trimmed, closeTag)
-		if end < 0 {
-			continue
-		}
-		thinking = strings.TrimSpace(trimmed[len(openTag):end])
-		answer = strings.TrimSpace(trimmed[end+len(closeTag):])
-		return thinking, answer
-	}
-	return "", text
 }
 
 func isChatStopEvent(obj map[string]any) bool {

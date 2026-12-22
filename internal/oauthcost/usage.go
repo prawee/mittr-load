@@ -2,44 +2,41 @@ package oauthcost
 
 import (
 	"errors"
+	"maps"
 	"math"
 	"strings"
 	"time"
 )
 
+/**
+ * @brief 额度周期长度约束与跨提供商共享的用量回退容差。
+ */
 const (
 	monthlyWindowMinimumSeconds = 28 * 24 * 60 * 60
 	monthlyWindowMaximumSeconds = 31 * 24 * 60 * 60
 	maxWindowSeconds            = math.MaxInt64 / int64(time.Second)
-	// upstreamUsageRollbackEpsilon 是判定上游用量「回退」所需的最小降幅
-	// （绝对百分点，开区间）。上游用量在同一个额度周期内只会单调增加，
-	// 小数级下降一律是采样噪声：Google remaining_fraction 的浮点抖动、
-	// Codex 整数百分比的取整闪烁。真实的上游提前重置下降几十个百分点，
-	// 远高于此容差。有意取舍：已用 ≤1% 时发生的真重置（如 1.0→0）会漏检，
-	// 由本地时钟越过 reset_at 后的自然滚动兜底。
-	upstreamUsageRollbackEpsilon = 1.0
+	// 降幅按绝对百分点比较，严格超过容差才截断；同一容差也用于回退证据的低位与恢复判定。
+	// 已用 ≤0.2% 时的真实重置仍可能漏检，由周期自然滚动处理。
+	upstreamUsageRollbackEpsilon = 0.2 ///< 上游用量回退容差（百分点）。
 )
 
-// 模型族：上游同一采样里的不同额度窗口可能只覆盖部分模型，
-// 累加必须按族归属，否则一个族的消耗会污染另一个族的窗口。
+/**
+ * @brief 按上游额度窗口覆盖的模型族筛选账本成本。
+ */
 const (
 	// FamilyAll 覆盖渠道上的全部模型。
 	FamilyAll = ""
 	// FamilyGemini 只覆盖 Gemini 系列模型（Antigravity "Gemini Models" 组）。
-	FamilyGemini = "gemini"
+	FamilyGemini      = "gemini"
+	FamilyGeminiArgon = "gemini_argon" ///< Antigravity Argon 专属额度，仅计入 Gemini 4 Argon 系列。
 	// FamilyNonGemini 只覆盖非 Gemini 模型（Antigravity "Claude and GPT models" 组）。
 	FamilyNonGemini = "non_gemini"
 	// FamilySonnet 只覆盖 Claude Sonnet（Anthropic seven_day_sonnet 窗口）。
 	FamilySonnet = "sonnet"
 	// FamilyFable 只覆盖 Claude Fable（Anthropic seven_day_fable 窗口）。
-	FamilyFable = "fable"
-	// FamilySpark 只覆盖 Codex Spark（Codex codex-spark 附加额度窗口）。
-	FamilySpark = "spark"
-	// FamilyCodex 覆盖 Codex 主额度窗口，但不覆盖单独计量的 Spark。
-	FamilyCodex = "codex"
-	// FamilyCodexReserve 是 Codex 的 gpt-reserve 窗口。
-	// 上游没有提供请求级归属，不能把普通 Codex 请求计入该窗口。
-	FamilyCodexReserve = "codex_reserve"
+	FamilyFable        = "fable"
+	FamilyCodex        = "codex"         ///< Codex 主额度，排除 gpt-reserve。
+	FamilyCodexReserve = "codex_reserve" ///< 仅覆盖实际请求模型为 gpt-reserve 的额度。
 )
 
 // Usage is persisted inside an OAuth credential; periodic costs come from the ledger.
@@ -112,29 +109,30 @@ func Key(limitName, kind string) string {
 	return limitName + "|" + kind
 }
 
-// FamilyMatches 判断某个模型的消耗是否计入该族的额度窗口。
+/**
+ * @brief 判断实际请求模型是否属于额度窗口的模型族。
+ * @param family 窗口模型族；空字符串覆盖全部模型。
+ * @param modelName 实际请求模型名，允许大小写与首尾空白。
+ * @return 模型是否应计入该族额度。
+ */
 func FamilyMatches(family, modelName string) bool {
 	if family == FamilyAll {
 		return true
 	}
 	modelName = strings.ToLower(strings.TrimSpace(modelName))
 	switch family {
-	// Antigravity 的两组额度按上游模型名前缀划分：gemini-* 归 Gemini Models，
-	// 其余（claude-*/gpt-*）归 Claude and GPT models。
 	case FamilyGemini:
 		return strings.HasPrefix(modelName, "gemini")
+	case FamilyGeminiArgon:
+		return modelName == "gemini-4-argon" || strings.HasPrefix(modelName, "gemini-4-argon-")
 	case FamilyNonGemini:
 		return modelName != "" && !strings.HasPrefix(modelName, "gemini")
 	case FamilySonnet:
 		return strings.Contains(modelName, "sonnet")
 	case FamilyFable:
 		return strings.Contains(modelName, "fable")
-	case FamilySpark:
-		return strings.Contains(modelName, "spark")
 	case FamilyCodex:
-		// Reserve and Spark consume independent quotas; response model names
-		// cannot determine this, so callers must use the actual request model.
-		return modelName != "gpt-reserve" && !strings.Contains(modelName, "spark")
+		return modelName != "gpt-reserve"
 	case FamilyCodexReserve:
 		return modelName == "gpt-reserve"
 	default:
@@ -142,9 +140,14 @@ func FamilyMatches(family, modelName string) bool {
 	}
 }
 
+/**
+ * @brief 校验可持久化的额度模型族。
+ * @param family 待验证的模型族标识。
+ * @return 是否为已支持的模型族。
+ */
 func validFamily(family string) bool {
 	switch family {
-	case FamilyAll, FamilyGemini, FamilyNonGemini, FamilySonnet, FamilyFable, FamilySpark, FamilyCodex, FamilyCodexReserve:
+	case FamilyAll, FamilyGemini, FamilyGeminiArgon, FamilyNonGemini, FamilySonnet, FamilyFable, FamilyCodex, FamilyCodexReserve:
 		return true
 	default:
 		return false
@@ -152,8 +155,6 @@ func validFamily(family string) bool {
 }
 
 // WindowMatchesModel 判断一个持久化额度窗口是否应累计指定模型。
-// 旧版本把 Codex 主窗口持久化为 FamilyAll；按 key 识别并按新的 Codex
-// 族规则匹配，避免历史窗口在下一次刷新前继续吞掉 Spark 成本。
 func WindowMatchesModel(window *Window, modelName string) bool {
 	if window == nil {
 		return false
@@ -161,8 +162,15 @@ func WindowMatchesModel(window *Window, modelName string) bool {
 	return FamilyMatches(WindowModelFamily(window), modelName)
 }
 
-// WindowModelFamily resolves historical family values from the quota identity.
+/**
+ * @brief 按额度标识修正旧快照的模型族，使读取账本无需等待重新采样。
+ * @param window 已存在的额度窗口。
+ * @return 该窗口应使用的模型族；不改写传入窗口。
+ */
 func WindowModelFamily(window *Window) string {
+	if strings.HasSuffix(window.Key, "|gemini-argon-wtu-weekly") {
+		return FamilyGeminiArgon
+	}
 	if isCodexReserveKey(window.Key) {
 		return FamilyCodexReserve
 	}
@@ -185,9 +193,7 @@ func Clone(usage *Usage) *Usage {
 	clone := &Usage{CreditStandardCostMicroUSD: usage.CreditStandardCostMicroUSD, Identity: usage.Identity, AccountID: usage.AccountID, EpochAt: usage.EpochAt, EpochAtUnixNano: usage.EpochAtUnixNano}
 	if usage.WindowResetAtUnixNano != nil {
 		clone.WindowResetAtUnixNano = make(map[string]int64, len(usage.WindowResetAtUnixNano))
-		for key, at := range usage.WindowResetAtUnixNano {
-			clone.WindowResetAtUnixNano[key] = at
-		}
+		maps.Copy(clone.WindowResetAtUnixNano, usage.WindowResetAtUnixNano)
 	}
 	if usage.Windows != nil {
 		clone.Windows = make([]*Window, 0, len(usage.Windows))

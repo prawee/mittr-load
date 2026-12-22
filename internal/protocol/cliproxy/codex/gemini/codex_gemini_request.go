@@ -15,8 +15,7 @@ import (
 	"ccLoad/internal/protocol/cliproxy/thinking"
 	"ccLoad/internal/protocol/cliproxy/util"
 
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 // ConvertGeminiRequestToCodex parses and transforms a Gemini API request into Codex API format.
@@ -41,29 +40,15 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 	// Base template
 	out := []byte(`{"model":"","instructions":"","input":[]}`)
 
-	root := gjson.ParseBytes(rawJSON)
+	root := ojson.ParseBytes(rawJSON)
 	inputItems := translatorcommon.NewRawArrayItems(root.Get("contents.#").Int())
 
-	// Pre-compute tool name shortening map from declared functionDeclarations
-	shortMap := map[string]string{}
-	if tools := root.Get("tools"); tools.IsArray() {
-		var names []string
-		tarr := tools.Array()
-		for i := 0; i < len(tarr); i++ {
-			fns := tarr[i].Get("functionDeclarations")
-			if !fns.IsArray() {
-				continue
-			}
-			for _, fn := range fns.Array() {
-				if v := fn.Get("name"); v.Exists() {
-					names = append(names, v.String())
-				}
-			}
-		}
-		if len(names) > 0 {
-			shortMap = buildShortNameMap(names)
-		}
+	declarations := translatorcommon.GeminiFunctionDeclarations(root)
+	mode, allowedNames, err := translatorcommon.GeminiFunctionCallingOptions(root, declarations)
+	if err != nil {
+		return nil, err
 	}
+	shortMap := geminiToolShortNames(declarations)
 
 	// helper for generating paired call IDs in the form: call_gemini_<seq>
 	// Gemini uses sequential pairing across possibly multiple in-flight
@@ -74,7 +59,7 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 	emittedThoughtSignatures := map[string]bool{}
 	signatureTargetModel := translatorcommon.ResolveCodexReplayTargetModel(modelName, inputRawJSON)
 
-	getGeminiCallID := func(value gjson.Result) string {
+	getGeminiCallID := func(value ojson.Result) string {
 		if callID := strings.TrimSpace(value.Get("id").String()); callID != "" {
 			return callID
 		}
@@ -94,47 +79,60 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 	}
 
 	// Model
-	out, _ = sjson.SetBytes(out, "model", modelName)
-	if serviceTier := normalizeGeminiCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
-		out, _ = sjson.SetBytes(out, "service_tier", serviceTier)
+	out, _ = ojson.SetBytes(out, "model", modelName)
+	if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
+		out, _ = ojson.SetBytes(out, "service_tier", serviceTier)
 	}
 
-	// System instruction maps to the native Responses instructions field.
-	sysParts := root.Get("system_instruction.parts")
-	if !sysParts.Exists() {
-		sysParts = root.Get("systemInstruction.parts")
+	format, outputInstruction, err := translatorcommon.GeminiResponseFormat(root, true)
+	if err != nil {
+		return nil, err
 	}
-	if sysParts.IsArray() {
-		var instructions strings.Builder
-		arr := sysParts.Array()
-		for i := 0; i < len(arr); i++ {
-			p := arr[i]
-			if translatorcommon.IsGeminiThoughtPart(p) {
-				continue
-			}
-			if t := p.Get("text"); t.Exists() {
-				if instructions.Len() > 0 {
-					instructions.WriteByte('\n')
-				}
-				instructions.WriteString(t.String())
-			}
+	if format != nil {
+		out, _ = ojson.SetRawBytes(out, "text.format", format)
+	}
+	// System instruction maps to the native Responses instructions field.
+	instructions := translatorcommon.GeminiSystemInstructionText(root, "system_instruction", "systemInstruction")
+	if ojson.GetBytes(format, "type").Str == "json_object" {
+		outputInstruction = translatorcommon.GeminiJSONObjectInstruction
+	}
+	if outputInstruction != "" {
+		if instructions != "" {
+			instructions += "\n"
 		}
-		if instructions.Len() > 0 {
-			out, _ = sjson.SetBytes(out, "instructions", instructions.String())
-		}
+		instructions += outputInstruction
+	}
+	if instructions != "" {
+		out, _ = ojson.SetBytes(out, "instructions", instructions)
 	}
 
 	// Contents -> messages and function calls/results
 	contents := root.Get("contents")
 	if contents.IsArray() {
 		items := contents.Array()
+		// Calls of the latest model turn still awaiting a functionResponse; audio
+		// relays wait until the batch is answered so tool outputs stay contiguous.
+		pendingTurnCallCount := 0
+		var pendingToolAudioRelay []codexGeminiToolAudioGroup
+		flushPendingToolAudioRelay := func() {
+			if len(pendingToolAudioRelay) == 0 {
+				return
+			}
+			msg := []byte(`{"type":"message","role":"user","content":[]}`)
+			msg, _ = ojson.SetRawBytes(msg, "content", translatorcommon.JoinRawArray(buildCodexGeminiToolAudioRelayItems(pendingToolAudioRelay)))
+			inputItems = append(inputItems, msg)
+			pendingToolAudioRelay = nil
+		}
 		for i := 0; i < len(items); i++ {
 			item := items[i]
-			role := translatorcommon.GeminiMessageRole(item.Get("role").String())
-
 			parts := item.Get("parts")
 			if !parts.IsArray() {
 				continue
+			}
+			role := translatorcommon.GeminiMessageRole(item.Get("role").String(), parts)
+			if !translatorcommon.ContentHasGeminiFunctionResponse([]byte(item.Raw)) {
+				pendingTurnCallCount = 0
+				flushPendingToolAudioRelay()
 			}
 			parr := parts.Array()
 			var pendingThoughtSummaryParts [][]byte
@@ -151,18 +149,18 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 					if rawSignature := geminiPartThoughtSignature(p); rawSignature != "" {
 						if normalizedSignature, ok := normalizedGeminiThoughtSignatureForCodexTarget(signatureTargetModel, rawSignature); ok && !emittedThoughtSignatures[normalizedSignature] {
 							reasoningItem := []byte(`{"type":"reasoning","encrypted_content":"","summary":[]}`)
-							reasoningItem, _ = sjson.SetBytes(reasoningItem, "encrypted_content", normalizedSignature)
+							reasoningItem, _ = ojson.SetBytes(reasoningItem, "encrypted_content", normalizedSignature)
 							summaryParts := pendingThoughtSummaryParts
 							pendingThoughtSummaryParts = nil
 							if translatorcommon.IsGeminiThoughtPart(p) {
 								if thoughtText := p.Get("text").String(); thoughtText != "" {
 									summaryPart := []byte(`{"type":"summary_text","text":""}`)
-									summaryPart, _ = sjson.SetBytes(summaryPart, "text", thoughtText)
+									summaryPart, _ = ojson.SetBytes(summaryPart, "text", thoughtText)
 									summaryParts = append(summaryParts, summaryPart)
 								}
 							}
 							if len(summaryParts) > 0 {
-								reasoningItem, _ = sjson.SetRawBytes(reasoningItem, "summary", translatorcommon.JoinRawArray(summaryParts))
+								reasoningItem, _ = ojson.SetRawBytes(reasoningItem, "summary", translatorcommon.JoinRawArray(summaryParts))
 							}
 							inputItems = append(inputItems, reasoningItem)
 							emittedThoughtSignatures[normalizedSignature] = true
@@ -172,7 +170,7 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 					} else if translatorcommon.IsGeminiThoughtPart(p) {
 						if thoughtText := p.Get("text").String(); thoughtText != "" {
 							summaryPart := []byte(`{"type":"summary_text","text":""}`)
-							summaryPart, _ = sjson.SetBytes(summaryPart, "text", thoughtText)
+							summaryPart, _ = ojson.SetBytes(summaryPart, "text", thoughtText)
 							pendingThoughtSummaryParts = append(pendingThoughtSummaryParts, summaryPart)
 						}
 					} else {
@@ -191,8 +189,8 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 						partType = "output_text"
 					}
 					part := []byte(`{}`)
-					part, _ = sjson.SetBytes(part, "type", partType)
-					part, _ = sjson.SetBytes(part, "text", t.String())
+					part, _ = ojson.SetBytes(part, "type", partType)
+					part, _ = ojson.SetBytes(part, "text", t.String())
 					inputItems = append(inputItems, codexMessageWithPart(role, part))
 					continue
 				}
@@ -208,19 +206,13 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 				}
 
 				// function call from model
-				if fc := p.Get("functionCall"); fc.Exists() {
-					fn := []byte(`{"type":"function_call"}`)
+				if fc := translatorcommon.GeminiPartFunctionCall(p); fc.Exists() {
+					fn := []byte(`{"type":"function_call","arguments":"{}"}`)
 					if name := fc.Get("name"); name.Exists() {
-						n := name.String()
-						if short, ok := shortMap[n]; ok {
-							n = short
-						} else {
-							n = shortenNameIfNeeded(n)
-						}
-						fn, _ = sjson.SetBytes(fn, "name", n)
+						fn, _ = ojson.SetBytes(fn, "name", resolveGeminiToolName(shortMap, name.String()))
 					}
-					if args := fc.Get("args"); args.Exists() {
-						fn, _ = sjson.SetBytes(fn, "arguments", args.Raw)
+					if args := fc.Get("args"); args.IsObject() {
+						fn, _ = ojson.SetBytes(fn, "arguments", args.Raw)
 					}
 					// Reuse gateway-provided IDs when present, otherwise generate one for pairing.
 					id := getGeminiCallID(fc)
@@ -228,22 +220,19 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 						callCounter++
 						id = fmt.Sprintf("call_gemini_%016d", callCounter)
 					}
-					fn, _ = sjson.SetBytes(fn, "call_id", id)
+					fn, _ = ojson.SetBytes(fn, "call_id", id)
 					pendingCallIDs = append(pendingCallIDs, id)
 					inputItems = append(inputItems, fn)
+					pendingTurnCallCount++
 					continue
 				}
 
 				// function response from user
-				if fr := p.Get("functionResponse"); fr.Exists() {
-					fno := []byte(`{"type":"function_call_output"}`)
-					// Prefer a string result if present; otherwise embed the raw response as a string
-					if res := fr.Get("response.result"); res.Exists() {
-						fno, _ = sjson.SetBytes(fno, "output", res.String())
-					} else if resp := fr.Get("response"); resp.Exists() {
-						fno, _ = sjson.SetBytes(fno, "output", resp.Raw)
+				if fr := translatorcommon.GeminiPartFunctionResponse(p); fr.Exists() {
+					if pendingTurnCallCount > 0 {
+						pendingTurnCallCount--
 					}
-					// fno, _ = sjson.SetBytes(fno, "call_id", "call_W6nRJzFXyPM2LFBbfo98qAbq")
+					fno, audioItems := codexFunctionCallOutputFromGemini(fr)
 					// attach the oldest queued call_id to pair the response
 					// with its call. If the queue is empty, generate a new id.
 					var id string
@@ -258,139 +247,90 @@ func ConvertGeminiRequestToCodex(modelName string, inputRawJSON []byte, stream b
 						callCounter++
 						id = fmt.Sprintf("call_gemini_%016d", callCounter)
 					}
-					fno, _ = sjson.SetBytes(fno, "call_id", id)
+					if len(audioItems) > 0 {
+						pendingToolAudioRelay = append(pendingToolAudioRelay, codexGeminiToolAudioGroup{
+							toolName: fr.Get("name").String(),
+							callID:   id,
+							items:    audioItems,
+						})
+					}
+					fno, _ = ojson.SetBytes(fno, "call_id", id)
 					inputItems = append(inputItems, fno)
 					continue
 				}
 			}
+			if pendingTurnCallCount == 0 {
+				flushPendingToolAudioRelay()
+			}
 		}
+		flushPendingToolAudioRelay()
 	}
 
 	out = translatorcommon.SetRawArrayItems(out, "input", inputItems)
 
-	// Tools mapping: Gemini functionDeclarations -> Codex tools
-	tools := root.Get("tools")
-	if tools.IsArray() {
-		var toolItems [][]byte
-		out, _ = sjson.SetBytes(out, "tool_choice", "auto")
-		tarr := tools.Array()
-		for i := 0; i < len(tarr); i++ {
-			td := tarr[i]
-			fns := td.Get("functionDeclarations")
-			if !fns.IsArray() {
-				continue
+	if root.Get("tools").IsArray() {
+		var tools [][]byte
+		for _, declaration := range declarations {
+			tool := []byte(`{"type":"function"}`)
+			if name := declaration.Get("name"); name.Exists() {
+				tool, _ = ojson.SetBytes(tool, "name", resolveGeminiToolName(shortMap, name.String()))
 			}
-			farr := fns.Array()
-			for j := 0; j < len(farr); j++ {
-				fn := farr[j]
-				tool := []byte(`{}`)
-				tool, _ = sjson.SetBytes(tool, "type", "function")
-				if v := fn.Get("name"); v.Exists() {
-					name := v.String()
-					if short, ok := shortMap[name]; ok {
-						name = short
-					} else {
-						name = shortenNameIfNeeded(name)
-					}
-					tool, _ = sjson.SetBytes(tool, "name", name)
-				}
-				if v := fn.Get("description"); v.Exists() {
-					tool, _ = sjson.SetBytes(tool, "description", v.String())
-				}
-				if prm := fn.Get("parameters"); prm.Exists() {
-					cleaned := cleanGeminiCodexToolParameters(prm)
-					tool, _ = sjson.SetRawBytes(tool, "parameters", cleaned)
-				} else if prm = fn.Get("parametersJsonSchema"); prm.Exists() {
-					cleaned := cleanGeminiCodexToolParameters(prm)
-					tool, _ = sjson.SetRawBytes(tool, "parameters", cleaned)
-				}
-				tool, _ = sjson.SetBytes(tool, "strict", false)
-				toolItems = append(toolItems, tool)
+			if description := declaration.Get("description"); description.Exists() {
+				tool, _ = ojson.SetBytes(tool, "description", description.String())
 			}
+			if parameters := translatorcommon.GeminiConfigObject(declaration, "parameters", "parametersJsonSchema", "parameters_json_schema"); parameters.Exists() {
+				tool, _ = ojson.SetRawBytes(tool, "parameters", cleanGeminiCodexToolParameters(parameters))
+			}
+			tool, _ = ojson.SetBytes(tool, "strict", false)
+			tools = append(tools, tool)
 		}
-		out, _ = sjson.SetRawBytes(out, "tools", translatorcommon.JoinRawArray(toolItems))
+		out, _ = ojson.SetBytes(out, "tool_choice", "auto")
+		out, _ = ojson.SetRawBytes(out, "tools", translatorcommon.JoinRawArray(tools))
 	}
 
 	// Fixed flags aligning with Codex expectations
-	out, _ = sjson.SetBytes(out, "parallel_tool_calls", true)
-	out = setCodexToolChoiceFromGeminiToolConfig(out, root.Get("toolConfig.functionCallingConfig"))
-
-	// Convert Gemini thinkingConfig to Codex reasoning.effort.
-	// Note: Google official Python SDK sends snake_case fields (thinking_level/thinking_budget).
-	effortSet := false
-	if genConfig := root.Get("generationConfig"); genConfig.Exists() {
-		thinkingLevel := genConfig.Get("thinkingLevel")
-		if !thinkingLevel.Exists() {
-			thinkingLevel = genConfig.Get("thinking_level")
-		}
-		if thinkingLevel.Exists() {
-			effort := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
-			if effort != "" {
-				out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
-				effortSet = true
-			}
-		} else if thinkingConfig := genConfig.Get("thinkingConfig"); thinkingConfig.Exists() && thinkingConfig.IsObject() {
-			thinkingLevel := thinkingConfig.Get("thinkingLevel")
-			if !thinkingLevel.Exists() {
-				thinkingLevel = thinkingConfig.Get("thinking_level")
-			}
-			if thinkingLevel.Exists() {
-				effort := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
-				if effort != "" {
-					out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
-					effortSet = true
-				}
-			} else {
-				thinkingBudget := thinkingConfig.Get("thinkingBudget")
-				if !thinkingBudget.Exists() {
-					thinkingBudget = thinkingConfig.Get("thinking_budget")
-				}
-				if thinkingBudget.Exists() {
-					if effort, ok := thinking.ConvertBudgetToLevel(int(thinkingBudget.Int())); ok {
-						out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
-						effortSet = true
-					}
-				}
-			}
-		}
+	out, _ = ojson.SetBytes(out, "parallel_tool_calls", true)
+	out = setCodexToolChoiceFromGeminiToolConfig(out, mode, allowedNames, shortMap)
+	genConfig := translatorcommon.GeminiConfigObject(root, "generationConfig", "generation_config")
+	maxTokens, hasMaxTokens := translatorcommon.GeminiConfigInt(genConfig, 0, "maxOutputTokens", "max_output_tokens")
+	if !hasMaxTokens {
+		maxTokens, hasMaxTokens = translatorcommon.GeminiConfigInt(root, 0, "maxOutputTokens", "max_output_tokens", "max_tokens")
 	}
-	if !effortSet {
-		// No thinking config, set default effort
-		out, _ = sjson.SetBytes(out, "reasoning.effort", "medium")
-	}
-	// OpenAI documents reasoning summaries as explicit opt-in output. ccLoad
-	// excludes upstream's runtime summary applier, so the converter itself
-	// keeps requesting summaries to preserve visible reasoning downstream.
-	out, _ = sjson.SetBytes(out, "reasoning.summary", "auto")
-	out, _ = sjson.SetBytes(out, "stream", stream)
-	out, _ = sjson.SetBytes(out, "store", false)
-	out, _ = sjson.SetBytes(out, "include", []string{"reasoning.encrypted_content"})
-
-	var pathsToLower []string
-	toolsResult := gjson.GetBytes(out, "tools")
-	util.Walk(toolsResult, "", "type", &pathsToLower)
-	for _, p := range pathsToLower {
-		fullPath := fmt.Sprintf("tools.%s", p)
-		typeValue := gjson.GetBytes(out, fullPath)
-		if typeValue.Type != gjson.String {
-			continue
-		}
-		normalizedType := strings.ToLower(typeValue.String())
-		if normalizedType == typeValue.String() {
-			continue
-		}
-		out, _ = sjson.SetBytes(out, fullPath, normalizedType)
+	if hasMaxTokens {
+		out, _ = ojson.SetBytes(out, "max_output_tokens", maxTokens)
 	}
 
-	if input := gjson.GetBytes(out, "input"); input.IsArray() && len(input.Array()) == 0 {
-		out, _ = sjson.DeleteBytes(out, "input")
+	level, budget, hasBudget := translatorcommon.GeminiThinkingConfig(root)
+	effort := translatorcommon.GeminiThinkingLevel(genConfig)
+	if effort == "" {
+		effort = level
+	}
+	if effort == "" && hasBudget {
+		effort, _ = thinking.ConvertBudgetToModelLevel(int(budget), modelName, "codex")
+	}
+	if effort == "" {
+		effort = "medium"
+	}
+	if effort != string(thinking.LevelAuto) {
+		out, _ = ojson.SetBytes(out, "reasoning.effort", effort)
+	}
+	// Preserve ccLoad's default reasoning summaries unless Gemini opted out.
+	if translatorcommon.GeminiIncludeThoughts(root) != ojson.False {
+		out, _ = ojson.SetBytes(out, "reasoning.summary", "auto")
+	}
+	out, _ = ojson.SetBytes(out, "stream", stream)
+	out, _ = ojson.SetBytes(out, "store", false)
+	out, _ = ojson.SetBytes(out, "include", []string{"reasoning.encrypted_content"})
+
+	if input := ojson.GetBytes(out, "input"); input.IsArray() && len(input.Array()) == 0 {
+		out, _ = ojson.DeleteBytes(out, "input")
 	}
 	return out, nil
 }
 
 // geminiPartThoughtSignature extracts a part's thought signature under either
 // the camelCase or snake_case field spelling.
-func geminiPartThoughtSignature(part gjson.Result) string {
+func geminiPartThoughtSignature(part ojson.Result) string {
 	if signature := strings.TrimSpace(part.Get("thoughtSignature").String()); signature != "" {
 		return signature
 	}
@@ -419,63 +359,242 @@ func normalizedGeminiThoughtSignatureForCodexTarget(modelName, rawSignature stri
 	return translatorcommon.CodexReplaySignatureForTarget(modelName, decodeGeminiCodexThoughtSignature(rawSignature))
 }
 
-func setCodexToolChoiceFromGeminiToolConfig(out []byte, functionCallingConfig gjson.Result) []byte {
-	if !functionCallingConfig.Exists() {
-		return out
-	}
-	mode := functionCallingConfig.Get("mode").String()
+func setCodexToolChoiceFromGeminiToolConfig(out []byte, mode string, allowedNames []string, shortMap map[string]string) []byte {
 	switch mode {
 	case "NONE":
-		out, _ = sjson.SetBytes(out, "tool_choice", "none")
+		out, _ = ojson.SetBytes(out, "tool_choice", "none")
 	case "AUTO":
-		current := gjson.GetBytes(out, "tool_choice")
-		if current.Type != gjson.String || current.String() != "auto" {
-			out, _ = sjson.SetBytes(out, "tool_choice", "auto")
-		}
+		out, _ = ojson.SetBytes(out, "tool_choice", "auto")
 	case "ANY":
-		allowedNames := functionCallingConfig.Get("allowedFunctionNames")
-		allowedNameItems := allowedNames.Array()
-		if allowedNames.IsArray() && len(allowedNameItems) == 1 {
+		switch len(allowedNames) {
+		case 0:
+			out, _ = ojson.SetBytes(out, "tool_choice", "required")
+		case 1:
 			choice := []byte(`{"type":"function","name":""}`)
-			choice, _ = sjson.SetBytes(choice, "name", shortenNameIfNeeded(allowedNameItems[0].String()))
-			out, _ = sjson.SetRawBytes(out, "tool_choice", choice)
-		} else {
-			out, _ = sjson.SetBytes(out, "tool_choice", "required")
+			choice, _ = ojson.SetBytes(choice, "name", shortMap[allowedNames[0]])
+			out, _ = ojson.SetRawBytes(out, "tool_choice", choice)
+		default:
+			choice := []byte(`{"type":"allowed_tools","mode":"required","tools":[]}`)
+			var tools [][]byte
+			for _, name := range allowedNames {
+				tool := []byte(`{"type":"function","name":""}`)
+				tool, _ = ojson.SetBytes(tool, "name", shortMap[name])
+				tools = append(tools, tool)
+			}
+			choice, _ = ojson.SetRawBytes(choice, "tools", translatorcommon.JoinRawArray(tools))
+			out, _ = ojson.SetRawBytes(out, "tool_choice", choice)
 		}
 	}
 	return out
 }
 
-func cleanGeminiCodexToolParameters(parameters gjson.Result) []byte {
-	cleaned := []byte(parameters.Raw)
-	if parameters.Get("$schema").Exists() {
-		cleaned, _ = sjson.DeleteBytes(cleaned, "$schema")
+func geminiToolShortNames(declarations []ojson.Result) map[string]string {
+	var names []string
+	for _, declaration := range declarations {
+		if name := declaration.Get("name"); name.Exists() {
+			names = append(names, name.String())
+		}
 	}
-	if additionalProperties := parameters.Get("additionalProperties"); additionalProperties.Type != gjson.False {
-		cleaned, _ = sjson.SetBytes(cleaned, "additionalProperties", false)
+	return buildShortNameMap(names)
+}
+
+func resolveGeminiToolName(shortMap map[string]string, name string) string {
+	if short, ok := shortMap[name]; ok {
+		return short
+	}
+	return shortenNameIfNeeded(name)
+}
+
+func cleanGeminiCodexToolParameters(parameters ojson.Result) []byte {
+	cleaned := []byte(util.NormalizeGeminiToolSchema(parameters.Raw))
+	if parameters.Get("$schema").Exists() {
+		cleaned, _ = ojson.DeleteBytes(cleaned, "$schema")
+	}
+	if additionalProperties := parameters.Get("additionalProperties"); additionalProperties.Type != ojson.False {
+		cleaned, _ = ojson.SetBytes(cleaned, "additionalProperties", false)
 	}
 	return cleaned
 }
 
 func codexMessageWithPart(role string, part []byte) []byte {
 	msg := []byte(`{"type":"message","role":"","content":[]}`)
-	msg, _ = sjson.SetBytes(msg, "role", role)
-	msg, _ = sjson.SetRawBytes(msg, "content", translatorcommon.JoinRawArray([][]byte{part}))
+	msg, _ = ojson.SetBytes(msg, "role", role)
+	msg, _ = ojson.SetRawBytes(msg, "content", translatorcommon.JoinRawArray([][]byte{part}))
 	return msg
 }
 
-func normalizeGeminiCodexServiceTier(serviceTier gjson.Result) string {
-	if !serviceTier.Exists() || serviceTier.Type != gjson.String {
-		return ""
-	}
-	switch strings.ToLower(strings.TrimSpace(serviceTier.String())) {
-	case "priority", "fast":
-		return "priority"
-	}
-	return ""
+/**
+ * @brief 一次工具调用返回、需改由用户消息转发的音频
+ */
+type codexGeminiToolAudioGroup struct {
+	toolName string   ///< 工具名，用于转发说明中的归属
+	callID   string   ///< 已配对的 call_id
+	items    [][]byte ///< input_audio 内容块
 }
 
-func codexContentPartFromGeminiInlineData(part gjson.Result) ([]byte, bool) {
+/**
+ * @brief 把 Gemini 工具文本表示为 Codex input_text 块
+ * @param text 文本内容
+ * @return input_text 内容块
+ */
+func codexInputTextPart(text string) []byte {
+	part := []byte(`{"type":"input_text","text":""}`)
+	part, _ = ojson.SetBytes(part, "text", text)
+	return part
+}
+
+/**
+ * @brief 构建工具音频转发用户消息的内容块
+ * @param groups 按工具输出顺序收集的音频组
+ * @return 首块为归属说明；多组时每组前另加工具标签，避免把音频误归给其他并行调用
+ */
+func buildCodexGeminiToolAudioRelayItems(groups []codexGeminiToolAudioGroup) [][]byte {
+	if len(groups) == 1 {
+		g := groups[0]
+		var notice string
+		switch {
+		case g.toolName != "" && g.callID != "":
+			notice = fmt.Sprintf("Audio returned by tool %s (%s):", g.toolName, g.callID)
+		case g.toolName != "":
+			notice = fmt.Sprintf("Audio returned by tool %s:", g.toolName)
+		case g.callID != "":
+			notice = fmt.Sprintf("Audio returned by tool call %s:", g.callID)
+		default:
+			notice = "Audio returned by the preceding tool call(s):"
+		}
+		relayItems := make([][]byte, 0, len(g.items)+1)
+		relayItems = append(relayItems, codexInputTextPart(notice))
+		return append(relayItems, g.items...)
+	}
+	relayItems := [][]byte{codexInputTextPart("Audio returned by the preceding tool call(s):")}
+	for _, group := range groups {
+		var label string
+		switch {
+		case group.toolName != "" && group.callID != "":
+			label = fmt.Sprintf("Tool %s (%s):", group.toolName, group.callID)
+		case group.toolName != "":
+			label = fmt.Sprintf("Tool %s:", group.toolName)
+		case group.callID != "":
+			label = fmt.Sprintf("Tool call %s:", group.callID)
+		default:
+			label = "Tool:"
+		}
+		relayItems = append(relayItems, codexInputTextPart(label))
+		relayItems = append(relayItems, group.items...)
+	}
+	return relayItems
+}
+
+/**
+ * @brief 判断 Gemini functionResponse.response 是否没有可转发内容
+ * @param v response 字段
+ * @return 字段缺失、空对象或空白原文时返回 true
+ */
+func isEmptyGeminiCodexResponseObject(v ojson.Result) bool {
+	if !v.Exists() {
+		return true
+	}
+	if v.IsObject() {
+		empty := true
+		v.ForEach(func(_, _ ojson.Result) bool {
+			empty = false
+			return false
+		})
+		return empty
+	}
+	return strings.TrimSpace(v.Raw) == ""
+}
+
+/**
+ * @brief 判断 response 对象是否只有 result 一个键
+ * @param responseField functionResponse.response 字段
+ * @return 仅含 result 时返回 true；带 error 等兄弟字段时返回 false，以便整体转发不丢信息
+ */
+func geminiCodexResponseHasOnlyResultKey(responseField ojson.Result) bool {
+	if !responseField.IsObject() {
+		return false
+	}
+	hasResult := false
+	onlyResult := true
+	responseField.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() == "result" {
+			hasResult = true
+			return true
+		}
+		onlyResult = false
+		return false
+	})
+	return hasResult && onlyResult
+}
+
+/**
+ * @brief 把 Gemini functionResponse 转为不含 call_id 的 Codex function_call_output
+ * @param fr Gemini functionResponse 节点
+ * @return function_call_output 项；有嵌套文本、图片或文件时 output 为内容块数组，否则为字符串
+ * @return 需在本批工具输出之后以用户消息转发的 input_audio 块；function_call_output.output
+ *         只接受 input_text/input_image/input_file
+ */
+func codexFunctionCallOutputFromGemini(fr ojson.Result) ([]byte, [][]byte) {
+	fno := []byte(`{"type":"function_call_output"}`)
+	res := fr.Get("response.result")
+	resp := fr.Get("response")
+	resultOnly := res.Exists() && geminiCodexResponseHasOnlyResultKey(resp)
+	hasBaseText := false
+	baseText := ""
+	if resultOnly {
+		baseText = res.String()
+		hasBaseText = strings.TrimSpace(baseText) != ""
+	} else if !isEmptyGeminiCodexResponseObject(resp) {
+		baseText = resp.Raw
+		hasBaseText = true
+	}
+
+	var nestedItems, relayedAudioItems [][]byte
+	fr.Get("parts").ForEach(func(_, nested ojson.Result) bool {
+		if t := nested.Get("text"); t.Exists() {
+			if strings.TrimSpace(t.String()) != "" {
+				nestedItems = append(nestedItems, codexInputTextPart(t.String()))
+			}
+			return true
+		}
+		if contentPart, ok := codexContentPartFromGeminiInlineData(nested); ok {
+			if ojson.GetBytes(contentPart, "type").String() == "input_audio" {
+				relayedAudioItems = append(relayedAudioItems, contentPart)
+			} else {
+				nestedItems = append(nestedItems, contentPart)
+			}
+			return true
+		}
+		if contentPart, ok := codexContentPartFromGeminiFileData(nested); ok {
+			nestedItems = append(nestedItems, contentPart)
+		}
+		return true
+	})
+
+	if len(nestedItems) > 0 {
+		outputItems := make([][]byte, 0, len(nestedItems)+1)
+		if hasBaseText {
+			outputItems = append(outputItems, codexInputTextPart(baseText))
+		}
+		outputItems = append(outputItems, nestedItems...)
+		fno, _ = ojson.SetRawBytes(fno, "output", translatorcommon.JoinRawArray(outputItems))
+		return fno, relayedAudioItems
+	}
+
+	switch {
+	case resultOnly:
+		fno, _ = ojson.SetBytes(fno, "output", res.String())
+	case !isEmptyGeminiCodexResponseObject(resp):
+		fno, _ = ojson.SetBytes(fno, "output", resp.Raw)
+	case len(relayedAudioItems) > 0:
+		fno, _ = ojson.SetBytes(fno, "output", "[Tool returned audio content; the audio follows in the next user message.]")
+	case resp.Exists():
+		fno, _ = ojson.SetBytes(fno, "output", resp.Raw)
+	}
+	return fno, relayedAudioItems
+}
+
+func codexContentPartFromGeminiInlineData(part ojson.Result) ([]byte, bool) {
 	inlineData := part.Get("inlineData")
 	if !inlineData.Exists() {
 		inlineData = part.Get("inline_data")
@@ -495,22 +614,26 @@ func codexContentPartFromGeminiInlineData(part gjson.Result) ([]byte, bool) {
 	switch {
 	case strings.HasPrefix(lowerMimeType, "image/"):
 		contentPart := []byte(`{"type":"input_image","image_url":""}`)
-		contentPart, _ = sjson.SetBytes(contentPart, "image_url", fmt.Sprintf("data:%s;base64,%s", mimeType, data))
+		contentPart, _ = ojson.SetBytes(contentPart, "image_url", fmt.Sprintf("data:%s;base64,%s", mimeType, data))
 		return contentPart, true
 	case strings.HasPrefix(lowerMimeType, "audio/"):
 		contentPart := []byte(`{"type":"input_audio","input_audio":{"data":"","format":""}}`)
-		contentPart, _ = sjson.SetBytes(contentPart, "input_audio.data", data)
-		contentPart, _ = sjson.SetBytes(contentPart, "input_audio.format", codexInputAudioFormatFromMIME(mimeType))
+		contentPart, _ = ojson.SetBytes(contentPart, "input_audio.data", data)
+		contentPart, _ = ojson.SetBytes(contentPart, "input_audio.format", codexInputAudioFormatFromMIME(mimeType))
 		return contentPart, true
 	default:
+		fileData := data
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(fileData)), "data:") {
+			fileData = fmt.Sprintf("data:%s;base64,%s", mimeType, data)
+		}
 		contentPart := []byte(`{"type":"input_file","file_data":"","filename":""}`)
-		contentPart, _ = sjson.SetBytes(contentPart, "file_data", data)
-		contentPart, _ = sjson.SetBytes(contentPart, "filename", codexFileNameFromMIME(mimeType))
+		contentPart, _ = ojson.SetBytes(contentPart, "file_data", fileData)
+		contentPart, _ = ojson.SetBytes(contentPart, "filename", codexFileNameFromMIME(mimeType))
 		return contentPart, true
 	}
 }
 
-func codexContentPartFromGeminiFileData(part gjson.Result) ([]byte, bool) {
+func codexContentPartFromGeminiFileData(part ojson.Result) ([]byte, bool) {
 	fileData := part.Get("fileData")
 	if !fileData.Exists() {
 		fileData = part.Get("file_data")
@@ -532,13 +655,13 @@ func codexContentPartFromGeminiFileData(part gjson.Result) ([]byte, bool) {
 	lowerMimeType := strings.ToLower(mimeType)
 	if strings.HasPrefix(lowerMimeType, "image/") {
 		contentPart := []byte(`{"type":"input_image","image_url":""}`)
-		contentPart, _ = sjson.SetBytes(contentPart, "image_url", fileURI)
+		contentPart, _ = ojson.SetBytes(contentPart, "image_url", fileURI)
 		return contentPart, true
 	}
 	if strings.HasPrefix(lowerMimeType, "video/") || strings.HasPrefix(lowerMimeType, "application/") || strings.HasPrefix(lowerMimeType, "text/") {
 		contentPart := []byte(`{"type":"input_file","file_url":"","filename":""}`)
-		contentPart, _ = sjson.SetBytes(contentPart, "file_url", fileURI)
-		contentPart, _ = sjson.SetBytes(contentPart, "filename", codexFileNameFromMIME(mimeType))
+		contentPart, _ = ojson.SetBytes(contentPart, "file_url", fileURI)
+		contentPart, _ = ojson.SetBytes(contentPart, "filename", codexFileNameFromMIME(mimeType))
 		return contentPart, true
 	}
 	fileInfo := "File: " + fileURI
@@ -546,7 +669,7 @@ func codexContentPartFromGeminiFileData(part gjson.Result) ([]byte, bool) {
 		fileInfo += " (Type: " + mimeType + ")"
 	}
 	contentPart := []byte(`{"type":"input_text","text":""}`)
-	contentPart, _ = sjson.SetBytes(contentPart, "text", fileInfo)
+	contentPart, _ = ojson.SetBytes(contentPart, "text", fileInfo)
 	return contentPart, true
 }
 

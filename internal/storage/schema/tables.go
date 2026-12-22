@@ -1,5 +1,16 @@
 package schema
 
+/**
+ * @brief 定义不随渠道生命周期清理的 Codex 刷新申领与最终回执表
+ * @return 使用 SHA-256 授权摘要主键、可空 owner 和回执的永久表定义
+ */
+func DefineCodexRefreshJournalTable() *TableBuilder {
+	return NewTable("codex_refresh_journal").
+		Column("grant_key VARCHAR(64) PRIMARY KEY").
+		Column("claim_owner VARCHAR(32) NULL").
+		Column("receipt TEXT NULL")
+}
+
 // DefineOAuthQuotaCostLedgerTable 定义独立于日志保留期的 OAuth 周期额度成本账本。
 func DefineOAuthQuotaCostLedgerTable() *TableBuilder {
 	return NewTable("oauth_quota_cost_ledger").
@@ -12,7 +23,10 @@ func DefineOAuthQuotaCostLedgerTable() *TableBuilder {
 		Index("idx_oauth_quota_cost_ledger_bucket", "bucket_at")
 }
 
-// DefineChannelsTable 定义channels表结构
+/**
+ * @brief 定义渠道表及检测配置默认值。
+ * @return 供各存储方言生成 DDL 的渠道表定义。
+ */
 func DefineChannelsTable() *TableBuilder {
 	return NewTable("channels").
 		Column("id INT PRIMARY KEY AUTO_INCREMENT").
@@ -32,6 +46,8 @@ func DefineChannelsTable() *TableBuilder {
 		Column("scheduled_check_model VARCHAR(191) NOT NULL DEFAULT ''").
 		Column("scheduled_check_interval_minutes INT NOT NULL DEFAULT 300").
 		Column("scheduled_check_start_time VARCHAR(5) NOT NULL DEFAULT '00:00'").
+		Column("reachability_enabled TINYINT NOT NULL DEFAULT 0").
+		Column("reachability_interval_minutes INT NOT NULL DEFAULT 15").
 		Column("cooldown_until BIGINT NOT NULL DEFAULT 0").
 		Column("cooldown_duration_ms BIGINT NOT NULL DEFAULT 0").
 		Column("daily_cost_limit DOUBLE NOT NULL DEFAULT 0").
@@ -43,6 +59,7 @@ func DefineChannelsTable() *TableBuilder {
 		Column("available_time_end VARCHAR(5) NOT NULL DEFAULT ''").
 		Column("retry_other_keys_on_failure TINYINT NOT NULL DEFAULT 0").
 		Column("same_channel_retries INT NOT NULL DEFAULT 0").
+		Column("weight INT NOT NULL DEFAULT 0").
 		Column("created_at BIGINT NOT NULL").
 		Column("updated_at BIGINT NOT NULL").
 		Index("idx_channels_enabled", "enabled").
@@ -57,6 +74,7 @@ func DefineAPIKeysTable() *TableBuilder {
 		Column("channel_id INT NOT NULL").
 		Column("key_index INT NOT NULL").
 		Column("priority INT NOT NULL DEFAULT 0").
+		Column("weight INT NOT NULL DEFAULT 0").
 		Column("api_key VARCHAR(255) NOT NULL").
 		Column("note VARCHAR(512) NOT NULL DEFAULT ''").
 		Column("allowed_models VARCHAR(2000) NOT NULL DEFAULT ''").
@@ -119,7 +137,10 @@ func DefineChannelURLStatesTable() *TableBuilder {
 		Column("FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE")
 }
 
-// DefineAuthTokensTable 定义auth_tokens表结构
+/**
+ * @brief 定义 API 令牌表及渠道、模型限制配置。
+ * @return 供各存储方言生成 DDL 的令牌表定义。
+ */
 func DefineAuthTokensTable() *TableBuilder {
 	return NewTable("auth_tokens").
 		Column("id INT PRIMARY KEY AUTO_INCREMENT").
@@ -155,9 +176,11 @@ func DefineAuthTokensTable() *TableBuilder {
 		Column("cost_monthly_period_start BIGINT NOT NULL DEFAULT 0").
 		Column("allowed_models VARCHAR(2000) NOT NULL DEFAULT ''").
 		Column("allowed_channel_ids VARCHAR(2000) NOT NULL DEFAULT ''").
+		Column("model_restriction_mode VARCHAR(10) NOT NULL DEFAULT 'allow'").
 		Column("channel_restriction_mode VARCHAR(16) NOT NULL DEFAULT 'allow'").
 		Column("max_concurrency INT NOT NULL DEFAULT 0").
 		Column("rpm_limit INT NOT NULL DEFAULT 0").
+		Column("privacy_mode VARCHAR(3) NOT NULL DEFAULT ''").
 		Index("idx_auth_tokens_active", "is_active").
 		Index("idx_auth_tokens_expires", "expires_at")
 }
@@ -191,7 +214,10 @@ func DefineSchemaMigrationsTable() *TableBuilder {
 		Column("applied_at BIGINT NOT NULL")       // 应用时间（Unix秒）
 }
 
-// DefineLogsTable 定义logs表结构
+/**
+ * @brief 定义日志表，估算用量及计费明细快照使用独立可空 JSON 文本列
+ * @return 支持各 SQL 方言的日志表定义
+ */
 func DefineLogsTable() *TableBuilder {
 	return NewTable("logs").
 		Column("id INT PRIMARY KEY AUTO_INCREMENT").
@@ -219,13 +245,19 @@ func DefineLogsTable() *TableBuilder {
 		Column("service_tier VARCHAR(20) NOT NULL DEFAULT ''"). // OpenAI service_tier: priority/flex
 		Column("thinking_effort VARCHAR(32) NOT NULL DEFAULT ''").
 		Column("reasoning_decision TEXT NULL").
+		Column("privacy_masked TEXT NULL").
+		Column("privacy_mask_ns BIGINT NOT NULL DEFAULT 0").
+		Column("usage_estimate TEXT NULL").
+		Column("cost_breakdown TEXT NULL").
 		Column("input_tokens INT NOT NULL DEFAULT 0").
 		Column("output_tokens INT NOT NULL DEFAULT 0").
 		Column("reasoning_tokens INT NOT NULL DEFAULT 0").
 		Column("cache_read_input_tokens INT NOT NULL DEFAULT 0").
 		Column("cache_creation_input_tokens INT NOT NULL DEFAULT 0"). // 5m+1h缓存总和（兼容字段）
 		Column("cache_5m_input_tokens INT NOT NULL DEFAULT 0").       // 5分钟缓存写入Token数（新增2025-12）
-		Column("cache_1h_input_tokens INT NOT NULL DEFAULT 0").       // 1小时缓存写入Token数（新增2025-12）
+		Column("cache_30m_input_tokens INT NOT NULL DEFAULT 0").
+		Column("cache_12h_input_tokens INT NOT NULL DEFAULT 0").
+		Column("cache_1h_input_tokens INT NOT NULL DEFAULT 0"). // 1小时缓存写入Token数（新增2025-12）
 		Column("cost DOUBLE NOT NULL DEFAULT 0.0").
 		Column("cost_multiplier DOUBLE NOT NULL DEFAULT 1").
 		Index("idx_logs_time_model", "time, model").
@@ -262,5 +294,6 @@ func DefineDebugLogsTable() *TableBuilder {
 		Column("translated_resp_status INT NOT NULL DEFAULT 0").
 		Column("translated_resp_headers TEXT").
 		Column("translated_resp_body LONGBLOB").
+		Column("session_req_body LONGBLOB").
 		Index("idx_debug_logs_created_at", "created_at")
 }

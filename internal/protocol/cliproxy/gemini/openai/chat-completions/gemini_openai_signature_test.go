@@ -3,9 +3,9 @@ package chat_completions
 import (
 	"testing"
 
-	"github.com/tidwall/gjson"
-
 	"ccLoad/internal/protocol/cliproxy/signature"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 const capturedGeminiToolCallThoughtSignature = "EjQKMgEMOdbHO0Gd+c9Mxk4ELwPGbpCEcp2mFfYYLix2UVtBH3fL8GECc4+JITVnHF4qZDsA"
@@ -44,7 +44,7 @@ func TestConvertOpenAIRequestToGemini_ToolCallSignatureCompatibility(t *testing.
 			}`)
 
 			output, _ := ConvertOpenAIRequestToGemini("gemini-3.5-flash", input, false)
-			if got := gjson.GetBytes(output, "contents.0.parts.0.thoughtSignature").String(); got != tt.wantSignature {
+			if got := ojson.GetBytes(output, "contents.0.parts.0.thoughtSignature").String(); got != tt.wantSignature {
 				t.Fatalf("thoughtSignature = %q, want %q. Output: %s", got, tt.wantSignature, output)
 			}
 		})

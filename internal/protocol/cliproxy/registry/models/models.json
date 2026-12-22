@@ -279,6 +279,35 @@
       ]
     },
     {
+      "id": "claude-fable-5-2",
+      "object": "model",
+      "created": 1794250800,
+      "owned_by": "anthropic",
+      "type": "claude",
+      "display_name": "Claude Fable 5.2",
+      "description": "Claude Fable 5.2 extends Claude Fable 5 at the same input and output prices, with cache reads at a quarter of the cost, and brings stronger long-running agentic coding, multistep research, and document, spreadsheet, and slide work.",
+      "context_length": 1000000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "zero_allowed": false,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
       "id": "claude-opus-5-5",
       "native_capabilities": {
         "web_search": true
@@ -723,6 +752,44 @@
       }
     },
     {
+      "id": "gemini-nano-banana-3",
+      "object": "model",
+      "created": 1796688000,
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini Nano Banana 3",
+      "name": "models/gemini-nano-banana-3",
+      "version": "3.0",
+      "description": "Gemini Nano Banana 3",
+      "inputTokenLimit": 131072,
+      "outputTokenLimit": 65536,
+      "supportedGenerationMethods": [
+        "generateContent",
+        "countTokens",
+        "createCachedContent",
+        "batchGenerateContent"
+      ],
+      "thinking": {
+        "levels": [
+          "minimal",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "image"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
       "id": "gemini-3-flash-preview",
       "object": "model",
       "created": 1765929600,
@@ -1004,6 +1071,37 @@
       }
     },
     {
+      "id": "gemini-4-hydrogen",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Hydrogen",
+      "name": "gemini-4-hydrogen",
+      "description": "Gemini 4 Hydrogen",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
       "id": "gemini-4-argon",
       "object": "model",
       "owned_by": "google",
@@ -1012,7 +1110,7 @@
       "name": "models/gemini-4-argon",
       "description": "Gemini 4 Argon",
       "context_length": 1048576,
-      "max_completion_tokens": 1048576,
+      "max_completion_tokens": 65536,
       "thinking": {
         "min": 128,
         "max": 65535,
@@ -1035,6 +1133,36 @@
       "native_capabilities": {
         "web_search": true
       }
+    },
+    {
+      "id": "gemini-omni-1.2-flash",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini Omni 1.2 Flash",
+      "name": "models/gemini-omni-1.2-flash",
+      "version": "1.2",
+      "description": "Gemini Omni 1.2 Flash",
+      "context_length": 131072,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 32768,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "video"
+      ]
     }
   ],
   "vertex": [
@@ -1375,6 +1503,44 @@
       "supportedInputModalities": [
         "text",
         "image"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "image"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-nano-banana-3",
+      "object": "model",
+      "created": 1796688000,
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini Nano Banana 3",
+      "name": "models/gemini-nano-banana-3",
+      "version": "3.0",
+      "description": "Gemini Nano Banana 3",
+      "inputTokenLimit": 131072,
+      "outputTokenLimit": 65536,
+      "supportedGenerationMethods": [
+        "generateContent",
+        "countTokens",
+        "createCachedContent",
+        "batchGenerateContent"
+      ],
+      "thinking": {
+        "levels": [
+          "minimal",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
       ],
       "supportedOutputModalities": [
         "text",
@@ -1733,7 +1899,7 @@
       "name": "gemini-4-argon",
       "description": "Gemini 4 Argon",
       "context_length": 1048576,
-      "max_completion_tokens": 1048576,
+      "max_completion_tokens": 65536,
       "thinking": {
         "min": 128,
         "max": 65535,
@@ -1756,6 +1922,130 @@
       "native_capabilities": {
         "web_search": true
       }
+    },
+    {
+      "id": "gemini-4-carbon",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Carbon",
+      "name": "gemini-4-carbon",
+      "description": "Gemini 4 Carbon",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Hydrogen",
+      "name": "gemini-4-hydrogen",
+      "description": "Gemini 4 Hydrogen",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-neon",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Neon",
+      "name": "gemini-4-neon",
+      "description": "Gemini 4 Neon",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-omni-1.2-flash",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini Omni 1.2 Flash",
+      "name": "gemini-omni-1.2-flash",
+      "description": "Gemini Omni 1.2 Flash",
+      "context_length": 131072,
+      "max_completion_tokens": 260640,
+      "thinking": {
+        "min": 128,
+        "max": 32768,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "video"
+      ]
     }
   ],
   "gemini-cli": [
@@ -2432,6 +2722,44 @@
       }
     },
     {
+      "id": "gemini-nano-banana-3",
+      "object": "model",
+      "created": 1796688000,
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini Nano Banana 3",
+      "name": "models/gemini-nano-banana-3",
+      "version": "3.0",
+      "description": "Gemini Nano Banana 3",
+      "inputTokenLimit": 131072,
+      "outputTokenLimit": 65536,
+      "supportedGenerationMethods": [
+        "generateContent",
+        "countTokens",
+        "createCachedContent",
+        "batchGenerateContent"
+      ],
+      "thinking": {
+        "levels": [
+          "minimal",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "image"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
       "id": "gemini-3.5-flash",
       "object": "model",
       "created": 1779235200,
@@ -2590,9 +2918,177 @@
       "native_capabilities": {
         "web_search": true
       }
+    },
+    {
+      "id": "gemini-4-argon",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Argon",
+      "name": "models/gemini-4-argon",
+      "version": "3.0",
+      "description": "Gemini 4 Argon",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-carbon",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Carbon",
+      "name": "models/gemini-4-carbon",
+      "version": "3.0",
+      "description": "Gemini 4 Carbon",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini 4 Hydrogen",
+      "name": "models/gemini-4-hydrogen",
+      "version": "3.0",
+      "description": "Gemini 4 Hydrogen",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-omni-1.2-flash",
+      "object": "model",
+      "owned_by": "google",
+      "type": "gemini",
+      "display_name": "Gemini Omni 1.2 Flash",
+      "name": "models/gemini-omni-1.2-flash",
+      "version": "1.2",
+      "description": "Gemini Omni 1.2 Flash",
+      "context_length": 131072,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 128,
+        "max": 32768,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "video"
+      ]
     }
   ],
   "codex-free": [
+    {
+      "id": "gpt-6-chat-thinking",
+      "object": "model",
+      "created": 1790035200,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT-6 Chat Thinking",
+      "version": "gpt-6.0",
+      "description": "GPT-6 Chat Thinking for the paid CCA experiment.",
+      "context_length": 272000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
     {
       "id": "gpt-5.5",
       "object": "model",
@@ -2806,6 +3302,94 @@
   ],
   "codex-team": [
     {
+      "id": "gpt-6.3-astra",
+      "context_length": 272000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "levels": ["low", "medium", "high", "xhigh", "max"],
+        "modes": ["ultra", "persistent"]
+      },
+      "supportedInputModalities": ["text", "image", "audio"],
+      "native_capabilities": {"web_search": true},
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "object": "model",
+      "created": 1794942000,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.2 Astra",
+      "version": "gpt-6.2",
+      "description": "GPT-6.2 Astra is our most capable model for your hardest projects, from start to finish.",
+      "context_length": 272000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "object": "model",
+      "created": 1794942000,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.2 Sol",
+      "version": "gpt-6.2",
+      "description": "GPT-6.2 Sol is our go-to model for everyday work, from coding to powering agents at scale.",
+      "context_length": 500000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
       "id": "gpt-5.5",
       "object": "model",
       "created": 1776902400,
@@ -2859,6 +3443,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -2894,6 +3481,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -2929,6 +3519,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -2953,6 +3546,44 @@
       "version": "gpt-6.0",
       "description": "A fast, efficient model for visual reasoning, precise computer use, and clear, natural writing.",
       "context_length": 500000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6-chat-thinking",
+      "object": "model",
+      "created": 1790035200,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT-6 Chat Thinking",
+      "version": "gpt-6.0",
+      "description": "GPT-6 Chat Thinking for the paid CCA experiment.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -3034,6 +3665,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3068,6 +3702,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3157,6 +3794,94 @@
   ],
   "codex-plus": [
     {
+      "id": "gpt-6.3-astra",
+      "context_length": 272000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "levels": ["low", "medium", "high", "xhigh", "max"],
+        "modes": ["ultra", "persistent"]
+      },
+      "supportedInputModalities": ["text", "image", "audio"],
+      "native_capabilities": {"web_search": true},
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "object": "model",
+      "created": 1794942000,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.2 Astra",
+      "version": "gpt-6.2",
+      "description": "GPT-6.2 Astra is our most capable model for your hardest projects, from start to finish.",
+      "context_length": 272000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "object": "model",
+      "created": 1794942000,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.2 Sol",
+      "version": "gpt-6.2",
+      "description": "GPT-6.2 Sol is our go-to model for everyday work, from coding to powering agents at scale.",
+      "context_length": 500000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
       "id": "gpt-5.5",
       "object": "model",
       "created": 1776902400,
@@ -3210,6 +3935,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3245,6 +3973,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3280,6 +4011,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3304,6 +4038,44 @@
       "version": "gpt-6.0",
       "description": "A fast, efficient model for visual reasoning, precise computer use, and clear, natural writing.",
       "context_length": 500000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6-chat-thinking",
+      "object": "model",
+      "created": 1790035200,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT-6 Chat Thinking",
+      "version": "gpt-6.0",
+      "description": "GPT-6 Chat Thinking for the paid CCA experiment.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -3385,6 +4157,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3419,6 +4194,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3508,6 +4286,94 @@
   ],
   "codex-pro": [
     {
+      "id": "gpt-6.3-astra",
+      "context_length": 272000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "levels": ["low", "medium", "high", "xhigh", "max"],
+        "modes": ["ultra", "persistent"]
+      },
+      "supportedInputModalities": ["text", "image", "audio"],
+      "native_capabilities": {"web_search": true},
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "object": "model",
+      "created": 1794942000,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.2 Astra",
+      "version": "gpt-6.2",
+      "description": "GPT-6.2 Astra is our most capable model for your hardest projects, from start to finish.",
+      "context_length": 272000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "object": "model",
+      "created": 1794942000,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.2 Sol",
+      "version": "gpt-6.2",
+      "description": "GPT-6.2 Sol is our go-to model for everyday work, from coding to powering agents at scale.",
+      "context_length": 500000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
       "id": "gpt-5.5",
       "object": "model",
       "created": 1776902400,
@@ -3561,6 +4427,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3596,6 +4465,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3631,6 +4503,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3655,6 +4530,44 @@
       "version": "gpt-6.0",
       "description": "A fast, efficient model for visual reasoning, precise computer use, and clear, natural writing.",
       "context_length": 500000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "modes": [
+          "ultra"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      },
+      "support_configuration_update": true
+    },
+    {
+      "id": "gpt-6-chat-thinking",
+      "object": "model",
+      "created": 1790035200,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT-6 Chat Thinking",
+      "version": "gpt-6.0",
+      "description": "GPT-6 Chat Thinking for the paid CCA experiment.",
+      "context_length": 272000,
       "max_completion_tokens": 128000,
       "supported_parameters": [
         "tools"
@@ -3736,6 +4649,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -3770,6 +4686,9 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "modes": [
+          "ultra"
         ]
       },
       "supportedInputModalities": [
@@ -4228,7 +5147,12 @@
         "min": 1024,
         "max": 64000,
         "zero_allowed": true,
-        "dynamic_allowed": true
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
       },
       "supportedInputModalities": [
         "text",
@@ -4252,7 +5176,12 @@
         "min": 1024,
         "max": 64000,
         "zero_allowed": true,
-        "dynamic_allowed": true
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
       },
       "supportedInputModalities": [
         "text",
@@ -4272,7 +5201,7 @@
       "name": "gemini-4-argon-high",
       "description": "Gemini 4 Argon (High)",
       "context_length": 1048576,
-      "max_completion_tokens": 1048576,
+      "max_completion_tokens": 65536,
       "thinking": {
         "min": 1,
         "max": 65535,
@@ -4297,6 +5226,110 @@
       }
     },
     {
+      "id": "gemini-4-carbon-high",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "supports_web_search": true,
+      "display_name": "Gemini 4 Carbon",
+      "name": "gemini-4-carbon-high",
+      "description": "Gemini 4 Carbon (High)",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 1,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen-xhigh",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "supports_web_search": true,
+      "display_name": "Gemini 4 Hydrogen",
+      "name": "gemini-4-hydrogen-xhigh",
+      "description": "Gemini 4 Hydrogen (XHigh)",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 1,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-4-neon-xhigh",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "supports_web_search": true,
+      "display_name": "Gemini 4 Neon",
+      "name": "gemini-4-neon-xhigh",
+      "description": "Gemini 4 Neon (XHigh)",
+      "context_length": 524288,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 1,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
       "id": "gemini-3.8-flash-high",
       "object": "model",
       "owned_by": "antigravity",
@@ -4305,6 +5338,40 @@
       "display_name": "Gemini 3.8 Flash",
       "name": "gemini-3.8-flash-high",
       "description": "Gemini 3.8 Flash (High)",
+      "context_length": 1048576,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "min": 1,
+        "max": 65535,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "gemini-3.8-flash-tiered",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "supports_web_search": true,
+      "display_name": "Gemini 3.8 Flash (Tiered)",
+      "name": "gemini-3.8-flash-tiered",
+      "description": "Gemini 3.8 Flash (Tiered)",
       "context_length": 1048576,
       "max_completion_tokens": 65536,
       "thinking": {
@@ -4911,6 +5978,74 @@
     }
   ],
   "meta": [
+    {
+      "id": "muse-ember-1.0",
+      "object": "model",
+      "created": 1794182400,
+      "owned_by": "meta",
+      "type": "meta",
+      "display_name": "Muse Ember 1.0",
+      "name": "muse-ember-1.0",
+      "description": "Meta's smallest and most efficient model designed for complex reasoning execution, tool calls, coding subtasks, routing, extraction, and long document parsing.",
+      "context_length": 1048576,
+      "max_completion_tokens": 524288,
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
+      "id": "muse-ember-1.1",
+      "object": "model",
+      "created": 1796774400,
+      "owned_by": "meta",
+      "type": "meta",
+      "display_name": "Muse Ember 1.1",
+      "name": "muse-ember-1.1",
+      "description": "Meta's smallest and most efficient model designed for complex reasoning execution, tool calls, coding subtasks, routing, extraction, and long document parsing.",
+      "context_length": 1048576,
+      "max_completion_tokens": 524288,
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
     {
       "id": "muse-wonder-1.0",
       "object": "model",

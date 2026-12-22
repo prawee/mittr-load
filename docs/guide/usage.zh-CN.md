@@ -73,6 +73,8 @@ supports_websockets = true
 
 `requires_openai_auth = true` 让该 provider 使用 `codex login --with-api-key` 保存的 Key。自定义 provider 默认不启用 WebSocket，必须显式设置 `supports_websockets = true`；它也不发送 `version` 头，Codex 后端因此不会按模型的 `minimal_client_version` 拦截这些请求。
 
+在 Codex 的 `/model` 中选择工作模式。Ultra 需要客户端 0.144.0 及以上，GPT-6.3 Astra 的 Persistent 需要 0.177.0 及以上。只有同一模型名下的所有可用路由都支持该模式时，目录才会显示它。可使用支持该模式的 Codex OAuth 账号，或把兼容中转的上游协议明确设为 `codex`。直连 `api.openai.com` 的 API Key 使用另一种 Persistent 请求格式，目录不显示该模式。
+
 **Codex Responses WebSocket**：
 
 下游 WebSocket 和上游 WebSocket 是两个独立开关：认证后的客户端始终可以升级 `GET /v1/responses`，也可以使用 Codex 直连别名 `GET /v1/codex/responses` 或 `GET /backend-api/codex/responses`；渠道的 `websockets` 只决定 ccLoad 是否尝试连接原生 Codex 上游 WebSocket。未启用该字段的渠道仍可通过 HTTP/SSE 桥接参与候选和故障切换。
@@ -146,14 +148,95 @@ curl -X POST http://localhost:8080/v1/alpha/search \
 
 - **等级**：`minimal` / `low` / `medium` / `high` / `xhigh` / `max`；超出上游模型能力时收敛到最近可用档
 - **关闭**：`(none)` 或 `(0)` 关闭思考
-- **自动**：`(auto)` 交由上游默认思考策略
-- **数字预算**：`(16384)` 等非负整数按 token 预算下发（Anthropic `budget_tokens`、Gemini `thinkingBudget`）
+- **自动**：`(auto)` 交由上游默认思考策略；模型启用了[动态思考等级](#动态思考等级)时改由判断结果决定
+- **数字预算**：`(16384)` 等非负整数按 token 预算下发（Anthropic `budget_tokens`、Gemini `thinkingBudget`）。OpenAI/Codex 入口将 24577–32768 映射为 `xhigh`，更高预算在支持时映射为 `max`，并按模型可用档位收敛。
 
 后缀不是模型身份：选路、鉴权、冷却、日志和发往上游的模型名一律使用基名，渠道模型列表无需登记带后缀的条目。HTTP 代理、Responses WebSocket 和管理后台的渠道测试都支持该后缀；渠道自定义请求规则晚于后缀生效，可覆盖它写入的字段。括号内容不是已知等级或非负整数的模型名（如上游真的叫 `foo(bar)`）原样透传。
 
+## 统一决策 API
+
+外部应用可以直接调用 `POST /v1/systemone`。在**渠道管理 → 添加 → 决策渠道**创建渠道后，用 ccLoad API 令牌发送请求，无需开启动态思考等级。将多个渠道的逻辑模型都设为 `decision-auto` 可跨提供商故障切换，也可以填写已配置的其他逻辑模型名。
+
+```bash
+curl http://localhost:8080/v1/systemone \
+  -H "Authorization: Bearer your-api-token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "decision-auto",
+    "state": "I was charged twice.",
+    "questions": {
+      "route": {
+        "type": "choice",
+        "instructions": "Which team should handle this request?",
+        "criteria": {"billing": "Payment issues", "support": "Other issues"}
+      }
+    }
+  }'
+```
+
+从 `answers.route.choice` 读取所选团队。接口只返回非流式 JSON，保留原题名，按上游报告返回 `usage.input_tokens` 和 `usage.output_tokens`。请求计入调用方令牌用量。
+
+- 通用题型为二元判断 `noul`、单选 `choice` 和评分 `score`。评分标准按数组顺序从 0 编号。建议用字符串填写指令和标准。
+- Jev、vllm-sr 和自定义 System One 沿用原协议。阿里云、Gemini 与 OpenAI 将对象或数组形式的 `state` 作为 JSON 文本发送。Gemini 与 OpenAI 仅转换上述题型，无法转换 `box` 或额外的媒体字段时尝试其他可用渠道。全部候选都无法转换时返回 HTTP 400。
+
+## 动态思考等级
+
+系统设置 `reasoning_auto` 让一个快速决策模型按轮为指定模型挑选思考强度，默认关闭。
+
+1. 在渠道管理点击 **添加 → 决策渠道**，选择预设（TypeSafe、Gemini、OpenAI、阿里云、vllm-sr 或自定义）并填写 API Key，编辑器会预填 URL 和 `decision-auto` → 对应模型的重定向，保存即创建 System One 渠道。普通聊天渠道判断太慢，保存设置和运行时都会拒绝。
+2. 在 **设置 → 动态思考等级** 中启用，选择决策模型，勾选要启用的业务模型（精确基名，不支持通配；空名单不启用任何模型），设置判断超时（0.1–10 秒，默认 2 秒）。应用到设置后点击“保存所有更改”，立即生效，无需重启。
+
+同一个决策模型可配置在多个 System One 渠道上。提供商按重定向后的实际模型识别，决策模型选 `decision-auto` 即可在按预设创建的多家渠道间故障切换。判断请求按现有渠道优先级、健康度与冷却规则选路，失败后在总判断超时内尝试下一渠道；所有候选失败才回退等级。旧配置保留决策模型，原 `decision_channel_id` 不再限制路由。
+
+对已启用的模型：
+
+- 无思考后缀或 `(auto)` 后缀的请求通常会先判断，结果覆盖请求体中的基线等级。显式等级、`(none)` 和数字预算跳过判断。
+- Codex Persistent 跳过判断和历史等级复用。请直接选择模式，`(auto)` 会清除顶层等级。会话内最新的等级更新优先于基线。Ultra 由客户端转换成固定等级，仍可被动态判档调整。
+- 候选等级取自请求模型的目录（目录未知时为 low–xhigh），目录列出 `max` 时它也是候选；每次实际发送再像后缀一样按上游模型收敛。
+- 判断超时、出错或低置信度时沿用该会话上一次的等级；没有时按原请求发送，`(auto)` 回到模型默认行为。
+- 判断结果不改变模型名和选路；渠道自定义请求规则仍最后生效，可以覆盖它。
+
 ## 多模态回退
 
-系统设置 `model_multimodal_fallback` 以 JSON 对象 `{"文本模型":"回退模型"}` 为不支持视觉的模型配置回退模型（最多 64 条映射 / 8 KB；key 按小写基名归一，value 可带思考后缀）。请求含图片、文件等非文本内容时，ccLoad 在思考后缀处理与令牌、渠道、Key 过滤**之前**把模型整体改写为回退模型——选路、冷却与日志全部跟随回退模型。HTTP 入口检测客户端协议的请求体；Responses WebSocket 回合检测**完整 transcript**，因此历史里进入过的图片会让后续每一轮都稳定落在回退模型上。在设置页打开 **多模态回退模型** 即可编辑映射。与其他所有系统设置不同，只保存该映射时立即生效；单次提交触及其他设置仍会在约 2 秒后重启进程。
+Responses 请求中，函数和自定义工具返回的图片、文件也会触发回退。工具返回字符串时，只有能还原为文本和图片部件数组且至少含一张有效图片的内容才会触发回退。
+
+系统设置 `model_multimodal_fallback` 以 JSON 对象 `{"文本模型":"回退模型"}` 为不支持视觉的模型配置回退模型（最多 64 条映射 / 8 KB；key 按小写基名归一，value 可带思考后缀）。请求含图片、文件等非文本内容时，ccLoad 在思考后缀处理与令牌、渠道、Key 过滤**之前**把模型整体改写为回退模型——选路、冷却与日志全部跟随回退模型。HTTP 入口检测客户端协议的请求体；Responses WebSocket 回合检测**完整 transcript**，因此历史里进入过的图片会让后续每一轮都稳定落在回退模型上。在设置页打开 **多模态回退模型** 即可编辑映射。与其他热重载设置一样，只保存该映射时立即生效；单次提交触及其他设置仍会在约 2 秒后重启进程。
+
+## 隐私脱敏
+
+在**设置 → 动态思考等级旁的「隐私脱敏」**中配置。功能默认关闭。勾选启用后，点击「应用到设置」校验草稿，再点击「保存所有更改」即可立即生效，无需重启。
+
+- **基础规则**包含「密钥与密码」和「个人信息」两个检测开关，分别覆盖 API Key、私钥、JWT 等凭据，以及邮箱、中国大陆手机号、身份证、银行卡等个人信息。各类型可选「脱敏」或「拦截」，能单独开关的扩展类型还可选「不处理」。家目录用户名和 `user@host` 分别控制检测，两者识别出的用户名共用同一动作，主机名另设动作。允许名单按完整值匹配，忽略大小写，命中后同时豁免脱敏和拦截。
+- **自定义规则**可设置词表、前缀或 RE2 正则规则。词表和各自定义类型可设置动作。同一类型共用拦截设置，包括同名的内置规则。
+- **测试预览**将草稿视为已启用，测试尚未应用的配置。样例仅发送给当前 ccLoad 实例，结果显示拦截判定、脱敏文本和替换值。编辑器在内存中保留样例，切回页签时重新测试，关闭编辑器时清空。
+
+默认对命中值脱敏。设为拦截的类型命中后，ccLoad 会阻止请求外发，HTTP 请求返回 400，管理员日志会写入一条不关联渠道的拒绝记录。错误消息和日志只列出首个触发拦截的文本或工具结果中的拦截类型，不回显原值。例如 `request blocked by privacy policy: PRIVATE_KEY, API_KEY`。自定义类型名也会显示给调用方，请勿在名称中包含敏感信息。如果某个已设为拦截的类型失去检测来源，编辑器会提示。应用前需恢复对应检测或移除失效的拦截设置。英文密码字段归入 `SECRET`，连接串密码和中日韩口令归入 `PASSWORD`。
+
+自定义词表和规则独立于两个内置检测开关。词表支持忽略大小写和整词匹配。批量导入支持 JSON 规则数组、每行一个前缀，或用 Tab 分隔类型、`prefix` 或 `regex`、匹配内容。预览新增和跳过的重复项后，追加到草稿、应用并保存。用「复制规则 JSON」导出自定义规则。
+
+在 **API Token** 页可以为每个令牌单独选择「跟随全局」「强制开启」或「关闭」。新旧令牌默认跟随全局。强制开启沿用全局配置的规则，即使全局开关关闭也生效。**选择「关闭」会同时跳过新内容的脱敏和拦截**，已有映射仍能还原。修改对后续请求和 WebSocket 下一轮生效。
+
+ccLoad 在发送前把命中值换成稳定占位符，回复返回后还原，支持 HTTP、SSE 和 Responses WebSocket。映射按调用方 API Token 隔离，只保存在当前进程内；关闭功能后已有映射仍可还原，空闲 24 小时过期，服务重启也会清空。映射容量满时按最久未用优先淘汰 1 小时以上未使用的值，淘汰后容量仍不足则拒绝请求，不会透传明文。若上游隐藏历史仍引用已失效的占位符，需要客户端重放完整历史。
+
+密钥规则也识别正文链接中 `token`、`sig` 等查询参数的值及符合令牌特征的长路径片段。模型如果把链接目标中的占位符编码成 `%7B%7B…%7D%7D`，ccLoad 还原后会对原值重新做 URL 编码，保留链接中的空格、斜杠等字符。
+
+ccLoad 会还原可见的思考文字。后续请求请保留原始分片，并将思考文字和完整签名一起回传，这样即使重启服务或关闭脱敏，也能恢复上游签名时的原文。如果同一占位符横跨有签名和无签名的 Gemini 思考分片，ccLoad 会保留该占位符，以便逐片准确回放。
+
+开启 Debug 日志后，日志中只出现占位符，不保存被替换的原值；Debug 弹窗会高亮占位符，并在顶部汇总上游请求中被替换的值数量、出现次数和类型。
+
+**设置 → 查看运行状态**的「隐私脱敏」分组显示开关状态、触发脱敏的请求数、平均脱敏耗时、分类替换数、占位符还原统计、因脱敏失败未发出的请求，以及映射字典的令牌数、条目数和占用。计数在本进程累计，重启后清零。
+
+每成功还原一处占位符，「已还原占位符」加一。「未能还原的占位符」只统计确认无法还原的完整占位符，同一占位符在一个请求或 WebSocket 轮次内只计一次。未知标记和残缺前缀会原样保留，例如代码样例中的标记和已过期的占位符。「含未识别标记的响应」对包含这类标记的请求或轮次各计一次。
+
+日志表「信息」列的紫色 🛡 角标表示该次尝试实际向上游发出了占位符。数字为去重后的替换值数量，悬停可看分类。
+
+正文中的鉴权头、curl 引号内的 `-H` 和 `--header` 参数、Cookie 和 Set-Cookie 支持按值遮蔽。同一令牌后续单独引用已识别的长凭据时仍会遮蔽。短凭据和 Digest 签名按上下文处理，以免误遮蔽普通短词。实际 HTTP 鉴权头保持不变。
+
+若多条规则重叠，「测试预览」会分别显示触发拦截的类型和实际替换项。外发前被拦截的请求不会向共享字典登记新值。自动思考判档单独检查，判档被拦截后不再切换判档渠道，业务请求按默认逻辑继续，并接受自己的外发检查。
+
+管理员可在日志详情中查看脱敏耗时。判档日志单独计时，首次业务尝试包含入口扫描，重试只计新增扫描。运行状态按完整请求或 WebSocket 回合计算平均耗时，拦截数包含策略拒绝和处理失败，不含仅判档被拦截的请求。正文里 `YOUR_API_KEY` 一类文档占位凭据不会被遮蔽。
+
+脱敏仅覆盖可识别文本，不读取图片/音频/文件内容，不改认证头、模型与工具标识，加密思考原样传递。规则可能漏报或误报，可用自定义规则及允许名单调整；本功能不清洗已有日志。隐私映射或处理容量超限时请求会被拒绝，不会改为明文发送。
 
 ## 本地 Token 计数
 
@@ -184,6 +267,10 @@ curl -X POST http://localhost:8080/v1/messages/count_tokens \
 - ✅ 需授权令牌访问（在 Web 管理界面 `/web/tokens.html` 配置令牌）
 
 ## 渠道管理
+
+Codex OAuth 渠道出现“自动续期已失效，请重新授权”时，请重新授权该账号。当前 access token 仍有效时可以继续处理请求。如果刷新请求的结果无法确认（例如上游已处理但响应丢失），ccLoad 会持久记录该次刷新，停止重复提交旧刷新令牌；重启、删除渠道或重新导入同一凭据不会解除此限制。重新授权取得新令牌后可恢复自动续期。
+
+备份和恢复必须保留完整权威数据库中的凭据及刷新记录。混合存储模式下，启用后的刷新记录只写入本地 SQLite，必须与主库一并备份；本地库丢失后，恢复的凭据会重新申领一次刷新，极端情况下可能触发上游的重放检测。
 
 渠道可通过 Web 界面或 Admin API 管理：
 
@@ -248,27 +335,47 @@ curl -X POST http://localhost:8080/admin/channels \
 
 > **并发限制说明**：`max_concurrency` 是渠道级同时在飞请求上限；`0` 表示不限制。槽位从发起上游请求前占用，到响应体关闭后释放，流式请求会占用到流结束；达到上限后该渠道会被跳过，不触发冷却。计数保存在当前进程内，多实例部署时各实例独立统计。
 
+> **权重说明**：渠道 `weight`（0–10000）决定同优先级渠道之间的平滑加权轮询比例。`0`（默认）为自动，按可用 Key 数计；设为正数后替代 Key 数，部分 Key 冷却也不缩减该渠道份额。每个 `api_keys` 条目还可设置 `weight`（0–10000，`0` 按 1 计），只在同一 Key 优先级档内分流，不影响渠道权重。会话亲和优先于权重。更新时省略 `weight` 保留原值，显式传 `0` 重置为自动。OAuth 渠道不支持 Key 权重。
+
 ### Z.ai Coding Plan（ZCode）
 
-在渠道管理中选择 **Z.ai Coding Plan**，可完成浏览器授权，或直接导入已有的 Coding Plan API Key。提供商浏览器 OAuth 暂时不可用时，仍可通过 API Key 导入接入。
+在渠道管理中选择 **Z.ai Coding Plan**，先选择 **国际版 Z.ai** 或 **国内版 BigModel**，再完成浏览器授权或导入对应站点的 Coding Plan API Key。国内外账号分别保存，使用同一个邮箱也不会互相覆盖。提供商浏览器 OAuth 暂时不可用时，仍可通过 API Key 导入接入。
 
-ccLoad 会在创建或刷新渠道时优先读取账号的 Coding Plan 模型目录，失败后回退到 models.dev，最后才使用内置列表。渠道卡片也可刷新并展示 Coding Plan 的额度窗口。
+浏览器登录同时支持 ZCode 体验套餐和付费 Coding Plan，仅有体验套餐也可以接入。付费模型目录优先读取账号目录，失败后回退到 models.dev 和内置列表；体验模型由账号实际套餐决定，提供 `-Trial` 模型名。渠道卡片分别展示付费额度窗口和体验套餐余额、生效及到期时间。
+
+编辑 Z.ai 渠道时，在凭证区域设置 **优先使用体验额度**（默认开启，切换后立即保存）。普通模型优先使用有效体验额度，体验调用失败且尚未开始输出时可回退付费；关闭后优先付费。仅有体验套餐的账号仍使用体验额度。显式选择 `-Trial` 模型只使用体验套餐，失败不会消费付费额度。此偏好保存在现有渠道凭证中，无需数据库迁移。
+
+只有 API Key 的渠道只能使用付费套餐；使用体验额度需要 ZCode 登录凭证，登录过期后须重新授权。已有渠道重新登录会补充新发现的模型，也可手动刷新模型列表。
 
 ### Cursor
 
-在渠道管理中选择 **Cursor** 并导入 Cursor User API Key。ccLoad 会用它换取控制面会话；不提供无法用于推理的浏览器登录和 `accessToken` 导入。身份和额度刷新走 `api2.cursor.sh`；模型目录直接读取 SDK Bridge 的 `ListModels`，保存 Cursor 返回的模型 ID，并补充 SDK 支持的 `-fast` 形式，不生成思考等级变体。启动时只要存在 Cursor 渠道，ccLoad 就会在后台查找并探活已有 `cursor-sdk-bridge`；没有可用 Bridge 时下载官方锁定版本、校验内置 SHA-256，并原子安装到 `cursor-sdk/bin/<version>`：设置 `SQLITE_PATH` 时位于数据库旁，否则使用操作系统用户缓存，最后才回退系统临时目录。该过程不阻塞 HTTP 服务启动，不需要安装 Cursor CLI；手动或离线安装可从 [Cursor SDK Bridge 官方发布页](https://github.com/cursor/sdk-bridge/releases)下载。
+在渠道管理中选择 **Cursor** 并导入 Cursor User API Key。ccLoad 会用它换取控制面会话；不提供无法用于推理的浏览器登录和 `accessToken` 导入。身份和额度刷新走 `api2.cursor.sh`；模型目录直接读取 SDK Bridge 的 `ListModels`，保留原生模型 ID，并按账号目录提供速度和上下文选项。例如，`composer-2.5-slow` 选择标准速度，`claude-haiku-5-5@300k` 选择 300k 上下文。上下文与速度的组合必须由目录明确列出。导入或在渠道管理中「获取模型」后，Codex 和 Gemini 的模型列表会显示账号目录声明的标称上下文，例如 `@300k` 显示 `300000`。旧渠道可获取一次模型以补齐窗口和思考档位。Codex 显示模型支持的档位，自动思考从可用路由共同支持的档位中选择。同名路由的窗口不一致或缺少记录时，使用原有静态目录值。启动时只要存在 Cursor 渠道，ccLoad 就会在后台查找并探活已有 `cursor-sdk-bridge`；没有可用 Bridge 时下载官方锁定版本、校验内置 SHA-256，并原子安装到 `cursor-sdk/bin/<version>`：设置 `SQLITE_PATH` 时位于数据库旁，否则使用操作系统用户缓存，最后才回退系统临时目录。该过程不阻塞 HTTP 服务启动，不需要安装 Cursor CLI；手动或离线安装可从 [Cursor SDK Bridge 官方发布页](https://github.com/cursor/sdk-bridge/releases)下载。
 
-SDK Agent 只开放 Cursor 的 `mcp` capability group：SDK custom tools 通过 Cursor 合成的 `custom-user-tools` MCP server 暴露，网关本机的 shell、文件等其他内建工具仍被禁用。客户端函数通过 `LocalAgentOptions.custom_tools` 注册；ccLoad 在经过鉴权的 loopback 地址提供 `SdkCustomToolCallbackService`，把原生回调转换为 Anthropic `tool_use` 或 OpenAI `tool_calls`，并挂起对应 Agent，直到客户端下一轮交回匹配结果。同一 Cursor 渠道的并发请求按 `agent_id` 隔离会话、按 `call_id` 路由回调。
+SDK Agent 只开放 Cursor 的 `mcp` capability group：SDK custom tools 通过 Cursor 合成的 `custom-user-tools` MCP server 暴露，网关本机的 shell、文件等其他内建工具仍被禁用。客户端函数通过 `LocalAgentOptions.custom_tools` 注册；ccLoad 在经过鉴权的 loopback 地址提供 `SdkCustomToolCallbackService`，把原生回调转换为 Anthropic `tool_use` 或 OpenAI `tool_calls`，并挂起对应 Agent，直到客户端下一轮交回匹配结果。在同一 Cursor 渠道上并行运行主代理和子代理时，每个线程应持续发送自己的 `Thread-Id`，并沿用首次请求的 `Session-Id`。Claude Code Messages 也识别其原生会话标识和 `X-Claude-Code-Agent-Id`。只有标识与原调用一致，才能交回工具结果或重放回复。单纯交回工具结果时，省略工具列表会继承当前权限，显式空列表会关闭后续工具调用。客户端可在工具结果的内容块中附带内联截图和文字。
+
+使用 Responses 的 `previous_response_id` 时，两次请求都传相同的 `Session-Id`；并行子线程各自传稳定的 `Thread-Id`。也可发送完整历史并移除 `previous_response_id`。Cursor 支持 `/v1/responses/compact` 生成和恢复 ccLoad 摘要。并行工具的结果应整批交回，遗漏时可补齐后用原调用 ID 重试。如果客户端每次只能执行一个工具，可设置 `parallel_tool_calls: false`；Anthropic Messages 使用 `tool_choice.disable_parallel_tool_use: true`。
 
 渠道卡片可刷新包含额度 / API / Auto 三个花费窗口（`DashboardService/GetCurrentPeriodUsage`）。
 
-### Zed
+### Vertex AI
 
-在渠道管理中选择 **Zed** 并完成原生登录。这不是 OAuth code/PKCE 流程：每次登录在随机 loopback 端口生成临时 RSA-2048 密钥，把 PKCS#1 DER 公钥以 base64url 传给 `zed.dev/native_app_signin`，再用 RSA-OAEP/SHA-256 把回调的 `access_token` 解密成长期 native credential；临时私钥绝不持久化。`system_id` 是可选的 Zed 安装标识，主要用于试用权限绑定真实安装（表单值 → `CCLOAD_ZED_SYSTEM_ID` → 本机 Zed `db/0-global/db.sqlite`）；没有该值时仍可发起登录并尝试换取令牌，请求会省略 `x-zed-system-id`，由上游决定账号是否具备试用权限；禁止生成随机值或复制其他机器的固定值，同账号重授权保留已存值。
+在渠道管理中点击 **添加 → Vertex**，上传或粘贴 Google Cloud 服务账号密钥 JSON（也支持 CLIProxyAPI 的 Vertex 凭证文件）。区域可选，默认 `global`；`us`、`eu` 走区域端点（REP），`us-central1` 等其他区域使用对应区域主机，区域只用于新建渠道的上游 URL。ccLoad 用服务账号自行签发 JWT 换取访问令牌，通过 Vertex publisher 端点提供 Gemini 模型；支持获取模型，不支持额度查询。同一服务账号重复导入时替换原渠道的密钥并启用渠道，不会新建渠道。
 
-数据请求先用 native credential 经 `/client/llm_tokens` 换短期 JWT（提前 60 秒单飞刷新并 CAS 持久化），再以 `Authorization: Bearer` 调 `/completions`。渠道固定 exact `/completions`、codex 协议 + local 转换、禁用 WebSocket；ccLoad 动态暴露 `/models` 中能跨 OpenAI/Anthropic/Google 提供商完成 wire 转换的模型。请求会包进 Zed `thread_id/prompt_id/intent/provider/model/provider_request` envelope；`plan` 403 只冷却当前模型并切换渠道，其他 401/403 才刷新凭证。
+### OpenCode Zen / Zen Go
+
+在渠道管理中点击 **添加 → OpenCode**，选择 Zen 或 Zen Go。地址已预填（`https://opencode.ai/zen`、`https://opencode.ai/zen/go`），只需填入 OpenCode API Key，再获取或配置模型。OpenCode 不同模型开放的协议不同，ccLoad 会自动探测并按模型记住可用协议。Zen Go 渠道卡片可刷新额度窗口。
+
+### 接口连通性检测
+
+在普通 API Key 渠道中开启「连通性检测」后，可在渠道名和接口地址下方查看状态。悬停查看各地址的结果，点击立即复查全部启用地址。检测默认关闭，正常间隔为 1–1440 分钟，新渠道默认 15 分钟，已有渠道保留原设置。检测使用渠道的代理发送不带凭据和查询参数的 HEAD 请求，不调用模型。定时探活与模型检测可分别开启。
+
+各地址独立计时。网络故障和 5xx 服务异常合并计算连续失败次数。501 可能仅表示不支持 HEAD，和 403、404 一样视为可达。
+
+连续失败的前两次各等 10 秒复查，第三次失败时暂时避开该地址。冷却期间依次间隔 5、10、20、30 分钟复查，之后每 30 分钟一次。恢复可达后清零计数，仅解除探活冷却，并恢复正常间隔。所有启用地址都冷却时，仍遵守全冷却兜底设置。连续失败三天会显示提示，渠道保持原有启停设置。探活记录在重启后重新累积。
 
 ### 管理账户（API Key 渠道）
+
+在保存前点击「查询余额」，只需填写管理地址和对应的管理凭据，无需渠道 API Key 或模型。New API 可按站点要求填写网站用户 ID。Sub2API 可使用有效的登录会话或账号密码。查询结果仅供预览，不保存草稿。
 
 API Key 渠道可以选择绑定上游管理账户，用于余额查询和每日签到。在渠道编辑器中打开 **高级设置 → 管理账户**，选择 profile 并填入上游凭据：
 
@@ -365,6 +472,7 @@ Claude-API-1,sk-ant-xxx,"[{""url"":""https://api.anthropic.com"",""protocols"":[
 - 支持中英文列名自动映射
 - 智能数据验证和错误提示
 - 增量导入和覆盖更新
+- `weight`、`api_key_weights` 列分别承载渠道与 Key 权重；缺少该列时导入保留原有权重
 - UTF-8编码，Excel兼容
 - `oauth_credential` 同时包含 OAuth 凭据和 API Key 渠道管理账号封套，可用于跨实例迁移；CSV 属于敏感文件，使用后应立即妥善删除
 

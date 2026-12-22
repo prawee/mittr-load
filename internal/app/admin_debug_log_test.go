@@ -111,7 +111,7 @@ func TestDebugLogResponse_IncludesProtocolTransformBodiesOnlyForLocalTransform(t
 func TestHandleMergeDebugResponse_AcceptsGzipBody(t *testing.T) {
 	t.Parallel()
 
-	srv := newInMemoryServer(t)
+	srv := &Server{}
 	payload, err := json.Marshal(map[string]any{
 		"resp_body": "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
 	})
@@ -149,7 +149,7 @@ func TestHandleMergeDebugResponse_AcceptsGzipBody(t *testing.T) {
 func TestHandleMergeDebugResponse_UnwrapsAntigravityGeminiStream(t *testing.T) {
 	t.Parallel()
 
-	srv := newInMemoryServer(t)
+	srv := &Server{}
 	raw := strings.Join([]string{
 		"HTTP 200",
 		"Content-Type: text/event-stream",
@@ -317,5 +317,165 @@ func TestMergeResponseBody_MergesOpenAIStreamingToolCallIDWithIndexDeltas(t *tes
 	}
 	if strings.Contains(parts.Tools, "### tool_call") {
 		t.Fatalf("tool call should not be split into an anonymous second block, got:\n%s", parts.Tools)
+	}
+}
+
+/**
+ * @brief Claude 流式工具调用显示各自的真实名称，参数保留 shell 符号原文
+ * @param t 测试上下文
+ */
+func TestMergeResponseBody_NamesClaudeStreamingToolsAndKeepsShellSymbols(t *testing.T) {
+	t.Parallel()
+
+	raw := strings.Join([]string{
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}`,
+		``,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"cat <in"}}`,
+		``,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":" && ls >out\"}"}}`,
+		``,
+		`data: {"type":"content_block_stop","index":1}`,
+		``,
+		`data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_2","name":"Read","input":{}}}`,
+		``,
+		`data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a.go\"}"}}`,
+		``,
+		`data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_3","name":"TaskList","input":{}}}`,
+		``,
+		`data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":""}}`,
+		``,
+	}, "\n")
+
+	parts := mergeResponseBody(raw)
+	want := "### Bash\n\n```json\n{\n  \"command\": \"cat <in && ls >out\"\n}\n```\n\n" +
+		"### Read\n\n```json\n{\n  \"file_path\": \"a.go\"\n}\n```\n\n" +
+		"### TaskList\n\n```json\n{}\n```"
+	if parts.Tools != want {
+		t.Fatalf("tools=%q, want %q", parts.Tools, want)
+	}
+}
+
+/**
+ * @brief Claude 非流式响应同时包含正文与工具时，两者都出现在合并结果中
+ * @param t 测试上下文
+ */
+func TestMergeResponseBody_KeepsClaudeNonStreamingTools(t *testing.T) {
+	t.Parallel()
+
+	parts := mergeResponseBody(`{"type":"message","role":"assistant","content":[` +
+		`{"type":"text","text":"Checking."},` +
+		`{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}},` +
+		`{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"a.go"}}]}`)
+	if parts.Content != "Checking." {
+		t.Fatalf("content=%q, want %q", parts.Content, "Checking.")
+	}
+	want := "### Bash\n\n```json\n{\n  \"command\": \"ls\"\n}\n```\n\n" +
+		"### Read\n\n```json\n{\n  \"file_path\": \"a.go\"\n}\n```"
+	if parts.Tools != want {
+		t.Fatalf("tools=%q, want %q", parts.Tools, want)
+	}
+}
+
+/**
+ * @brief 调试响应聚合 API 跨 SSE 字符分片解析思考标签并排空尾部标签残片。
+ * @param t 测试上下文。
+ */
+func TestHandleMergeDebugResponse_ParsesFragmentedThinkTags(t *testing.T) {
+	for _, tc := range []struct{ name, content, text, reasoning string }{
+		{name: "think", content: "before<think>thought</think>after", text: "beforeafter", reasoning: "thought"},
+		{name: "thinking", content: "<thinking>thought</thinking>answer", text: "answer", reasoning: "thought"},
+		{name: "open suffix", content: "answer<thi", text: "answer<thi"},
+		{name: "close suffix", content: "<think>thought</thi", reasoning: "thought</thi"},
+		{name: "ordinary tags", content: "plain <b>text</b>", text: "plain <b>text</b>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &Server{}
+			var wire strings.Builder
+			for _, char := range tc.content {
+				payload, err := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": string(char)}}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wire.WriteString("data: " + string(payload) + "\n\n")
+			}
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/debug-logs/merged-response", map[string]string{"resp_body": wire.String()}))
+			srv.HandleMergeDebugResponse(c)
+			resp := mustParseAPIResponse[mergedResponseParts](t, w.Body.Bytes())
+			if w.Code != http.StatusOK || !resp.Success || resp.Data.Content != tc.text || resp.Data.Reasoning != tc.reasoning {
+				t.Fatalf("status=%d success=%v parts=%+v, want text=%q reasoning=%q", w.Code, resp.Success, resp.Data, tc.text, tc.reasoning)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 聚合 Responses 消息时先输出前一条目的标签残片，再插入消息分隔。
+ * @param t 测试上下文。
+ */
+func TestHandleMergeDebugResponse_SeparatesPendingCodexTextItems(t *testing.T) {
+	for _, first := range []string{"first<", "<"} {
+		t.Run(first, func(t *testing.T) {
+			srv := &Server{}
+			var wire strings.Builder
+			for _, item := range []struct{ id, text string }{{"a", first}, {"b", "second"}} {
+				payload, err := json.Marshal(map[string]any{"type": "response.output_text.delta", "item_id": item.id, "delta": item.text})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wire.WriteString("data: " + string(payload) + "\n\n")
+			}
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/debug-logs/merged-response", map[string]string{"resp_body": wire.String()}))
+			srv.HandleMergeDebugResponse(c)
+			resp := mustParseAPIResponse[mergedResponseParts](t, w.Body.Bytes())
+			if want := first + "\n\n---\n\nsecond"; w.Code != http.StatusOK || !resp.Success || resp.Data.Content != want {
+				t.Fatalf("status=%d success=%v content=%q, want %q", w.Code, resp.Success, resp.Data.Content, want)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 调试响应聚合在 Chat 工具调用之前结束文本段，避免将两侧残片重组为标签。
+ * @param t 测试上下文。
+ */
+func TestHandleMergeDebugResponse_FlushesTextBeforeToolCalls(t *testing.T) {
+	srv := &Server{}
+	wire := "data: " + `{"choices":[{"delta":{"content":"before<thi"}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"content":"nk>after"}}]}` + "\n\n"
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/debug-logs/merged-response", map[string]string{"resp_body": wire}))
+	srv.HandleMergeDebugResponse(c)
+	resp := mustParseAPIResponse[mergedResponseParts](t, w.Body.Bytes())
+	if w.Code != http.StatusOK || !resp.Success || resp.Data.Content != "before<think>after" || resp.Data.Reasoning != "" || !strings.Contains(resp.Data.Tools, "lookup") {
+		t.Fatalf("status=%d success=%v parts=%+v", w.Code, resp.Success, resp.Data)
+	}
+}
+
+func TestHandleGetDebugLogMergedResponse_ReadsStoredBody(t *testing.T) {
+	t.Parallel()
+
+	srv := newInMemoryServerWithSettings(t, debugLogEnabledSettings)
+	if err := srv.store.AddDebugLog(t.Context(), &model.DebugLogEntry{
+		LogID:               42,
+		ReqBody:             []byte(`{}`),
+		RespBody:            []byte("data: {\"choices\":[{\"delta\":{\"content\":\"upstream\"}}]}\n\n"),
+		ProtocolTransformed: true,
+		TranslatedRespBody:  []byte("data: {\"choices\":[{\"delta\":{\"content\":\"translated\"}}]}\n\n"),
+	}); err != nil {
+		t.Fatalf("add debug log: %v", err)
+	}
+
+	for query, want := range map[string]string{"": "upstream", "?translated=1": "translated"} {
+		c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/debug-logs/42/merged-response"+query, nil))
+		c.Params = gin.Params{{Key: "log_id", Value: "42"}}
+		srv.HandleGetDebugLogMergedResponse(c)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("query=%q status=%d; body=%s", query, w.Code, w.Body.String())
+		}
+		resp := mustParseAPIResponse[mergedResponseParts](t, w.Body.Bytes())
+		if resp.Data.Content != want {
+			t.Fatalf("query=%q content=%q, want %q", query, resp.Data.Content, want)
+		}
 	}
 }

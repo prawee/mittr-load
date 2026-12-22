@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
@@ -26,9 +27,19 @@ import (
 	"ccLoad/internal/protocol/cliproxy/openai/claude"
 	openaigemini "ccLoad/internal/protocol/cliproxy/openai/gemini"
 	openairesponses "ccLoad/internal/protocol/cliproxy/openai/openai/responses"
+	cliproxyutil "ccLoad/internal/protocol/cliproxy/util"
 )
 
-func cliproxyOpenAIRequestToGemini(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Chat Completions 请求适配到 Gemini。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Chat Completions 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Gemini 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyOpenAIRequestToGemini(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	if err := cliproxyValidateOpenAIRequest(raw); err != nil {
 		return nil, err
 	}
@@ -36,14 +47,23 @@ func cliproxyOpenAIRequestToGemini(model string, raw []byte, stream bool) ([]byt
 }
 
 func cliproxyGeminiResponseToOpenAIStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamOpenAI, oaigemini.ConvertGeminiResponseToOpenAI)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamGemini, cliproxyStreamOpenAI, oaigemini.ConvertGeminiResponseToOpenAI)
 }
 
 func cliproxyGeminiResponseToOpenAINonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
 	return cliproxyJSONResponse("gemini response to openai", raw, oaigemini.ConvertGeminiResponseToOpenAINonStream(ctx, model, original, translated, raw, nil))
 }
 
-func cliproxyGeminiRequestToOpenAI(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Gemini 请求适配到 Chat Completions。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Gemini 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Chat Completions 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyGeminiRequestToOpenAI(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	return cliproxyJSONRequest("gemini request to openai", model, raw, stream, openaigemini.ConvertGeminiRequestToOpenAI)
 }
 
@@ -56,15 +76,26 @@ func cliproxyOpenAIResponseToGeminiNonStream(ctx context.Context, model string, 
 	return cliproxyJSONResponse("openai response to gemini", raw, openaigemini.ConvertOpenAIResponseToGeminiNonStream(ctx, model, original, translated, raw, nil))
 }
 
-func cliproxyOpenAIRequestToAnthropic(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Chat Completions 请求适配到 Claude Messages。
+ * @param ctx 本次路由的 Claude 会话兼容策略。
+ * @param model 上游模型。
+ * @param raw Chat Completions 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Claude Messages 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyOpenAIRequestToAnthropic(ctx context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	if err := cliproxyValidateOpenAIRequest(raw); err != nil {
 		return nil, err
 	}
-	return cliproxyJSONRequest("openai request to anthropic", model, raw, stream, oaiclaude.ConvertOpenAIRequestToClaude)
+	return cliproxyJSONRequest("openai request to anthropic", model, raw, stream, func(model string, raw []byte, stream bool) ([]byte, error) {
+		return oaiclaude.ConvertOpenAIRequestToClaudeWithContext(ctx, model, raw, stream)
+	})
 }
 
 func cliproxyAnthropicResponseToOpenAIStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamOpenAI, oaiclaude.ConvertClaudeResponseToOpenAI)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamAnthropic, cliproxyStreamOpenAI, oaiclaude.ConvertClaudeResponseToOpenAI)
 }
 
 func cliproxyAnthropicResponseToOpenAINonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
@@ -75,8 +106,21 @@ func cliproxyAnthropicResponseToOpenAINonStream(ctx context.Context, model strin
 	return cliproxyJSONResponse("anthropic response to openai", normalized, oaiclaude.ConvertClaudeResponseToOpenAINonStream(ctx, model, original, translated, normalized, nil))
 }
 
-func cliproxyAnthropicRequestToOpenAI(model string, raw []byte, stream bool) ([]byte, error) {
-	if err := cliproxyValidateAnthropicRequest(raw); err != nil {
+/**
+ * @brief 将 Claude Messages 请求适配到 Chat Completions。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Claude Messages 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Chat Completions 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyAnthropicRequestToOpenAI(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
+	if err := cliproxyValidateAnthropicRequest(raw, protocol.OpenAI); err != nil {
+		return nil, err
+	}
+	raw, err := protocol.NormalizeAnthropicEffortForTranslation(raw)
+	if err != nil {
 		return nil, err
 	}
 	return cliproxyJSONRequest("anthropic request to openai", model, raw, stream, claude.ConvertClaudeRequestToOpenAI)
@@ -91,7 +135,16 @@ func cliproxyOpenAIResponseToAnthropicNonStream(ctx context.Context, model strin
 	return cliproxyJSONResponse("openai response to anthropic", raw, claude.ConvertOpenAIResponseToClaudeNonStream(ctx, model, original, translated, raw, nil))
 }
 
-func cliproxyOpenAIRequestToCodex(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Chat Completions 请求适配到 Responses。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Chat Completions 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Responses 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyOpenAIRequestToCodex(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	if err := cliproxyValidateOpenAIRequest(raw); err != nil {
 		return nil, err
 	}
@@ -99,19 +152,32 @@ func cliproxyOpenAIRequestToCodex(model string, raw []byte, stream bool) ([]byte
 }
 
 func cliproxyCodexResponseToOpenAIStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamOpenAI, oaicodex.ConvertCodexResponseToOpenAI)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamCodex, cliproxyStreamOpenAI, oaicodex.ConvertCodexResponseToOpenAI)
 }
 
 func cliproxyCodexResponseToOpenAINonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
-	normalized, err := cliproxyCodexCompletedResponse(raw)
+	normalized, err := cliproxyCodexTerminalResponse(raw)
 	if err != nil {
 		return nil, err
 	}
 	return cliproxyJSONResponse("codex response to openai", normalized, oaicodex.ConvertCodexResponseToOpenAINonStream(ctx, model, original, translated, normalized, nil))
 }
 
-func cliproxyAnthropicRequestToGemini(model string, raw []byte, stream bool) ([]byte, error) {
-	if err := cliproxyValidateAnthropicRequest(raw); err != nil {
+/**
+ * @brief 将 Claude Messages 请求适配到 Gemini。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Claude Messages 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Gemini 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyAnthropicRequestToGemini(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
+	if err := cliproxyValidateAnthropicRequest(raw, protocol.Gemini); err != nil {
+		return nil, err
+	}
+	raw, err := protocol.NormalizeAnthropicEffortForTranslation(raw)
+	if err != nil {
 		return nil, err
 	}
 	return cliproxyJSONRequest("anthropic request to gemini", model, raw, stream, claudegemini.ConvertClaudeRequestToGemini)
@@ -150,12 +216,21 @@ func cliproxyGeminiResponseToAnthropicNonStream(ctx context.Context, model strin
 	return output, nil
 }
 
-func cliproxyGeminiRequestToAnthropic(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Gemini 请求适配到 Claude Messages。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Gemini 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Claude Messages 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyGeminiRequestToAnthropic(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	return cliproxyJSONRequest("gemini request to anthropic", model, raw, stream, gemini.ConvertGeminiRequestToClaude)
 }
 
 func cliproxyAnthropicResponseToGeminiStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamGemini, gemini.ConvertClaudeResponseToGemini)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamAnthropic, cliproxyStreamGemini, gemini.ConvertClaudeResponseToGemini)
 }
 
 func cliproxyAnthropicResponseToGeminiNonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
@@ -166,7 +241,16 @@ func cliproxyAnthropicResponseToGeminiNonStream(ctx context.Context, model strin
 	return cliproxyJSONResponse("anthropic response to gemini", normalized, gemini.ConvertClaudeResponseToGeminiNonStream(ctx, model, original, translated, normalized, nil))
 }
 
-func cliproxyCodexRequestToGemini(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Responses 请求适配到 Gemini。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Responses 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Gemini 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyCodexRequestToGemini(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	if err := cliproxyValidateCodexRequest(raw, true, false); err != nil {
 		return nil, err
 	}
@@ -174,7 +258,7 @@ func cliproxyCodexRequestToGemini(model string, raw []byte, stream bool) ([]byte
 }
 
 func cliproxyGeminiResponseToCodexStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamCodex, openairespgemini.ConvertGeminiResponseToOpenAIResponses)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamGemini, cliproxyStreamCodex, openairespgemini.ConvertGeminiResponseToOpenAIResponses)
 }
 
 func cliproxyGeminiResponseToCodexNonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
@@ -183,31 +267,51 @@ func cliproxyGeminiResponseToCodexNonStream(ctx context.Context, model string, o
 	return cliproxyJSONResponseWithState("gemini response to codex", raw, response, state)
 }
 
-func cliproxyGeminiRequestToCodex(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Gemini 请求适配到 Responses。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Gemini 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Responses 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyGeminiRequestToCodex(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	return cliproxyJSONRequest("gemini request to codex", model, raw, stream, geminicodex.ConvertGeminiRequestToCodex)
 }
 
 func cliproxyCodexResponseToGeminiStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamGemini, geminicodex.ConvertCodexResponseToGemini)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamCodex, cliproxyStreamGemini, geminicodex.ConvertCodexResponseToGemini)
 }
 
 func cliproxyCodexResponseToGeminiNonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
-	normalized, err := cliproxyCodexCompletedResponse(raw)
+	normalized, err := cliproxyCodexTerminalResponse(raw)
 	if err != nil {
 		return nil, err
 	}
 	return cliproxyJSONResponse("codex response to gemini", normalized, geminicodex.ConvertCodexResponseToGeminiNonStream(ctx, model, original, translated, normalized, nil))
 }
 
-func cliproxyCodexRequestToAnthropic(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Responses 请求适配到 Claude Messages。
+ * @param ctx 本次路由的 Claude 会话兼容策略。
+ * @param model 上游模型。
+ * @param raw Responses 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Claude Messages 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyCodexRequestToAnthropic(ctx context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	if err := cliproxyValidateCodexRequest(raw, false, false); err != nil {
 		return nil, err
 	}
-	return cliproxyJSONRequest("codex request to anthropic", model, raw, stream, oairespclaude.ConvertOpenAIResponsesRequestToClaude)
+	return cliproxyJSONRequest("codex request to anthropic", model, raw, stream, func(model string, raw []byte, stream bool) ([]byte, error) {
+		return oairespclaude.ConvertOpenAIResponsesRequestToClaudeWithContext(ctx, model, raw, stream)
+	})
 }
 
 func cliproxyAnthropicResponseToCodexStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamCodex, oairespclaude.ConvertClaudeResponseToOpenAIResponses)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamAnthropic, cliproxyStreamCodex, oairespclaude.ConvertClaudeResponseToOpenAIResponses)
 }
 
 func cliproxyAnthropicResponseToCodexNonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
@@ -220,44 +324,97 @@ func cliproxyAnthropicResponseToCodexNonStream(ctx context.Context, model string
 	return cliproxyJSONResponseWithState("anthropic response to codex", normalized, response, state)
 }
 
-func cliproxyAnthropicRequestToCodex(model string, raw []byte, stream bool) ([]byte, error) {
-	if err := cliproxyValidateAnthropicRequest(raw); err != nil {
+/**
+ * @brief 将 Claude Messages 请求适配到 Responses。
+ * @param _ 此转换不依赖渠道策略。
+ * @param model 上游模型。
+ * @param raw Claude Messages 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Responses 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyAnthropicRequestToCodex(_ context.Context, model string, raw []byte, stream bool) ([]byte, error) {
+	if err := cliproxyValidateAnthropicRequest(raw, protocol.Codex); err != nil {
+		return nil, err
+	}
+	raw, err := protocol.NormalizeAnthropicEffortForTranslation(raw)
+	if err != nil {
 		return nil, err
 	}
 	return cliproxyJSONRequest("anthropic request to codex", model, raw, stream, claudecodex.ConvertClaudeRequestToCodex)
 }
 
 func cliproxyCodexResponseToAnthropicStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
-	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamAnthropic, claudecodex.ConvertCodexResponseToClaude)
+	return cliproxyTranslateStream(ctx, model, original, translated, raw, param, cliproxyStreamCodex, cliproxyStreamAnthropic, claudecodex.ConvertCodexResponseToClaude)
 }
 
 func cliproxyCodexResponseToAnthropicNonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
-	normalized, err := cliproxyCodexCompletedResponse(raw)
+	normalized, err := cliproxyCodexTerminalResponse(raw)
 	if err != nil {
 		return nil, err
 	}
 	return cliproxyJSONResponse("codex response to anthropic", normalized, claudecodex.ConvertCodexResponseToClaudeNonStream(ctx, model, original, translated, normalized, nil))
 }
 
-func cliproxyCodexRequestToOpenAI(model string, raw []byte, stream bool) ([]byte, error) {
+/**
+ * @brief 将 Responses 请求适配到 Chat Completions。
+ * @param ctx 指定接收方能否直接读取工具结果内的附件。
+ * @param model 上游模型。
+ * @param raw Responses 请求正文。
+ * @param stream 是否请求流式响应。
+ * @return Chat Completions 请求正文。
+ * @return 请求格式错误或目标协议无法表达时的转换错误。
+ */
+func cliproxyCodexRequestToOpenAI(ctx context.Context, model string, raw []byte, stream bool) ([]byte, error) {
 	if err := cliproxyValidateCodexRequest(raw, true, true); err != nil {
 		return nil, err
 	}
-	return cliproxyJSONRequest("codex request to openai", model, raw, stream, openairesponses.ConvertOpenAIResponsesRequestToOpenAIChatCompletions)
+	return cliproxyJSONRequest("codex request to openai", model, raw, stream, func(model string, raw []byte, stream bool) ([]byte, error) {
+		return openairesponses.ConvertOpenAIResponsesRequestToOpenAIChatCompletionsWithContext(ctx, model, raw, stream)
+	})
 }
 
 func cliproxyOpenAIResponseToCodexStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
 	return cliproxyTranslateOpenAIToCodexStream(ctx, model, original, translated, raw, param)
 }
 
+/**
+ * @brief 将 Chat Completions 响应及缓存创建用量转换到 Responses。
+ * @param ctx 当前响应上下文。
+ * @param model 目标模型 ID。
+ * @param original 客户端请求正文。
+ * @param translated 上游请求正文。
+ * @param raw Chat Completions 的 JSON 响应。
+ * @return Responses JSON。
+ * @return 上游响应无效或转换失败时返回错误。
+ */
 func cliproxyOpenAIResponseToCodexNonStream(ctx context.Context, model string, original, translated, raw []byte) ([]byte, error) {
 	raw = cliproxyNormalizeOpenAIChatCacheUsage(raw)
 	var state any
+	ctx = context.WithValue(ctx, translatorcommon.ChatApplyPatchKey{}, bareApplyPatchHandler{})
 	translatedResponse, err := openairesponses.ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStreamWithError(ctx, model, original, translated, raw, &state)
 	if err != nil {
 		return nil, err
 	}
+	if cacheCreation := cliproxyChatCacheCreation(ojson.GetBytes(raw, "usage")); cacheCreation != "" {
+		translatedResponse, _ = sjson.SetRawBytes(translatedResponse, "usage.cache_creation_input_tokens", []byte(cacheCreation))
+	}
 	return cliproxyJSONResponseWithState("openai response to codex", raw, translatedResponse, state)
+}
+
+/**
+ * @brief 读取 Chat 缓存创建总量，优先使用已有顶层字段。
+ * @param usage Chat Completions 的用量对象。
+ * @return 数值的原始 JSON；缺少有效字段时为空。
+ */
+func cliproxyChatCacheCreation(usage ojson.Result) string {
+	if value := usage.Get("cache_creation_input_tokens"); value.Type == ojson.Number {
+		return value.Raw
+	}
+	if value := usage.Get("prompt_tokens_details.cached_creation_tokens"); value.Type == ojson.Number {
+		return value.Raw
+	}
+	return ""
 }
 
 // Normalize DeepSeek's cache-read extension at the ccLoad boundary, before any
@@ -352,14 +509,28 @@ func cliproxyValidateOpenAIRequest(raw []byte) error {
 	return nil
 }
 
-func cliproxyValidateAnthropicRequest(raw []byte) error {
+/**
+ * @brief 按目标协议验证 Anthropic 内容块及中途工具声明的可表示性
+ * @param raw 客户端请求 JSON
+ * @param target 跨协议转换目标
+ * @return JSON 无效或内容无法由目标协议表示时返回错误，否则为 nil
+ */
+func cliproxyValidateAnthropicRequest(raw []byte, target protocol.Protocol) error {
 	var request struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
 		Messages []struct {
-			Content any `json:"content"`
+			Role    string `json:"role"`
+			Content any    `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(raw, &request); err != nil {
 		return fmt.Errorf("decode anthropic request: %w", err)
+	}
+	declaredTools := make(map[string]bool, len(request.Tools))
+	for _, tool := range request.Tools {
+		declaredTools[tool.Name] = true
 	}
 	for _, message := range request.Messages {
 		blocks, ok := message.Content.([]any)
@@ -376,6 +547,37 @@ func cliproxyValidateAnthropicRequest(raw []byte) error {
 			}
 			blockType, _ := block["type"].(string)
 			switch blockType {
+			case "tool_addition":
+				if target == protocol.Gemini || message.Role != "system" {
+					return fmt.Errorf("unsupported Anthropic tool_addition in %q message for this target", message.Role)
+				}
+				tool, _ := block["tool"].(map[string]any)
+				definition, _ := tool["definition"].(map[string]any)
+				if tool["type"] == "tool_reference" && definition != nil {
+					return errors.New("unsupported Anthropic tool_addition reference with an inline definition")
+				}
+				if definition != nil {
+					name, _ := definition["name"].(string)
+					toolType, _ := definition["type"].(string)
+					if strings.TrimSpace(name) == "" || strings.HasPrefix(toolType, "web_search") {
+						return fmt.Errorf("unsupported Anthropic tool_addition definition %q", name)
+					}
+					declaredTools[name] = true
+				} else if tool["type"] == "tool_reference" {
+					name, _ := tool["name"].(string)
+					if name == "" {
+						name, _ = tool["tool_name"].(string)
+					}
+					if name == "" || !declaredTools[name] {
+						return fmt.Errorf("unknown Anthropic tool_addition reference %q", name)
+					}
+				} else {
+					return errors.New("unsupported Anthropic tool_addition specification")
+				}
+			case "tool_reference", "tool_search_tool_result":
+				if target != protocol.Codex || message.Role == "system" {
+					return fmt.Errorf("unsupported Anthropic %s in %q message for target %s", blockType, message.Role, target)
+				}
 			case "text", "image", "document", "tool_use", "tool_result", "thinking", "redacted_thinking", "server_tool_use", "web_search_tool_result":
 			default:
 				return fmt.Errorf("unsupported Anthropic content block type %q", blockType)
@@ -457,27 +659,73 @@ func cliproxyValidateCodexRequest(raw []byte, allowToolSearch, allowCompaction b
 	return nil
 }
 
-func cliproxyCodexCompletedResponse(raw []byte) ([]byte, error) {
-	if !json.Valid(raw) || !gjson.ParseBytes(raw).IsObject() {
+/**
+ * @brief 为非流式 Responses 正文保留转换器需要的终态类型。
+ * @param raw 上游 Responses 正文或带终态类型的事件。
+ * @return 带终态类型的响应 JSON。
+ * @return 输入不是 JSON 对象时返回错误。
+ */
+func cliproxyCodexTerminalResponse(raw []byte) ([]byte, error) {
+	response := cliproxyutil.ParseGJSONBytesNoCopy(raw)
+	if !json.Valid(raw) || !response.IsObject() {
 		return nil, fmt.Errorf("decode codex response: invalid JSON object")
 	}
-	if gjson.GetBytes(raw, "response").Exists() {
+	if response.Get("type").String() == "response.done" {
+		return cliproxyNormalizeCodexDone(raw, response.Get("response")), nil
+	}
+	if response.Get("response").Exists() {
 		return raw, nil
 	}
+	eventType := "response.completed"
+	if response.Get("status").String() == "incomplete" {
+		eventType = "response.incomplete"
+	}
 	wrapped := make([]byte, 0, len(raw)+48)
-	wrapped = append(wrapped, `{"type":"response.completed","response":`...)
+	wrapped = append(wrapped, `{"type":"`...)
+	wrapped = append(wrapped, eventType...)
+	wrapped = append(wrapped, `","response":`...)
 	wrapped = append(wrapped, raw...)
 	wrapped = append(wrapped, '}')
 	return wrapped, nil
 }
 
+/**
+ * @brief 将兼容上游的 response.done 终态映射为转换器已识别的事件。
+ * @param payload 已验证的终态 JSON。
+ * @param response 终态事件内嵌的 Responses 对象。
+ * @return 转换器使用的事件 JSON，保留输出、用量及失败详情。
+ */
+func cliproxyNormalizeCodexDone(payload []byte, response ojson.Result) []byte {
+	if !response.IsObject() {
+		return payload
+	}
+	eventType := "response.completed"
+	switch strings.ToLower(strings.TrimSpace(response.Get("status").String())) {
+	case "incomplete":
+		eventType = "response.incomplete"
+	case "cancelled":
+		eventType = "response.incomplete"
+		payload, _ = sjson.SetBytes(payload, "response.status", "incomplete")
+		if response.Get("incomplete_details.reason").String() == "" {
+			payload, _ = sjson.SetBytes(payload, "response.incomplete_details.reason", "cancelled")
+		}
+	case "failed":
+		eventType = "error"
+		if failure := response.Get("error"); failure.IsObject() {
+			payload, _ = sjson.SetRawBytes(payload, "error", []byte(failure.Raw))
+		}
+	}
+	payload, _ = sjson.SetBytes(payload, "type", eventType)
+	return payload
+}
+
 func cliproxySSEDataEvent(rawEvent []byte) ([]byte, error) {
 	var dataLines [][]byte
 	var eventType string
-	for _, line := range bytes.Split(rawEvent, []byte{'\n'}) {
+	for line := range bytes.SplitSeq(rawEvent, []byte{'\n'}) {
 		line = bytes.TrimSuffix(line, []byte{'\r'})
-		if bytes.HasPrefix(line, []byte("event:")) {
-			eventType = strings.TrimSpace(string(bytes.TrimPrefix(line, []byte("event:"))))
+		if after, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			eventType = strings.TrimSpace(string(after))
 			continue
 		}
 		if !bytes.HasPrefix(line, []byte("data:")) {
@@ -499,12 +747,18 @@ func cliproxySSEDataEvent(rawEvent []byte) ([]byte, error) {
 	return out, nil
 }
 
+/**
+ * @brief 从 SSE 事件名补全 JSON 事件类型，并按 Claude 增量内容推断缺失的 delta.type。
+ * @param eventType SSE 的 event 字段。
+ * @param payload 当前事件的 data 字段。
+ * @return 可交给转换器的事件 JSON；无事件名、无效 JSON 或无字段可补时返回原数据。
+ */
 func cliproxyNormalizeSSEPayload(eventType string, payload []byte) []byte {
 	if eventType == "" || !json.Valid(payload) {
 		return payload
 	}
-	root := gjson.ParseBytes(payload)
-	payloadType := root.Get("type").String()
+	root := cliproxyutil.ParseGJSONBytesNoCopy(payload)
+	payloadType := root.Get("type").Str
 	if payloadType == "" {
 		payload, _ = sjson.SetBytes(payload, "type", eventType)
 		payloadType = eventType
@@ -527,6 +781,19 @@ func cliproxyNormalizeSSEPayload(eventType string, payload []byte) []byte {
 		payload, _ = sjson.SetBytes(payload, "delta.type", deltaType)
 	}
 	return payload
+}
+
+/**
+ * @brief 为将 Responses SSE 转换成不同线协议的路径归一化 .done。
+ * @param data 已提取的 SSE data 行，也可以是流结束时的空切片。
+ * @return 带 data 前缀的事件，保持其他输入原样。
+ */
+func cliproxyNormalizeCodexSSEData(data []byte) []byte {
+	payload := bytes.TrimPrefix(data, []byte("data: "))
+	if gjson.GetBytes(payload, "type").String() != "response.done" {
+		return data
+	}
+	return append([]byte("data: "), cliproxyNormalizeCodexDone(payload, ojson.GetBytes(payload, "response"))...)
 }
 
 type cliproxyStreamFunc func(context.Context, string, []byte, []byte, []byte, *any) [][]byte
@@ -552,9 +819,13 @@ type cliproxyOpenAIToAnthropicStreamState struct {
 	response  bool
 }
 
+/**
+ * @brief OpenAI 到 Responses 转换中需要跨 SSE 事件保留的状态。
+ */
 type cliproxyOpenAIToCodexStreamState struct {
-	chat     any
-	response bool
+	chat          any
+	response      bool
+	cacheCreation string ///< 最近一次收到的 Chat 缓存创建总量；空字符串表示未报告。
 }
 
 func (s *cliproxyOpenAIToCodexStreamState) ToolInputError() error {
@@ -572,6 +843,17 @@ func (s *cliproxyOpenAIToCodexStreamState) FinalizeToolInput() [][]byte {
 	return chunks
 }
 
+/**
+ * @brief 将 Chat SSE 转为 Responses SSE，保留终态缓存创建用量。
+ * @param ctx 当前响应上下文。
+ * @param model 目标模型 ID。
+ * @param original 客户端请求正文。
+ * @param translated 上游请求正文。
+ * @param raw 当前上游 SSE 事件；空切片请求流结束处理。
+ * @param param 当前转换流的状态。
+ * @return 已封装的 Responses SSE 事件。
+ * @return 上游 SSE 格式、协议转换或工具输入错误。
+ */
 func cliproxyTranslateOpenAIToCodexStream(ctx context.Context, model string, original, translated, raw []byte, param *any) ([][]byte, error) {
 	data, err := cliproxySSEDataEvent(raw)
 	if err != nil {
@@ -595,7 +877,7 @@ func cliproxyTranslateOpenAIToCodexStream(ctx context.Context, model string, ori
 
 	payload := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("data:")))
 	if !bytes.Equal(payload, []byte("[DONE]")) {
-		root := gjson.ParseBytes(payload)
+		root := cliproxyutil.ParseGJSONBytesNoCopy(payload)
 		if strings.HasPrefix(root.Get("type").String(), "response.") {
 			state.response = true
 			return cliproxyFrameStreamChunks(cliproxyStreamCodex, [][]byte{payload})
@@ -603,11 +885,25 @@ func cliproxyTranslateOpenAIToCodexStream(ctx context.Context, model string, ori
 		if !state.response && root.Get("choices.0.delta.content").String() == "\u200b" {
 			return nil, nil
 		}
+		if cacheCreation := cliproxyChatCacheCreation(root.Get("usage")); cacheCreation != "" {
+			state.cacheCreation = strings.Clone(cacheCreation)
+		}
 	}
 	if state.response {
 		return nil, nil
 	}
+	ctx = context.WithValue(ctx, translatorcommon.ChatApplyPatchKey{}, bareApplyPatchHandler{})
 	chunks, err := openairesponses.ConvertOpenAIChatCompletionsResponseToOpenAIResponsesWithError(ctx, model, original, translated, data, &state.chat)
+	if state.cacheCreation != "" {
+		// The snapshot emits terminal events as one event line and one JSON data line.
+		for index, chunk := range chunks {
+			prefix, payload, _ := bytes.Cut(chunk, []byte("\ndata: "))
+			switch string(prefix) {
+			case "event: response.completed", "event: response.incomplete":
+				chunks[index], _ = sjson.SetRawBytes(bytes.TrimSpace(payload), "response.usage.cache_creation_input_tokens", []byte(state.cacheCreation))
+			}
+		}
+	}
 	framed, frameErr := cliproxyFrameStreamChunks(cliproxyStreamCodex, chunks)
 	return framed, errors.Join(err, frameErr, state.ToolInputError())
 }
@@ -635,7 +931,7 @@ func cliproxyTranslateOpenAIToAnthropicStream(ctx context.Context, model string,
 
 	payload := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("data:")))
 	if !bytes.Equal(payload, []byte("[DONE]")) {
-		root := gjson.ParseBytes(payload)
+		root := cliproxyutil.ParseGJSONBytesNoCopy(payload)
 		if strings.HasPrefix(root.Get("type").String(), "response.") {
 			state.response = true
 		} else if !state.response && root.Get("choices.0.delta.content").String() == "\u200b" {
@@ -645,6 +941,7 @@ func cliproxyTranslateOpenAIToAnthropicStream(ctx context.Context, model string,
 
 	var chunks [][]byte
 	if state.response {
+		data = cliproxyNormalizeCodexSSEData(data)
 		chunks = claudecodex.ConvertCodexResponseToClaude(ctx, model, original, translated, data, &state.responses)
 	} else {
 		chunks = claude.ConvertOpenAIResponseToClaude(ctx, model, original, translated, data, &state.chat)
@@ -688,6 +985,7 @@ func cliproxyTranslateOpenAIToGeminiStream(ctx context.Context, model string, or
 
 	var chunks [][]byte
 	if state.response {
+		data = cliproxyNormalizeCodexSSEData(data)
 		chunks = geminicodex.ConvertCodexResponseToGemini(ctx, model, original, translated, data, &state.responses)
 	} else {
 		chunks = openaigemini.ConvertOpenAIResponseToGemini(ctx, model, original, translated, data, &state.chat)
@@ -695,13 +993,30 @@ func cliproxyTranslateOpenAIToGeminiStream(ctx context.Context, model string, or
 	return cliproxyFrameStreamChunks(cliproxyStreamGemini, chunks)
 }
 
-func cliproxyTranslateStream(ctx context.Context, model string, original, translated, raw []byte, param *any, target cliproxyStreamProtocol, translate cliproxyStreamFunc) ([][]byte, error) {
+/**
+ * @brief 解析上游 SSE、执行跨协议转换并封装客户端事件。
+ * @param ctx 当前响应的上下文。
+ * @param model 目标模型名称。
+ * @param original 客户端请求正文。
+ * @param translated 发给上游的请求正文。
+ * @param raw 上游 SSE 事件，空切片表示流结束。
+ * @param param 当前流的转换状态。
+ * @param source 上游 SSE 线协议。
+ * @param target 客户端 SSE 线协议。
+ * @param translate 对应该协议对的转换器。
+ * @return 可写给客户端的完整 SSE 事件。
+ * @return 上游事件解析、工具输入或客户端事件封装错误。
+ */
+func cliproxyTranslateStream(ctx context.Context, model string, original, translated, raw []byte, param *any, source, target cliproxyStreamProtocol, translate cliproxyStreamFunc) ([][]byte, error) {
 	data, err := cliproxySSEDataEvent(raw)
 	if err != nil {
 		return nil, err
 	}
 	if len(data) == 0 && len(raw) != 0 {
 		return nil, nil
+	}
+	if source == cliproxyStreamCodex {
+		data = cliproxyNormalizeCodexSSEData(data)
 	}
 	if param == nil {
 		var local any

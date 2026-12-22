@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -15,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"ccLoad/internal/anthropicauth"
+	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/cursorauth"
@@ -24,7 +28,6 @@ import (
 	"ccLoad/internal/util"
 	"ccLoad/internal/vertexauth"
 	"ccLoad/internal/zaiauth"
-	"ccLoad/internal/zedauth"
 
 	"github.com/gin-gonic/gin"
 )
@@ -38,37 +41,57 @@ const batchModelRefreshTimeout = 30 * time.Second
 // Per-key discovery probes this many keys of one channel at a time.
 const modelFetchKeyConcurrency = 4
 
-type modelFetchKeyMode int
+/**
+ * @brief 模型发现的探测范围和保存约束。
+ */
+type modelFetchMode int
 
+/**
+ * @brief 读取、合并和覆盖刷新使用的模型发现策略。
+ */
 const (
-	modelFetchFirstAvailableKey modelFetchKeyMode = iota
-	modelFetchPerAvailableKey
-	modelFetchAllKeys
+	modelFetchFirstAvailableKey modelFetchMode = iota ///< 默认读取，探测首个可用 Key。
+	modelFetchPerAvailableKey                         ///< 逐 Key 读取或合并，探测所有可用 Key。
+	modelFetchForReplace                              ///< 覆盖刷新，包含范围为空的 Key，Cursor 要求实时目录。
 )
 
 // ============================================================
 // Admin API: 获取渠道可用模型列表
 // ============================================================
 
-// FetchModelsRequest 获取模型列表请求参数
+/**
+ * @brief 获取模型列表的临时渠道配置。
+ */
 type FetchModelsRequest struct {
-	URLs                   model.ChannelURLs `json:"urls" binding:"required,min=1"`
-	Protocol               string            `json:"protocol,omitempty"`
-	APIKeys                []string          `json:"api_keys" binding:"required,min=1"`
-	ProxyURL               string            `json:"proxy_url,omitempty"`
-	PerKey                 bool              `json:"per_key,omitempty"`
-	LowercaseModels        bool              `json:"lowercase_models,omitempty"`
-	StripModelSourcePrefix bool              `json:"strip_model_source_prefix,omitempty"`
-	AuthType               string            `json:"auth_type,omitempty"` // 空值按 api_key；system_one 固定走决策模型接口
+	URLs                   model.ChannelURLs         `json:"urls" binding:"required,min=1"`
+	Protocol               string                    `json:"protocol,omitempty"`
+	APIKeys                []string                  `json:"api_keys" binding:"required,min=1"`
+	ProxyURL               string                    `json:"proxy_url,omitempty"`
+	PerKey                 bool                      `json:"per_key,omitempty"`
+	LowercaseModels        bool                      `json:"lowercase_models,omitempty"`
+	StripModelSourcePrefix bool                      `json:"strip_model_source_prefix,omitempty"`
+	AuthType               string                    `json:"auth_type,omitempty"`            // 空值按 api_key；system_one 仅发现决策模型
+	CustomRequestRules     *model.CustomRequestRules `json:"custom_request_rules,omitempty"` ///< 复用渠道规则；模型发现仅应用请求头改写
 }
 
-// FetchModelsResponse 获取模型列表响应
+/**
+ * @brief 模型发现结果及保存时所需的来源信息。
+ */
 type FetchModelsResponse struct {
-	Models    []model.ModelEntry   `json:"models"`          // 模型列表（包含redirect_model便于编辑）
-	Protocol  string               `json:"protocol"`        // 成功请求使用的实际上游协议
-	Source    string               `json:"source"`          // 数据来源: "api"(从API获取) 或 "predefined"(预定义)
-	Debug     *FetchModelsDebug    `json:"debug,omitempty"` // 调试信息（仅开发环境）
-	KeyModels []FetchKeyModelsItem `json:"key_models,omitempty"`
+	Models        []model.ModelEntry       `json:"models"`          // 模型列表（包含redirect_model便于编辑）
+	Protocol      string                   `json:"protocol"`        // 成功请求使用的实际上游协议
+	Source        string                   `json:"source"`          // 数据来源: "api"(从API获取) 或 "predefined"(预定义)
+	Debug         *FetchModelsDebug        `json:"debug,omitempty"` // 调试信息（仅开发环境）
+	KeyModels     []FetchKeyModelsItem     `json:"key_models,omitempty"`
+	cursorCatalog *cursorDiscoverySnapshot ///< 实时 Cursor 目录来源，仅供批量刷新检查。
+}
+
+/**
+ * @brief 批量保存 Cursor 模型时核对实时探测所依据的凭证和目录。
+ */
+type cursorDiscoverySnapshot struct {
+	apiKeyHash [sha256.Size]byte       ///< 探测所用 User API Key 的指纹。
+	catalog    cursorauth.ModelCatalog ///< 探测后保存的目录元数据。
 }
 
 // FetchKeyModelsItem identifies keys by row index and never exposes the credential.
@@ -163,8 +186,11 @@ func (s *Server) HandleFetchModels(c *gin.Context) {
 	RespondJSON(c, http.StatusOK, response)
 }
 
-// HandleFetchModelsPreview 支持未保存的渠道配置直接测试模型列表
-// 路由: POST /admin/channels/models/fetch
+/**
+ * @brief 使用未保存的渠道配置获取模型目录。
+ * @param c POST /admin/channels/models/fetch 的请求上下文
+ * @note 校验渠道请求规则后仅应用请求头；不保存配置或应用请求体规则。
+ */
 func (s *Server) HandleFetchModelsPreview(c *gin.Context) {
 	var req FetchModelsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -208,13 +234,18 @@ func (s *Server) HandleFetchModelsPreview(c *gin.Context) {
 		RespondErrorMsg(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := validateCustomRequestRules(req.CustomRequestRules); err != nil {
+		RespondErrorMsg(c, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	var response *FetchModelsResponse
-	client := s.modelDiscoveryClient(&model.Config{ProxyURL: req.ProxyURL})
+	cfg := &model.Config{ProxyURL: req.ProxyURL, CustomRequestRules: req.CustomRequestRules}
+	client := s.modelDiscoveryClient(cfg)
 	if req.PerKey {
-		response, err = s.fetchModelsPerKeyWithURLFallback(c.Request.Context(), 0, req.URLs, req.Protocol, perKeyAPIKeys, client)
+		response, err = s.fetchModelsPerKeyWithURLFallback(c.Request.Context(), 0, req.URLs, req.Protocol, perKeyAPIKeys, client, cfg.HeaderRules())
 	} else {
-		response, err = s.fetchModelsWithURLFallback(c.Request.Context(), 0, req.URLs, req.Protocol, req.APIKeys, client)
+		response, err = s.fetchModelsWithURLFallback(c.Request.Context(), 0, req.URLs, req.Protocol, req.APIKeys, client, cfg.HeaderRules())
 	}
 	if err != nil {
 		// [INFO] 修复：统一返回200，通过success字段区分成功/失败（上游错误是预期内的）
@@ -287,11 +318,11 @@ func (s *Server) HandleBatchRefreshModels(c *gin.Context) {
 		}
 		item.ChannelName = cfg.Name
 
-		keyMode := modelFetchPerAvailableKey
+		fetchMode := modelFetchPerAvailableKey
 		if mode == "replace" {
-			keyMode = modelFetchAllKeys
+			fetchMode = modelFetchForReplace
 		}
-		resp, err := s.fetchModelsForChannel(fetchCtx, cfg, overrideProtocol, keyMode)
+		resp, err := s.fetchModelsForChannel(fetchCtx, cfg, overrideProtocol, fetchMode)
 		if err != nil {
 			item.Status = "failed"
 			item.Error = err.Error()
@@ -313,7 +344,7 @@ func (s *Server) HandleBatchRefreshModels(c *gin.Context) {
 			continue
 		}
 		item.Fetched = len(fetched)
-		item, persisted := s.applyFetchedModels(ctx, item, fetched, resp.KeyModels, mode, normalization)
+		item, persisted := s.applyFetchedModels(ctx, item, fetched, resp, mode, normalization)
 		if partialKeyFailure {
 			item.Warning = "部分 API Key 模型探测失败，失败 Key 保留原范围，其已有模型仍留在渠道中"
 		}
@@ -440,15 +471,37 @@ func modelsRetainedFromFailedProbes(
 	return retained, nil
 }
 
+/**
+ * @brief 趁渠道与探测凭证仍匹配时，合并或覆盖模型配置。
+ * @param ctx 本次保存操作的取消与截止时间上下文。
+ * @param item 单渠道刷新结果，已填入渠道 ID 和探测统计。
+ * @param fetched 待保存的归一化模型条目。
+ * @param response 探测结果，保存时用来核对仍在使用的凭证。
+ * @param mode merge 或 replace。
+ * @param normalization 保存前使用的模型名归一化选项。
+ * @return 更新、无变化或失败的单渠道结果。
+ * @return 确实写入渠道模型或 Key 范围时为 true。
+ */
 func (s *Server) applyFetchedModels(
 	ctx context.Context, item BatchRefreshModelsItem, fetched []model.ModelEntry,
-	probes []FetchKeyModelsItem, mode string, normalization modelNormalizationOptions,
+	response *FetchModelsResponse, mode string, normalization modelNormalizationOptions,
 ) (BatchRefreshModelsItem, bool) {
 	for {
 		cfg, err := s.store.GetConfig(ctx, item.ChannelID)
 		if err != nil {
 			item.Status, item.Error = "failed", "读取渠道失败: "+err.Error()
 			return item, false
+		}
+		if discovery := response.cursorCatalog; discovery != nil {
+			credential, parseErr := cursorauth.ParseCredential([]byte(cfg.OAuthCredential))
+			if !cfg.UsesCursorOAuth() || parseErr != nil || sha256.Sum256([]byte(credential.APIKey)) != discovery.apiKeyHash {
+				item.Status, item.Error = "failed", "Cursor 凭证已变更，请重试"
+				return item, false
+			}
+			if !cursorCatalogMatches(credential, discovery.catalog.ContextWindows, discovery.catalog.EffortLevels, discovery.catalog.DefaultEfforts) {
+				item.Status, item.Error = "failed", "Cursor 模型目录已并发更新，请重试"
+				return item, false
+			}
 		}
 		expected := cfg.Clone()
 		var keys []*model.APIKey
@@ -459,7 +512,7 @@ func (s *Server) applyFetchedModels(
 				return item, false
 			}
 		}
-		keyModels := bindKeyModelsToCurrentKeys(keys, probes)
+		keyModels := bindKeyModelsToCurrentKeys(keys, response.KeyModels)
 		modelEntriesChanged := false
 		if (normalization.lowercaseModels || normalization.stripModelSourcePrefix) && mode == "merge" {
 			normalizedExisting := normalizeExistingModelEntriesForRefresh(cfg.ModelEntries, normalization)
@@ -906,11 +959,21 @@ func normalizeModelFetchKeys(apiKeys []string) []string {
 	return normalized
 }
 
+/**
+ * @brief 按渠道认证能力和目标协议发现可用模型。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param overrideProtocol 显式模型发现协议；空值使用渠道默认协议。
+ * @param mode 模型发现的探测范围；覆盖刷新要求 Cursor 返回实时目录。
+ * @return 模型目录；失败时为 nil。
+ * @return 渠道缺失、协议不支持、凭证不可用或上游请求失败时返回错误。
+ * @note API Key 请求应用渠道请求头规则；OAuth 沿用提供商专属身份，可能刷新凭证。
+ */
 func (s *Server) fetchModelsForChannel(
 	ctx context.Context,
 	cfg *model.Config,
 	overrideProtocol string,
-	keyMode modelFetchKeyMode,
+	mode modelFetchMode,
 ) (*FetchModelsResponse, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("渠道不存在")
@@ -919,8 +982,16 @@ func (s *Server) fetchModelsForChannel(
 	if err != nil {
 		return nil, err
 	}
-	cfg = withAntigravityDefaultFallbackURLs(cfg)
 	cfg = s.withOAuthBaseURLOverride(cfg)
+	if cfg.UsesLoomySession() {
+		return s.fetchLoomyModels(ctx, cfg, overrideProtocol)
+	}
+	if cfg.UsesAccioOAuth() {
+		return sortOAuthFetchModels(s.fetchAccioOAuthModels(ctx, cfg, overrideProtocol))
+	}
+	if cfg.UsesQoderOAuth() {
+		return sortOAuthFetchModels(s.fetchQoderOAuthModels(ctx, cfg, overrideProtocol))
+	}
 	if cfg.UsesCodeBuddyOAuth() {
 		return sortOAuthFetchModels(s.fetchCodeBuddyOAuthModels(ctx, cfg, overrideProtocol))
 	}
@@ -928,16 +999,13 @@ func (s *Server) fetchModelsForChannel(
 		return sortOAuthFetchModels(fetchXAIOAuthModels(cfg, overrideProtocol))
 	}
 	if cfg.UsesAnthropicOAuth() {
-		return sortOAuthFetchModels(fetchAnthropicOAuthModels(cfg, overrideProtocol))
+		return sortOAuthFetchModels(s.fetchAnthropicOAuthModels(ctx, cfg, overrideProtocol))
 	}
 	if cfg.UsesZAIOAuth() {
 		return sortOAuthFetchModels(s.fetchZAIOAuthModels(ctx, cfg, overrideProtocol))
 	}
 	if cfg.UsesCursorOAuth() {
-		return sortOAuthFetchModels(s.fetchCursorOAuthModels(ctx, cfg, overrideProtocol))
-	}
-	if cfg.UsesZedOAuth() {
-		return sortOAuthFetchModels(s.fetchZedOAuthModels(ctx, cfg, overrideProtocol))
+		return sortOAuthFetchModels(s.fetchCursorOAuthModels(ctx, cfg, overrideProtocol, mode == modelFetchForReplace))
 	}
 	if cfg.UsesVertexOAuth() {
 		return sortOAuthFetchModels(s.fetchVertexOAuthModels(ctx, cfg, overrideProtocol))
@@ -954,9 +1022,9 @@ func (s *Server) fetchModelsForChannel(
 		return nil, fmt.Errorf("该渠道没有可用的API Key")
 	}
 	client := s.modelDiscoveryClient(cfg)
-	if keyMode != modelFetchFirstAvailableKey {
+	if mode != modelFetchFirstAvailableKey {
 		var probeKeys []*model.APIKey
-		if keyMode == modelFetchAllKeys {
+		if mode == modelFetchForReplace {
 			probeKeys = modelScopeProbeAPIKeys(keys, time.Now())
 		} else {
 			probeKeys = availableModelFetchAPIKeys(keys, time.Now())
@@ -964,17 +1032,22 @@ func (s *Server) fetchModelsForChannel(
 		if len(probeKeys) == 0 {
 			return nil, fmt.Errorf("该渠道没有可用的API Key")
 		}
-		return s.fetchModelsPerKeyWithURLFallback(ctx, cfg.ID, cfg.URLs, overrideProtocol, probeKeys, client)
+		return s.fetchModelsPerKeyWithURLFallback(ctx, cfg.ID, cfg.URLs, overrideProtocol, probeKeys, client, cfg.HeaderRules())
 	}
 	apiKeys := availableModelFetchKeys(keys, time.Now())
 	if len(apiKeys) == 0 {
 		return nil, fmt.Errorf("该渠道没有可用的API Key")
 	}
-	return s.fetchModelsWithURLFallback(ctx, cfg.ID, cfg.URLs, overrideProtocol, apiKeys, client)
+	return s.fetchModelsWithURLFallback(ctx, cfg.ID, cfg.URLs, overrideProtocol, apiKeys, client, cfg.HeaderRules())
 }
 
-// modelDiscoveryProtocol 决定模型发现的上游协议：决策渠道固定走 System One，
-// 其余渠道只接受聊天协议覆盖。
+/**
+ * @brief 将决策渠道的模型发现与聊天协议覆盖隔离。
+ * @param authType 渠道认证类型；决策渠道固定使用独立目录语义
+ * @param override 显式模型发现协议；其他渠道允许聊天协议覆盖
+ * @return 模型发现协议；空值按渠道 URL 声明探测
+ * @return 非决策渠道指定不支持的协议时返回错误
+ */
 func modelDiscoveryProtocol(authType, override string) (string, error) {
 	if model.NormalizeAuthType(authType) == model.AuthTypeSystemOne {
 		return util.ProtocolSystemOne, nil
@@ -1020,9 +1093,6 @@ func (s *Server) fetchCodeBuddyOAuthModels(ctx context.Context, cfg *model.Confi
 	if overrideProtocol != "" && util.NormalizeProtocol(overrideProtocol) != util.ProtocolOpenAI {
 		return nil, errors.New("CodeBuddy model discovery requires openai protocol")
 	}
-	if s.codeBuddyService == nil {
-		return nil, errors.New("CodeBuddy model discovery unavailable")
-	}
 	credential, err := codebuddyauth.ParseCredential([]byte(cfg.OAuthCredential))
 	if err != nil {
 		return nil, err
@@ -1055,47 +1125,6 @@ func (s *Server) fetchCodeBuddyOAuthModels(ctx context.Context, cfg *model.Confi
 	return &FetchModelsResponse{Models: entries, Protocol: util.ProtocolOpenAI, Source: "api"}, nil
 }
 
-func (s *Server) fetchZedOAuthModels(ctx context.Context, cfg *model.Config, overrideProtocol string) (*FetchModelsResponse, error) {
-	overrideProtocol = strings.ToLower(strings.TrimSpace(overrideProtocol))
-	if overrideProtocol != "" {
-		if !protocol.IsValid(protocol.Protocol(overrideProtocol)) {
-			return nil, fmt.Errorf("不支持的上游协议: %s", overrideProtocol)
-		}
-		if util.NormalizeProtocol(overrideProtocol) != util.ProtocolCodex {
-			return nil, errors.New("模型发现: Zed 仅支持 codex 协议")
-		}
-	}
-	if s.zedCredentials == nil {
-		return nil, errors.New("模型发现: Zed 凭证管理器不可用")
-	}
-	credential, err := s.zedCredentials.credential(ctx, cfg, false)
-	if err != nil {
-		return nil, fmt.Errorf("模型发现: 加载 Zed 凭证失败: %w", err)
-	}
-	service := zedauth.NewService(s.getClientForChannel(cfg))
-	if s.zedService != nil {
-		service.ModelsURL = s.zedService.ModelsURL
-		service.LLMTokensURL = s.zedService.LLMTokensURL
-		service.CurrentUserURL = s.zedService.CurrentUserURL
-	}
-	names, err := service.FetchModels(ctx, credential)
-	if err != nil {
-		return nil, fmt.Errorf("模型发现: 请求 Zed 模型目录失败: %w", err)
-	}
-	models := make([]model.ModelEntry, len(names))
-	for i, name := range names {
-		models[i] = model.ModelEntry{Model: name}
-	}
-	channelURL := ""
-	if len(cfg.URLs) > 0 {
-		channelURL = cfg.URLs[0].RuntimeURL()
-	}
-	return &FetchModelsResponse{
-		Models: models, Protocol: util.ProtocolCodex, Source: "api",
-		Debug: &FetchModelsDebug{NormalizedProtocol: util.ProtocolCodex, Fetcher: "zed_model_catalog", ChannelURL: channelURL},
-	}, nil
-}
-
 // fetchZAIOAuthModels lists the Coding Plan lineup live from the account
 // catalog. The built-in lineup is only a fallback for an unreachable catalog,
 // so a model that Z.ai adds to the plan shows up without a ccLoad release.
@@ -1119,7 +1148,10 @@ func (s *Server) fetchZAIOAuthModels(
 	if err != nil {
 		return nil, fmt.Errorf("模型发现: 解析 Z.ai 凭证失败: %w", err)
 	}
-	if live, listErr := s.zaiCodingPlanModels(ctx, cfg, credential.APIKey); listErr != nil {
+	if live, listErr := s.zaiAvailableModels(ctx, cfg, credential); listErr != nil {
+		if credential.JWTToken != "" {
+			return nil, listErr
+		}
 		log.Printf("[WARN] Z.ai 模型目录不可用，回退内置列表 (channel=%d): %v", cfg.ID, listErr)
 	} else {
 		names, source = live, "api"
@@ -1145,13 +1177,9 @@ func (s *Server) fetchZAIOAuthModels(
 // zaiCodingPlanModels resolves the Coding Plan lineup, newest source first:
 // the account catalog (authoritative), then models.dev (keyless, tracks the
 // plan without a ccLoad release), and only then the built-in lineup.
-func (s *Server) zaiCodingPlanModels(ctx context.Context, cfg *model.Config, apiKey string) ([]string, error) {
-	if s == nil || s.zaiService == nil {
-		return nil, errors.New("z.ai model discovery is unavailable")
-	}
-	service := *s.zaiService
-	service.Client = s.getClientForChannel(cfg)
-	models, err := service.ListModels(ctx, apiKey)
+func (s *Server) zaiCodingPlanModels(ctx context.Context, cfg *model.Config, credential *zaiauth.Credential) ([]string, error) {
+	service := s.zaiPlanService(cfg, credential)
+	models, err := service.ListModels(ctx, credential.APIKey)
 	if err == nil && len(models) > 0 {
 		return models, nil
 	}
@@ -1167,10 +1195,21 @@ func (s *Server) zaiCodingPlanModels(ctx context.Context, cfg *model.Config, api
 	return nil, err
 }
 
+/**
+ * @brief 获取 Cursor SDK 模型目录，覆盖刷新仅接受实时目录。
+ * @param ctx 本次目录查询的取消与截止时间上下文。
+ * @param cfg 包含 Cursor User API Key 的渠道配置。
+ * @param overrideProtocol 可选协议，仅支持 Anthropic 或 OpenAI。
+ * @param requireLiveCatalog 为 true 时拒绝查询失败或返回空目录。
+ * @return 模型目录及来源；失败时为 nil。
+ * @return 协议、凭证或保存失败时返回错误；要求实时目录时也返回查询错误。
+ * @note 成功查询实时目录时保存上下文上限，内置目录不改动已保存的上限。
+ */
 func (s *Server) fetchCursorOAuthModels(
 	ctx context.Context,
 	cfg *model.Config,
 	overrideProtocol string,
+	requireLiveCatalog bool,
 ) (*FetchModelsResponse, error) {
 	overrideProtocol = strings.ToLower(strings.TrimSpace(overrideProtocol))
 	if overrideProtocol != "" {
@@ -1183,15 +1222,25 @@ func (s *Server) fetchCursorOAuthModels(
 		}
 	}
 
-	names, source := cursorauth.DefaultModels, "predefined"
 	credential, err := cursorauth.ParseCredential([]byte(cfg.OAuthCredential))
 	if err != nil {
 		return nil, fmt.Errorf("模型发现: 解析 Cursor 凭证失败: %w", err)
 	}
-	if live, listErr := s.listCursorSDKModels(ctx, credential); listErr != nil {
-		log.Printf("[WARN] Cursor SDK 模型目录不可用，回退 default (channel=%d): %v", cfg.ID, listErr)
-	} else if len(live) > 0 {
-		names, source = live, "api"
+	catalog, listErr := s.listCursorSDKModels(ctx, credential)
+	names := catalog.Models
+	source := "api"
+	var discovery *cursorDiscoverySnapshot
+	if listErr != nil {
+		if requireLiveCatalog {
+			return nil, fmt.Errorf("获取 Cursor SDK 模型目录失败: %w", listErr)
+		}
+		log.Printf("[WARN] Cursor SDK 模型目录不可用，回退内置列表 (channel=%d): %v", cfg.ID, listErr)
+		names, source = cursorauth.DefaultModels, "predefined"
+	} else {
+		if err := s.persistCursorCatalog(ctx, cfg.ID, credential, catalog); err != nil {
+			return nil, fmt.Errorf("保存 Cursor 模型目录失败: %w", err)
+		}
+		discovery = &cursorDiscoverySnapshot{apiKeyHash: sha256.Sum256([]byte(credential.APIKey)), catalog: catalog}
 	}
 	models := make([]model.ModelEntry, len(names))
 	for i, name := range names {
@@ -1206,7 +1255,7 @@ func (s *Server) fetchCursorOAuthModels(
 		discoveredProtocol = util.ProtocolOpenAI
 	}
 	return &FetchModelsResponse{
-		Models: models, Protocol: discoveredProtocol, Source: source,
+		Models: models, Protocol: discoveredProtocol, Source: source, cursorCatalog: discovery,
 		Debug: &FetchModelsDebug{
 			NormalizedProtocol: discoveredProtocol,
 			Fetcher:            "cursor_sdk_catalog", ChannelURL: channelURL,
@@ -1214,31 +1263,109 @@ func (s *Server) fetchCursorOAuthModels(
 	}, nil
 }
 
-func fetchAnthropicOAuthModels(cfg *model.Config, overrideProtocol string) (*FetchModelsResponse, error) {
-	overrideProtocol = strings.ToLower(strings.TrimSpace(overrideProtocol))
-	if overrideProtocol != "" {
-		if !protocol.IsValid(protocol.Protocol(overrideProtocol)) {
-			return nil, fmt.Errorf("不支持的上游协议: %s", overrideProtocol)
-		}
-		if util.NormalizeProtocol(overrideProtocol) != util.ProtocolAnthropic {
-			return nil, fmt.Errorf("模型发现: Anthropic OAuth 仅支持 anthropic 协议")
-		}
+/**
+ * @brief 使用渠道 OAuth 凭证获取完整的 Anthropic 模型目录。
+ * @param ctx 请求上下文；取消时停止模型分页和凭证刷新等待
+ * @param cfg 渠道配置，包含账号凭证、上游地址与代理
+ * @param overrideProtocol 可选上游协议，仅接受 Anthropic 协议
+ * @return 上游模型目录，模型名同时作为默认重定向目标
+ * @return 协议不支持、凭证刷新失败、上游请求失败或分页响应无效时返回错误
+ * @note 凭证过期或首次收到 401 时复用凭证管理器刷新并持久化；请求失败不回退静态目录。
+ */
+func (s *Server) fetchAnthropicOAuthModels(ctx context.Context, cfg *model.Config, overrideProtocol string) (*FetchModelsResponse, error) {
+	if overrideProtocol != "" && util.NormalizeProtocol(overrideProtocol) != util.ProtocolAnthropic {
+		return nil, fmt.Errorf("模型发现: Anthropic OAuth 仅支持 anthropic 协议")
 	}
-	models := make([]model.ModelEntry, len(anthropicOAuthDefaultModels))
-	for i, name := range anthropicOAuthDefaultModels {
-		models[i] = model.ModelEntry{Model: name, RedirectModel: name}
+	credential, err := s.anthropicCredentials.credential(ctx, cfg, false)
+	if err != nil {
+		return nil, fmt.Errorf("模型发现: 获取 Anthropic 凭证失败: %w", err)
 	}
-	channelURL := ""
+	channelURL := anthropicauth.DefaultUpstreamURL
 	if len(cfg.URLs) > 0 {
 		channelURL = cfg.URLs[0].RuntimeURL()
 	}
+	client := s.getClientForChannel(cfg)
+	models, err := requestAnthropicModels(ctx, client, channelURL, credential.AccessToken)
+	var statusErr *oauthUsageHTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.statusCode == http.StatusUnauthorized {
+		credential, err = s.anthropicCredentials.credentialAfterUnauthorized(ctx, cfg, credential.AccessToken)
+		if err != nil {
+			return nil, fmt.Errorf("模型发现: 刷新 Anthropic 凭证失败: %w", err)
+		}
+		models, err = requestAnthropicModels(ctx, client, channelURL, credential.AccessToken)
+	}
+	if err != nil {
+		return nil, err
+	}
 	return &FetchModelsResponse{
-		Models: models, Protocol: util.ProtocolAnthropic, Source: "predefined",
+		Models: models, Protocol: util.ProtocolAnthropic, Source: "api",
 		Debug: &FetchModelsDebug{
 			NormalizedProtocol: util.ProtocolAnthropic,
 			Fetcher:            "anthropic_oauth_catalog", ChannelURL: channelURL,
 		},
 	}, nil
+}
+
+/**
+ * @brief 使用已取得的 OAuth 令牌读取完整 Anthropic 模型目录。
+ * @param ctx 请求上下文；取消时停止读取
+ * @param client 具有渠道代理与账号传输配置的 HTTP 客户端
+ * @param baseURL 渠道上游基础地址
+ * @param accessToken OAuth access token，不含 Bearer 前缀
+ * @return 完整模型目录，每项默认重定向到同名模型
+ * @return 上游请求失败、响应或分页游标无效、目录为空时返回错误
+ * @note 全部分页共用十秒请求预算；不刷新令牌、不保存渠道或回退静态目录。
+ */
+func requestAnthropicModels(ctx context.Context, client *http.Client, baseURL, accessToken string) ([]model.ModelEntry, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	endpoint := buildUpstreamURL(baseURL, "/v1/models", "")
+	models := make([]model.ModelEntry, 0)
+	cursor := ""
+	seenCursors := make(map[string]bool)
+	for {
+		req, err := newAnthropicOAuthMetadataRequest(requestCtx, endpoint, accessToken, true)
+		if err != nil {
+			return nil, fmt.Errorf("模型发现: 创建 Anthropic 请求失败: %w", err)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if cursor != "" {
+			query := req.URL.Query()
+			query.Set("after_id", cursor)
+			req.URL.RawQuery = query.Encode()
+		}
+		body, err := executeOAuthUsageRequest(client, req, "Anthropic models")
+		if err != nil {
+			return nil, fmt.Errorf("模型发现: 获取 Anthropic 模型目录失败: %w", err)
+		}
+		var page struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			HasMore bool   `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("模型发现: 解析 Anthropic 模型目录失败: %w", err)
+		}
+		for _, entry := range page.Data {
+			if entry.ID != "" {
+				models = append(models, model.ModelEntry{Model: entry.ID, RedirectModel: entry.ID})
+			}
+		}
+		if !page.HasMore {
+			break
+		}
+		if page.LastID == "" || seenCursors[page.LastID] {
+			return nil, errors.New("模型发现: Anthropic 模型目录分页游标无效")
+		}
+		cursor = page.LastID
+		seenCursors[cursor] = true
+	}
+	if len(models) == 0 {
+		return nil, errors.New("模型发现: Anthropic 未返回任何模型")
+	}
+	return models, nil
 }
 
 func fetchXAIOAuthModels(cfg *model.Config, overrideProtocol string) (*FetchModelsResponse, error) {
@@ -1307,15 +1434,19 @@ func vertexCatalogModels() []string {
 	return models
 }
 
-// Antigravity 和 Codex 是产品名称；注释与用户可见文本必须保持首字母大写。
+/**
+ * @brief 获取 Codex 账号目录并补入套餐允许的内置图片模型，能力快照只保存上游原始目录
+ * @param ctx 请求上下文
+ * @param cfg 待发现模型的 Codex OAuth 渠道
+ * @param overrideProtocol 协议覆盖；空值或 codex 有效
+ * @return 模型列表及来源信息；失败时为 nil
+ * @return 凭证、协议、上游目录获取或快照持久化失败时返回错误
+ */
 func (s *Server) fetchCodexOAuthModels(
 	ctx context.Context,
 	cfg *model.Config,
 	overrideProtocol string,
 ) (*FetchModelsResponse, error) {
-	if s == nil || s.codexCredentials == nil {
-		return nil, fmt.Errorf("模型发现: Codex 凭证服务不可用")
-	}
 	overrideProtocol = strings.ToLower(strings.TrimSpace(overrideProtocol))
 	if overrideProtocol != "" {
 		if !protocol.IsValid(protocol.Protocol(overrideProtocol)) {
@@ -1376,6 +1507,15 @@ func (s *Server) fetchCodexOAuthModels(
 	for i, entry := range catalog {
 		models[i] = model.ModelEntry{Model: entry.Slug, RedirectModel: entry.Slug}
 	}
+	for _, name := range codexOAuthDefaultModels {
+		if _, imageModel := canonicalCodexImageModel(name); !imageModel || !codexOAuthModelAllowed(name, credential.PlanType) {
+			continue
+		}
+		if slices.ContainsFunc(models, func(entry model.ModelEntry) bool { return entry.Model == name }) {
+			continue
+		}
+		models = append(models, model.ModelEntry{Model: name, RedirectModel: name})
+	}
 	models = model.CarryModelPricing(cfg.ModelEntries, models)
 	channelURL := ""
 	if len(cfg.URLs) > 0 {
@@ -1396,9 +1536,6 @@ func (s *Server) fetchAntigravityModelsWithURLFallback(
 	cfg *model.Config,
 	overrideProtocol string,
 ) (*FetchModelsResponse, error) {
-	if s == nil || s.antigravityCredentials == nil || s.antigravityService == nil {
-		return nil, fmt.Errorf("模型发现: Antigravity 服务不可用")
-	}
 	if len(cfg.URLs) == 0 {
 		return nil, fmt.Errorf("渠道URL为空")
 	}
@@ -1412,16 +1549,12 @@ func (s *Server) fetchAntigravityModelsWithURLFallback(
 		}
 	}
 
-	credential, err := s.antigravityCredentials.credential(ctx, cfg, false)
-	if err != nil {
-		return nil, fmt.Errorf("获取 Antigravity 凭证失败: %w", err)
-	}
 	service := *s.antigravityService
 	if client := s.getClientForChannel(cfg); client != nil {
 		service.Client = client
 	}
 
-	selectorEnabled := s.urlSelector != nil && cfg.ID > 0
+	selectorEnabled := cfg.ID > 0
 	var selector *URLSelector
 	if selectorEnabled {
 		selector = s.urlSelector
@@ -1434,6 +1567,7 @@ func (s *Server) fetchAntigravityModelsWithURLFallback(
 	sortedURLs = prioritizeDeclaredProtocolURLs(sortedURLs, cfg.URLs)
 
 	var lastErr error
+	var legacyCredential *antigravityauth.Credential
 	for _, sorted := range sortedURLs {
 		if sorted.idx < 0 || sorted.idx >= len(cfg.URLs) {
 			continue
@@ -1447,13 +1581,24 @@ func (s *Server) fetchAntigravityModelsWithURLFallback(
 		}
 
 		start := time.Now()
-		modelNames, fetchErr := service.FetchAvailableModels(ctx, sorted.url, credential)
-		if fetchErr == nil {
-			modelNames = antigravityOAuthAvailableModels(modelNames)
-			if len(modelNames) == 0 {
-				fetchErr = fmt.Errorf("上游未返回受支持的 Antigravity 模型")
-			}
+		if err := antigravityauth.ValidateAICodeURL(sorted.url); err != nil {
+			return nil, err
 		}
+		usingAICode := antigravityauth.IsAICodeURL(sorted.url)
+		var credential *antigravityauth.Credential
+		var credentialErr error
+		if usingAICode {
+			credential, credentialErr = antigravityauth.ParseCredential([]byte(cfg.OAuthCredential))
+		} else {
+			if legacyCredential == nil {
+				legacyCredential, credentialErr = s.antigravityCredentials.credential(ctx, cfg, false)
+			}
+			credential = legacyCredential
+		}
+		if credentialErr != nil {
+			return nil, fmt.Errorf("获取 Antigravity 凭证失败: %w", credentialErr)
+		}
+		modelNames, fetchErr := service.FetchAvailableModels(ctx, sorted.url, credential)
 		if fetchErr == nil {
 			if selectorEnabled {
 				latency := time.Since(start)
@@ -1479,6 +1624,9 @@ func (s *Server) fetchAntigravityModelsWithURLFallback(
 			"获取模型列表失败(上游协议:%s, 规范化协议:%s, 数据来源:api): %w",
 			util.ProtocolGemini, util.ProtocolGemini, fetchErr,
 		)
+		if usingAICode {
+			return nil, lastErr
+		}
 		if selectorEnabled && shouldCooldownURLOnFetchModelsError(lastErr) {
 			s.urlSelector.CooldownURL(cfg.ID, sorted.url)
 		}
@@ -1491,14 +1639,25 @@ func (s *Server) fetchAntigravityModelsWithURLFallback(
 
 // modelDiscoveryClient 返回渠道代理客户端。未配置代理时返回 nil，调用方继续使用默认客户端。
 func (s *Server) modelDiscoveryClient(cfg *model.Config) *http.Client {
-	if s == nil || cfg == nil || strings.TrimSpace(cfg.ProxyURL) == "" {
+	if strings.TrimSpace(cfg.ProxyURL) == "" {
 		return nil
 	}
 	return s.getClientForChannel(cfg)
 }
 
-// fetchModelsWithURLFallback 按URL排序顺序抓取模型列表。
-// 设计目标：多URL渠道下，单个URL异常不应导致整个管理操作失败。
+/**
+ * @brief 按渠道 URL、协议和 Key 顺序发现模型目录。
+ * @param ctx 本次发现的取消与截止时间上下文
+ * @param channelID 渠道 ID；0 表示未保存的预览配置
+ * @param configuredURLs 渠道配置的 URL 与协议
+ * @param overrideProtocol 指定协议；空值按 URL 声明探测
+ * @param apiKeys 可用于探测的 API Key
+ * @param client 渠道客户端；nil 使用模型发现默认客户端
+ * @param headerRules 已校验的渠道请求头改写规则
+ * @return 首个成功的模型目录；失败时为 nil
+ * @return 配置不可用或所有探测失败时返回错误，保留上游错误链
+ * @note 已保存渠道会更新 URL 延迟或冷却状态。
+ */
 func (s *Server) fetchModelsWithURLFallback(
 	ctx context.Context,
 	channelID int64,
@@ -1506,6 +1665,7 @@ func (s *Server) fetchModelsWithURLFallback(
 	overrideProtocol string,
 	apiKeys []string,
 	client *http.Client,
+	headerRules []model.CustomHeaderRule,
 ) (*FetchModelsResponse, error) {
 	if len(configuredURLs) == 0 {
 		return nil, fmt.Errorf("渠道URL为空")
@@ -1519,7 +1679,7 @@ func (s *Server) fetchModelsWithURLFallback(
 		return nil, fmt.Errorf("不支持的上游协议: %s", overrideProtocol)
 	}
 
-	selectorEnabled := s != nil && s.urlSelector != nil && channelID > 0
+	selectorEnabled := channelID > 0
 	var selector *URLSelector
 	if selectorEnabled {
 		selector = s.urlSelector
@@ -1554,7 +1714,7 @@ func (s *Server) fetchModelsWithURLFallback(
 		for _, upstreamProtocol := range protocols {
 			for _, apiKey := range apiKeys {
 				start := time.Now()
-				resp, err := fetchModelsForConfig(ctx, upstreamProtocol, sorted.url, apiKey, client)
+				resp, err := fetchModelsForConfig(ctx, upstreamProtocol, sorted.url, apiKey, client, headerRules)
 				if err == nil {
 					if selectorEnabled {
 						latency := time.Since(start)
@@ -1587,6 +1747,19 @@ func (s *Server) fetchModelsWithURLFallback(
 	return nil, fmt.Errorf("获取模型列表失败: 未找到可用URL")
 }
 
+/**
+ * @brief 并发发现各 Key 的模型目录，按 Key 顺序聚合结果。
+ * @param ctx 所有 Key 共享的取消与截止时间上下文
+ * @param channelID 渠道 ID；0 表示预览配置
+ * @param configuredURLs 渠道配置的 URL 与协议
+ * @param overrideProtocol 指定协议；空值按 URL 声明探测
+ * @param apiKeys 待探测的 Key 行
+ * @param client 渠道客户端；nil 使用模型发现默认客户端
+ * @param headerRules 已校验的渠道请求头改写规则，只读共享
+ * @return 合并目录及逐 Key 结果；全部失败时为 nil
+ * @return 无可用 Key 或所有 Key 探测失败时返回安全错误
+ * @note 启动有界并发探测，并等待全部请求结束。
+ */
 func (s *Server) fetchModelsPerKeyWithURLFallback(
 	ctx context.Context,
 	channelID int64,
@@ -1594,6 +1767,7 @@ func (s *Server) fetchModelsPerKeyWithURLFallback(
 	overrideProtocol string,
 	apiKeys []*model.APIKey,
 	client *http.Client,
+	headerRules []model.CustomHeaderRule,
 ) (*FetchModelsResponse, error) {
 	if len(apiKeys) == 0 {
 		return nil, fmt.Errorf("API Key为空")
@@ -1618,7 +1792,7 @@ func (s *Server) fetchModelsPerKeyWithURLFallback(
 		wg.Go(func() {
 			defer func() { <-sem }()
 			probes[i].fetched, probes[i].err = s.fetchModelsWithURLFallback(
-				ctx, channelID, configuredURLs, overrideProtocol, []string{apiKey.APIKey}, client,
+				ctx, channelID, configuredURLs, overrideProtocol, []string{apiKey.APIKey}, client, headerRules,
 			)
 		})
 	}
@@ -1681,11 +1855,19 @@ func (s *Server) fetchModelsPerKeyWithURLFallback(
 	return response, nil
 }
 
+/**
+ * @brief 生成不包含上游正文的模型发现提示，保留 Cloudflare 验证原因。
+ * @param err 探测错误；nil 返回通用失败提示
+ * @return 可直接展示给管理员的错误描述
+ */
 func publicFetchModelsError(err error) string {
 	if err == nil {
 		return "模型探测失败"
 	}
-	if statusCode, _, ok := parseFetchModelsStatus(err.Error()); ok {
+	if statusCode, headers, body, ok := parseFetchModelsStatus(err); ok {
+		if util.ClassifyHTTPResponseWithMeta(statusCode, headers, []byte(body)).ChannelCooldownReason == "cloudflare_challenge" {
+			return fmt.Sprintf("模型探测失败: 上游触发 Cloudflare 验证 (HTTP %d)", statusCode)
+		}
 		return fmt.Sprintf("模型探测失败: 上游返回 HTTP %d", statusCode)
 	}
 	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
@@ -1694,28 +1876,41 @@ func publicFetchModelsError(err error) string {
 	return "模型探测失败"
 }
 
+/**
+ * @brief 判断模型发现失败是否仅与当前 Key 有关。
+ * @param err 探测错误；nil 不切换 Key
+ * @return 仅 Key 级错误返回 true，Cloudflare 验证返回 false
+ */
 func shouldTryNextKeyOnFetchModelsError(err error) bool {
 	if err == nil {
 		return false
 	}
-	statusCode, body, ok := parseFetchModelsStatus(err.Error())
+	statusCode, headers, body, ok := parseFetchModelsStatus(err)
 	if !ok {
 		return false
 	}
-	classification := util.ClassifyHTTPResponseWithMeta(statusCode, nil, []byte(body))
+	if statusCode == http.StatusTooManyRequests {
+		return true
+	}
+	classification := util.ClassifyHTTPResponseWithMeta(statusCode, headers, []byte(body))
 	return classification.Level == util.ErrorLevelKey
 }
 
+/**
+ * @brief 判断模型发现失败是否需要冷却渠道 URL。
+ * @param err 探测错误；nil 不冷却
+ * @return 渠道级 HTTP 错误或网络失败返回 true
+ */
 func shouldCooldownURLOnFetchModelsError(err error) bool {
 	if err == nil {
 		return false
 	}
 	errMsg := err.Error()
-	if statusCode, body, ok := parseFetchModelsStatus(errMsg); ok {
+	if statusCode, headers, body, ok := parseFetchModelsStatus(err); ok {
 		if isAntigravityModelCapacityExhausted(statusCode, []byte(body)) {
 			return false
 		}
-		classification := util.ClassifyHTTPResponseWithMeta(statusCode, nil, []byte(body))
+		classification := util.ClassifyHTTPResponseWithMeta(statusCode, headers, []byte(body))
 		return classification.Level == util.ErrorLevelChannel
 	}
 
@@ -1737,33 +1932,81 @@ func shouldCooldownURLOnFetchModelsError(err error) bool {
 	return false
 }
 
-func parseFetchModelsStatus(errMsg string) (statusCode int, body string, ok bool) {
+/**
+ * @brief 提取模型发现 HTTP 错误元数据，保留其他提供商已有的文本错误解析。
+ * @param err 非 nil 的探测错误，可包含包装链
+ * @return 上游状态码；无法识别时为 0
+ * @return 上游响应头；文本错误没有响应头时为 nil
+ * @return 上游错误正文；无法识别时为空
+ * @return 是否识别出 HTTP 状态码
+ */
+func parseFetchModelsStatus(err error) (statusCode int, headers http.Header, body string, ok bool) {
+	if statusErr, ok := errors.AsType[*util.ModelsHTTPError](err); ok {
+		return statusErr.StatusCode, statusErr.Header, string(statusErr.Body), true
+	}
+	if metadataErr, ok := errors.AsType[*antigravityauth.MetadataError](err); ok {
+		return metadataErr.HTTPStatus, nil, metadataErr.UpstreamResponseBody(), true
+	}
+	errMsg := err.Error()
 	matches := fetchModelsHTTPStatusPattern.FindStringSubmatch(errMsg)
 	if len(matches) < 2 {
-		return 0, "", false
+		return 0, nil, "", false
 	}
 
 	code, err := strconv.Atoi(matches[1])
 	if err != nil {
-		return 0, "", false
+		return 0, nil, "", false
 	}
 
 	body = errMsg
 	if fullMatch := matches[0]; fullMatch != "" {
-		if idx := strings.Index(errMsg, fullMatch); idx >= 0 {
-			body = strings.TrimLeft(errMsg[idx+len(fullMatch):], "): \t")
+		if _, after, ok := strings.Cut(errMsg, fullMatch); ok {
+			body = strings.TrimLeft(after, "): \t")
 		}
 	}
-	return code, strings.TrimSpace(body), true
+	return code, nil, strings.TrimSpace(body), true
 }
 
-func fetchModelsForConfig(ctx context.Context, upstreamProtocol, channelURL, apiKey string, client *http.Client) (*FetchModelsResponse, error) {
+/**
+ * @brief 使用单个 URL 和 Key 获取模型目录，并应用渠道请求头规则。
+ * @param ctx 本次发现的取消与截止时间上下文
+ * @param upstreamProtocol 上游模型发现协议
+ * @param channelURL 上游基础地址
+ * @param apiKey 用于认证的 API Key
+ * @param client 渠道客户端；nil 使用模型发现默认客户端
+ * @param headerRules 已校验的请求头规则，在默认 UA 和认证头设置后执行
+ * @return 模型目录；失败时为 nil
+ * @return 协议无目录或上游请求失败时返回错误，保留上游错误链
+ * @details 官方原生决策目录与接口已支持模型取交集，不合成上游未列出的模型。
+ */
+func fetchModelsForConfig(ctx context.Context, upstreamProtocol, channelURL, apiKey string, client *http.Client, headerRules []model.CustomHeaderRule) (*FetchModelsResponse, error) {
 	official := isOpenCodeOfficialEndpoint(channelURL)
-	// OpenCode has no System One catalog; its jev-* models sit in the OpenAI one.
-	systemOne := official && util.NormalizeProtocol(upstreamProtocol) == util.ProtocolSystemOne
+	systemOne := util.NormalizeProtocol(upstreamProtocol) == util.ProtocolSystemOne
 	fetchProtocol := upstreamProtocol
+	fetchURL := channelURL
+	decisionModel := ""
 	if systemOne {
-		fetchProtocol = util.ProtocolOpenAI
+		fetchURL = strings.TrimRight(model.StripExactUpstreamURLMarker(channelURL), "/")
+		target, err := url.Parse(channelURL)
+		if err != nil {
+			return nil, fmt.Errorf("解析模型目录 URL 失败: %w", err)
+		}
+		switch {
+		case official:
+			// OpenCode lists its jev-* models in the OpenAI catalog.
+			fetchProtocol = util.ProtocolOpenAI
+			fetchURL = strings.TrimSuffix(strings.TrimSuffix(fetchURL, "/systemone"), "/v1")
+		case isGeminiAPIURL(target):
+			fetchProtocol = util.ProtocolGemini
+			decisionModel = "gemini-decision-1"
+			fetchURL = strings.TrimSuffix(strings.TrimSuffix(fetchURL, "/decisions"), "/v1beta")
+		case strings.EqualFold(target.Hostname(), "api.openai.com"):
+			fetchProtocol = util.ProtocolOpenAI
+			decisionModel = "gpt-6-luna"
+			fetchURL = strings.TrimSuffix(strings.TrimSuffix(fetchURL, "/decisions"), "/v1")
+		default:
+			fetchURL = strings.TrimSuffix(fetchURL, "/systemone")
+		}
 	}
 	normalizedProtocol := util.NormalizeProtocol(fetchProtocol)
 	source := determineSource(fetchProtocol)
@@ -1788,7 +2031,9 @@ func fetchModelsForConfig(ctx context.Context, upstreamProtocol, channelURL, api
 		fetcher := util.NewModelsFetcher(fetchProtocol, client)
 		fetcherStr = fmt.Sprintf("%T", fetcher)
 
-		modelNames, err = fetcher.FetchModels(ctx, channelURL, apiKey)
+		modelNames, err = fetcher.FetchModels(ctx, fetchURL, apiKey, func(req *http.Request) {
+			applyHeaderRules(req.Header, headerRules)
+		})
 		if err != nil {
 			return nil, fmt.Errorf(
 				"获取模型列表失败(上游协议:%s, 规范化协议:%s, 数据来源:%s): %w",
@@ -1797,7 +2042,9 @@ func fetchModelsForConfig(ctx context.Context, upstreamProtocol, channelURL, api
 		}
 	}
 
-	if official {
+	if decisionModel != "" {
+		modelNames = slices.DeleteFunc(modelNames, func(name string) bool { return name != decisionModel })
+	} else if official {
 		filtered := modelNames[:0]
 		for _, name := range modelNames {
 			if isOpenCodeSystemOneModel(name) == systemOne {

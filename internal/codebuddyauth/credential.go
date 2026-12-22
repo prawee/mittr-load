@@ -2,11 +2,9 @@
 package codebuddyauth
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -20,7 +18,6 @@ const (
 	WorkBuddyBaseURL            = "https://www.workbuddy.ai"
 	CompletionsURL              = BaseURL + "/v2/chat/completions"
 	InternationalCompletionsURL = InternationalBaseURL + "/v2/chat/completions"
-	WorkBuddyCompletionsURL     = WorkBuddyBaseURL + "/v2/chat/completions"
 	// CLIVersion is the official @tencent-ai/codebuddy-code version used on
 	// chat and catalog requests. FetchModels historically pinned 2.148.0;
 	// keep one value so UA and X-IDE-Version cannot drift.
@@ -60,7 +57,7 @@ func CompletionsURLForBaseURL(baseURL string) string {
 	if u, err := url.Parse(baseURL); err == nil {
 		switch canonicalProductHost(u.Hostname()) {
 		case "www.codebuddy.ai", "www.workbuddy.ai":
-			return WorkBuddyCompletionsURL
+			return InternationalCompletionsURL
 		}
 	}
 	return baseURL + "/v2/chat/completions"
@@ -68,7 +65,7 @@ func CompletionsURLForBaseURL(baseURL string) string {
 
 // Endpoint returns the control-plane endpoint associated with the credential.
 func (c *Credential) Endpoint() string {
-	if c != nil && strings.TrimSpace(c.BaseURL) != "" {
+	if strings.TrimSpace(c.BaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
 	}
 	return BaseURL
@@ -81,22 +78,19 @@ func (c *Credential) IsInternational() bool {
 	return host == "www.codebuddy.ai" || host == "www.workbuddy.ai"
 }
 
-// ChatHost is the host used for chat. International public accounts
-// (codebuddy.ai or workbuddy.ai) talk to WorkBuddy; the two brands share
-// tokens. Sending a WorkBuddy-issued token to codebuddy.ai is upstream 403
-// code 11140. Codebuddy-issued international tokens are accepted on WorkBuddy.
+// ChatHost selects the CodeBuddy endpoint for the token's public edition.
+// Historical WorkBuddy issuers and base URLs still identify international
+// credentials, but international requests use codebuddy.ai.
 func ChatHost(c *Credential) string {
 	host := ""
 	if h := canonicalProductHost(issuerHost(c)); isKnownProductHost(h) {
 		host = h
-	} else if c != nil {
-		if u, err := url.Parse(c.Endpoint()); err == nil {
-			host = canonicalProductHost(u.Hostname())
-		}
+	} else if u, err := url.Parse(c.Endpoint()); err == nil {
+		host = canonicalProductHost(u.Hostname())
 	}
 	switch host {
 	case "www.codebuddy.ai", "www.workbuddy.ai":
-		return "www.workbuddy.ai"
+		return "www.codebuddy.ai"
 	case "copilot.tencent.com", "www.codebuddy.cn":
 		return "copilot.tencent.com"
 	default:
@@ -133,39 +127,10 @@ func ChatBaseURL(c *Credential) string {
 	return "https://" + ChatHost(c)
 }
 
-// RewriteChatRequest retargets a production CodeBuddy/WorkBuddy URL to the
-// token's chat host. Test and custom upstreams are left unchanged.
-func RewriteChatRequest(req *http.Request, c *Credential) {
-	if req == nil || req.URL == nil || !isKnownProductHost(canonicalProductHost(req.URL.Hostname())) {
-		return
-	}
-	host := ChatHost(c)
-	req.URL.Scheme = "https"
-	req.URL.Host = host
-	req.Host = host
-}
-
-// RewritePublicErrorURLs maps canned CodeBuddy profile/usage links onto the
-// host we actually called. WorkBuddy's 14018 copy still says codebuddy.ai.
-func RewritePublicErrorURLs(body []byte, host string) []byte {
-	if len(body) == 0 || !bytes.Contains(body, []byte("codebuddy.ai")) {
-		return body
-	}
-	if canonicalProductHost(host) != "www.workbuddy.ai" {
-		return body
-	}
-	replacer := strings.NewReplacer(
-		"https://www.codebuddy.ai", "https://www.workbuddy.ai",
-		"http://www.codebuddy.ai", "http://www.workbuddy.ai",
-		"//www.codebuddy.ai", "//www.workbuddy.ai",
-	)
-	return []byte(replacer.Replace(string(body)))
-}
-
 // SupportsDailyCheckin reports whether the credential's edition supports the
 // CodeBuddy daily check-in operation.
 func (c *Credential) SupportsDailyCheckin() bool {
-	return c != nil && !c.IsInternational()
+	return !c.IsInternational()
 }
 
 // ParseCredential accepts canonical credentials and workbuddy.json exports.
@@ -203,11 +168,12 @@ func ParseCredential(raw []byte) (*Credential, error) {
 	return &c, nil
 }
 
-// Normalize validates credentials before storage or use in request headers.
+/**
+ * @brief Validate credentials and normalize absolute expiry to Unix seconds before use or storage.
+ * @details WorkBuddy exports and credentials saved from them may carry Unix milliseconds (13 or more digits).
+ * @return nil on success, or an error for an invalid type, header values, endpoint, missing token, or negative expiry.
+ */
 func (c *Credential) Normalize() error {
-	if c == nil {
-		return errors.New("CodeBuddy credential is nil")
-	}
 	if c.Type != "" && c.Type != ChannelType && c.Type != "workbuddy" {
 		return errors.New("invalid CodeBuddy credential type")
 	}
@@ -231,6 +197,9 @@ func (c *Credential) Normalize() error {
 	if c.ExpiresAt < 0 {
 		return errors.New("CodeBuddy credential has invalid expires_at")
 	}
+	if c.ExpiresAt >= 1_000_000_000_000 {
+		c.ExpiresAt /= 1000
+	}
 	return nil
 }
 
@@ -248,9 +217,6 @@ func normalizeBaseURL(raw string) (string, error) {
 }
 
 func issuerHost(c *Credential) string {
-	if c == nil {
-		return ""
-	}
 	parts := strings.Split(c.AccessToken, ".")
 	if len(parts) < 2 {
 		return ""

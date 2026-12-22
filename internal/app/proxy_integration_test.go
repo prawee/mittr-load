@@ -1,7 +1,10 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,7 +25,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"ccLoad/internal/anthropicauth"
@@ -30,10 +36,14 @@ import (
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/config"
+	"ccLoad/internal/cursorauth"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
 	cliproxyregistry "ccLoad/internal/protocol/cliproxy/registry"
 	"ccLoad/internal/storage"
+	sqlstore "ccLoad/internal/storage/sql"
+	"ccLoad/internal/testutil"
 	"ccLoad/internal/util"
 	"ccLoad/internal/xaiauth"
 
@@ -73,6 +83,134 @@ type proxyTestEnv struct {
 	server *Server
 	store  storage.Store
 	engine *gin.Engine
+}
+
+/**
+ * @brief 经渠道编辑的写入路径修改渠道的全部 Key。
+ * @param t 测试上下文。
+ * @param channelID 渠道 ID。
+ * @param edit 逐个修改 Key 快照。
+ */
+func (env *proxyTestEnv) editAPIKeys(t testing.TB, channelID int64, edit func(*model.APIKey)) {
+	t.Helper()
+	cfg, keys, version, err := env.store.GetChannelEditSnapshot(context.Background(), channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		edit(key)
+	}
+	if _, err := env.store.UpdateChannelIfEditVersion(context.Background(), channelID, cfg, keys, false, version, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+/**
+ * @brief 验证 Loomy 聊天协议转换、会话失效处理及调试认证信息脱敏。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_LoomyWireExpiryAndDebugRedaction(t *testing.T) {
+	for _, scenario := range []string{"json", "stream", "expired-200", "expired-403", "expired-padded", "waf"} {
+		t.Run(scenario, func(t *testing.T) {
+			var calls atomic.Int32
+			/**
+			 * @brief 固定代理测试会话，用于核对协议认证头及调试脱敏。
+			 */
+			const session = "loomy-private-session-for-wire-test"
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/api/v1/chat/completions" || r.Header.Get("token") != session || r.Header.Get("Authorization") != "Bearer "+session || r.Header.Get("Content-Type") != "application/json;charset=utf-8" {
+					t.Error("incorrect Loomy wire")
+				}
+				var body struct {
+					Messages []struct {
+						Content string `json:"content"` ///< 消息中的文本内容。
+					} `json:"messages"` ///< 转换后发送到上游的聊天消息。
+					Tools []json.RawMessage `json:"tools"` ///< 转换后发送到上游的工具定义。
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if len(body.Messages) != 1 || body.Messages[0].Content != "你好" || len(body.Tools) != 1 {
+					t.Error("message or tools changed")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch scenario {
+				case "expired-200":
+					_, _ = io.WriteString(w, `{"code":"020002"}`)
+				case "expired-padded":
+					_, _ = io.WriteString(w, `{"code":" 020002 "}`)
+				case "expired-403":
+					w.WriteHeader(403)
+					_, _ = io.WriteString(w, `{"code":"100002"}`)
+				case "waf":
+					w.WriteHeader(403)
+					_, _ = io.WriteString(w, `{"code":"TM.00000001"}`)
+				case "stream":
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"model\":\"chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+				default:
+					_, _ = io.WriteString(w, `{"id":"chat-1","object":"chat.completion","model":"chat","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+				}
+			}))
+			raw, err := (&loomyauth.Credential{Session: session, UserID: "user"}).JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := setupProxyTestEnvWithSettings(t, []testChannel{{name: "loomy", upstreamProtocol: "openai", models: "chat", authType: model.AuthTypeLoomySession, oauthCredential: raw}}, map[int]string{0: upstream.URL + "/api/v1/chat/completions#"}, map[string]string{"debug_log_enabled": "true", "cooldown_fallback_enabled": "false"})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "chat", "stream": scenario == "stream", "messages": []map[string]string{{"role": "user", "content": "你好"}},
+				"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup", "parameters": map[string]any{"type": "object"}}}},
+			}, nil)
+			if calls.Load() != 1 {
+				t.Fatalf("upstream replayed %d times", calls.Load())
+			}
+			if scenario == "json" {
+				var payload struct {
+					Choices []struct {
+						Message struct {
+							Calls []struct {
+								ID string `json:"id"` ///< 协议转换前后应保留的工具调用标识。
+							} `json:"tool_calls"` ///< 回复中的工具调用列表。
+						} `json:"message"` ///< 包含工具调用的回复消息。
+					} `json:"choices"` ///< 上游返回的聊天候选结果。
+				}
+				if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &payload) != nil || len(payload.Choices) != 1 || len(payload.Choices[0].Message.Calls) != 1 || payload.Choices[0].Message.Calls[0].ID != "call-1" {
+					t.Fatalf("tool response=%s", response.Body.String())
+				}
+			} else if scenario == "stream" {
+				parser := newSSEUsageParser("openai")
+				if err := parser.Feed(response.Body.Bytes()); err != nil {
+					t.Fatal(err)
+				}
+				if !parser.IsStreamComplete() {
+					t.Fatal("incomplete Loomy stream")
+				}
+			} else if response.Code == 200 {
+				t.Fatalf("business error treated as success: %s", response.Body.String())
+			}
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantEnabled := !strings.HasPrefix(scenario, "expired")
+			if len(configs) != 1 || configs[0].Enabled != wantEnabled {
+				t.Fatalf("unexpected channel state, want enabled=%v", wantEnabled)
+			}
+			entry := waitForProxyLog(t, env, "chat")
+			debug, err := env.store.GetDebugLogByLogID(context.Background(), entry.ID)
+			if err != nil || debug == nil {
+				t.Fatalf("debug missing: %v", err)
+			}
+			var headers map[string]string
+			if err := json.Unmarshal([]byte(debug.ReqHeaders), &headers); err != nil {
+				t.Fatal(err)
+			}
+			if headers["Token"] == session || headers["Authorization"] == "Bearer "+session || headers["Token"] == "" {
+				t.Fatal("session exposed in persisted debug headers")
+			}
+		})
+	}
 }
 
 func TestProxy_SameChannelModelVariantsRotateAndSkipCooldown(t *testing.T) {
@@ -323,7 +461,6 @@ func TestProxy_DetectedKeyTargetSkipsIncompatibleProtocolURL(t *testing.T) {
 	}
 	env.server.InvalidateChannelListCache()
 	env.server.InvalidateAPIKeysCache(cfg.ID)
-	env.server.urlSelector = nil
 
 	response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
 		"model": "a", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -481,8 +618,11 @@ func TestProxy_UnconfiguredModelIsNotServedAfterExplicitModelFailure(t *testing.
 	if response := request("a"); response.Code == http.StatusOK {
 		t.Fatalf("expected model a to fail, body=%s", response.Body.String())
 	}
-	if response := request("b"); response.Code == http.StatusOK {
-		t.Fatalf("unconfigured model b was served, body=%s", response.Body.String())
+	if response := request("a"); response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cooled model: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response := request("b"); response.Code != http.StatusNotFound {
+		t.Fatalf("unconfigured model: status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 
@@ -570,8 +710,230 @@ func TestProxy_CodeBuddyWireAndCompletion(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 CodeBuddy 尾部独立用量帧进入 Responses 完成事件和代理日志。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodeBuddyResponsesStreamUsage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		choices string
+	}{
+		{name: "missing choices"},
+		{name: "empty choices", choices: `"choices":[],`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+`{"id":"chat-usage","object":"response","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`+"\n\n"+
+					"data: "+`{"id":"chat-usage","object":"response","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
+					"data: "+`{"id":"chat-usage","object":"response",`+tc.choices+`"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}`+"\n\n"+
+					"data: [DONE]\n\n")
+			}))
+			t.Cleanup(upstream.Close)
+			credential, _ := (&codebuddyauth.Credential{AccessToken: "access", RefreshToken: "refresh", UID: "uid"}).JSON()
+			env := setupProxyTestEnv(t, []testChannel{{name: "codebuddy", upstreamProtocol: "openai", models: "hy3", authType: model.AuthTypeCodeBuddyOAuth, oauthCredential: credential}}, map[int]string{0: upstream.URL + "/v2/chat/completions#"})
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{"model": "hy3", "input": "hi", "stream": true}, nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			var completed gjson.Result
+			for event := range strings.SplitSeq(response.Body.String(), "\n\n") {
+				data := gjson.ParseBytes(sseEventData([]byte(event)))
+				if data.Get("type").String() == "response.completed" {
+					completed = data.Get("response")
+				}
+			}
+			if completed.Get("output.0.content.0.text").String() != "hello" {
+				t.Fatalf("incomplete response: %s", response.Body.String())
+			}
+			usage := completed.Get("usage")
+			if usage.Get("input_tokens").Int() != 9 || usage.Get("output_tokens").Int() != 4 || usage.Get("total_tokens").Int() != 13 {
+				t.Errorf("response usage=%s, want 9 input + 4 output = 13 total tokens", usage.Raw)
+			}
+			entry := waitForProxyLog(t, env, "hy3")
+			if entry.InputTokens != 9 || entry.OutputTokens != 4 {
+				t.Fatalf("logged usage=(%d,%d), want (9,4)", entry.InputTokens, entry.OutputTokens)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证凭证过期仅在客户端收到内容前刷新并重放，已提交的流保留首轮输出。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodeBuddyBusinessCodeRefresh(t *testing.T) {
+	for _, scenario := range []string{"first SSE", "HTTP 200 JSON", "HTTP 403 JSON", "after content"} {
+		t.Run(scenario, func(t *testing.T) {
+			var chats, refreshes atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v2/plugin/auth/token/refresh" {
+					refreshes.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"code":0,"data":{"accessToken":"rotated","expiresIn":3600}}`)
+					return
+				}
+				if chats.Add(1) == 1 {
+					const failure = `{"error":{"data":{"code":12153,"msg":"expired"}}}`
+					if scenario == "HTTP 200 JSON" || scenario == "HTTP 403 JSON" {
+						w.Header().Set("Content-Type", "application/json")
+						if scenario == "HTTP 403 JSON" {
+							w.WriteHeader(http.StatusForbidden)
+						}
+						_, _ = io.WriteString(w, failure)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					if scenario == "after content" {
+						_, _ = io.WriteString(w, "data: "+`{"choices":[{"index":0,"delta":{"content":"first answer"}}]}`+"\n\n")
+					}
+					_, _ = io.WriteString(w, "data: "+failure+"\n\n")
+					return
+				}
+				if r.Header.Get("Authorization") != "Bearer rotated" {
+					t.Error("retry used the rejected access token")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+`{"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+			}))
+			defer upstream.Close()
+			credential, _ := (&codebuddyauth.Credential{AccessToken: "old", RefreshToken: "refresh"}).JSON()
+			env := setupProxyTestEnv(t, []testChannel{{name: "codebuddy", upstreamProtocol: "openai", models: "hy3", authType: model.AuthTypeCodeBuddyOAuth, oauthCredential: credential}}, map[int]string{0: upstream.URL + "/v2/chat/completions#"})
+			env.server.codeBuddyService.BaseURL = upstream.URL
+			stream := scenario == "first SSE" || scenario == "after content"
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{"model": "hy3", "stream": stream, "messages": []any{map[string]string{"role": "user", "content": "hi"}}}, nil)
+			if stream {
+				parser := newSSEUsageParser("openai")
+				if err := parser.Feed(response.Body.Bytes()); err != nil {
+					t.Fatal(err)
+				}
+				if response.Code != 200 || !parser.HasStreamOutput() {
+					t.Fatalf("status=%d stream=%s", response.Code, response.Body.String())
+				}
+				if scenario == "after content" {
+					if parser.GetLastError() == nil || chats.Load() != 1 || refreshes.Load() != 0 {
+						t.Fatalf("chats=%d refreshes=%d stream=%s", chats.Load(), refreshes.Load(), response.Body.String())
+					}
+				} else if parser.GetLastError() != nil || !parser.IsStreamComplete() || chats.Load() != 2 || refreshes.Load() != 1 {
+					t.Fatalf("chats=%d refreshes=%d stream=%s", chats.Load(), refreshes.Load(), response.Body.String())
+				}
+				return
+			}
+			if response.Code != 200 || gjson.GetBytes(response.Body.Bytes(), "choices.0.message.content").String() != "recovered" || chats.Load() != 2 || refreshes.Load() != 1 {
+				t.Fatalf("status=%d chats=%d refreshes=%d body=%s", response.Code, chats.Load(), refreshes.Load(), response.Body.String())
+			}
+		})
+	}
+}
+
+/**
+ * @brief 校验 CodeBuddy 限频和容量错误只冷却请求模型，明确的积分耗尽冷却账号。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodeBuddyBusinessCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		code       int
+		upstream   int
+		sse        bool
+		wantStatus int
+	}{
+		{"rate limited SSE", 6003, 200, true, 429},
+		{"model busy HTTP", 14003, 400, false, 503},
+		{"quota SSE", 14012, 200, true, 402},
+		{"quota JSON", 14001, 200, false, 402},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reset := time.Now().Truncate(time.Second).Add(7*time.Minute + 400*time.Millisecond)
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				frame := fmt.Sprintf(`{"response":{"data":{"code":%d,"resetAt":%d,"msg":"private upstream diagnostic"}}}`, tc.code, reset.UnixMilli())
+				if tc.sse {
+					w.Header().Set("Content-Type", "text/event-stream")
+					frame = "data: " + frame + "\n\n"
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.WriteHeader(tc.upstream)
+				_, _ = io.WriteString(w, frame)
+			}))
+			defer upstream.Close()
+			credential, _ := (&codebuddyauth.Credential{AccessToken: "access"}).JSON()
+			env := setupProxyTestEnv(t, []testChannel{{name: "codebuddy", upstreamProtocol: "openai", models: "hy3,other", authType: model.AuthTypeCodeBuddyOAuth, oauthCredential: credential}}, map[int]string{0: upstream.URL + "/v2/chat/completions#"})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{"model": "hy3", "stream": tc.sse, "messages": []any{map[string]string{"role": "user", "content": "hi"}}}, nil)
+			if response.Code != tc.wantStatus {
+				t.Fatalf("status=%d want=%d body=%s", response.Code, tc.wantStatus, response.Body.String())
+			}
+			if strings.Contains(response.Body.String(), "private upstream diagnostic") {
+				t.Fatal("client received the upstream diagnostic")
+			}
+			cfgs, err := env.store.ListConfigs(t.Context())
+			if err != nil || len(cfgs) != 1 {
+				t.Fatalf("ListConfigs: count=%d err=%v", len(cfgs), err)
+			}
+			cfg := cfgs[0]
+			cooldowns, err := env.server.getAllModelCooldowns(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			models := cooldowns[cfg.ID]
+			wantUntil := reset.Unix() + 1
+			if tc.wantStatus == http.StatusPaymentRequired {
+				if cfg.CooldownUntil != wantUntil || len(models) != 0 {
+					t.Fatalf("channel cooldown=%d want=%d models=%v", cfg.CooldownUntil, wantUntil, models)
+				}
+			} else if cfg.CooldownUntil != 0 || len(models) != 1 || models["hy3"].Unix() != wantUntil {
+				t.Fatalf("channel cooldown=%d models=%v want hy3 until %d", cfg.CooldownUntil, models, wantUntil)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 HTTP 错误脱敏前按原始状态与文案匹配模型冷却规则。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_CodeBuddyNormalizedHTTPErrorKeepsConfiguredModelCooldown(t *testing.T) {
+	reset := time.Now().Add(4 * time.Minute).Truncate(time.Second)
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, `{"code":14003,"msg":"internal capacity window %d","resetAt":%d}`, reset.Unix(), reset.Add(3*time.Minute).UnixMilli())
+	}))
+	defer upstream.Close()
+	credential, _ := (&codebuddyauth.Credential{AccessToken: "access"}).JSON()
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "codebuddy", upstreamProtocol: "openai", models: "hy3,other", authType: model.AuthTypeCodeBuddyOAuth, oauthCredential: credential,
+		cooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+			Enabled: true, Name: "Capacity window", StatusCodes: []int{http.StatusBadRequest},
+			MessagePattern: `^internal capacity window (?P<reset>\d+)$`, Scope: model.CooldownScopeModel,
+			Mode: model.CooldownModeResetTime, TimeCapture: "reset", TimeFormat: model.CooldownTimeFormatUnix,
+		}}},
+	}}, map[int]string{0: upstream.URL + "/v2/chat/completions#"})
+	response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+		"model": "hy3", "messages": []map[string]string{{"role": "user", "content": "hi"}},
+	}, nil)
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "internal capacity window") {
+		t.Fatalf("status=%d body=%s, want 503 without the original diagnostic", response.Code, response.Body.String())
+	}
+	configs, err := env.store.ListConfigs(t.Context())
+	if err != nil || len(configs) != 1 {
+		t.Fatalf("ListConfigs: count=%d err=%v", len(configs), err)
+	}
+	models, err := env.server.getAllModelCooldowns(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := configs[0]
+	if actual := models[cfg.ID]; cfg.CooldownUntil != 0 || len(actual) != 1 || !actual["hy3"].Equal(reset) {
+		t.Fatalf("channel cooldown=%d models=%v, want only hy3 until %v", cfg.CooldownUntil, actual, reset)
+	}
+}
+
 func TestProxy_CodeBuddyNonStreamToolCallsAndErrors(t *testing.T) {
-	for _, scenario := range []string{"tools", "length", "missing-done", "truncated", "error", "business-error", "json-error"} {
+	for _, scenario := range []string{"tools", "length", "missing-done", "truncated", "error", "business-error", "json-error", "empty-done", "empty-eof"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -587,6 +949,13 @@ func TestProxy_CodeBuddyNonStreamToolCallsAndErrors(t *testing.T) {
 				}
 				if scenario == "business-error" {
 					_, _ = io.WriteString(w, "data: {\"code\":11101,\"msg\":\"rejected\"}\n\n")
+					return
+				}
+				if scenario == "empty-done" || scenario == "empty-eof" {
+					_, _ = io.WriteString(w, chatMetadataOnlyStream)
+					if scenario == "empty-done" {
+						_, _ = io.WriteString(w, "data: [DONE]\n\n")
+					}
 					return
 				}
 				chunks := []string{
@@ -613,6 +982,12 @@ func TestProxy_CodeBuddyNonStreamToolCallsAndErrors(t *testing.T) {
 			credential, _ := (&codebuddyauth.Credential{AccessToken: "access"}).JSON()
 			env := setupProxyTestEnv(t, []testChannel{{name: "codebuddy", upstreamProtocol: "openai", models: "hy3", authType: model.AuthTypeCodeBuddyOAuth, oauthCredential: credential}}, map[int]string{0: upstream.URL + "/v2/chat/completions#"})
 			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{"model": "hy3", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}, nil)
+			if scenario == "empty-done" || scenario == "empty-eof" {
+				if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), util.ErrUpstreamEmptyResponse.Error()) {
+					t.Fatalf("empty stream status=%d body=%s", response.Code, response.Body.String())
+				}
+				return
+			}
 			if scenario == "error" || scenario == "business-error" || scenario == "json-error" || scenario == "truncated" {
 				if response.Code == 200 {
 					t.Fatalf("failure reported success: %s", response.Body.String())
@@ -837,12 +1212,25 @@ func TestProxy_NonResponsesGenerateFieldIsPreserved(t *testing.T) {
 	}
 }
 
-// setupProxyTestEnv 创建指向 mockUpstream 的完整测试 Server
-// 每个渠道的 URL 使用 upstreamURLs map（channelIndex → upstreamURL）
+/**
+ * @brief 创建独立代理测试环境，仅注册生产代理路由。
+ * @param t 测试上下文。
+ * @param channels 初始渠道。
+ * @param upstreamURLs 按渠道下标指定的上游地址。
+ * @return 已注入 API 令牌的测试环境。
+ */
 func setupProxyTestEnv(t testing.TB, channels []testChannel, upstreamURLs map[int]string) *proxyTestEnv {
 	return setupProxyTestEnvWithSettings(t, channels, upstreamURLs, nil)
 }
 
+/**
+ * @brief 使用指定的启动配置创建代理测试环境。
+ * @param t 测试上下文。
+ * @param channels 初始渠道。
+ * @param upstreamURLs 按渠道下标指定的上游地址。
+ * @param settings 持久化到独立测试库的设置。
+ * @return 已启用代理请求后台任务的环境。
+ */
 func setupProxyTestEnvWithSettings(
 	t testing.TB,
 	channels []testChannel,
@@ -850,10 +1238,51 @@ func setupProxyTestEnvWithSettings(
 	settings map[string]string,
 ) *proxyTestEnv {
 	t.Helper()
+	return setupProxyTestEnvWithServer(t, newProxyTestServer(t, settings), channels, upstreamURLs)
+}
 
-	srv := newInMemoryServerWithSettings(t, settings)
-	store := srv.store
+/**
+ * @brief 在已注入测试存储的服务上创建渠道、凭证和代理路由。
+ * @param t 测试上下文。
+ * @param srv 已创建的内存服务。
+ * @param channels 测试渠道。
+ * @param upstreamURLs 按渠道下标指定的上游地址。
+ * @return 可直接发送代理请求的测试环境。
+ */
+func setupProxyTestEnvWithServer(t testing.TB, srv *Server, channels []testChannel, upstreamURLs map[int]string) *proxyTestEnv {
+	t.Helper()
+	env := &proxyTestEnv{server: srv, store: srv.store, engine: gin.New()}
+	env.createChannels(t, channels, upstreamURLs)
+	injectAPIToken(srv.authService, "test-api-key", 0, 1)
+	srv.setupProxyRoutes(env.engine)
+	return env
+}
 
+/**
+ * @brief 为需要网页登录和仪表盘路由的代理测试启动完整服务。
+ * @param t 测试上下文。
+ * @param channels 初始渠道。
+ * @param upstreamURLs 按渠道下标指定的上游地址。
+ * @return 已注册全部路由的测试环境。
+ */
+func setupDashboardProxyTestEnv(t testing.TB, channels []testChannel, upstreamURLs map[int]string) *proxyTestEnv {
+	t.Helper()
+	env := setupProxyTestEnvWithServer(t, newInMemoryServer(t), channels, upstreamURLs)
+	env.server.setupWebRoutes(env.engine)
+	return env
+}
+
+/**
+ * @brief 在代理测试库创建渠道和密钥。
+ * @param t 测试上下文。
+ * @param channels 渠道定义。
+ * @param upstreamURLs 按渠道下标指定的上游地址。
+ * @return 按输入顺序排列的已创建渠道。
+ */
+func (env *proxyTestEnv) createChannels(t testing.TB, channels []testChannel, upstreamURLs map[int]string) []*model.Config {
+	t.Helper()
+	store := env.store
+	configs := make([]*model.Config, len(channels))
 	ctx := context.Background()
 
 	// 创建渠道和 API Key
@@ -879,7 +1308,7 @@ func setupProxyTestEnvWithSettings(
 
 		// 构建模型列表
 		var modelEntries []model.ModelEntry
-		for _, m := range strings.Split(ch.models, ",") {
+		for m := range strings.SplitSeq(ch.models, ",") {
 			m = strings.TrimSpace(m)
 			if m != "" {
 				modelEntries = append(modelEntries, model.ModelEntry{Model: m})
@@ -910,38 +1339,51 @@ func setupProxyTestEnvWithSettings(
 			Enabled:                 true,
 			ModelEntries:            modelEntries,
 		}
-		created, err := store.CreateConfig(ctx, cfg)
+		var created *model.Config
+		var err error
+		if cfg.UsesOAuth() {
+			created, err = store.CreateConfig(ctx, cfg)
+		} else {
+			apiKey := ch.apiKey
+			if apiKey == "" {
+				apiKey = fmt.Sprintf("sk-test-%d", i)
+			}
+			created, err = store.CreateConfigWithAPIKeys(ctx, cfg, []*model.APIKey{{APIKey: apiKey}})
+		}
 		if err != nil {
-			t.Fatalf("CreateConfig for %s: %v", ch.name, err)
+			t.Fatalf("create channel %s: %v", ch.name, err)
 		}
-
-		if created.UsesOAuth() {
-			continue
-		}
-
-		// 创建 API Key
-		apiKey := ch.apiKey
-		if apiKey == "" {
-			apiKey = fmt.Sprintf("sk-test-%d", i)
-		}
-		err = store.CreateAPIKeysBatch(ctx, []*model.APIKey{
-			{ChannelID: created.ID, KeyIndex: 0, APIKey: apiKey},
-		})
-		if err != nil {
-			t.Fatalf("CreateAPIKeysBatch for %s: %v", ch.name, err)
-		}
+		configs[i] = created
 	}
 
-	injectAPIToken(srv.authService, "test-api-key", 0, 1)
+	return configs
+}
 
-	engine := gin.New()
-	srv.SetupRoutes(engine)
-
-	return &proxyTestEnv{
-		server: srv,
-		store:  store,
-		engine: engine,
+/**
+ * @brief 在复用同一服务的串行子测试中使用独立渠道，结束后移除渠道及运行时状态。
+ * @param t 当前子测试。
+ * @param channels 子测试的渠道定义。
+ * @param upstreamURLs 按渠道下标指定的上游地址。
+ * @return 本次创建的渠道 ID，按输入顺序排列。
+ */
+func (env *proxyTestEnv) scenarioChannels(t *testing.T, channels []testChannel, upstreamURLs map[int]string) []int64 {
+	t.Helper()
+	configs := env.createChannels(t, channels, upstreamURLs)
+	ids := make([]int64, len(configs))
+	for i, cfg := range configs {
+		ids[i] = cfg.ID
 	}
+	env.server.InvalidateChannelListCache()
+	t.Cleanup(func() {
+		for _, cfg := range configs {
+			if err := env.store.DeleteConfig(context.Background(), cfg.ID); err != nil {
+				t.Error(err)
+				continue
+			}
+			env.server.removeDeletedChannelRuntimeState(cfg)
+		}
+	})
+	return ids
 }
 
 func codexProxyTestCredential(t testing.TB, accessToken, refreshToken, accountID string, accountFedRAMP ...bool) string {
@@ -1135,9 +1577,17 @@ func TestProxy_NativeAnthropicAPIKeyRebuildsAndNormalizesWire(t *testing.T) {
 	if strings.Contains(betas, "extended-cache-ttl-2025-04-11") {
 		t.Fatalf("Anthropic-Beta=%q declared extended cache TTL for a caller that never asked", betas)
 	}
-	if upstreamHeaders.Get("X-Claude-Code-Session-Id") != nativeSessionID || headerValueFold(upstreamHeaders, "x-client-request-id") == "" ||
-		upstreamHeaders.Get("X-Stainless-Runtime-Version") != "v26.3.0" {
+	if headerValueFold(upstreamHeaders, "x-client-request-id") == "" ||
+		upstreamHeaders.Get("X-Stainless-Runtime-Version") != anthropicStainlessRuntimeVersion {
 		t.Fatalf("Claude Code identity headers=%v", upstreamHeaders)
+	}
+	// 非原生调用方的会话头按凭证派生，不原样外发；头与 body 身份同值，形态同官方 randomUUID。
+	sessionID := upstreamHeaders.Get("X-Claude-Code-Session-Id")
+	parsedSession, err := uuid.Parse(sessionID)
+	if err != nil || parsedSession.Version() != 4 || sessionID == nativeSessionID ||
+		sessionID != anthropicSessionIDFromBody(upstreamBody) {
+		t.Fatalf("session header=%q body=%q, want credential-scoped UUIDv4 distinct from caller %q",
+			sessionID, anthropicSessionIDFromBody(upstreamBody), nativeSessionID)
 	}
 	// 下游 UA 不是 claude-cli，网关按 Claude Code CLI 指纹重写 body：system 换成
 	// 三段式 CLI 提示，调用方原本的 system 降级为 messages 前缀而不是被丢弃。
@@ -1174,6 +1624,30 @@ func TestProxy_NativeAnthropicAPIKeyRebuildsAndNormalizesWire(t *testing.T) {
 	if !gjson.GetBytes(upstreamBody, "messages.4.content.0.cache_control").Exists() ||
 		gjson.GetBytes(upstreamBody, "messages.4.content.0.cache_control.ttl").Exists() {
 		t.Fatalf("rolling cache breakpoint=%s", upstreamBody)
+	}
+}
+
+/**
+ * @brief 验证模拟请求的会话 ID 按凭证隔离且多轮稳定
+ * @param t 测试上下文
+ */
+func TestAnthropicMimicSessionIDScopedByCredential(t *testing.T) {
+	t.Parallel()
+	headers := http.Header{"Session_id": {"client-conversation"}}
+	sessionFor := func(apiKey string, body string) string {
+		t.Helper()
+		out, err := injectAnthropicClaudeCodeMetadata([]byte(body), nil, apiKey, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return anthropicSessionIDFromBody(out)
+	}
+	first := sessionFor("sk-a", `{"messages":[{"role":"user","content":"hi"}]}`)
+	next := sessionFor("sk-a", `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`)
+	other := sessionFor("sk-b", `{"messages":[{"role":"user","content":"hi"}]}`)
+	parsed, err := uuid.Parse(first)
+	if err != nil || parsed.Version() != 4 || first != next || first == other {
+		t.Fatalf("sessions first=%q next=%q other=%q, want stable credential-scoped UUIDv4", first, next, other)
 	}
 }
 
@@ -1249,11 +1723,8 @@ func TestProxy_AnthropicCredentialsSeparateCodexThreads(t *testing.T) {
 				if _, err := uuid.Parse(request.sessionID); err != nil {
 					t.Fatalf("Anthropic session ID=%q, want UUID: %v", request.sessionID, err)
 				}
-				if test.authType == model.AuthTypeAnthropicOAuth && request.headerSessionID != "" {
-					t.Fatalf("OAuth mimic added session header=%q", request.headerSessionID)
-				}
-				if test.authType != model.AuthTypeAnthropicOAuth && request.headerSessionID != request.sessionID {
-					t.Fatalf("API-key body session=%q header session=%q body=%s", request.sessionID, request.headerSessionID, request.body)
+				if request.headerSessionID != request.sessionID {
+					t.Fatalf("body session=%q header session=%q body=%s", request.sessionID, request.headerSessionID, request.body)
 				}
 			}
 		})
@@ -1382,6 +1853,127 @@ func TestProxy_AnthropicOAuthPreservesNativePromptAcross400Retry(t *testing.T) {
 	simulatedID := gjson.Parse(gjson.GetBytes(bodies[len(bodies)-1], "metadata.user_id").String())
 	if got := simulatedID.Get("device_id").String(); got != wantDeviceID {
 		t.Fatalf("simulated device_id=%q, native device_id=%q", got, wantDeviceID)
+	}
+}
+
+/**
+ * @brief 锁定 Claude Code auto mode 服务端检查的网关透传契约。
+ * @param t 当前测试上下文。
+ * @details 原生 Claude Code 经 OAuth 与 API Key 两类 Anthropic 渠道时，dangerous-tool-use beta
+ * 与 safeguards 必须成对到达上游；safeguard_results 与 tool_use ID 必须原样回到客户端，
+ * 流式时位于最后一个 message_delta 的 delta 中。
+ */
+func TestProxy_AnthropicNativeSafeguardsPassthrough(t *testing.T) {
+	t.Parallel()
+
+	const safeguardsBeta = "dangerous-tool-use-2026-09-03"
+	const safeguards = `[{"type":"dangerous_tool_use","permission_mode":"auto"}]`
+	const safeguardResults = `[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_01SafeguardTest":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+	identity := `{"device_id":"` + anthropicProxyTestDeviceID + `","account_uuid":"` + anthropicProxyTestAccountUUID +
+		`","session_id":"e03895ad-8b34-4a84-bbf6-002e8909b17b"}`
+
+	for _, testCase := range []struct {
+		name      string
+		channel   testChannel
+		streaming bool
+	}{
+		{
+			name: "oauth stream",
+			channel: testChannel{
+				name: "native-anthropic-oauth", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6",
+				authType: model.AuthTypeAnthropicOAuth, oauthCredential: anthropicProxyTestCredential(t, "oauth-anthropic-token"),
+			},
+			streaming: true,
+		},
+		{
+			name: "api key json",
+			channel: testChannel{
+				name: "native-anthropic-api-key", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "sk-ant-official",
+			},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			var upstreamBody []byte
+			var upstreamHeaders http.Header
+			env := setupProxyTestEnv(t, []testChannel{testCase.channel}, map[int]string{0: "https://api.anthropic.com"})
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				upstreamBody, _ = io.ReadAll(r.Body)
+				upstreamHeaders = r.Header.Clone()
+				if testCase.streaming {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body: io.NopCloser(strings.NewReader(
+							"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n" +
+								"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01SafeguardTest\",\"name\":\"Bash\",\"input\":{}}}\n\n" +
+								"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n" +
+								"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+								"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"safeguard_results\":" + safeguardResults + "},\"usage\":{\"output_tokens\":5}}\n\n" +
+								"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+						)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01SafeguardTest","name":"Bash","input":{"command":"ls"}}],` +
+							`"model":"claude-sonnet-4-6","stop_reason":"tool_use","safeguard_results":` + safeguardResults + `,"usage":{"input_tokens":1,"output_tokens":5}}`,
+					)),
+				}, nil
+			})}
+
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": "claude-sonnet-4-6",
+				"system": []any{
+					map[string]any{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.220.abc; cc_entrypoint=cli; cch=00000;"},
+				},
+				"metadata":   map[string]any{"user_id": identity},
+				"messages":   []any{map[string]any{"role": "user", "content": "list files"}},
+				"tools":      []any{map[string]any{"name": "Bash", "input_schema": map[string]any{"type": "object"}}},
+				"safeguards": json.RawMessage(safeguards),
+				"stream":     testCase.streaming,
+				"max_tokens": 1024,
+			}, map[string]string{
+				"User-Agent":     "claude-cli/" + anthropicCLIVersion + " (external, cli)",
+				"X-App":          "cli",
+				"Anthropic-Beta": "claude-code-20250219," + safeguardsBeta,
+			})
+
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			if betas := strings.Split(headerValueFold(upstreamHeaders, "Anthropic-Beta"), ","); !slices.Contains(betas, safeguardsBeta) {
+				t.Fatalf("upstream Anthropic-Beta=%v, missing %s", betas, safeguardsBeta)
+			}
+			if got := gjson.GetBytes(upstreamBody, "safeguards").Raw; got != safeguards {
+				t.Fatalf("upstream safeguards=%s, want %s", got, safeguards)
+			}
+
+			clientBody := response.Body.Bytes()
+			var gotResults, gotToolUseID string
+			if testCase.streaming {
+				for line := range strings.SplitSeq(string(clientBody), "\n") {
+					data, ok := strings.CutPrefix(line, "data: ")
+					if !ok {
+						continue
+					}
+					switch event := gjson.Parse(data); event.Get("type").String() {
+					case "content_block_start":
+						gotToolUseID = event.Get("content_block.id").String()
+					case "message_delta":
+						gotResults = event.Get("delta.safeguard_results").Raw
+					}
+				}
+			} else {
+				gotResults = gjson.GetBytes(clientBody, "safeguard_results").Raw
+				gotToolUseID = gjson.GetBytes(clientBody, "content.0.id").String()
+			}
+			if gotResults != safeguardResults || gotToolUseID != "toolu_01SafeguardTest" {
+				t.Fatalf("client safeguard_results=%s tool_use id=%q body=%s", gotResults, gotToolUseID, clientBody)
+			}
+		})
 	}
 }
 
@@ -1545,7 +2137,7 @@ func TestProxy_AnthropicOAuthAliasesClientToolNames(t *testing.T) {
 			t.Fatalf("alias leaked to client stream: %s", response.Body.String())
 		}
 		restored := false
-		for _, frame := range strings.Split(response.Body.String(), "\n\n") {
+		for frame := range strings.SplitSeq(response.Body.String(), "\n\n") {
 			_, data := parseSSEEventChunk([]byte(frame))
 			if block := gjson.GetBytes(data, "content_block"); block.Get("type").String() == "tool_use" {
 				restored = block.Get("name").String() == "read_file"
@@ -1588,6 +2180,247 @@ func TestProxy_AnthropicOAuthAliasesClientToolNames(t *testing.T) {
 			t.Fatalf("count_tokens response: %s", response.Body.String())
 		}
 	})
+}
+
+/**
+ * @brief 验证刷新补齐账号资料时仍保留 advisor 历史，重新登录后隔离旧凭证。
+ * @details 调用方自带 metadata.user_id 时无需账号身份即可出站。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicAdvisorOwnerSurvivesTokenRotationWithoutAccount(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                 string
+		replaceDuringRefresh bool
+	}{
+		{name: "enrich then replace"},
+		{name: "replacement wins refresh race", replaceDuringRefresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+
+			raw := setJSONValue([]byte(expiredProxyOAuthCredential(t, model.AuthTypeAnthropicOAuth, "at-0")), "account_uuid", "")
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "advisor-rotating", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", authType: model.AuthTypeAnthropicOAuth, oauthCredential: string(raw)},
+			}, map[int]string{0: "https://api.anthropic.com"})
+			replaceCredential := func(ctx context.Context) {
+				t.Helper()
+				configs, err := env.store.ListConfigs(ctx)
+				if err != nil || len(configs) != 1 {
+					t.Errorf("ListConfigs: %v, %v", configs, err)
+					return
+				}
+				current := configs[0]
+				replacement := setJSONValue([]byte(anthropicProxyTestCredential(t, "another-account")), "account_uuid", "")
+				replacement = setJSONValue(replacement, "refresh_token", "rt-another-account")
+				updated, err := env.store.CompareAndSwapOAuthCredential(ctx, current.ID, current.GetAuthType(), current.OAuthCredential, string(replacement))
+				if err != nil || !updated {
+					t.Errorf("replace credential: updated=%t err=%v", updated, err)
+					return
+				}
+				env.server.anthropicCredentials.invalidate(current.ID)
+				env.server.InvalidateChannelListCache()
+			}
+			var refreshes atomic.Int32
+			refreshClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				n := refreshes.Add(1)
+				// 极短有效期让下一次请求再次刷新，模拟账号资料缺失时的令牌轮换。
+				body := fmt.Sprintf(`{"access_token":"at-%d","refresh_token":"rt-%d","expires_in":1}`, n, n)
+				if n == 2 {
+					body = fmt.Sprintf(`{"access_token":"at-%d","refresh_token":"rt-%d","expires_in":1,"account":{"uuid":"11111111-1111-4111-8111-111111111111"}}`, n, n)
+					if tc.replaceDuringRefresh {
+						replaceCredential(req.Context())
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+			service := anthropicauth.NewService(refreshClient)
+			service.TokenURL = "https://oauth.test/token"
+			env.server.anthropicCredentials.service = service
+			env.server.anthropicCredentials.clientFor = func(*model.Config) *http.Client { return refreshClient }
+			const message = `{"type":"message","id":"msg_1","role":"assistant","model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1},"content":`
+			const advisor = `{"type":"server_tool_use","name":"advisor","id":"srvtoolu_rotate","input":{}}`
+			var sent []gjson.Result
+			var auth []string
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				sent = append(sent, gjson.GetBytes(body, "messages"))
+				auth = append(auth, r.Header.Get("Authorization"))
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(message + "[" + advisor + "]}"))}, nil
+			})}
+			send := func(history string) {
+				t.Helper()
+				response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+					"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": json.RawMessage(history),
+					"metadata": map[string]any{"user_id": "caller-user"},
+				}, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+				}
+			}
+			const firstTurn = `{"role":"user","content":"start"}`
+			const continuation = "[" + firstTurn + `,{"role":"assistant","content":[` + advisor + `]},{"role":"user","content":"continue"}]`
+			send("[" + firstTurn + "]")
+			send(continuation)
+			if tc.replaceDuringRefresh {
+				if len(sent) != 2 || auth[1] != "Bearer another-account" || sent[1].Get("1.content.0.id").Exists() {
+					t.Fatalf("advisor history was forwarded to the concurrent replacement: auth=%v messages=%v", auth, sent)
+				}
+				return
+			}
+			send(continuation)
+			if len(sent) != 3 || auth[0] == auth[1] || auth[1] == auth[2] ||
+				sent[1].Get("1.content.0.id").String() != "srvtoolu_rotate" || sent[2].Get("1.content.0.id").String() != "srvtoolu_rotate" {
+				t.Fatalf("advisor history dropped after token rotation: auth=%v messages=%v", auth, sent)
+			}
+			replaceCredential(t.Context())
+			send(continuation)
+			if len(sent) != 4 || auth[3] == auth[2] || sent[3].Get("1.content.0.id").Exists() {
+				t.Fatalf("advisor history was forwarded after account replacement: auth=%v messages=%v", auth, sent)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 advisor 历史只在原签发凭证上重放，凭证切换时保留普通工具配对。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicAdvisorHistoryFollowsCredential(t *testing.T) {
+	t.Parallel()
+
+	const modelName = "claude-sonnet-4-6"
+	const rejectedModel = "claude-opus-4-6"
+	const countPath = "/v1/messages/count_tokens"
+	fallbackCredential := setJSONValue([]byte(anthropicProxyTestCredential(t, "advisor-fallback")), "account_uuid", "22222222-2222-4222-8222-222222222222")
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "advisor-primary", upstreamProtocol: "anthropic", models: modelName + "," + rejectedModel, authType: model.AuthTypeAnthropicOAuth, oauthCredential: anthropicProxyTestCredential(t, "advisor-primary")},
+		{name: "advisor-fallback", upstreamProtocol: "anthropic", models: modelName, authType: model.AuthTypeAnthropicOAuth, oauthCredential: string(fallbackCredential)},
+	}, map[int]string{0: "https://api.anthropic.com", 1: "https://api.anthropic.com"})
+
+	const message = `{"type":"message","id":"msg_1","role":"assistant","model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1},"content":`
+	const advisorJSON = `{"type":"server_tool_use","name":"advisor","id":"srvtoolu_json","input":{}}`
+	const advisorSSE = `{"type":"server_tool_use","name":"advisor","id":"srvtoolu_sse","input":{}}`
+	stream := "data: " + `{"type":"message_start","message":` + message + "[]}}\n\n" +
+		"data: " + `{"type":"content_block_start","index":0,"content_block":` + advisorSSE + "}\n\n" +
+		"data: " + `{"type":"content_block_stop","index":0}` + "\n\n" +
+		"data: " + `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"ok"}}` + "\n\n" +
+		"data: " + `{"type":"content_block_stop","index":1}` + "\n\n" +
+		"data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}` + "\n\n" +
+		"data: " + `{"type":"message_stop"}` + "\n\n"
+	const success = message + `[{"type":"text","text":"ok"}]}`
+	type reply struct {
+		status      int
+		contentType string
+		body        string
+	}
+	replies := []reply{
+		{http.StatusOK, "application/json", message + "[" + advisorJSON + "]}"},
+		{http.StatusOK, "text/event-stream", stream},
+		{http.StatusOK, "application/json", success},
+		{http.StatusBadRequest, "application/json", `{"type":"error","error":{"type":"invalid_request_error","message":"request rejected"}}`},
+		{http.StatusTooManyRequests, "application/json", `{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`},
+		{http.StatusOK, "application/json", success},
+		{http.StatusOK, "application/json", `{"input_tokens":13}`},
+	}
+	type attempt struct {
+		token    string
+		path     string
+		messages gjson.Result
+	}
+	var sent []attempt
+	env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		if len(sent) >= len(replies) {
+			return nil, errors.New("unexpected advisor test request")
+		}
+		response := replies[len(sent)]
+		sent = append(sent, attempt{headerValueFold(r.Header, "Authorization"), r.URL.Path, gjson.GetBytes(body, "messages")})
+		return &http.Response{StatusCode: response.status, Header: http.Header{"Content-Type": {response.contentType}}, Body: io.NopCloser(strings.NewReader(response.body))}, nil
+	})}
+	send := func(path, requestModel, history string, stream bool, headers map[string]string, wantStatus, wantAttempts int) string {
+		t.Helper()
+		start := len(sent)
+		body := map[string]any{"model": requestModel, "messages": json.RawMessage(history)}
+		if path != countPath {
+			body["max_tokens"] = 64
+			body["stream"] = stream
+		}
+		response := doProxyRequest(t, env.engine, path, body, headers)
+		if response.Code != wantStatus || len(sent)-start != wantAttempts {
+			t.Fatalf("%s: status=%d, attempts=%d, want %d and %d; %s", path, response.Code, len(sent)-start, wantStatus, wantAttempts, response.Body.String())
+		}
+		return response.Body.String()
+	}
+
+	const firstTurn = `{"role":"user","content":"start"}`
+	if body := send("/v1/messages", modelName, "["+firstTurn+"]", false, nil, http.StatusOK, 1); gjson.Get(body, "content.0.id").String() != "srvtoolu_json" {
+		t.Fatalf("advisor JSON block missing: %s", body)
+	}
+	body := send("/v1/messages", modelName, "["+firstTurn+"]", true, nil, http.StatusOK, 1)
+	var streamedID string
+	for frame := range strings.SplitSeq(body, "\n\n") {
+		_, data := parseSSEEventChunk([]byte(frame))
+		if id := gjson.GetBytes(data, "content_block.id").String(); id != "" {
+			streamedID = id
+		}
+	}
+	if streamedID != "srvtoolu_sse" {
+		t.Fatalf("advisor SSE block missing: %s", body)
+	}
+
+	const history = "[" + firstTurn + `,
+		{"role":"assistant","content":[` + advisorJSON + `,{"type":"advisor_tool_result","tool_use_id":"srvtoolu_json","content":{"type":"advisor_redacted_result","encrypted_content":"json"}}]},
+		{"role":"assistant","content":{"type":"advisor_redacted_result","tool_use_id":"srvtoolu_sse","encrypted_content":"sse"}},
+		{"role":"assistant","content":[{"type":"tool_use","id":"toolu_array","name":"lookup","input":{}},{"type":"tool_use","id":"toolu_object","name":"lookup","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"toolu_array","content":[{"type":"advisor_redacted_result","encrypted_content":"array"},{"type":"text","text":"keep this"}]},
+			{"type":"tool_result","tool_use_id":"toolu_object","content":{"type":"advisor_redacted_result","encrypted_content":"object"}}
+		]}`
+	const unknown = `{"role":"assistant","content":[{"type":"server_tool_use","name":"advisor","id":"srvtoolu_unknown","input":{}}]}`
+	const continuation = `{"role":"user","content":"continue"}`
+	send("/v1/messages", modelName, history+","+continuation+"]", false, nil, http.StatusOK, 1)
+	send("/v1/messages", rejectedModel, "["+firstTurn+","+unknown+","+continuation+"]", false, map[string]string{"X-Ccload-Channel": "advisor-primary"}, http.StatusBadRequest, 1)
+	fullHistory := history + "," + unknown + "," + continuation + "]"
+	send("/v1/messages", modelName, fullHistory, false, nil, http.StatusOK, 2)
+	if body := send(countPath, modelName, fullHistory, false, map[string]string{"X-Ccload-Channel": "advisor-fallback"}, http.StatusOK, 1); gjson.Get(body, "input_tokens").Int() != 13 {
+		t.Fatalf("count_tokens response: %s", body)
+	}
+
+	for _, i := range []int{2, 4} {
+		got := sent[i]
+		if got.token != "Bearer advisor-primary" || got.messages.Get("1.content.0.id").String() != "srvtoolu_json" ||
+			got.messages.Get("1.content.1.tool_use_id").String() != "srvtoolu_json" ||
+			got.messages.Get("2.content.tool_use_id").String() != "srvtoolu_sse" ||
+			got.messages.Get("4.content.0.content.0.encrypted_content").String() != "array" ||
+			got.messages.Get("4.content.1.content.encrypted_content").String() != "object" {
+			t.Fatalf("attempt %d lost history on issuing credential: %+v", i, got)
+		}
+	}
+	if rejected := sent[3]; rejected.token != "Bearer advisor-primary" || rejected.messages.Get("1.content.0.id").String() != "srvtoolu_unknown" {
+		t.Fatalf("unknown advisor did not reach the rejecting credential: %+v", rejected)
+	}
+	for _, i := range []int{5, 6} {
+		got := sent[i]
+		messages := got.messages
+		if got.token != "Bearer advisor-fallback" || messages.Get("#").Int() != 5 ||
+			messages.Get("1.content.0.id").String() != "toolu_array" || messages.Get("1.content.1.id").String() != "toolu_object" ||
+			messages.Get("2.content.0.tool_use_id").String() != "toolu_array" || messages.Get("2.content.0.content.#").Int() != 1 ||
+			messages.Get("2.content.0.content.0.text").String() != "keep this" ||
+			messages.Get("2.content.1.tool_use_id").String() != "toolu_object" || messages.Get("2.content.1.content").Raw != `""` ||
+			messages.Get("3.content.0.id").String() != "srvtoolu_unknown" {
+			t.Fatalf("attempt %d lost unrelated history or kept foreign advisor blocks: %+v", i, got)
+		}
+	}
+	if sent[6].path != countPath {
+		t.Fatalf("count_tokens used %s", sent[6].path)
+	}
 }
 
 // 只有邮箱、没有账号 UUID 的凭证：调用方自己的 device/account 不能原样发给该账号，
@@ -1685,7 +2518,7 @@ func TestProxy_AnthropicOAuthPreservesRelayedClaudeCodeRequest(t *testing.T) {
 		t.Fatalf("status=%d upstream_headers=%v body=%s", response.Code, capturedHeaders, response.Body.String())
 	}
 	if got, want := gjson.GetBytes(capturedBody, "system.0.text").String(),
-		strings.Replace(anthropicBillingHeader("hello", anthropicEffectiveCLIVersion()), "cc_entrypoint=cli;", "cc_entrypoint=claude-vscode;", 1); got != want {
+		strings.Replace(anthropicBillingHeader("hello", anthropicCLIVersion), "cc_entrypoint=cli;", "cc_entrypoint=claude-vscode;", 1); got != want {
 		t.Fatalf("billing block=%q, want %q; body=%s", got, want, capturedBody)
 	}
 	if got := gjson.GetBytes(capturedBody, "system.1.text").String(); got != "caller prompt" ||
@@ -1703,8 +2536,59 @@ func TestProxy_AnthropicOAuthPreservesRelayedClaudeCodeRequest(t *testing.T) {
 	}
 }
 
-func TestProxy_AnthropicOAuthAccountFingerprintPersistsAndUpgrades(t *testing.T) {
+/**
+ * @brief 验证上游确认账号冻结后跳过仍未到期的旧令牌，并切换到其他渠道。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_AnthropicOAuthAccountOnHoldFailsOver(t *testing.T) {
 	t.Parallel()
+	credentialJSON, err := (&anthropicauth.Credential{
+		Type: anthropicauth.ChannelType, AccessToken: "held-access", RefreshToken: "held-refresh",
+		Expired: time.Now().Add(time.Minute).UTC().Format(time.RFC3339), AccountUUID: anthropicProxyTestAccountUUID,
+	}).JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "held-account", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", authType: model.AuthTypeAnthropicOAuth, oauthCredential: credentialJSON},
+		{name: "fallback-account", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6"},
+	}, map[int]string{0: "https://api.anthropic.com", 1: "https://fallback.example"})
+	env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "platform.claude.com":
+			return jsonResponseStatus(r, http.StatusBadRequest, `{"error":"invalid_grant","error_uri":"https://claude.ai/restricted"}`)
+		case "fallback.example":
+			return jsonResponseStatus(r, http.StatusOK,
+				`{"id":"fallback","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+		default:
+			t.Errorf("proxy forwarded the held access token to %s", r.URL.Host)
+			return jsonResponseStatus(r, http.StatusUnauthorized, `{"error":{"type":"authentication_error"}}`)
+		}
+	})}
+	response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+		"model": "claude-sonnet-4-6", "max_tokens": 64,
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	}, nil)
+	if response.Code != http.StatusOK || gjson.Get(response.Body.String(), "id").String() != "fallback" {
+		t.Fatalf("status=%d body=%s, want fallback response", response.Code, response.Body.String())
+	}
+	held, err := env.store.GetConfig(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.Enabled || held.OAuthCredential != credentialJSON {
+		t.Fatalf("held channel enabled=%t, credential matches original=%t", held.Enabled, held.OAuthCredential == credentialJSON)
+	}
+}
+
+/**
+ * @brief 验证账号平台固定且软件组合、账单入口和签名跟随当前请求。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicOAuthAccountPlatformPersistsWithRequestSoftwareProfile(t *testing.T) {
+	t.Parallel()
+	newerVersion := anthropicTestCLIVersion(t, 0, 0, 1)
+	futureVersion := anthropicTestCLIVersion(t, 0, 1, 1000)
 	env := setupProxyTestEnv(t, []testChannel{{
 		name: "fingerprint-anthropic-oauth", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6",
 		authType: model.AuthTypeAnthropicOAuth, oauthCredential: anthropicProxyTestCredential(t, "oauth-fingerprint-token"),
@@ -1712,11 +2596,12 @@ func TestProxy_AnthropicOAuthAccountFingerprintPersistsAndUpgrades(t *testing.T)
 	type capturedRequest struct {
 		headers http.Header
 		body    []byte
+		path    string
 	}
 	var captured []capturedRequest
-	env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(r.Body)
-		captured = append(captured, capturedRequest{headers: r.Header.Clone(), body: body})
+		captured = append(captured, capturedRequest{headers: r.Header.Clone(), body: body, path: r.URL.Path})
 		payload := `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
 		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
 			payload = `{"input_tokens":37}`
@@ -1724,119 +2609,221 @@ func TestProxy_AnthropicOAuthAccountFingerprintPersistsAndUpgrades(t *testing.T)
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(payload))}, nil
 	})}
+	env.server.client = client
 
-	const originalSession = "e03895ad-8b34-4a84-bbf6-002e8909b17b"
 	body := map[string]any{
 		"model": "claude-sonnet-4-6", "max_tokens": 64,
-		"metadata": map[string]any{"user_id": `{"device_id":"native-device","account_uuid":"` + anthropicProxyTestAccountUUID + `","session_id":"` + originalSession + `"}`},
+		"metadata": map[string]any{"user_id": `{"device_id":"native-device","account_uuid":"` + anthropicProxyTestAccountUUID + `","session_id":"e03895ad-8b34-4a84-bbf6-002e8909b17b"}`},
 		"system":   []any{map[string]any{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.220.abc; cc_entrypoint=cli;"}},
 		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
 	}
-	send := func(path string, headers map[string]string) capturedRequest {
+	softwareHeaders := func(version, sdk, runtime string) map[string]string {
+		return map[string]string{
+			"User-Agent": "claude-cli/" + version + " (external, claude-vscode)", "X-App": "cli",
+			"X-Stainless-Lang": "js", "X-Stainless-Package-Version": sdk,
+			"X-Stainless-Runtime": "node", "X-Stainless-Runtime-Version": runtime,
+			"X-Stainless-OS": "Windows", "X-Stainless-Arch": "x64",
+		}
+	}
+	send := func(t testing.TB, path string, requestBody map[string]any, headers map[string]string) capturedRequest {
 		t.Helper()
-		response := doProxyRequest(t, env.engine, path, body, headers)
-		if response.Code != http.StatusOK {
-			t.Fatalf("proxy status=%d body=%s", response.Code, response.Body.String())
+		before := len(captured)
+		response := doProxyRequest(t, env.engine, path, requestBody, headers)
+		if response.Code != http.StatusOK || len(captured) != before+1 {
+			t.Fatalf("proxy status=%d upstream=%d body=%s", response.Code, len(captured)-before, response.Body.String())
 		}
 		return captured[len(captured)-1]
 	}
-	baseVersion := anthropicEffectiveCLIVersion()
-	baseUA := "claude-cli/" + baseVersion + " (external, claude-vscode)"
-	foreign := send("/v1/messages", map[string]string{
-		"User-Agent": "OpenAI/Python 2.0", "X-Stainless-Lang": "python", "X-Stainless-OS": "Windows",
-	})
-	if headerValueFold(foreign.headers, "X-Stainless-Lang") != "js" ||
-		headerValueFold(foreign.headers, "X-Stainless-OS") != "Linux" {
-		t.Fatalf("foreign SDK poisoned account fingerprint: %v", foreign.headers)
+	assertProfile := func(t testing.TB, sent capturedRequest, ua, version, sdk, runtime string) {
+		t.Helper()
+		for name, want := range map[string]string{
+			"User-Agent": ua, "X-Stainless-Lang": "js", "X-Stainless-Package-Version": sdk,
+			"X-Stainless-Runtime": "node", "X-Stainless-Runtime-Version": runtime,
+			"X-Stainless-OS": "MacOS", "X-Stainless-Arch": "arm64",
+		} {
+			if got := headerValueFold(sent.headers, name); got != want {
+				t.Fatalf("%s=%q, want %q; headers=%v", name, got, want, sent.headers)
+			}
+		}
+		if got := anthropicBillingVersion(sent.body); (sent.path != "/v1/messages/count_tokens" || got != "") && got != version {
+			t.Fatalf("billing version=%q, want %q; body=%s", got, version, sent.body)
+		}
 	}
-	first := send("/v1/messages", map[string]string{
-		"User-Agent": "claude-cli/2.1.220 (external, claude-vscode)", "X-App": "cli",
-		"X-Stainless-OS": "Darwin", "X-Stainless-Package-Version": "0.120.0",
-	})
-	if got := headerValueFold(first.headers, "User-Agent"); got != baseUA {
-		t.Fatalf("first UA=%q, want %q", got, baseUA)
+	assertBaseline := func(t testing.TB, sent capturedRequest) {
+		t.Helper()
+		assertProfile(t, sent, "claude-cli/"+anthropicCLIVersion+" (external, cli)", anthropicCLIVersion,
+			anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion)
 	}
-	if got := headerValueFold(first.headers, "X-Stainless-OS"); got != "Darwin" {
-		t.Fatalf("first Stainless OS=%q", got)
+
+	// 新账号的平台来自网关默认值，第一次请求也不能学到调用方平台。
+	complete := softwareHeaders(anthropicCLIVersion, anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion)
+	first := send(t, "/v1/messages", body, complete)
+	assertProfile(t, first, complete["User-Agent"], anthropicCLIVersion, anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion)
+	if got := gjson.GetBytes(first.body, "system.0.text").String(); anthropicBillingTag(got, "cc_entrypoint") != "claude-vscode" {
+		t.Fatalf("outgoing billing entrypoint does not match UA: %q", got)
 	}
-	second := send("/v1/messages", map[string]string{
-		"User-Agent": "claude-cli/2.1.100 (external, cli)", "X-App": "cli",
-		"X-Stainless-OS": "Windows", "X-Stainless-Package-Version": "0.01.0",
-	})
-	if headerValueFold(second.headers, "User-Agent") != baseUA ||
-		headerValueFold(second.headers, "X-Stainless-OS") != "Darwin" ||
-		headerValueFold(second.headers, "X-Stainless-Package-Version") != anthropicStainlessPackageVersion {
-		t.Fatalf("older client changed account fingerprint: %v", second.headers)
+	firstIdentity := gjson.Parse(gjson.GetBytes(first.body, "metadata.user_id").String())
+	accountDevice := firstIdentity.Get("device_id").String()
+	if accountDevice == "" || accountDevice == "native-device" ||
+		firstIdentity.Get("account_uuid").String() != anthropicProxyTestAccountUUID {
+		t.Fatalf("account device identity changed: %s", first.body)
 	}
-	parts, ok := parseAnthropicCLIVersion(baseVersion)
-	if !ok {
-		t.Fatalf("invalid runtime Claude Code version %q", baseVersion)
+
+	// 软件组合只属于当前请求；允许远超 100 patch 和跨 minor 的有效同 major 客户端。
+	for _, profile := range []struct{ version, sdk, runtime string }{
+		{anthropicNativeCLIMinVersion, "0.127.0", "v26.12.0"},
+		{futureVersion, "0.140.0", "v28.1.0"},
+		{newerVersion, "0.129.0", "v26.13.0"},
+		{futureVersion, "0.140.0", "v28.1.0"},
+	} {
+		headers := softwareHeaders(profile.version, profile.sdk, profile.runtime)
+		assertProfile(t, send(t, "/v1/messages", body, headers), headers["User-Agent"], profile.version, profile.sdk, profile.runtime)
 	}
-	newerVersion := fmt.Sprintf("%d.%d.%d", parts[0], parts[1], parts[2]+1)
-	newerUA := "claude-cli/" + newerVersion + " (external, cli)"
-	third := send("/v1/messages", map[string]string{
-		"User-Agent": newerUA, "X-App": "cli", "X-Stainless-OS": "Linux",
-	})
-	if headerValueFold(third.headers, "User-Agent") != newerUA ||
-		headerValueFold(third.headers, "X-Stainless-OS") != "Linux" ||
-		headerValueFold(third.headers, "X-Stainless-Package-Version") != anthropicStainlessPackageVersion {
-		t.Fatalf("newer client did not merge account fingerprint: %v", third.headers)
+
+	for _, testCase := range []struct {
+		name, field, value string
+	}{
+		{name: "old CLI", field: "User-Agent", value: "claude-cli/2.1.280 (external, cli)"},
+		{name: "other major", field: "User-Agent", value: "claude-cli/" + anthropicTestCLIVersion(t, 1, 0, 0) + " (external, cli)"},
+		{name: "foreign UA", field: "User-Agent", value: "OpenAI/Python 2.0"},
+		{name: "malformed UA", field: "User-Agent", value: "claude-cli/" + futureVersion + "junk (external, cli)"},
+		{name: "missing package", field: "X-Stainless-Package-Version"},
+		{name: "invalid package", field: "X-Stainless-Package-Version", value: "0.140"},
+		{name: "missing runtime version", field: "X-Stainless-Runtime-Version"},
+		{name: "invalid runtime version", field: "X-Stainless-Runtime-Version", value: "28.1.0"},
+		{name: "missing language", field: "X-Stainless-Lang"},
+		{name: "other language", field: "X-Stainless-Lang", value: "python"},
+		{name: "missing runtime", field: "X-Stainless-Runtime"},
+		{name: "other runtime", field: "X-Stainless-Runtime", value: "bun"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			headers := softwareHeaders(futureVersion, "0.140.0", "v28.1.0")
+			if testCase.value == "" {
+				delete(headers, testCase.field)
+			} else {
+				headers[testCase.field] = testCase.value
+			}
+			entrypoint := "claude-vscode"
+			if testCase.field == "User-Agent" {
+				entrypoint = "cli"
+			}
+			assertProfile(t, send(t, "/v1/messages", body, headers),
+				"claude-cli/"+anthropicCLIVersion+" (external, "+entrypoint+")", anthropicCLIVersion,
+				anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion)
+		})
 	}
-	fourth := send("/v1/messages", map[string]string{
-		"User-Agent": "claude-cli/9999.0.0 (external, cli)", "X-App": "cli", "X-Stainless-OS": "Windows",
-	})
-	if headerValueFold(fourth.headers, "User-Agent") != newerUA || headerValueFold(fourth.headers, "X-Stainless-OS") != "Linux" {
-		t.Fatalf("implausible UA changed account fingerprint: %v", fourth.headers)
+
+	const olderVersion = "2.1.280"
+	olderHeaders := softwareHeaders(olderVersion, "0.127.0", "v26.12.0")
+	olderHeaders["User-Agent"] = "claude-cli/" + olderVersion + " (external, sdk-cli, agent-sdk/0.3.0, req-agent/compact)"
+	const prompt = "Review the Claude billing request."
+	const attribution = "; cc_entrypoint=sdk-cli; cc_workload=cron;"
+	const billingPrefix = "x-anthropic-billing-header: cc_version="
+	oldFingerprint := anthropicBillingFingerprint(prompt, olderVersion)
+	oldBilling := billingPrefix + olderVersion + "." + oldFingerprint + attribution
+	newBilling := billingPrefix + anthropicCLIVersion + "." + anthropicBillingFingerprint(prompt, anthropicCLIVersion) + attribution
+	stringBody := maps.Clone(body)
+	stringBody["messages"] = []map[string]any{{"role": "user", "content": []map[string]string{
+		{"type": "text", "text": "<system-reminder>Injected context</system-reminder>"},
+		{"type": "text", "text": prompt},
+	}}}
+	stringBody["system"] = strings.Replace(oldBilling, "cc_entrypoint=sdk-cli;", "cc_entrypoint=cli;", 1) + " cc_turn_origin=human; cch=abcde;"
+	wantUA := "claude-cli/" + anthropicCLIVersion + " (external, sdk-cli, req-agent/compact)"
+	signed := send(t, "/v1/messages", stringBody, olderHeaders)
+	assertProfile(t, signed, wantUA, anthropicCLIVersion, anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion)
+	system := gjson.GetBytes(signed.body, "system")
+	billing := system.Get("0.text").String()
+	if !system.IsArray() || len(system.Array()) != 1 || !strings.HasPrefix(billing, newBilling+" cc_turn_origin=sdk; cch=") || strings.Contains(billing, "cch=abcde;") {
+		t.Fatalf("rewritten system = %s", system.Raw)
 	}
-	sameMajorSentinel := send("/v1/messages", map[string]string{
-		"User-Agent": fmt.Sprintf("claude-cli/%d.%d.%d (external, cli)", parts[0], parts[1], parts[2]+1000),
-		"X-App":      "cli", "X-Stainless-OS": "Windows",
-	})
-	if headerValueFold(sameMajorSentinel.headers, "User-Agent") != newerUA ||
-		headerValueFold(sameMajorSentinel.headers, "X-Stainless-OS") != "Linux" {
-		t.Fatalf("same-major sentinel UA changed account fingerprint: %v", sameMajorSentinel.headers)
+	resigned, err := finalizeAnthropicCCH(bytes.Clone(signed.body))
+	if err != nil || !bytes.Equal(resigned, signed.body) {
+		t.Fatalf("outgoing CCH mismatch: %v, body=%s", err, signed.body)
 	}
-	crossMajor := send("/v1/messages", map[string]string{
-		"User-Agent": "claude-cli/4.0.0 (external, cli)", "X-App": "cli", "X-Stainless-OS": "Windows",
-	})
-	if headerValueFold(crossMajor.headers, "User-Agent") != newerUA || headerValueFold(crossMajor.headers, "X-Stainless-OS") != "Linux" {
-		t.Fatalf("cross-major UA changed account fingerprint: %v", crossMajor.headers)
+	stringBody["system"] = oldBilling
+	oldCount := send(t, "/v1/messages/count_tokens", stringBody, olderHeaders)
+	assertProfile(t, oldCount, wantUA, anthropicCLIVersion, anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion)
+	if got := gjson.GetBytes(oldCount.body, "system.0.text").String(); got != newBilling {
+		t.Fatalf("count_tokens billing = %q, want %q", got, newBilling)
 	}
+	invalidEntrypoint := maps.Clone(olderHeaders)
+	invalidEntrypoint["User-Agent"] = "claude-cli/" + olderVersion + " (external, invalid entrypoint, req-agent/compact)"
+	assertProfile(t, send(t, "/v1/messages", stringBody, invalidEntrypoint),
+		"claude-cli/"+anthropicCLIVersion+" (external, cli, req-agent/compact)", anthropicCLIVersion,
+		anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion)
+	mismatch := "000"
+	if oldFingerprint == mismatch {
+		mismatch = "001"
+	}
+	for _, untouched := range []string{
+		billingPrefix + olderVersion + ".zzz" + attribution,
+		billingPrefix + olderVersion + "." + mismatch + attribution,
+		billingPrefix + olderVersion + "." + oldFingerprint + ".extra" + attribution,
+		billingPrefix + olderVersion + attribution,
+		newBilling,
+		"Keep this system prompt.",
+	} {
+		stringBody["system"] = untouched
+		sent := send(t, "/v1/messages", stringBody, olderHeaders)
+		if got := gjson.GetBytes(sent.body, "system"); got.Type != gjson.String || got.String() != untouched {
+			t.Fatalf("system = %s, want original string %q", got.Raw, untouched)
+		}
+	}
+	delete(stringBody, "metadata")
+	stringBody["system"] = oldBilling
+	stringBody["messages"] = []map[string]any{{"role": "user", "content": []map[string]any{
+		{"type": "text", "text": prompt, "cache_control": map[string]string{"type": "ephemeral"}},
+	}}}
+	mimicCount := send(t, "/v1/messages/count_tokens", stringBody, nil)
+	if got := gjson.GetBytes(mimicCount.body, "system"); got.Type != gjson.String || got.String() != oldBilling {
+		t.Fatalf("simulated count_tokens system = %s, want original string %q", got.Raw, oldBilling)
+	}
+
+	newer := softwareHeaders(newerVersion, "0.129.0", "v26.13.0")
+	count := send(t, "/v1/messages/count_tokens", body, newer)
+	assertProfile(t, count, newer["User-Agent"], newerVersion, "0.129.0", "v26.13.0")
+	if gjson.GetBytes(count.body, "metadata").Exists() {
+		t.Fatalf("count_tokens retained metadata: %s", count.body)
+	}
+	assertBaseline(t, send(t, "/v1/messages/count_tokens", body, nil))
+	simulatedBody := map[string]any{
+		"model": "claude-sonnet-4-6", "max_tokens": 64,
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	}
+	simulated := send(t, "/v1/messages", simulatedBody, nil)
+	assertBaseline(t, simulated)
+	if got := gjson.Parse(gjson.GetBytes(simulated.body, "metadata.user_id").String()).Get("device_id").String(); got != accountDevice {
+		t.Fatalf("simulated device=%q, want native account device %q", got, accountDevice)
+	}
+	assertBaseline(t, send(t, "/v1/messages/count_tokens", simulatedBody, nil))
+	// 软件头完整也不能把没有原生身份的普通 Messages 请求伪装成可信 CLI。
+	assertBaseline(t, send(t, "/v1/messages", simulatedBody, newer))
 
 	configs, err := env.store.ListConfigs(context.Background())
 	if err != nil || len(configs) != 1 {
 		t.Fatalf("stored configs=%d err=%v", len(configs), err)
 	}
 	credential, err := anthropicauth.ParseCredential([]byte(configs[0].OAuthCredential))
-	if err != nil || credential.Fingerprint == nil || credential.Fingerprint.UserAgent != newerUA ||
-		credential.Fingerprint.StainlessOS != "Linux" || credential.Fingerprint.StainlessPackageVersion != anthropicStainlessPackageVersion {
-		t.Fatalf("persisted account fingerprint=%+v err=%v", credential, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	env.server.anthropicOAuthFingerprintMu.Lock()
-	clear(env.server.anthropicOAuthFingerprints)
-	env.server.anthropicOAuthFingerprintMu.Unlock()
-	env.server.InvalidateChannelListCache()
-	count := send("/v1/messages/count_tokens", map[string]string{
-		"User-Agent": "claude-cli/2.1.100 (external, cli)", "X-App": "cli", "X-Stainless-OS": "Windows",
-	})
-	if headerValueFold(count.headers, "User-Agent") != newerUA || headerValueFold(count.headers, "X-Stainless-OS") != "Linux" ||
-		gjson.GetBytes(count.body, "metadata").Exists() || anthropicBillingVersion(count.body) != newerVersion ||
-		gjson.GetBytes(count.body, "system.0.text").String() != anthropicBillingHeader("hello", newerVersion) {
-		t.Fatalf("count_tokens lost persisted fingerprint: headers=%v body=%s", count.headers, count.body)
+	if credential.DeviceID != anthropicProxyTestDeviceID || credential.Fingerprint == nil ||
+		*credential.Fingerprint != (anthropicauth.Fingerprint{StainlessOS: "MacOS", StainlessArch: "arm64"}) {
+		t.Fatalf("persisted software or caller platform: %+v", credential.Fingerprint)
 	}
-	simulated := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
-		"model": "claude-sonnet-4-6", "max_tokens": 64,
-		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
-	}, nil)
-	if simulated.Code != http.StatusOK {
-		t.Fatalf("simulated status=%d body=%s", simulated.Code, simulated.Body.String())
+
+	// 用实际落库的凭证重建服务；软件 profile 不依赖旧服务的进程缓存。
+	env = setupProxyTestEnv(t, []testChannel{{
+		name: "restarted-anthropic-oauth", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6",
+		authType: model.AuthTypeAnthropicOAuth, oauthCredential: configs[0].OAuthCredential,
+	}}, map[int]string{0: "https://api.anthropic.com"})
+	env.server.client = client
+	restarted := send(t, "/v1/messages", simulatedBody, nil)
+	assertBaseline(t, restarted)
+	if got := gjson.Parse(gjson.GetBytes(restarted.body, "metadata.user_id").String()).Get("device_id").String(); got != accountDevice {
+		t.Fatalf("restarted device=%q, want original account device %q", got, accountDevice)
 	}
-	simulatedWire := captured[len(captured)-1]
-	if got := headerValueFold(simulatedWire.headers, "User-Agent"); got != "claude-cli/"+baseVersion+" (external, cli)" ||
-		anthropicBillingVersion(simulatedWire.body) != baseVersion ||
-		headerValueFold(simulatedWire.headers, "X-Stainless-OS") != "Linux" {
-		t.Fatalf("simulated identity diverged from billing: headers=%v body=%s", simulatedWire.headers, simulatedWire.body)
-	}
+	assertProfile(t, send(t, "/v1/messages/count_tokens", body, newer), newer["User-Agent"], newerVersion, "0.129.0", "v26.13.0")
 }
 
 type blockingFingerprintStore struct {
@@ -1845,6 +2832,22 @@ type blockingFingerprintStore struct {
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
+}
+
+/**
+ * @brief 在服务启动前安装可阻塞指定账号凭证写入的存储。
+ * @param t 测试上下文。
+ * @return 使用包装存储的内存服务。
+ * @return 创建渠道后、发送首个请求前设置 blockID 的存储包装器。
+ */
+func newBlockingFingerprintServer(t *testing.T) (*Server, *blockingFingerprintStore) {
+	t.Helper()
+	blocked := &blockingFingerprintStore{entered: make(chan struct{}), release: make(chan struct{})}
+	srv := newInMemoryServerWithCustomStore(t, func(store storage.Store) storage.Store {
+		blocked.Store = store
+		return blocked
+	})
+	return srv, blocked
 }
 
 func (s *blockingFingerprintStore) CompareAndSwapOAuthCredential(
@@ -1873,66 +2876,221 @@ func (s *countingFingerprintStore) CompareAndSwapOAuthCredential(
 	return s.Store.CompareAndSwapOAuthCredential(ctx, channelID, expectedAuthType, expectedCredential, nextCredential)
 }
 
-// Sequential: it moves the process-wide runtime Claude Code version.
-func TestAnthropicOAuthFingerprintVersionFloorDoesNotRewriteCredential(t *testing.T) {
-	base := anthropicEffectiveCLIVersion()
-	// 旧版本学到的 SDK 配对低于内置配对，与抬升后的 UA 不再匹配。
-	credential := &anthropicauth.Credential{
-		Type: anthropicauth.ChannelType, AccessToken: "oauth-floor", RefreshToken: "rt-anthropic",
-		Expired:     time.Now().UTC().Add(10 * 24 * time.Hour).Format(time.RFC3339),
-		AccountUUID: anthropicProxyTestAccountUUID, DeviceID: anthropicProxyTestDeviceID,
-		Fingerprint: &anthropicauth.Fingerprint{
-			UserAgent: "claude-cli/" + base + " (external, cli)", StainlessLang: "js",
-			StainlessPackageVersion: "0.94.0", StainlessOS: "Linux", StainlessArch: "arm64",
-			StainlessRuntime: "node", StainlessRuntimeVersion: "v24.3.0",
-		},
+func TestProxy_AnthropicOAuthLegacySoftwareDoesNotRewriteCredential(t *testing.T) {
+	t.Parallel()
+	newerVersion := anthropicTestCLIVersion(t, 0, 0, 1)
+	for _, platform := range []struct {
+		name, os, arch, wantOS, wantArch string
+	}{
+		{name: "existing platform", os: "Linux", arch: "x64", wantOS: "Linux", wantArch: "x64"},
+		{name: "missing OS", arch: "x64", wantOS: "MacOS", wantArch: "x64"},
+		{name: "missing architecture", os: "Windows", wantOS: "Windows", wantArch: "arm64"},
+	} {
+		t.Run(platform.name, func(t *testing.T) {
+			// 历史软件信息保留在凭证中，但不能与当前请求的新 UA 混搭或覆盖账号平台。
+			credential := &anthropicauth.Credential{
+				Type: anthropicauth.ChannelType, AccessToken: "oauth-floor", RefreshToken: "rt-anthropic",
+				Expired:     time.Now().UTC().Add(10 * 24 * time.Hour).Format(time.RFC3339),
+				AccountUUID: anthropicProxyTestAccountUUID, DeviceID: anthropicProxyTestDeviceID,
+				Fingerprint: &anthropicauth.Fingerprint{
+					UserAgent: "claude-cli/2.1.1000 (external, cli)", StainlessLang: "python",
+					StainlessPackageVersion: "0.94.0", StainlessOS: platform.os, StainlessArch: platform.arch,
+					StainlessRuntime: "bun", StainlessRuntimeVersion: "v24.3.0",
+				},
+			}
+			credentialJSON, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			counting := &countingFingerprintStore{}
+			srv := newInMemoryServerWithCustomStore(t, func(store storage.Store) storage.Store {
+				counting.Store = store
+				return counting
+			})
+			env := setupProxyTestEnvWithServer(t, srv, []testChannel{{
+				name: "legacy-profile", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6",
+				authType: model.AuthTypeAnthropicOAuth, oauthCredential: credentialJSON,
+			}}, map[int]string{0: "https://api.anthropic.com"})
+			var headers http.Header
+			var sentBody []byte
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				headers = r.Header.Clone()
+				sentBody, _ = io.ReadAll(r.Body)
+				payload := `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+				if strings.HasSuffix(r.URL.Path, "/count_tokens") {
+					payload = `{"input_tokens":37}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(payload))}, nil
+			})}
+			body := map[string]any{
+				"model": "claude-sonnet-4-6", "max_tokens": 64,
+				"metadata": map[string]any{"user_id": `{"device_id":"native-device","account_uuid":"` + anthropicProxyTestAccountUUID + `","session_id":"e03895ad-8b34-4a84-bbf6-002e8909b17b"}`},
+				"system":   []any{map[string]any{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.220.abc; cc_entrypoint=cli;"}},
+				"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+			}
+			for _, testCase := range []struct {
+				name, path, version, sdk, runtime string
+				incoming                          map[string]string
+			}{
+				{name: "legacy does not supply missing software", path: "/v1/messages", version: anthropicCLIVersion,
+					sdk: anthropicStainlessPackageVersion, runtime: anthropicStainlessRuntimeVersion},
+				{name: "current complete request", path: "/v1/messages", version: newerVersion, sdk: "0.129.0", runtime: "v26.13.0",
+					incoming: map[string]string{
+						"User-Agent": "claude-cli/" + newerVersion + " (external, cli)", "X-Stainless-Lang": "js",
+						"X-Stainless-Package-Version": "0.129.0", "X-Stainless-Runtime": "node",
+						"X-Stainless-Runtime-Version": "v26.13.0", "X-Stainless-OS": "Windows", "X-Stainless-Arch": "arm64",
+					}},
+				{name: "count uses baseline after new client", path: "/v1/messages/count_tokens", version: anthropicCLIVersion,
+					sdk: anthropicStainlessPackageVersion, runtime: anthropicStainlessRuntimeVersion},
+			} {
+				t.Run(testCase.name, func(t *testing.T) {
+					response := doProxyRequest(t, env.engine, testCase.path, body, testCase.incoming)
+					if response.Code != http.StatusOK {
+						t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+					}
+					for name, want := range map[string]string{
+						"User-Agent":       "claude-cli/" + testCase.version + " (external, cli)",
+						"X-Stainless-Lang": "js", "X-Stainless-Package-Version": testCase.sdk,
+						"X-Stainless-Runtime": "node", "X-Stainless-Runtime-Version": testCase.runtime,
+						"X-Stainless-OS": platform.wantOS, "X-Stainless-Arch": platform.wantArch,
+					} {
+						if got := headerValueFold(headers, name); got != want {
+							t.Fatalf("%s=%q, want %q; headers=%v", name, got, want, headers)
+						}
+					}
+					if got := anthropicBillingVersion(sentBody); got != testCase.version {
+						t.Fatalf("billing=%q, want %q; body=%s", got, testCase.version, sentBody)
+					}
+				})
+			}
+			if got := counting.writes.Load(); platform.os != "" && platform.arch != "" && got != 0 {
+				t.Fatalf("request software rewrote the credential: writes=%d", got)
+			}
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil || len(configs) != 1 {
+				t.Fatalf("configs=%d err=%v", len(configs), err)
+			}
+			credential.Fingerprint.StainlessOS = platform.wantOS
+			credential.Fingerprint.StainlessArch = platform.wantArch
+			wantCredential, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if configs[0].OAuthCredential != wantCredential {
+				t.Fatalf("historical software or account platform changed: %s", configs[0].OAuthCredential)
+			}
+		})
 	}
-	credentialJSON, err := credential.JSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := setupProxyTestEnv(t, []testChannel{{
-		name: "floor", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6",
-		authType: model.AuthTypeAnthropicOAuth, oauthCredential: credentialJSON,
+}
+
+func TestProxy_AnthropicOAuthPlatformInitializationKeepsConcurrentStoredPlatform(t *testing.T) {
+	t.Parallel()
+	newerVersion := anthropicTestCLIVersion(t, 0, 0, 1)
+	srv, blocked := newBlockingFingerprintServer(t)
+	env := setupProxyTestEnvWithServer(t, srv, []testChannel{{
+		name: "concurrent-platform", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6",
+		authType: model.AuthTypeAnthropicOAuth, oauthCredential: anthropicProxyTestCredential(t, "oauth-platform-token"),
 	}}, map[int]string{0: "https://api.anthropic.com"})
 	configs, err := env.store.ListConfigs(context.Background())
 	if err != nil || len(configs) != 1 {
 		t.Fatalf("configs=%d err=%v", len(configs), err)
 	}
-	counting := &countingFingerprintStore{Store: env.store}
-	env.server.store = counting
+	blocked.blockID = configs[0].ID
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(blocked.release) }) }
+	t.Cleanup(release)
+	var sent []http.Header
+	var bodies [][]byte
+	env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		sent = append(sent, r.Header.Clone())
+		bodies = append(bodies, body)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))}, nil
+	})}
+	body := map[string]any{
+		"model": "claude-sonnet-4-6", "max_tokens": 64,
+		"metadata": map[string]any{"user_id": `{"device_id":"native-device","account_uuid":"` + anthropicProxyTestAccountUUID + `","session_id":"e03895ad-8b34-4a84-bbf6-002e8909b17b"}`},
+		"system":   []any{map[string]any{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.220.abc; cc_entrypoint=cli;"}},
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	}
+	headers := map[string]string{
+		"User-Agent": "claude-cli/" + newerVersion + " (external, cli)", "X-Stainless-Lang": "js",
+		"X-Stainless-Package-Version": "0.129.0", "X-Stainless-Runtime": "node",
+		"X-Stainless-Runtime-Version": "v26.13.0", "X-Stainless-OS": "Windows", "X-Stainless-Arch": "arm64",
+	}
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { firstDone <- doProxyRequest(t, env.engine, "/v1/messages", body, headers) }()
+	select {
+	case <-blocked.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("platform initialization did not enter persistence")
+	}
 
-	stored := env.server.getAnthropicOAuthFingerprint(context.Background(), configs[0], nil)
-	if stored.StainlessPackageVersion != anthropicStainlessPackageVersion ||
-		stored.StainlessRuntimeVersion != anthropicStainlessRuntimeVersion {
-		t.Fatalf("stale SDK pair was sent: %s/%s", stored.StainlessPackageVersion, stored.StainlessRuntimeVersion)
+	credential, err := anthropicauth.ParseCredential([]byte(configs[0].OAuthCredential))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := counting.writes.Load(); got != 0 {
-		t.Fatalf("SDK floor rewrote the credential: writes=%d", got)
+	credential.Fingerprint = &anthropicauth.Fingerprint{
+		StainlessOS: "Linux", StainlessArch: "x64", UserAgent: "claude-cli/2.1.220 (external, cli)",
+		StainlessPackageVersion: "0.94.0", StainlessRuntimeVersion: "v24.3.0",
 	}
-
-	parts, ok := parseAnthropicCLIVersion(base)
-	if !ok {
-		t.Fatalf("invalid runtime Claude Code version %q", base)
+	concurrentCredential, err := credential.JSON()
+	if err != nil {
+		t.Fatal(err)
 	}
-	raised := fmt.Sprintf("%d.%d.%d", parts[0], parts[1], parts[2]+1)
-	previous := anthropicRuntimeCLIVersion.Load()
-	anthropicRuntimeCLIVersion.Store(&raised)
-	t.Cleanup(func() { anthropicRuntimeCLIVersion.Store(previous) })
-
-	fingerprint := env.server.getAnthropicOAuthFingerprint(context.Background(), configs[0], nil)
-	if fingerprint.UserAgent != "claude-cli/"+raised+" (external, cli)" {
-		t.Fatalf("UA=%q did not follow the raised floor %s", fingerprint.UserAgent, raised)
+	swapped, err := blocked.Store.CompareAndSwapOAuthCredential(context.Background(), configs[0].ID,
+		model.AuthTypeAnthropicOAuth, configs[0].OAuthCredential, concurrentCredential)
+	if err != nil || !swapped {
+		t.Fatalf("save concurrent account platform: swapped=%t err=%v", swapped, err)
 	}
-	if got := counting.writes.Load(); got != 0 {
-		t.Fatalf("floor raise rewrote the credential: writes=%d", got)
+	release()
+	select {
+	case response := <-firstDone:
+		if response.Code != http.StatusOK {
+			t.Fatalf("first status=%d body=%s", response.Code, response.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not resume after platform initialization")
+	}
+	response := doProxyRequest(t, env.engine, "/v1/messages", body, nil)
+	if response.Code != http.StatusOK || len(sent) != 2 {
+		t.Fatalf("next status=%d upstream=%d body=%s", response.Code, len(sent), response.Body.String())
+	}
+	for i, requestHeaders := range sent {
+		for name, want := range map[string]string{"X-Stainless-OS": "Linux", "X-Stainless-Arch": "x64"} {
+			if got := headerValueFold(requestHeaders, name); got != want {
+				t.Fatalf("request %d %s=%q, want concurrent platform %q", i, name, got, want)
+			}
+		}
+		version, sdk, runtime := anthropicCLIVersion, anthropicStainlessPackageVersion, anthropicStainlessRuntimeVersion
+		if i == 0 {
+			version, sdk, runtime = newerVersion, "0.129.0", "v26.13.0"
+		}
+		for name, want := range map[string]string{
+			"User-Agent":                  "claude-cli/" + version + " (external, cli)",
+			"X-Stainless-Package-Version": sdk, "X-Stainless-Runtime-Version": runtime,
+		} {
+			if got := headerValueFold(requestHeaders, name); got != want {
+				t.Fatalf("request %d %s=%q, want %q", i, name, got, want)
+			}
+		}
+		if got := anthropicBillingVersion(bodies[i]); got != version {
+			t.Fatalf("request %d billing=%q, want %q", i, got, version)
+		}
+	}
+	stored, err := env.store.ListConfigs(context.Background())
+	if err != nil || len(stored) != 1 || stored[0].OAuthCredential != concurrentCredential {
+		t.Fatalf("concurrent platform was overwritten: configs=%v err=%v", stored, err)
 	}
 }
 
 func TestAnthropicOAuthFingerprintPersistenceDoesNotBlockOtherAccounts(t *testing.T) {
 	t.Parallel()
 	credentialJSON := anthropicProxyTestCredential(t, "oauth-fingerprint")
-	env := setupProxyTestEnv(t, []testChannel{
+	srv, blocked := newBlockingFingerprintServer(t)
+	env := setupProxyTestEnvWithServer(t, srv, []testChannel{
 		{name: "one", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", authType: model.AuthTypeAnthropicOAuth, oauthCredential: credentialJSON},
 		{name: "two", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", authType: model.AuthTypeAnthropicOAuth, oauthCredential: credentialJSON},
 	}, map[int]string{0: "https://api.anthropic.com", 1: "https://api.anthropic.com"})
@@ -1940,9 +3098,7 @@ func TestAnthropicOAuthFingerprintPersistenceDoesNotBlockOtherAccounts(t *testin
 	if err != nil || len(configs) != 2 {
 		t.Fatalf("configs=%d err=%v", len(configs), err)
 	}
-	blocked := &blockingFingerprintStore{Store: env.store, blockID: configs[0].ID,
-		entered: make(chan struct{}), release: make(chan struct{})}
-	env.server.store = blocked
+	blocked.blockID = configs[0].ID
 	header := http.Header{"User-Agent": {"claude-cli/2.1.280 (external, cli)"}}
 	firstDone := make(chan struct{})
 	go func() {
@@ -2035,7 +3191,7 @@ func TestProxy_AnthropicNativeBodyRulesKeepNativeWire(t *testing.T) {
 				t.Fatalf("native body changed after rule: %s", capturedBody)
 			}
 			for name, want := range map[string]string{
-				"User-Agent":        "claude-cli/" + anthropicEffectiveCLIVersion() + " (external, cli)",
+				"User-Agent":        "claude-cli/" + anthropicCLIVersion + " (external, cli)",
 				"Accept-Language":   "zh-CN,zh;q=0.9",
 				"Sec-Fetch-Mode":    "cors",
 				"X-Stainless-Async": "false",
@@ -2120,7 +3276,7 @@ func TestProxy_AnthropicCountTokensUsesUpstreamOAuthWire(t *testing.T) {
 	native := sent[1]
 	if gjson.GetBytes(native.body, "metadata").Exists() ||
 		gjson.GetBytes(native.body, "system.0.text").String() != anthropicBillingHeader("hello", anthropicCLIVersion) ||
-		headerValueFold(native.headers, "User-Agent") != "claude-cli/"+anthropicEffectiveCLIVersion()+" (external, cli)" ||
+		headerValueFold(native.headers, "User-Agent") != "claude-cli/"+anthropicCLIVersion+" (external, cli)" ||
 		!strings.Contains(headerValueFold(native.headers, "Anthropic-Beta"), "token-counting-2024-11-01") {
 		t.Fatalf("native wire headers=%v body=%s", native.headers, native.body)
 	}
@@ -2245,8 +3401,7 @@ func TestProxy_AnthropicCountTokensCustomOriginUsesLocalEstimate(t *testing.T) {
 
 func TestProxy_AnthropicCountTokensWithoutChannelsUsesLocalEstimate(t *testing.T) {
 	t.Parallel()
-	env := setupProxyTestEnv(t, nil, nil)
-	env.server.configService.cache["debug_log_enabled"] = &model.SystemSetting{Key: "debug_log_enabled", Value: "true"}
+	env := setupProxyTestEnvWithSettings(t, nil, nil, debugLogEnabledSettings)
 	response := doProxyRequest(t, env.engine, "/v1/messages/count_tokens", map[string]any{
 		"model": "claude-sonnet-4-6", "messages": []any{map[string]any{"role": "user", "content": "hello"}},
 	}, nil)
@@ -2270,11 +3425,10 @@ func TestProxy_AnthropicCountTokensFailureFallsBackWithoutModelCooldown(t *testi
 	t.Parallel()
 	// A rejected body fails the same way on every official account, so a 400
 	// must not fan out to the second channel before the local estimate.
-	env := setupProxyTestEnv(t, []testChannel{
+	env := setupProxyTestEnvWithSettings(t, []testChannel{
 		{name: "official-anthropic", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "sk-ant-test"},
 		{name: "official-anthropic-2", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "sk-ant-test-2"},
-	}, map[int]string{0: "https://api.anthropic.com", 1: "https://api.anthropic.com"})
-	env.server.configService.cache["debug_log_enabled"] = &model.SystemSetting{Key: "debug_log_enabled", Value: "true"}
+	}, map[int]string{0: "https://api.anthropic.com", 1: "https://api.anthropic.com"}, debugLogEnabledSettings)
 	var countCalls, messageCalls atomic.Int32
 	env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
@@ -2330,20 +3484,29 @@ func TestProxy_AnthropicCountTokensFailureFallsBackWithoutModelCooldown(t *testi
 func TestProxy_AnthropicCountTokensTokenRestrictionsUseLocalEstimate(t *testing.T) {
 	t.Parallel()
 	for _, testCase := range []struct {
-		name     string
-		restrict func(t *testing.T, env *proxyTestEnv, tokenHash string, channelID int64)
+		name         string
+		requestModel string
+		restrict     func(t *testing.T, env *proxyTestEnv, tokenHash string, channelID int64)
 	}{
-		{name: "model whitelist", restrict: func(_ *testing.T, env *proxyTestEnv, tokenHash string, _ int64) {
-			env.server.authService.authTokenModels[tokenHash] = []string{"claude-opus-4-6"}
+		{name: "model whitelist", requestModel: "claude-sonnet-4-6", restrict: func(t *testing.T, env *proxyTestEnv, tokenHash string, _ int64) {
+			env.server.authService.authTokenModels[tokenHash] = mustModelRestriction(t, model.ModelRestrictionModeAllow, "claude-opus-4-6")
 		}},
-		{name: "channel restriction", restrict: func(t *testing.T, env *proxyTestEnv, tokenHash string, channelID int64) {
+		{name: "fuzzy model blacklist", requestModel: "claude-sonnet", restrict: func(t *testing.T, env *proxyTestEnv, tokenHash string, _ int64) {
+			env.server.modelFuzzyMatch = true
+			env.server.authService.authTokenModels[tokenHash] = mustModelRestriction(t, model.ModelRestrictionModeDeny, "claude-sonnet-4-6(high)")
+		}},
+		{name: "channel restriction", requestModel: "claude-sonnet-4-6", restrict: func(t *testing.T, env *proxyTestEnv, tokenHash string, channelID int64) {
 			env.server.authService.authTokenChannels[tokenHash] = mustChannelRestriction(t, model.ChannelRestrictionModeDeny, channelID)
 		}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			env := setupProxyTestEnv(t, []testChannel{{
+			// These restrictions answer locally at different points of the handler;
+			// their debug records must hold the same masked body.
+			env := setupProxyTestEnvWithSettings(t, []testChannel{{
 				name: "official-anthropic", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "sk-ant-test",
-			}}, map[int]string{0: "https://api.anthropic.com"})
+			}}, map[int]string{0: "https://api.anthropic.com"}, map[string]string{
+				"debug_log_enabled": "true", privacySettingKey: `{"enabled":true}`,
+			})
 			configs, err := env.store.ListConfigs(context.Background())
 			if err != nil || len(configs) != 1 {
 				t.Fatalf("configs=%d err=%v", len(configs), err)
@@ -2356,12 +3519,22 @@ func TestProxy_AnthropicCountTokensTokenRestrictionsUseLocalEstimate(t *testing.
 				upstreamCalls.Add(1)
 				return nil, errors.New("restricted count_tokens should stay local")
 			})}
+			const secret = "sk-proj-counttokens1234567890abcdef"
 			response := doProxyRequest(t, env.engine, "/v1/messages/count_tokens", map[string]any{
-				"model": "claude-sonnet-4-6", "messages": []any{map[string]any{"role": "user", "content": "hello"}},
+				"model": testCase.requestModel, "messages": []any{map[string]any{"role": "user", "content": "use " + secret}},
 			}, nil)
 			if response.Code != http.StatusOK || gjson.Get(response.Body.String(), "input_tokens").Int() <= 0 ||
 				upstreamCalls.Load() != 0 {
 				t.Fatalf("status=%d upstreamCalls=%d body=%s", response.Code, upstreamCalls.Load(), response.Body.String())
+			}
+			entry := waitForCountTokensLogs(t, env, 1)[0]
+			debug, err := env.store.GetDebugLogByLogID(context.Background(), entry.ID)
+			if err != nil || debug == nil {
+				t.Fatalf("debug=%+v err=%v", debug, err)
+			}
+			if content := gjson.GetBytes(debug.ReqBody, "messages.0.content").String(); strings.Contains(content, secret) ||
+				!strings.Contains(content, "{{CCLOAD_") {
+				t.Fatalf("local count_tokens debug body not masked: %s", debug.ReqBody)
 			}
 		})
 	}
@@ -2391,6 +3564,311 @@ func TestProxy_AnthropicLegacyModelRejectsMidConversationSystemLocally(t *testin
 	}
 	if !strings.Contains(response.Body.String(), "does not support system messages") {
 		t.Fatalf("validation response=%s", response.Body.String())
+	}
+}
+
+/**
+ * @brief 验证中途工具的声明位置、beta、工具选择及 OAuth 别名往返。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_ResponsesAnthropicInlineTools(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, endpoint, modelName              string
+		inline, oauth, mixed, stripBeta, probe bool
+	}{
+		{name: "first party", endpoint: "https://api.anthropic.com", modelName: "claude-opus-5-5", inline: true},
+		{name: "probe", endpoint: "https://api.anthropic.com", modelName: "claude-opus-5-5", inline: true, probe: true},
+		{name: "OAuth", endpoint: "https://api.anthropic.com", modelName: "claude-haiku-5-5", inline: true, oauth: true},
+		{name: "OAuth mixed", endpoint: "https://api.anthropic.com", modelName: "claude-haiku-5-5", inline: true, oauth: true, mixed: true},
+		{name: "beta removed", endpoint: "https://api.anthropic.com", modelName: "claude-opus-5-5", stripBeta: true},
+		{name: "gateway", endpoint: "https://gateway.example.com", modelName: "claude-opus-5-5"},
+		{name: "legacy", endpoint: "https://api.anthropic.com", modelName: "claude-sonnet-4-5"},
+		{name: "Sonnet 5", endpoint: "https://api.anthropic.com", modelName: "claude-sonnet-5"},
+		{name: "Sonnet 5.6", endpoint: "https://api.anthropic.com", modelName: "claude-sonnet-5-6", inline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := testChannel{name: "inline", upstreamProtocol: "anthropic", models: tc.modelName, apiKey: "sk-ant-test"}
+			if tc.oauth {
+				channel.authType = model.AuthTypeAnthropicOAuth
+				channel.oauthCredential = anthropicProxyTestCredential(t, "oauth-inline-token")
+			}
+			if tc.stripBeta {
+				channel.customRequestRules = &model.CustomRequestRules{Headers: []model.CustomHeaderRule{{
+					Name: "Anthropic-Beta", Action: model.RuleActionRemove, Value: "inline-tools-2026-09-15",
+				}}}
+			}
+			env := setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: tc.endpoint})
+			var attempts atomic.Int32
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				body, err := readTestUpstreamRequestBody(r)
+				if err != nil {
+					return nil, err
+				}
+				wire := gjson.ParseBytes(body)
+				addition := wire.Get(`messages.#(role=="system").content.#(type=="tool_addition").tool.definition.name`)
+				top := wire.Get(`tools.#(name=="lookup")`)
+				name := "lookup"
+				if tc.oauth {
+					name = addition.Str
+					if !strings.HasPrefix(name, "mcp__") || wire.Get("tool_choice.name").Str != name {
+						t.Errorf("tool aliases do not match: %s", body)
+					}
+					if tc.mixed && attempts.Add(1) == 1 {
+						if other := wire.Get("tools.0.name").Str; !strings.HasPrefix(other, "mcp__") || other == name {
+							t.Errorf("expected a distinct top-level alias: %s", body)
+						}
+						return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}},
+							Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.input_schema: Invalid schema"}}`))}, nil
+					}
+					if wire.Get("tools.0").Exists() {
+						t.Errorf("unexpected top-level tool after repair: %s", body)
+					}
+				}
+				if !wire.Get("tool_choice.disable_parallel_tool_use").Bool() {
+					t.Errorf("missing parallel tool restriction: %s", body)
+				}
+				if (addition.Str == name) != tc.inline || top.Exists() == tc.inline {
+					t.Errorf("unexpected tool placement: %s", body)
+				}
+				betas := strings.Split(normalizedAnthropicBetaHeader(r.Header), ",")
+				for _, beta := range []string{"mid-conversation-tool-changes-2026-07-01", "inline-tools-2026-09-15"} {
+					if slices.Contains(betas, beta) != tc.inline {
+						t.Errorf("unexpected betas: %v", betas)
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"id":"msg_inline","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}`, name)))}, nil
+			})}
+			request := map[string]any{
+				"model":               tc.modelName,
+				"parallel_tool_calls": false,
+				"tool_choice":         map[string]any{"type": "function", "name": "lookup"},
+				"input": []any{
+					map[string]any{"role": "user", "content": "query"},
+					map[string]any{"type": "additional_tools", "tools": []any{map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}}}},
+				},
+			}
+			if tc.probe {
+				request["max_output_tokens"] = 1
+			}
+			if tc.mixed {
+				request["tools"] = []any{map[string]any{"type": "function", "name": "other", "parameters": map[string]any{"type": "object"}}}
+			}
+			response := doProxyRequest(t, env.engine, "/v1/responses", request, nil)
+			if response.Code != http.StatusOK || gjson.GetBytes(response.Body.Bytes(), `output.#(type=="function_call").name`).Str != "lookup" {
+				t.Fatalf("status=%d response=%s", response.Code, response.Body)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Responses 中途指令在 Anthropic 真实出站保持历史缓存前缀及旧模型兼容路径。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_ResponsesAnthropicMidSessionSystemPreservesPromptPrefix(t *testing.T) {
+	t.Parallel()
+	for _, modelName := range []string{"claude-opus-5", "claude-haiku-5-5", "claude-sonnet-4-5"} {
+		t.Run(modelName, func(t *testing.T) {
+			requests := make(chan []byte, 2)
+			betaHeaders := make(chan string, 2)
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				body, err := io.ReadAll(request.Body)
+				if err != nil {
+					t.Errorf("read upstream body: %v", err)
+				}
+				requests <- body
+				betaHeaders <- normalizedAnthropicBetaHeader(request.Header)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_prefix","type":"message","role":"assistant","model":"`+modelName+`","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+			}))
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "anthropic-prefix", upstreamProtocol: "anthropic", models: modelName, apiKey: "sk-ant-test",
+			}}, map[int]string{0: upstream.URL})
+			input := []any{
+				map[string]any{"role": "developer", "content": "base instructions"},
+				map[string]any{"role": "user", "content": "first request"},
+				map[string]any{"role": "assistant", "content": "first answer"},
+				map[string]any{"role": "user", "content": "second request"},
+			}
+			var outgoing []gjson.Result
+			var outgoingBetas []string
+			for turn := range 2 {
+				response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+					"model": modelName, "instructions": "top instructions", "input": input,
+				}, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("turn %d status=%d response=%s", turn, response.Code, response.Body.String())
+				}
+				outgoing = append(outgoing, gjson.ParseBytes(<-requests))
+				outgoingBetas = append(outgoingBetas, <-betaHeaders)
+				input = append(input,
+					map[string]any{"role": "assistant", "content": "second answer"},
+					map[string]any{"role": "developer", "content": "new-time-context"},
+					map[string]any{"role": "user", "content": "third request"},
+				)
+			}
+			first, next := outgoing[0], outgoing[1]
+			const midSystemBeta = "mid-conversation-system-2026-04-07"
+			if modelName == "claude-haiku-5-5" && slices.Contains(strings.Split(outgoingBetas[0], ","), midSystemBeta) {
+				t.Fatalf("Haiku helper without system messages acquired mid-system beta: %s", outgoingBetas[0])
+			}
+			if modelName == "claude-sonnet-4-5" {
+				if strings.Contains(next.Get("messages.#.role").Raw, "system") ||
+					!strings.Contains(next.Get("messages.0").Raw, "new-time-context") {
+					t.Fatalf("legacy system placement changed: %s", next.Raw)
+				}
+				return
+			}
+			if !slices.Contains(strings.Split(outgoingBetas[1], ","), midSystemBeta) {
+				t.Fatalf("mid-session system message lacks required beta: %s", outgoingBetas[1])
+			}
+			if first.Get("system").Raw != next.Get("system").Raw {
+				t.Fatalf("upstream system prefix changed: %s -> %s", first.Get("system").Raw, next.Get("system").Raw)
+			}
+			// The final user turn's rolling cache marker moves forward each turn;
+			// all completed history before it must remain the same wire prefix.
+			for index := 0; index < len(first.Get("messages").Array())-1; index++ {
+				path := fmt.Sprintf("messages.%d", index)
+				if first.Get(path).Raw != next.Get(path).Raw {
+					t.Fatalf("upstream %s changed: %s -> %s", path, first.Get(path).Raw, next.Get(path).Raw)
+				}
+			}
+			messages := next.Get("messages").Array()
+			last := messages[len(messages)-1]
+			if last.Get("role").String() != "system" || last.Get("content.0.text").String() != "new-time-context" ||
+				messages[len(messages)-2].Get("role").String() != "user" {
+				t.Fatalf("mid-session instruction moved from the final user turn: %s", next.Get("messages").Raw)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 OpenCode 与 Z.ai 不支持中途 system 的出站保持原顶层指令顺序及并行工具结果配对。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_ResponsesAnthropicProviderKeepsTopLevelSystem(t *testing.T) {
+	t.Parallel()
+	zai := newZAITestChannel()
+	for _, endpoint := range []string{"https://opencode.ai/zen", "https://opencode.ai/zen/go", zai.URLs[0].URL} {
+		t.Run(endpoint, func(t *testing.T) {
+			channel := testChannel{name: "provider-system", upstreamProtocol: "anthropic", models: "claude-haiku-5-5", apiKey: "sk-ant-test"}
+			wantBetas := "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14"
+			if endpoint == zai.URLs[0].URL {
+				channel.models = "glm-5"
+				channel.authType = zai.AuthType
+				channel.oauthCredential = zai.OAuthCredential
+				wantBetas = ""
+			}
+			env := setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: endpoint})
+			var outgoing gjson.Result
+			var betas string
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(request.Body)
+				if err != nil {
+					return nil, err
+				}
+				outgoing = gjson.ParseBytes(body)
+				betas = normalizedAnthropicBetaHeader(request.Header)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"id":"msg_provider","type":"message","role":"assistant","model":"` + channel.models + `","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))}, nil
+			})}
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model": channel.models, "instructions": "top instructions", "max_output_tokens": 128,
+				"tools": []any{map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}}},
+				"input": []any{
+					map[string]any{"role": "developer", "content": "base instructions"},
+					map[string]any{"role": "user", "content": "first request"},
+					map[string]any{"type": "function_call", "call_id": "call_a", "name": "lookup", "arguments": "{}"},
+					map[string]any{"type": "function_call", "call_id": "call_b", "name": "lookup", "arguments": "{}"},
+					map[string]any{"role": "developer", "content": "before results"},
+					map[string]any{"type": "function_call_output", "call_id": "call_a", "output": "result a"},
+					map[string]any{"role": "system", "content": []any{map[string]any{"type": "input_text", "text": "between results", "cache_control": map[string]any{"type": "ephemeral"}}}},
+					map[string]any{"type": "function_call_output", "call_id": "call_b", "output": "result b"},
+					map[string]any{"role": "assistant", "content": "answer"},
+					map[string]any{"role": "developer", "content": "tail context"},
+				},
+			}, nil)
+			if response.Code != http.StatusOK || !outgoing.Exists() {
+				t.Fatalf("status=%d response=%s", response.Code, response.Body.String())
+			}
+			if betas != wantBetas {
+				t.Fatalf("provider beta changed: got %q want %q", betas, wantBetas)
+			}
+			var systemTexts []string
+			for _, block := range outgoing.Get("system").Array() {
+				systemTexts = append(systemTexts, block.Get("text").String())
+			}
+			if !slices.Equal(systemTexts, []string{"top instructions", "base instructions", "before results", "between results", "tail context"}) {
+				t.Fatalf("provider top-level system order changed: %s", outgoing.Raw)
+			}
+			messages := outgoing.Get("messages").Array()
+			for _, message := range messages {
+				if message.Get("role").String() == "system" {
+					t.Fatalf("provider acquired unsupported system turn: %s", outgoing.Get("messages").Raw)
+				}
+			}
+			if len(messages) < 3 || messages[0].Get("role").String() != "user" || messages[1].Get("role").String() != "assistant" ||
+				messages[2].Get("role").String() != "user" ||
+				messages[2].Get("content.0.tool_use_id").String() != "call_a" || messages[2].Get("content.1.tool_use_id").String() != "call_b" {
+				t.Fatalf("provider conversation or tool-result pairing changed: %s", outgoing.Get("messages").Raw)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证同一渠道配置 OpenCode 时，实际普通上游仍保留 Responses 中途 system 能力。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_ResponsesAnthropicSystemPlacementUsesSelectedURL(t *testing.T) {
+	t.Parallel()
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "mixed-provider", upstreamProtocol: "anthropic", models: "claude-haiku-5-5", apiKey: "sk-ant-test",
+	}}, map[int]string{0: "https://anthropic-gateway.example/v1"})
+	ctx := context.Background()
+	cfg, err := env.store.GetConfig(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.URLs = append(cfg.URLs, model.ChannelURL{URL: "https://opencode.ai/zen", Protocols: []string{"anthropic"}})
+	env.server.urlSelector.DisableURL(cfg.ID, "https://opencode.ai/zen")
+	if _, err := env.store.UpdateConfig(ctx, cfg.ID, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var outgoing gjson.Result
+	var betas string
+	env.server.client = &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Hostname() != "anthropic-gateway.example" {
+			t.Fatalf("wrong selected upstream: %s", request.URL)
+		}
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		outgoing = gjson.ParseBytes(body)
+		betas = normalizedAnthropicBetaHeader(request.Header)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"id":"msg_selected","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))}, nil
+	})}
+	response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+		"model": "claude-haiku-5-5", "input": []any{
+			map[string]any{"role": "user", "content": "first request"},
+			map[string]any{"role": "assistant", "content": "answer"},
+			map[string]any{"role": "developer", "content": "selected upstream context"},
+			map[string]any{"role": "user", "content": "second request"},
+		},
+	}, nil)
+	if response.Code != http.StatusOK || !outgoing.Exists() {
+		t.Fatalf("status=%d response=%s", response.Code, response.Body.String())
+	}
+	messages := outgoing.Get("messages").Array()
+	last := messages[len(messages)-1]
+	if last.Get("role").String() != "system" || last.Get("content.0.text").String() != "selected upstream context" ||
+		!slices.Contains(strings.Split(betas, ","), "mid-conversation-system-2026-04-07") {
+		t.Fatalf("OpenCode settings leaked to ordinary selected URL: body=%s betas=%s", outgoing.Raw, betas)
 	}
 }
 
@@ -2497,6 +3975,97 @@ func TestProxy_NativeAnthropicAPIKeyPreservesExplicitCachePolicy(t *testing.T) {
 	}
 	if got := gjson.GetBytes(upstreamBody, "system.0.text").String(); got != "x-anthropic-billing-header: cc_version=2.1.220.abc; cc_entrypoint=cli; cch=4d721;" {
 		t.Fatalf("caller-owned API-key CCH changed: %q", got)
+	}
+}
+
+/**
+ * @brief 仅在上游拒绝空 system 消息后删除该条消息，并将同类恢复限制为一次。
+ * @param t 测试上下文。
+ */
+func TestProxy_Anthropic400RepairsEmptySystemMessageOnce(t *testing.T) {
+	t.Parallel()
+	for _, rejectAgain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rejected_again=%t", rejectAgain), func(t *testing.T) {
+			t.Parallel()
+			upstreamError := `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1: system content must contain at least one block"}}`
+			var bodies [][]byte
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "empty-system-repair", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "sk-ant",
+			}}, map[int]string{0: "https://anthropic-gateway.example.com"})
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				bodies = append(bodies, body)
+				status := http.StatusOK
+				response := `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+				if len(bodies) == 1 || rejectAgain {
+					status, response = http.StatusBadRequest, upstreamError
+				}
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(response)),
+				}, nil
+			})}
+			messages := []any{
+				map[string]any{"role": "user", "content": "first"},
+				map[string]any{"role": "system", "content": []any{}, "output_config": map[string]any{}},
+			}
+			if rejectAgain {
+				messages = append(messages, map[string]any{"role": "system", "content": []any{}, "output_config": map[string]any{}})
+			}
+			messages = append(messages,
+				map[string]any{"role": "system", "content": []any{map[string]any{"type": "text", "text": "preserve this instruction"}}},
+				map[string]any{"role": "user", "content": "continue"},
+			)
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": "claude-sonnet-4-6", "max_tokens": 4096,
+				"system":   []any{map[string]any{"type": "text", "text": "native prompt"}},
+				"metadata": map[string]any{"user_id": `{"device_id":"empty-system-device","session_id":"e03895ad-8b34-4a84-bbf6-002e8909b17b"}`},
+				"messages": messages,
+			}, map[string]string{
+				"anthropic-version": "2023-06-01",
+				"User-Agent":        "claude-cli/" + anthropicCLIVersion + " (external, cli)",
+				"X-App":             "cli",
+			})
+			wantStatus := http.StatusOK
+			if rejectAgain {
+				wantStatus = http.StatusBadRequest
+			}
+			if len(bodies) != 2 || response.Code != wantStatus {
+				t.Fatalf("attempts=%d status=%d, want 2/%d: %s", len(bodies), response.Code, wantStatus, response.Body.String())
+			}
+			var before, after map[string]any
+			if err := json.Unmarshal(bodies[0], &before); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(bodies[1], &after); err != nil {
+				t.Fatal(err)
+			}
+			firstMessages := before["messages"].([]any)
+			wantMessages := slices.Clone(messages)
+			for index, message := range wantMessages {
+				wantMessage := maps.Clone(message.(map[string]any))
+				delete(wantMessage, "output_config")
+				wantMessages[index] = wantMessage
+			}
+			if !reflect.DeepEqual(firstMessages, wantMessages) {
+				t.Fatalf("initial request changed messages: %s", bodies[0])
+			}
+			before["messages"] = append(firstMessages[:1], firstMessages[2:]...)
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("repair changed more than the rejected empty system message: first=%s second=%s", bodies[0], bodies[1])
+			}
+			if rejectAgain && gjson.Get(response.Body.String(), "error.message").String() != gjson.Get(upstreamError, "error.message").String() {
+				t.Fatalf("second rejection was not returned: %s", response.Body.String())
+			}
+			entry := waitForProxyLog(t, env, "claude-sonnet-4-6")
+			if !strings.Contains(entry.Message, "strip_anthropic_empty_system_message") {
+				t.Fatalf("repair strategy missing: %s", entry.Message)
+			}
+		})
 	}
 }
 
@@ -3015,6 +4584,10 @@ func TestProxy_OAuthBaseURLSettingsOverrideChannelURLs(t *testing.T) {
 	})
 }
 
+/**
+ * @brief Proves Cloud Code credit fallback observes quota, balance and terminal credential denials.
+ * @param t Test context.
+ */
 func TestProxy_AntigravityCreditsFallback(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -3048,7 +4621,7 @@ func TestProxy_AntigravityCreditsFallback(t *testing.T) {
 				if r.URL.Path == "/token" {
 					if tc.terminal {
 						w.WriteHeader(400)
-						_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+						_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"refresh token expired"}`)
 						return
 					}
 					w.WriteHeader(503)
@@ -3161,6 +4734,282 @@ func TestProxy_AntigravityCreditsFallback(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证纯 AICode 渠道的标准额度拒绝、积分准入和按账号去重。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityAICodeCreditsEligibility(t *testing.T) {
+	t.Parallel()
+	const modelID = "claude-sonnet-4-6"
+	for _, tc := range []struct {
+		name         string
+		balance      float64
+		channels     int
+		rejectCredit bool
+		quotaFailure bool
+		wantPaid     int32
+	}{
+		{name: "empty credit balance", channels: 1},
+		{name: "eligible credit balance", balance: 30, channels: 1, wantPaid: 1},
+		{name: "standard quota exhausted", balance: 30, channels: 1, quotaFailure: true, wantPaid: 1},
+		{name: "one paid attempt per account", balance: 30, channels: 2, rejectCredit: true, wantPaid: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			credential, err := antigravityauth.ParseCredential([]byte(antigravityProxyTestCredential(t, "broad-test-token")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			minimum := 1.0
+			credential.Credits = &antigravityauth.Credits{
+				Balance: &tc.balance, Minimum: &minimum, SampledAt: time.Now(),
+			}
+			if !tc.quotaFailure {
+				credential.StandardQuota = map[string]time.Time{modelID: time.Now().Add(time.Hour)}
+			}
+			raw, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var channels []testChannel
+			urls := make(map[int]string, tc.channels)
+			for i := range tc.channels {
+				channels = append(channels, testChannel{
+					name: fmt.Sprintf("aicode-paid-%d", i), upstreamProtocol: "gemini", models: modelID,
+					priority: 100 - i, authType: model.AuthTypeAntigravityOAuth, oauthCredential: raw,
+				})
+				urls[i] = antigravityauth.AICodeAPIBaseURL
+			}
+			env := setupProxyTestEnvWithSettings(t, channels, urls, map[string]string{"cooldown_fallback_enabled": "false"})
+			var paid atomic.Int32
+			env.server.antigravityClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, ""
+				switch req.URL.Path {
+				case "/token":
+					if err := req.ParseForm(); err != nil || req.Form.Get("scope") != antigravityauth.AICodeScope {
+						return nil, errors.New("expected scoped exchange")
+					}
+					body = `{"access_token":"scoped-test-token","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`
+				case "/v1alpha:fetchLicenses":
+					body = `{"licenses":[{"userTier":"paid-tier"}]}`
+				case "/v1alpha:fetchConfig":
+					body = `{"availableExperiences":[{"name":"sonnet","model":{"modelId":"claude-sonnet-4-6"},"surfaceConfig":{"clientModelEnumName":"MODEL_CLAUDE_SONNET_4_6"}}],"agySurfaceConfig":{"agentExperiences":{"experienceNames":["sonnet"]}}}`
+				case "/v1alpha:generateContent":
+					wire, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					if tc.quotaFailure && !gjson.GetBytes(wire, "aicode.enabledCredits.0").Exists() {
+						return jsonResponseStatus(req, http.StatusTooManyRequests, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`)
+					}
+					paid.Add(1)
+					if gjson.GetBytes(wire, "aicode.enabledCredits.0").String() != "GOOGLE_ONE_AI" ||
+						req.Header.Get("Authorization") != "Bearer scoped-test-token" {
+						return nil, errors.New("incorrect paid request")
+					}
+					if tc.rejectCredit {
+						status = http.StatusTooManyRequests
+						body = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}]}}`
+					} else {
+						body = `{"candidates":[{"content":{"role":"model","parts":[{"text":"paid ok"}]},"finishReason":"STOP"}]}`
+					}
+				default:
+					return nil, fmt.Errorf("unexpected provider request %s", req.URL.Path)
+				}
+				return jsonResponseStatus(req, status, body)
+			})}
+			response := doProxyRequest(t, env.engine, "/v1beta/models/"+modelID+":generateContent", map[string]any{
+				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
+			}, nil)
+			if paid.Load() != tc.wantPaid {
+				t.Fatalf("paid attempts=%d, want %d; status=%d body=%s", paid.Load(), tc.wantPaid, response.Code, response.Body)
+			}
+			if tc.wantPaid != 0 && !tc.rejectCredit && (response.Code != http.StatusOK || gjson.Get(response.Body.String(), "candidates.0.content.parts.0.text").String() != "paid ok") {
+				t.Fatalf("eligible paid request got %d %s", response.Code, response.Body)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Antigravity 推理只用真正 HTTP 429 的 Retry-After 兜底，额度授权始终要求 ErrorInfo。
+ * @param t 测试上下文。
+ */
+func TestProxy_Antigravity429RetryTimingAndCredits(t *testing.T) {
+	t.Parallel()
+	env := setupProxyTestEnvWithSettings(t, nil, nil, map[string]string{"cooldown_fallback_enabled": "false"})
+	const actualModel = "claude-opus-4-6-thinking"
+	const quota = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}`
+	const rate = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}`
+	const balance = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}`
+	const retry = `{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":`
+	const success = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"paid output"}]},"finishReason":"STOP"}]}}`
+	const partial = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial output"}]}}]}}`
+	resetAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	timedQuota := fmt.Sprintf(`{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"model":%q,"quotaResetTimeStamp":%q}}`, actualModel, resetAt.Format(time.RFC3339))
+	for _, tc := range []struct {
+		name, details, header                string
+		message                              string
+		sse, committed, paidOnly, headerDate bool
+		inBand, rawHTTPError                 bool
+		standard, paid                       int32
+		modelDelay, quotaDelay               time.Duration
+		quotaResetAt                         time.Time
+		wantStatus                           int
+		balanceExhausted, keepChannelReady   bool
+	}{
+		{name: "seconds hint", header: "90", modelDelay: 90 * time.Second, standard: 1, wantStatus: 429},
+		{name: "HTTP date hint", headerDate: true, modelDelay: 80 * time.Second, standard: 1, wantStatus: 429},
+		{name: "invalid retry info falls back", details: retry + `"invalid"}`, header: "93", modelDelay: 93 * time.Second, standard: 1, wantStatus: 429},
+		{name: "body retry info has priority", details: retry + `"8s"}`, header: "90", modelDelay: 8 * time.Second, standard: 1, wantStatus: 429},
+		{name: "body message has priority", message: "Please retry in 9s.", header: "90", modelDelay: 9 * time.Second, standard: 1, wantStatus: 429},
+		{name: "body reset message has priority", message: "Quota resets in 9s.", header: "90", modelDelay: 9 * time.Second, standard: 1, wantStatus: 429},
+		{name: "localized retry message has priority", details: rate + "," + `{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Quota reset in 12s."}`, header: "90", modelDelay: 12 * time.Second, standard: 1, wantStatus: 429},
+		{name: "zero HTTP hint has no cooldown", header: "0", standard: 1, wantStatus: 429},
+		{name: "zero HTTP hint triggers bounded typed rate retry", details: rate, header: "0", standard: 2, wantStatus: 429},
+		{name: "zero body delay beats HTTP hint", details: rate + "," + retry + `" 0S "}`, header: "90", standard: 2, wantStatus: 429},
+		{name: "snake-case zero body delay beats HTTP hint", details: rate + "," + retry + `"invalid","retry_delay":" 0S "}`, header: "90", standard: 2, wantStatus: 429},
+		{name: "typed rate cooldown stays model scoped", details: rate, header: "90", modelDelay: 90 * time.Second, standard: 1, wantStatus: 429, keepChannelReady: true},
+		{name: "typed quota uses header for paid fallback", details: quota, header: "90", quotaDelay: 90 * time.Second, standard: 1, paid: 1, wantStatus: 200},
+		{name: "typed quota uses body metadata before header", details: quota[:len(quota)-1] + `,"metadata":{"quotaResetDelay":"11s"}}`, header: "90", quotaDelay: 11 * time.Second, standard: 1, paid: 1, wantStatus: 200},
+		{name: "typed quota accepts snake-case metadata before header", details: quota[:len(quota)-1] + `,"metadata":{"quotaResetDelay":"invalid","quota_reset_delay":"11s"}}`, header: "90", quotaDelay: 11 * time.Second, standard: 1, paid: 1, wantStatus: 200},
+		{name: "HTTP 429 with SSE media type uses absolute quota reset", details: retry + `"37s"},` + timedQuota, header: "90", sse: true, rawHTTPError: true, quotaResetAt: resetAt, standard: 1, paid: 1, wantStatus: 200, keepChannelReady: true},
+		{name: "expired header is absent", details: quota, header: "Sat, 01 Jan 2000 00:00:00 GMT", quotaDelay: time.Minute, standard: 1, paid: 1, wantStatus: 200},
+		{name: "invalid header is absent", details: quota, header: "not a duration", quotaDelay: time.Minute, standard: 1, paid: 1, wantStatus: 200},
+		{name: "zero header does not authorize paid fallback", details: quota, header: "0", standard: 1, wantStatus: 429},
+		{name: "untyped quota does not authorize paid fallback", details: `{"reason":"QUOTA_EXHAUSTED"}`, header: "90", modelDelay: 90 * time.Second, standard: 1, wantStatus: 429},
+		{name: "paid rate limit uses header without depleting credits", details: rate, header: "90", modelDelay: 90 * time.Second, paidOnly: true, paid: 1, wantStatus: 429, keepChannelReady: true},
+		{name: "paid balance exhaustion only changes credits", details: balance, header: "90", paidOnly: true, paid: 1, wantStatus: 429, balanceExhausted: true},
+		{name: "paid prepaid balance exhaustion", details: `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"PREPAID_BALANCE_EXCEEDED"}`, header: "90", paidOnly: true, paid: 1, wantStatus: 429, balanceExhausted: true},
+		{name: "SSE ignores establishment header", details: quota, header: "90", quotaDelay: time.Minute, sse: true, standard: 1, paid: 1, wantStatus: 200},
+		{name: "HTTP 200 ignores header for embedded quota error", details: quota, header: "90", quotaDelay: time.Minute, inBand: true, standard: 1, paid: 1, wantStatus: 200},
+		{name: "HTTP 200 uses body retry info for embedded rate error", details: rate + "," + retry + `"8s"}`, header: "90", modelDelay: 8 * time.Second, inBand: true, standard: 1, wantStatus: 429, keepChannelReady: true},
+		{name: "committed SSE records body quota without replay", details: quota + "," + retry + `"13s"}`, header: "90", quotaDelay: 13 * time.Second, sse: true, committed: true, standard: 1, wantStatus: 200},
+		{name: "committed paid SSE records depleted balance", details: balance, header: "90", paidOnly: true, sse: true, committed: true, paid: 1, wantStatus: 200, balanceExhausted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var standard, paid atomic.Int32
+			var deadline time.Time
+			if tc.headerDate {
+				deadline = time.Now().Add(tc.modelDelay).UTC().Truncate(time.Second)
+			}
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var wire struct {
+					Credits []string `json:"enabledCreditTypes"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if tc.sse {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				if len(wire.Credits) > 0 {
+					paid.Add(1)
+					if !tc.paidOnly {
+						if tc.sse {
+							_, _ = fmt.Fprintf(w, "data: %s\n\n", success)
+						} else {
+							_, _ = io.WriteString(w, success)
+						}
+						return
+					}
+				} else {
+					standard.Add(1)
+				}
+				header := tc.header
+				if tc.headerDate {
+					header = deadline.Format(http.TimeFormat)
+				}
+				w.Header().Set("Retry-After", header)
+				payload := fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":%q,"details":[%s]}}`, tc.message, tc.details)
+				if tc.sse && !tc.rawHTTPError {
+					if tc.committed {
+						_, _ = fmt.Fprintf(w, "data: %s\n\n", partial)
+					}
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+				} else {
+					if !tc.inBand {
+						w.WriteHeader(http.StatusTooManyRequests)
+					}
+					_, _ = io.WriteString(w, payload)
+				}
+			}))
+			credential, err := antigravityauth.ParseCredential([]byte(antigravityProxyTestCredential(t, "rate-credits-token")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			available, minimum := 50.0, 1.0
+			credential.Credits = &antigravityauth.Credits{Balance: &available, Minimum: &minimum, SampledAt: time.Now()}
+			if tc.paidOnly {
+				credential.StandardQuota = map[string]time.Time{actualModel: time.Now().Add(time.Hour)}
+			}
+			raw, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := env.scenarioChannels(t, []testChannel{{name: "rate-credits", upstreamProtocol: "gemini", models: actualModel, authType: model.AuthTypeAntigravityOAuth, oauthCredential: raw}}, map[int]string{0: upstream.URL})
+			path := "/v1beta/models/" + actualModel + ":generateContent"
+			if tc.sse {
+				path = "/v1beta/models/" + actualModel + ":streamGenerateContent?alt=sse"
+			}
+			started := time.Now()
+			response := doProxyRequest(t, env.engine, path, map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}}}, nil)
+			finished := time.Now()
+			if response.Code != tc.wantStatus || standard.Load() != tc.standard || paid.Load() != tc.paid {
+				t.Fatalf("status=%d standard=%d paid=%d body=%s", response.Code, standard.Load(), paid.Load(), response.Body.String())
+			}
+			if tc.committed && !strings.Contains(response.Body.String(), "partial output") {
+				t.Fatalf("committed output missing: %s", response.Body.String())
+			}
+			stored, err := env.store.GetConfig(t.Context(), ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.keepChannelReady && time.Unix(stored.CooldownUntil, 0).After(time.Now()) {
+				t.Fatalf("typed rate limit cooled channel until %v", time.Unix(stored.CooldownUntil, 0))
+			}
+			persisted, err := antigravityauth.ParseCredential([]byte(stored.OAuthCredential))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := persisted.Credits.UnavailableAt > 0; got != tc.balanceExhausted {
+				t.Fatalf("credits exhausted = %v, want %v", got, tc.balanceExhausted)
+			}
+			if !tc.paidOnly {
+				got := persisted.StandardQuota[actualModel]
+				if !tc.quotaResetAt.IsZero() {
+					if !got.Equal(tc.quotaResetAt) || len(persisted.StandardQuota) != 1 {
+						t.Fatalf("StandardQuota=%v, want exactly %s until %v", persisted.StandardQuota, actualModel, tc.quotaResetAt)
+					}
+				} else if tc.quotaDelay == 0 && !got.IsZero() || tc.quotaDelay > 0 && (got.Before(started.Add(tc.quotaDelay)) || got.After(finished.Add(tc.quotaDelay))) {
+					t.Fatalf("StandardQuota %v, want delay %v from %v", got, tc.quotaDelay, started)
+				}
+			}
+			cooldowns, err := env.store.GetAllModelCooldowns(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cooldowns[ids[0]][actualModel]
+			switch {
+			case tc.headerDate:
+				if !got.Equal(deadline) {
+					t.Fatalf("model cooldown %v, want HTTP date %v", got, deadline)
+				}
+			case tc.modelDelay > 0:
+				if got.Before(started.Add(tc.modelDelay).Truncate(time.Second)) || got.After(finished.Add(tc.modelDelay+time.Second)) {
+					t.Fatalf("model cooldown %v, want delay %v from %v", got, tc.modelDelay, started)
+				}
+			default:
+				if !got.IsZero() {
+					t.Fatalf("unexpected model cooldown %v", got)
+				}
+			}
+		})
+	}
+}
+
 func TestProxy_AntigravityCreditsFallbackKeepsExhaustedModelRow(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
@@ -3221,6 +5070,271 @@ func TestProxy_AntigravityCreditsFallbackKeepsExhaustedModelRow(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 已耗尽的 Antigravity 额度池只影响该渠道内共享额度的实际模型。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityQuotaPool(t *testing.T) {
+	t.Parallel()
+	const flash, pro, claude = "gemini-3.8-flash-high", "gemini-3.1-pro-high", "claude-sonnet-4-6"
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(time.Hour)
+	credential, err := antigravityauth.ParseCredential([]byte(antigravityProxyTestCredential(t, "primary")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential.OAuthUsage, err = json.Marshal(persistedOAuthUsageSnapshot{
+		RequestedAt: now.Format(time.RFC3339), SampledAt: now.Format(time.RFC3339),
+		Summary: oauthUsageSummary{Provider: antigravityauth.ChannelType, Windows: []oauthUsageWindow{{
+			LimitName: "Gemini Models", Kind: "gemini-5h", UsedPercent: 100, ResetAt: reset.Unix(), LimitWindowSeconds: 18000,
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryCredential, err := credential.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential.Email = "backup@example.org"
+	credential.OAuthUsage = nil
+	credential.AccessToken = "backup"
+	backupCredential, err := credential.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var primary, backup atomic.Int32
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer primary" {
+			primary.Add(1)
+			var wire struct {
+				Model string `json:"model"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+				t.Error(err)
+				return
+			}
+			if wire.Model == flash {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = fmt.Fprintf(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"model":%q,"quotaResetTimeStamp":%q}}]}}`, flash, reset.Format(time.RFC3339))
+				return
+			}
+		} else {
+			backup.Add(1)
+		}
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}}`)
+	}))
+	defer upstream.Close()
+	entries := []model.ModelEntry{{Model: "alias", RedirectModel: flash}, {Model: pro}, {Model: claude}}
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "primary", upstreamProtocol: "gemini", modelEntries: entries, authType: model.AuthTypeAntigravityOAuth, oauthCredential: primaryCredential},
+		{name: "backup", upstreamProtocol: "gemini", modelEntries: entries, authType: model.AuthTypeAntigravityOAuth, oauthCredential: backupCredential},
+	}, map[int]string{0: upstream.URL, 1: upstream.URL})
+	for _, tc := range []struct {
+		name          string
+		first, second int32
+	}{{"alias", 1, 1}, {pro, 1, 2}, {claude, 2, 2}} {
+		response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+			"model": tc.name, "max_tokens": 64, "messages": []map[string]string{{"role": "user", "content": "hello"}},
+		}, nil)
+		if response.Code != http.StatusOK || primary.Load() != tc.first || backup.Load() != tc.second {
+			t.Fatalf("%s status=%d primary=%d backup=%d, want 200/%d/%d", tc.name, response.Code, primary.Load(), backup.Load(), tc.first, tc.second)
+		}
+	}
+	models, err := env.store.GetAllModelCooldowns(t.Context())
+	if err != nil || len(models) != 1 || len(models[1]) != 2 || !models[1][flash].Equal(reset) || !models[1][pro].Equal(reset) {
+		t.Fatalf("model cooldowns=%v, want Gemini pool until %v, err=%v", models, reset, err)
+	}
+}
+
+/**
+ * @brief Claude 与 GPT 共用标准额度，只有 Claude 可以在标准额度耗尽后回退积分。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityQuotaPoolCredits(t *testing.T) {
+	t.Parallel()
+	const sonnet, opus, gpt = "claude-sonnet-4-6", "claude-opus-4-6", "gpt-oss-120b"
+	for _, tc := range []struct {
+		name, first, reported string
+		override              bool
+	}{
+		{name: "Claude", first: sonnet},
+		{name: "GPT", first: gpt},
+		{name: "conflicting model", first: gpt, reported: "gemini-3-flash"},
+		{name: "configured rule", first: gpt, override: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := tc.first
+			now := time.Now().UTC().Truncate(time.Second)
+			reset := now.Add(2 * time.Hour)
+			credential, err := antigravityauth.ParseCredential([]byte(antigravityProxyTestCredential(t, "credits-token")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			balance, minimum := 50.0, 1.0
+			credential.Credits = &antigravityauth.Credits{Balance: &balance, Minimum: &minimum, SampledAt: now}
+			credential.OAuthUsage, err = json.Marshal(persistedOAuthUsageSnapshot{
+				RequestedAt: now.Format(time.RFC3339), SampledAt: now.Format(time.RFC3339),
+				Summary: oauthUsageSummary{Provider: antigravityauth.ChannelType, Windows: []oauthUsageWindow{{
+					LimitName: "Claude and GPT models", Kind: "3p-weekly", UsedPercent: 100, ResetAt: reset.Unix(), LimitWindowSeconds: 604800,
+				}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var standard, paid atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var wire struct {
+					Model   string   `json:"model"`
+					Credits []string `json:"enabledCreditTypes"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+					t.Error(err)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if len(wire.Credits) == 0 {
+					standard.Add(1)
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = fmt.Fprintf(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"model":%q,"quotaResetTimeStamp":%q}}]}}`, cmp.Or(tc.reported, wire.Model), reset.Format(time.RFC3339))
+					return
+				}
+				if wire.Model == gpt {
+					t.Error("GPT used credits")
+				}
+				paid.Add(1)
+				_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"paid ok"}]},"finishReason":"STOP"}]}}`)
+			}))
+			defer upstream.Close()
+			channel := testChannel{
+				name: "credits", upstreamProtocol: "gemini", authType: model.AuthTypeAntigravityOAuth, oauthCredential: raw,
+				modelEntries: []model.ModelEntry{{Model: sonnet}, {Model: opus}, {Model: gpt}, {Model: "gemini-3-flash"}, {Model: "unknown"}},
+			}
+			if tc.override {
+				channel.cooldownDetectionRules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "fixed", StatusCodes: []int{429}, Scope: model.CooldownScopeModel, Mode: model.CooldownModeFixed, CooldownSeconds: 60,
+				}}}
+			}
+			env := setupProxyTestEnvWithSettings(t, []testChannel{channel}, map[int]string{0: upstream.URL}, map[string]string{"cooldown_fallback_enabled": "false"})
+			names := []string{first}
+			shared := tc.reported == "" && !tc.override
+			if shared {
+				names = append(names, opus)
+			}
+			for _, name := range names {
+				response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+					"model": name, "max_tokens": 64, "messages": []map[string]string{{"role": "user", "content": "hello"}},
+				}, nil)
+				if name != gpt && response.Code != http.StatusOK || name == gpt && response.Code != http.StatusTooManyRequests {
+					t.Fatalf("%s status=%d body=%s", name, response.Code, response.Body)
+				}
+			}
+			wantPaid := int32(2)
+			if first == gpt {
+				wantPaid = 1
+			}
+			if !shared {
+				wantPaid = 0
+			}
+			if standard.Load() != 1 || paid.Load() != wantPaid {
+				t.Fatalf("standard=%d paid=%d, want 1/%d", standard.Load(), paid.Load(), wantPaid)
+			}
+			cfg, err := env.store.GetConfig(t.Context(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := antigravityauth.ParseCredential([]byte(cfg.OAuthCredential))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !shared {
+				models, err := env.store.GetAllModelCooldowns(t.Context())
+				if err != nil || len(stored.StandardQuota) != 0 || len(models[1]) != 1 || models[1][cmp.Or(tc.reported, first)].IsZero() {
+					t.Fatalf("expected single model cooldown, got standard=%v model=%v err=%v", stored.StandardQuota, models, err)
+				}
+				return
+			}
+			if len(stored.StandardQuota) != 3 || !stored.StandardQuota[sonnet].Equal(reset) || !stored.StandardQuota[opus].Equal(reset) || !stored.StandardQuota[gpt].Equal(reset) {
+				t.Fatalf("standard quotas=%v, want only Claude and GPT until %v", stored.StandardQuota, reset)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Argon 独立周额度的边界和无法确认共享窗口时的单模型行为。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityQuotaPoolScope(t *testing.T) {
+	t.Parallel()
+	const actual, sibling = "gemini-4-argon", "gemini-4-argon-high"
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(time.Hour)
+	argon := oauthUsageWindow{LimitName: "Gemini 4 Argon", Kind: "gemini-argon-wtu-weekly", UsedPercent: 100, ResetAt: reset.Unix(), LimitWindowSeconds: 604800}
+	for _, tc := range []struct {
+		name             string
+		change           func(*oauthUsageWindow)
+		reported, reason string
+		wantPool         bool
+	}{
+		{name: "Argon only", wantPool: true},
+		{name: "not depleted", change: func(w *oauthUsageWindow) { w.UsedPercent, w.RemainingPercent = 98, 2 }},
+		{name: "different reset", change: func(w *oauthUsageWindow) { w.ResetAt += 900 }},
+		{name: "old sample", change: func(w *oauthUsageWindow) { w.LimitWindowSeconds = 1800 }},
+		{name: "unknown bucket", change: func(w *oauthUsageWindow) { w.Kind = "gemini-unknown" }},
+		{name: "temporary rate limit", reason: "RATE_LIMIT_EXCEEDED"},
+		{name: "conflicting model", reported: "gemini-3-flash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			window := argon
+			if tc.change != nil {
+				tc.change(&window)
+			}
+			credential, err := antigravityauth.ParseCredential([]byte(antigravityProxyTestCredential(t, "scope")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			credential.OAuthUsage, err = json.Marshal(persistedOAuthUsageSnapshot{
+				RequestedAt: now.Format(time.RFC3339), SampledAt: now.Format(time.RFC3339),
+				Summary: oauthUsageSummary{Provider: antigravityauth.ChannelType, Windows: []oauthUsageWindow{window}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = fmt.Fprintf(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q,"metadata":{"model":%q,"quotaResetTimeStamp":%q}}]}}`, cmp.Or(tc.reason, "QUOTA_EXHAUSTED"), cmp.Or(tc.reported, actual), reset.Format(time.RFC3339))
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "scope", upstreamProtocol: "gemini", authType: model.AuthTypeAntigravityOAuth, oauthCredential: raw,
+				modelEntries: []model.ModelEntry{{Model: actual}, {Model: sibling}, {Model: "gemini-3-flash"}, {Model: "gemini-4-argon-disabled", Disabled: true}},
+			}}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": actual, "max_tokens": 64, "messages": []map[string]string{{"role": "user", "content": "hello"}},
+			}, nil)
+			if response.Code != http.StatusTooManyRequests {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body)
+			}
+			models, err := env.store.GetAllModelCooldowns(t.Context())
+			if err != nil || tc.wantPool && (len(models[1]) != 2 || !models[1][actual].Equal(reset) || !models[1][sibling].Equal(reset)) ||
+				!tc.wantPool && (len(models[1]) != 1 || !models[1][sibling].IsZero()) {
+				t.Fatalf("models=%v, want Argon pool=%v, err=%v", models, tc.wantPool, err)
+			}
+		})
+	}
+}
+
 func TestProxy_AntigravityGeminiQuotaCooldownAndAccountFallback(t *testing.T) {
 	t.Parallel()
 	const actualModel = "gemini-3.8-flash-high"
@@ -3228,11 +5342,13 @@ func TestProxy_AntigravityGeminiQuotaCooldownAndAccountFallback(t *testing.T) {
 		name         string
 		requestModel string
 		stream       bool
+		inBand       bool
 		otherModel   bool
 		allExhausted bool
 		multiURL     bool
 	}{
 		{name: "nonstream", requestModel: actualModel},
+		{name: "nonstream HTTP 200 quota failure", requestModel: actualModel, inBand: true},
 		{name: "stream preserves other models", requestModel: actualModel, stream: true, otherModel: true},
 		{name: "Claude alias to Gemini", requestModel: "claude-sonnet-4-6", stream: true},
 		{name: "all exhausted selects earliest reset", requestModel: actualModel, stream: true, allExhausted: true},
@@ -3260,7 +5376,9 @@ func TestProxy_AntigravityGeminiQuotaCooldownAndAccountFallback(t *testing.T) {
 					}
 					w.Header().Set("Content-Type", "application/json")
 					if i == 0 || tc.allExhausted {
-						w.WriteHeader(http.StatusTooManyRequests)
+						if !tc.inBand {
+							w.WriteHeader(http.StatusTooManyRequests)
+						}
 						_, _ = fmt.Fprintf(w, `{"error":{"code":429,"message":"Individual quota reached. Please upgrade your subscription to increase your limits.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"uiMessage":"true","model":%q,"quotaResetDelay":%q}}]}}`, actualModel, resetDelay[i].String())
 						return
 					}
@@ -3369,6 +5487,10 @@ func TestProxy_AntigravityGeminiQuotaCooldownAndAccountFallback(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 反重力模型不存在按模型冷却，保留多 URL 尝试且不影响其他模型。
+ * @param t 测试上下文。
+ */
 func TestProxy_AntigravityNotFoundCoolsModelNotChannel(t *testing.T) {
 	t.Parallel()
 	const requestModel = "claude-sonnet-4-6"
@@ -3387,6 +5509,10 @@ func TestProxy_AntigravityNotFoundCoolsModelNotChannel(t *testing.T) {
 				calls.Add(1)
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusNotFound)
+				if tc.mode == model.ProtocolTransformModeAuto {
+					_, _ = io.WriteString(w, `{"error":{"code":"model_not_found","message":"model not found"}}`)
+					return
+				}
 				_, _ = io.WriteString(w, `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`)
 			}))
 			urls := upstream.URL
@@ -3486,7 +5612,7 @@ func TestProxy_AntigravityRateLimitRetryBoundary(t *testing.T) {
 
 func TestProxy_AntigravityOAuthWrapsGeminiWireAndTranslatesOpenAIResponse(t *testing.T) {
 	t.Parallel()
-	const discoveredUserAgent = "antigravity/hub/9.8.7 (aidev_client; os_type=darwin; arch=arm64)"
+	const hubUserAgent = "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
 	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1internal:generateContent" || r.URL.RawQuery != "" {
 			t.Errorf("Antigravity URL = %s?%s", r.URL.Path, r.URL.RawQuery)
@@ -3494,7 +5620,7 @@ func TestProxy_AntigravityOAuthWrapsGeminiWireAndTranslatesOpenAIResponse(t *tes
 		if got := r.Header.Get("Authorization"); got != "Bearer at-antigravity" {
 			t.Errorf("Authorization = %q", got)
 		}
-		if got := r.Header.Get("User-Agent"); got != discoveredUserAgent {
+		if got := r.Header.Get("User-Agent"); got != hubUserAgent {
 			t.Errorf("User-Agent = %q", got)
 		}
 		if got := r.Header.Get("Content-Type"); got != "application/json" {
@@ -3539,7 +5665,7 @@ func TestProxy_AntigravityOAuthWrapsGeminiWireAndTranslatesOpenAIResponse(t *tes
 		if got := envelope.Request.SystemInstruction.Parts[0].Text; !strings.Contains(got, "You are Antigravity") {
 			t.Errorf("identity prompt missing: %q", got)
 		}
-		if got := envelope.Request.SystemInstruction.Parts[1].Text; got != "You are A\u200BPI p\u200Broxy C\u200Blaude A\u200Bnthropic assistant" {
+		if got := envelope.Request.SystemInstruction.Parts[1].Text; got != "You are A\u034FPI p\u034Froxy C\u034Flaude A\u034Fnthropic assistant" {
 			t.Errorf("user system prompt = %q", got)
 		}
 		if got := envelope.Request.Contents[0].Parts[0].Text; got != "mention API proxy Claude Anthropic unchanged" {
@@ -3561,7 +5687,6 @@ func TestProxy_AntigravityOAuthWrapsGeminiWireAndTranslatesOpenAIResponse(t *tes
 		name: "antigravity-openai", upstreamProtocol: "gemini", models: "gemini-3-flash", priority: 100,
 		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-antigravity"),
 	}}, map[int]string{0: upstream.URL}, nil)
-	env.server.antigravityService.UserAgent = discoveredUserAgent
 
 	response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
 		"model": "gemini-3-flash", "max_tokens": 100,
@@ -3687,8 +5812,8 @@ func TestProxy_AntigravityProviderAdapterRequest(t *testing.T) {
 				if !antigravityWireContainsText(wire, "provider request") {
 					t.Errorf("client text missing from provider request: %s", wire)
 				}
-				if got := gjson.GetBytes(wire, "request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "high" {
-					t.Errorf("thinkingLevel=%q, want high; body=%s", got, wire)
+				if got := gjson.GetBytes(wire, "request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+					t.Errorf("thinkingLevel=%q, want HIGH; body=%s", got, wire)
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"provider response"}]},"finishReason":"STOP"}]}}`)
@@ -3704,6 +5829,676 @@ func TestProxy_AntigravityProviderAdapterRequest(t *testing.T) {
 				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 			}
 		})
+	}
+}
+
+/**
+ * @brief Antigravity attachment validation returns HTTP 400 before sending a provider request.
+ * @param t Test context.
+ */
+func TestProxy_AntigravityRejectsInvalidAttachmentWithoutSending(t *testing.T) {
+	t.Parallel()
+	var upstreamCalls atomic.Int32
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "antigravity-attachment-validation", upstreamProtocol: "gemini", models: "gemini-3-flash",
+		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-attachment-validation"),
+	}}, map[int]string{0: upstream.URL})
+	cases := []struct {
+		name string
+		path string
+		body map[string]any
+	}{
+		{"Gemini", "/v1beta/models/gemini-3-flash:generateContent", map[string]any{
+			"contents": json.RawMessage(`[{"role":"user","parts":[{"text":"hello"},{"inlineData":{"mimeType":"application/octet-stream","data":"QUJD"}}]}]`),
+		}},
+		{"Responses", "/v1/responses", map[string]any{
+			"model": "gemini-3-flash",
+			"input": json.RawMessage(`[{"role":"user","content":[{"type":"input_text","text":"hello"},{"type":"input_file","file_data":"data:application/octet-stream;base64,QUJD"}]}]`),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doProxyRequest(t, env.engine, tc.path, tc.body, nil)
+			if resp.Code != http.StatusBadRequest || upstreamCalls.Load() != 0 {
+				t.Fatalf("status=%d upstream calls=%d body=%s", resp.Code, upstreamCalls.Load(), resp.Body.String())
+			}
+		})
+	}
+
+	resp := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+		"model": "gemini-3-flash", "input": "hello",
+	}, nil)
+	if resp.Code != http.StatusOK || upstreamCalls.Load() != 1 {
+		t.Fatalf("valid retry status=%d upstream calls=%d body=%s", resp.Code, upstreamCalls.Load(), resp.Body.String())
+	}
+}
+
+/**
+ * @brief Verifies Gemini thinking levels, budgets and summary visibility in translated HTTP requests.
+ * @param t Test context.
+ */
+func TestProxy_GeminiThinkingOnTranslatedRoutes(t *testing.T) {
+	t.Parallel()
+	env := setupProxyTestEnv(t, nil, nil)
+	for _, tc := range []struct {
+		name, channel, model, upstream, config, mode, effort, display, summary string
+		canonicalGeneration, snakeThinking, suffix                             string
+		budget                                                                 int64
+		forced, override                                                       bool
+	}{
+		{name: "active Claude opt in", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"thinking_level":"high","include_thoughts":true`, mode: "adaptive", effort: "high", display: "summarized"},
+		{name: "legacy Claude manual high", model: "claude-sonnet-4-5-20250929", upstream: "anthropic", config: `"thinking_level":"HIGH"`, mode: "enabled", budget: 24576},
+		{name: "numeric Gemini level selects Claude adaptive effort", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"thinking_level":3,"thinking_budget":1024`, mode: "adaptive", effort: "high"},
+		{name: "unknown numeric Gemini level preserves budget", model: "claude-haiku-4-5-20251001", upstream: "anthropic", config: `"thinking_level":99,"thinking_budget":1024`, mode: "enabled", budget: 1024},
+		{name: "legacy Claude budget in alternate thinking config", model: "claude-haiku-4-5-20251001", upstream: "anthropic", config: `"include_thoughts":false`, snakeThinking: `{"thinking_budget":1024}`, mode: "enabled", budget: 1024, display: "omitted"},
+		{name: "Opus native xhigh", model: "claude-opus-5-5", upstream: "anthropic", config: `"thinking_level":"XHIGH"`, mode: "adaptive", effort: "xhigh"},
+		{name: "suffix keeps Claude xhigh", model: "claude-opus-4-7", upstream: "anthropic", suffix: "(xhigh)", config: `"thinking_level":"low"`, mode: "adaptive", effort: "xhigh"},
+		{name: "suffix keeps Claude max", model: "claude-opus-4-7", upstream: "anthropic", suffix: "(max)", mode: "adaptive", effort: "max"},
+		{name: "suffix keeps Chat xhigh", model: "gpt-5.5", upstream: "openai", suffix: "(xhigh)", effort: "xhigh"},
+		{name: "suffix clamps Responses max", model: "gpt-5.5", upstream: "codex", suffix: "(max)", effort: "xhigh", summary: "auto"},
+		{name: "Opus native auto", model: "claude-opus-5-5", upstream: "anthropic", config: `"thinking_level":"AUTO"`, mode: "adaptive"},
+		{name: "active Claude opt out", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"thinking_level":"high","include_thoughts":false`, mode: "adaptive", effort: "high", display: "omitted"},
+		{name: "Claude visibility in alternate thinking config", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"thinking_level":"high"`, snakeThinking: `{"include_thoughts":false}`, mode: "adaptive", effort: "high", display: "omitted"},
+		{name: "Claude omitted flag", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"thinking_level":"high"`, mode: "adaptive", effort: "high"},
+		{name: "Claude disabled stays disabled", model: "claude-fable-5-2", upstream: "anthropic", config: `"thinking_budget":0,"include_thoughts":true`, mode: "adaptive"},
+		{name: "Claude legacy default stays off", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"include_thoughts":true`},
+		{name: "Claude unknown model default", model: "claude-opus-5-99", upstream: "anthropic", config: `"include_thoughts":true`},
+		{name: "Claude model defaults to adaptive", model: "claude-fable-5-2", upstream: "anthropic", config: `"include_thoughts":true`, mode: "adaptive", display: "summarized"},
+		{name: "Claude 5.6 defaults to adaptive", model: "claude-sonnet-5-6", upstream: "anthropic", config: `"include_thoughts":true`, mode: "adaptive", display: "summarized"},
+		{name: "Claude dotted model defaults to adaptive", model: "claude-fable-5.1", upstream: "anthropic", config: `"include_thoughts":true`, mode: "adaptive", display: "summarized"},
+		{name: "AnyRouter keeps default effort", channel: "anyrouter", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"include_thoughts":false`, mode: "adaptive", effort: "high", display: "omitted"},
+		{name: "Claude forced tool removes thinking", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"thinking_level":"high","include_thoughts":true`, forced: true},
+		{name: "Claude channel display rule wins", model: "claude-sonnet-4-6", upstream: "anthropic", config: `"thinking_level":"high","include_thoughts":true`, mode: "adaptive", effort: "high", display: "omitted", override: true},
+		{name: "Responses omitted flag keeps auto", model: "gpt-5.4", upstream: "codex", effort: "medium", summary: "auto"},
+		{name: "Responses explicit auto budget omits effort", model: "gpt-5.4", upstream: "codex", config: `"include_thoughts":true`, snakeThinking: `{"thinking_budget":-1}`, summary: "auto"},
+		{name: "Chat explicit auto level omits effort", model: "gpt-5.4", upstream: "openai", config: `"thinking_level":"AUTO"`},
+		{name: "Chat resolves numeric Gemini level through null alias", model: "gpt-5.4", upstream: "openai", config: `"thinkingLevel":null,"thinking_level":3e0`, effort: "high"},
+		{name: "Responses explicit true keeps auto", model: "gpt-5.4", upstream: "codex", config: `"include_thoughts":true`, effort: "medium", summary: "auto"},
+		{name: "Responses explicit false omits summary", model: "gpt-5.4", upstream: "codex", config: `"thinking_level":"high","include_thoughts":false`, effort: "high"},
+		{name: "Responses visibility in alternate generation config", model: "gpt-5.4", upstream: "codex", config: `"include_thoughts":false`, canonicalGeneration: `{"thinkingConfig":{"thinkingLevel":"high"}}`, effort: "high"},
+		{name: "Responses resolves numeric Gemini level through unspecified alias", model: "gpt-5.4", upstream: "codex", config: `"thinking_level":100,"include_thoughts":false`, canonicalGeneration: `{"thinkingConfig":{"thinkingLevel":0}}`, effort: "xhigh"},
+		{name: "Responses rejects rounded fractional Gemini level", model: "gpt-5.4", upstream: "codex", config: `"thinkingLevel":3.0000000000000000001,"thinking_budget":-1`, summary: "auto"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wireBodies := make(chan []byte, 1)
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				wireBodies <- body
+				w.Header().Set("Content-Type", "application/json")
+				switch tc.upstream {
+				case "anthropic":
+					_, _ = io.WriteString(w, `{"id":"msg_a","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+				case "openai":
+					_, _ = io.WriteString(w, `{"id":"chat_a","object":"chat.completion","model":"gpt","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+				case "codex":
+					_, _ = io.WriteString(w, `{"id":"resp_a","object":"response","model":"gpt","status":"completed","output":[{"id":"msg_a","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			channelName := tc.channel
+			if channelName == "" {
+				channelName = "thought-visibility"
+			}
+			channel := testChannel{name: channelName, models: tc.model, upstreamProtocol: tc.upstream}
+			if tc.override {
+				channel.customRequestRules = &model.CustomRequestRules{Body: []model.CustomBodyRule{{
+					Action: model.RuleActionOverride, Path: "thinking.display", Value: json.RawMessage(`"omitted"`),
+				}}}
+			}
+			env.scenarioChannels(t, []testChannel{channel}, map[int]string{0: upstream.URL})
+			generation := map[string]any{"thinkingConfig": json.RawMessage("{" + tc.config + "}")}
+			if tc.snakeThinking != "" {
+				generation["thinking_config"] = json.RawMessage(tc.snakeThinking)
+			}
+			request := map[string]any{
+				"generation_config": generation,
+				"contents":          json.RawMessage(`[{"role":"user","parts":[{"text":"hello"}]}]`),
+			}
+			if tc.canonicalGeneration != "" {
+				request["generationConfig"] = json.RawMessage(tc.canonicalGeneration)
+			}
+			if tc.forced {
+				request["tools"] = json.RawMessage(`[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"object"}}]}]`)
+				request["toolConfig"] = json.RawMessage(`{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["lookup"]}}`)
+			}
+			response := doProxyRequest(t, env.engine, "/v1beta/models/"+tc.model+tc.suffix+":generateContent", request, nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			wire := gjson.ParseBytes(<-wireBodies)
+			switch tc.upstream {
+			case "anthropic":
+				if wire.Get("thinking.type").Str != tc.mode || wire.Get("output_config.effort").Str != tc.effort ||
+					wire.Get("thinking.budget_tokens").Int() != tc.budget || (tc.effort == "" && wire.Get("output_config.effort").Exists()) ||
+					wire.Get("thinking.display").Str != tc.display || (tc.display == "" && wire.Get("thinking.display").Exists()) {
+					t.Fatalf("Claude thinking = %s, effort = %s. Want mode %q, budget %d, effort %q, display %q", wire.Get("thinking").Raw, wire.Get("output_config.effort").Raw, tc.mode, tc.budget, tc.effort, tc.display)
+				}
+			case "openai":
+				if effort := wire.Get("reasoning_effort"); effort.Str != tc.effort || (tc.effort == "" && effort.Exists()) {
+					t.Fatalf("Chat effort = %s, want %q", effort.Raw, tc.effort)
+				}
+			case "codex":
+				if wire.Get("reasoning.effort").Str != tc.effort || (tc.effort == "" && wire.Get("reasoning.effort").Exists()) ||
+					wire.Get("reasoning.summary").Str != tc.summary || (tc.summary == "" && wire.Get("reasoning.summary").Exists()) ||
+					wire.Get("include.0").Str != "reasoning.encrypted_content" {
+					t.Fatalf("Responses body = %s. Want effort %q, summary %q and encrypted reasoning", wire.Raw, tc.effort, tc.summary)
+				}
+			}
+		})
+	}
+}
+
+func TestProxy_GeminiStructuredOutputToClaude(t *testing.T) {
+	t.Parallel()
+	const target = "claude-sonnet-4-6"
+	bodies := make(chan []byte, 1)
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		bodies <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_schema","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"[]"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	env := setupProxyTestEnv(t, []testChannel{{name: "gemini-structured-to-claude", models: target, upstreamProtocol: "anthropic"}}, map[int]string{0: upstream.URL})
+	for _, tc := range []struct {
+		name, field, schema string
+		prompt              bool
+	}{
+		{"native array root", `"responseSchema":{"type":"ARRAY","items":{"type":"STRING"}}`, `{"type":"array","items":{"type":"string"}}`, false},
+		{"unsupported constraint falls back intact", `"responseJsonSchema":{"type":"object","additionalProperties":false,"properties":{"score":{"type":"integer","minimum":1}}}`, `{"type":"object","additionalProperties":false,"properties":{"score":{"type":"integer","minimum":1}}}`, true},
+		{"unsatisfiable false schema", `"responseJsonSchema":false`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doProxyRequest(t, env.engine, "/v1beta/models/"+target+":generateContent", map[string]any{
+				"contents":         json.RawMessage(`[{"parts":[{"text":"question"}]}]`),
+				"generationConfig": json.RawMessage(`{"responseMimeType":"application/json",` + tc.field + `}`),
+			}, nil)
+			if tc.schema == "" {
+				if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "responseJsonSchema is false and matches no JSON value") {
+					t.Fatalf("expected an unsatisfiable schema error, got %d: %s", resp.Code, resp.Body.String())
+				}
+				select {
+				case body := <-bodies:
+					t.Fatalf("unsatisfiable schema was sent upstream: %s", body)
+				default:
+				}
+				return
+			}
+			if resp.Code != http.StatusOK {
+				t.Fatalf("expected success, got %d: %s", resp.Code, resp.Body.String())
+			}
+			wire := gjson.ParseBytes(<-bodies)
+			format := wire.Get("output_config.format")
+			var got any
+			if tc.prompt {
+				if format.Exists() {
+					t.Fatalf("unsupported schema sent as a native format: %s", format.Raw)
+				}
+				prompt := wire.Get("messages.0.content").Str
+				_, schema, found := strings.Cut(prompt, "JSON Schema:\n")
+				if !found {
+					t.Fatalf("missing Claude schema prompt: %s", wire.Raw)
+				}
+				if err := json.NewDecoder(strings.NewReader(schema)).Decode(&got); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if format.Get("type").Str != "json_schema" {
+					t.Fatalf("native schema format missing: %s", wire.Raw)
+				}
+				got = format.Get("schema").Value()
+			}
+			if !reflect.DeepEqual(got, gjson.Parse(tc.schema).Value()) {
+				t.Fatalf("outbound schema = %v, want %s", got, tc.schema)
+			}
+		})
+	}
+}
+
+/**
+ * @brief Verifies Google thinking compatibility on translated Chat requests and native pass-through.
+ * @param t Test context.
+ */
+func TestProxy_OpenAIGoogleThinkingOnGeminiRoutes(t *testing.T) {
+	t.Parallel()
+	staticEnv := setupProxyTestEnv(t, nil, nil)
+	const businessModel = "gpt-5.6-sol"
+	const geminiResponse = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+	for _, antigravity := range []bool{false, true} {
+		provider := "Gemini"
+		thinkingPath := "generationConfig.thinkingConfig"
+		if antigravity {
+			provider = "Antigravity"
+			thinkingPath = "request." + thinkingPath
+		}
+		for _, tc := range []struct {
+			name      string
+			suffix    string
+			container string // 承载思考配置的根字段；为空时放在 extra_body.google
+			config    string
+			dynamic   bool
+			budget    string
+			level     string
+			logged    string
+		}{
+			{name: "extension", budget: "0", logged: "none"},
+			{name: "extension level", config: `"thinking_level":" HIGH "`, level: "high", logged: "high"},
+			{name: "auto defaults", suffix: "(auto)", logged: "auto"},
+			{name: "auto clears native generationConfig", suffix: "(auto)", container: "generationConfig", config: `"thinkingLevel":"low"`, logged: "auto"},
+			{name: "auto clears native generation_config", suffix: "(auto)", container: "generation_config", logged: "auto"},
+			{name: "numeric auto with judgement", suffix: "(-1)", dynamic: true, level: "high", logged: "high"},
+		} {
+			t.Run(provider+"/"+tc.name, func(t *testing.T) {
+				wireConfigs := make(chan gjson.Result, 1)
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+					}
+					wireConfigs <- gjson.GetBytes(body, thinkingPath)
+					w.Header().Set("Content-Type", "application/json")
+					if antigravity {
+						_, _ = io.WriteString(w, `{"response":`+geminiResponse+`}`)
+					} else {
+						_, _ = io.WriteString(w, geminiResponse)
+					}
+				}))
+				t.Cleanup(upstream.Close)
+				channel := testChannel{
+					name: "google-thinking", upstreamProtocol: "gemini", apiKey: "gemini-test-key",
+					modelEntries: []model.ModelEntry{{Model: businessModel, RedirectModel: "gemini-3-flash"}},
+				}
+				if antigravity {
+					channel.authType = model.AuthTypeAntigravityOAuth
+					channel.oauthCredential = antigravityProxyTestCredential(t, "test-access")
+				}
+				env := staticEnv
+				var ids []int64
+				if tc.dynamic {
+					judge := newReasoningAutoJudge(t, "high")
+					env = setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{channel}, []string{upstream.URL})
+				} else {
+					ids = env.scenarioChannels(t, []testChannel{channel}, map[int]string{0: upstream.URL})
+				}
+				body := reasoningAutoChatBody("Pick a concise migration plan")
+				body["model"] = businessModel + tc.suffix
+				config := tc.config
+				if config == "" {
+					config = `"thinking_budget":0`
+				}
+				if tc.container == "" {
+					body["extra_body"] = json.RawMessage(`{"google":{"thinking_config":{"include_thoughts":false,` + config + `}}}`)
+				} else {
+					body[tc.container] = json.RawMessage(`{"thinkingConfig":{"includeThoughts":false,` + config + `}}`)
+				}
+				reasoningAutoRequest(t, env, "/v1/chat/completions", body, nil)
+				thinkingConfig := <-wireConfigs
+				wantLevel := tc.level
+				if antigravity {
+					wantLevel = strings.ToUpper(wantLevel)
+				}
+				if thinkingConfig.Get("thinkingBudget").Raw != tc.budget || thinkingConfig.Get("thinkingLevel").String() != wantLevel {
+					t.Errorf("thinking config=%s want budget=%q level=%q", thinkingConfig.Raw, tc.budget, wantLevel)
+				}
+				if antigravity && thinkingConfig.Get("includeThoughts").Type != gjson.False {
+					t.Errorf("explicit summary setting lost: %s", thinkingConfig.Raw)
+				}
+				if entry := waitForProxyLog(t, env, businessModel, ids...); entry.ThinkingEffort != tc.logged {
+					t.Errorf("logged thinking effort=%q, want %q", entry.ThinkingEffort, tc.logged)
+				}
+			})
+		}
+	}
+	t.Run("native Chat preserves extension", func(t *testing.T) {
+		business := newReasoningAutoBusiness(t)
+		env := setupProxyTestEnv(t, []testChannel{{
+			name: "native-chat", upstreamProtocol: "openai", models: businessModel, apiKey: "native-test-key",
+		}}, map[int]string{0: business.server.URL})
+		body := reasoningAutoChatBody("hi")
+		body["model"] = businessModel + "(auto)"
+		body["extra_body"] = json.RawMessage(`{"google":{"thinking_config":{"thinking_budget":4096}}}`)
+		reasoningAutoRequest(t, env, "/v1/chat/completions", body, nil)
+		requests := business.snapshot()
+		if len(requests) != 1 {
+			t.Fatalf("expected one native Chat request, got %d", len(requests))
+		}
+		if value := gjson.GetBytes(requests[0], "extra_body.google.thinking_config.thinking_budget"); value.Type != gjson.Number || value.Int() != 4096 {
+			t.Fatalf("native Chat extension changed: %s", requests[0])
+		}
+		if gjson.GetBytes(requests[0], "reasoning_effort").Exists() {
+			t.Fatalf("native Chat auto suffix added an explicit effort: %s", requests[0])
+		}
+	})
+}
+
+/**
+ * @brief 验证四种入口按实际上游模型选择工具 schema 载体并保留联合分支。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityToolSchemaModelBoundary(t *testing.T) {
+	schema := json.RawMessage(`{
+		"type":"object",
+		"properties":{
+			"recipient":{"type":"string"},
+			"message":{
+				"nullable":true,
+				"anyOf":[
+					{"type":"string"},
+					{"anyOf":[
+						{"type":"object","properties":{"type":{"const":"shutdown_request"},"reason":{"type":"string"}},"required":["type","reason"]},
+						{"type":"object","properties":{"type":{"const":"shutdown_response"},"request_id":{"type":"string"},"approve":{"type":"boolean"}},"required":["type","request_id","approve"]},
+						{"type":"object","properties":{"type":{"const":"plan_approval_response"},"request_id":{"type":"string"},"approved_plan":{"type":"string"}},"required":["type","request_id","approved_plan"]}
+					]}
+				]
+			}
+		},
+		"required":["recipient","message"]
+	}`)
+	const requestModel = "tool-schema-model"
+	for _, target := range []string{"claude-sonnet-4-6", "gemini-3-flash"} {
+		for _, adapter := range antigravityProviderAdapterCases() {
+			t.Run(target+"/"+adapter.name, func(t *testing.T) {
+				wireBodies := make(chan []byte, 1)
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					wire, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read Antigravity request: %v", err)
+						http.Error(w, "read request", http.StatusInternalServerError)
+						return
+					}
+					wireBodies <- wire
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"schema ok"}]},"finishReason":"STOP"}]}}`)
+				}))
+				t.Cleanup(upstream.Close)
+				env := setupProxyTestEnv(t, []testChannel{{
+					name: "antigravity-tool-schema", upstreamProtocol: "gemini",
+					modelEntries:    []model.ModelEntry{{Model: requestModel, RedirectModel: target}},
+					authType:        model.AuthTypeAntigravityOAuth,
+					oauthCredential: antigravityProxyTestCredential(t, "at-tool-schema"),
+				}}, map[int]string{0: upstream.URL})
+				body := maps.Clone(adapter.body)
+				path := adapter.path
+				if adapter.name == "Gemini" {
+					path = "/v1beta/models/" + requestModel + ":generateContent"
+				} else {
+					body["model"] = requestModel
+				}
+				switch adapter.name {
+				case "Claude":
+					body["tools"] = []any{map[string]any{"name": "SendMessage", "input_schema": schema}}
+				case "OpenAI":
+					body["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{"name": "SendMessage", "parameters": schema}}}
+				case "Codex":
+					body["tools"] = []any{map[string]any{"type": "function", "name": "SendMessage", "parameters": schema}}
+				case "Gemini":
+					body["tools"] = []any{map[string]any{"functionDeclarations": []any{map[string]any{
+						"name": "SendMessage", "parametersJsonSchema": schema, "responseJsonSchema": schema,
+					}}}}
+					body["generationConfig"] = map[string]any{"responseMimeType": "application/json", "responseJsonSchema": schema}
+				}
+				response := doProxyRequest(t, env.engine, path, body, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+				}
+				if got := gjson.GetBytes(response.Body.Bytes(), adapter.nonStreamTextPath).String(); got != "schema ok" {
+					t.Fatalf("response text=%q body=%s", got, response.Body.String())
+				}
+				wire := <-wireBodies
+				if got := gjson.GetBytes(wire, "model").String(); got != target {
+					t.Fatalf("upstream model=%q, want %q", got, target)
+				}
+				declaration := gjson.GetBytes(wire, "request.tools.0.functionDeclarations.0")
+				parameterKey, otherKey := "parameters", "parametersJsonSchema"
+				if target == "claude-sonnet-4-6" {
+					parameterKey, otherKey = otherKey, parameterKey
+				}
+				if !declaration.Get(parameterKey).IsObject() || declaration.Get(otherKey).Exists() {
+					t.Fatalf("tool parameter carrier, want only %s: %s", parameterKey, declaration.Raw)
+				}
+				assertUnion := func(label string, got gjson.Result, preserveNullable bool) {
+					t.Helper()
+					message := got.Get("properties.message")
+					branches := message.Get("anyOf").Array()
+					if len(branches) != 2 || branches[0].Get("type").String() != "string" {
+						t.Fatalf("%s lost string/object union: %s", label, got.Raw)
+					}
+					if preserveNullable && !message.Get("nullable").Bool() {
+						t.Fatalf("%s lost nullable marker: %s", label, got.Raw)
+					}
+					controls := branches[1].Get("anyOf").Array()
+					if len(controls) != 3 {
+						t.Fatalf("%s control-message union branches=%d, want 3: %s", label, len(controls), got.Raw)
+					}
+					for index, field := range []string{"reason", "approve", "approved_plan"} {
+						control := controls[index]
+						if control.Get("type").String() != "object" || !control.Get("properties.type").IsObject() || !control.Get("properties."+field).IsObject() {
+							t.Fatalf("%s control-message branch %d lost fields: %s", label, index, control.Raw)
+						}
+						required := control.Get("required").Array()
+						if !slices.ContainsFunc(required, func(value gjson.Result) bool { return value.String() == field }) {
+							t.Fatalf("%s control-message branch %d lost required %s: %s", label, index, field, control.Raw)
+						}
+					}
+				}
+				assertUnion("tool parameters", declaration.Get(parameterKey), target == "claude-sonnet-4-6" && adapter.name != "Codex")
+				if adapter.name == "Gemini" {
+					if declaration.Get("responseJsonSchema").Exists() {
+						t.Fatalf("function response schema alias survived: %s", declaration.Raw)
+					}
+					assertUnion("function response", declaration.Get("response"), target == "claude-sonnet-4-6")
+					assertUnion("generation response", gjson.GetBytes(wire, "request.generationConfig.responseSchema"), true)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 验证原生 Gemini 大写类型转换为 Claude JSON Schema 类型且不改示例字面值。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityClaudeNativeToolSchemaTypes(t *testing.T) {
+	schema := json.RawMessage(`{
+		"type":"OBJECT",
+		"properties":{
+			"type":{"type":"STRING"},
+			"rows":{"type":"ARRAY","items":{
+				"type":"OBJECT",
+				"properties":{
+					"type":{"type":"STRING"},
+					"count":{"type":"INTEGER"},
+					"ratio":{"type":"NUMBER"},
+					"active":{"type":"BOOLEAN"}
+				},
+				"required":["type"]
+			}}
+		},
+		"required":["type","rows"],
+		"example":{"type":"STRING","examples":[{"type":"STRING","nested":{"type":"STRING"}}]}
+	}`)
+	wireBodies := make(chan []byte, 1)
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read Antigravity request: %v", err)
+			http.Error(w, "read request", http.StatusInternalServerError)
+			return
+		}
+		wireBodies <- wire
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"schema ok"}]},"finishReason":"STOP"}]}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "antigravity-native-schema-types", upstreamProtocol: "gemini", models: "claude-sonnet-4-6",
+		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-native-schema-types"),
+	}}, map[int]string{0: upstream.URL})
+	for _, tc := range []struct {
+		parameterKey    string
+		declarationsKey string
+	}{
+		{parameterKey: "parameters", declarationsKey: "functionDeclarations"},
+		{parameterKey: "parametersJsonSchema", declarationsKey: "function_declarations"},
+		{parameterKey: "parameters_json_schema", declarationsKey: "functionDeclarations"},
+	} {
+		t.Run(tc.parameterKey, func(t *testing.T) {
+			response := doProxyRequest(t, env.engine, "/v1beta/models/claude-sonnet-4-6:generateContent", map[string]any{
+				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "schema types"}}}},
+				"tools": []any{map[string]any{tc.declarationsKey: []any{map[string]any{
+					"name": "inspect", tc.parameterKey: schema,
+				}}}},
+			}, nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			wire := <-wireBodies
+			declaration := gjson.GetBytes(wire, "request.tools.0."+tc.declarationsKey+".0")
+			got := declaration.Get("parametersJsonSchema")
+			if !got.IsObject() || declaration.Get("parameters").Exists() || declaration.Get("parameters_json_schema").Exists() {
+				t.Fatalf("tool must use only parametersJsonSchema: %s", declaration.Raw)
+			}
+			for path, want := range map[string]string{
+				"type":                       "object",
+				"properties.type.type":       "string",
+				"properties.rows.type":       "array",
+				"properties.rows.items.type": "object",
+				"properties.rows.items.properties.type.type":   "string",
+				"properties.rows.items.properties.count.type":  "integer",
+				"properties.rows.items.properties.ratio.type":  "number",
+				"properties.rows.items.properties.active.type": "boolean",
+			} {
+				if actual := got.Get(path).String(); actual != want {
+					t.Fatalf("schema %s=%q, want %q: %s", path, actual, want, got.Raw)
+				}
+			}
+			for _, path := range []string{"example.type", "example.examples.0.type", "example.examples.0.nested.type"} {
+				if actual := got.Get(path).String(); actual != "STRING" {
+					t.Fatalf("literal %s=%q, want STRING: %s", path, actual, got.Raw)
+				}
+			}
+		})
+	}
+}
+
+func TestProxy_AntigravitySystemInstructionDropsEmptyParts(t *testing.T) {
+	t.Parallel()
+	for _, target := range []string{"gemini-3-flash", "claude-opus-5-5-high"} {
+		for _, key := range []string{"systemInstruction", "system_instruction"} {
+			t.Run(target+"/"+key, func(t *testing.T) {
+				t.Parallel()
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					wire, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read Antigravity request: %v", err)
+					}
+					parts := gjson.GetBytes(wire, "request.systemInstruction.parts").Array()
+					if len(parts) != 3 || !strings.Contains(parts[0].Get("text").String(), "You are Antigravity") ||
+						parts[1].Get("text").String() != "Keep this instruction." || !parts[2].Get("text").Exists() || parts[2].Get("text").String() != "" {
+						t.Errorf("empty system Part survived or nonempty Part changed: %s", wire)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]}}`)
+				}))
+				t.Cleanup(upstream.Close)
+				env := setupProxyTestEnv(t, []testChannel{{
+					name: "antigravity-system-parts", upstreamProtocol: "gemini", models: target,
+					authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-system-parts"),
+					// Body rules run after translation; the finalizer must also clean parts introduced here.
+					customRequestRules: &model.CustomRequestRules{Body: []model.CustomBodyRule{{
+						Action: model.RuleActionOverride, Path: "request.systemInstruction.parts",
+						Value: json.RawMessage(`[{},{"text":"Keep this instruction."},{},{"text":""}]`),
+					}}},
+				}}, map[int]string{0: upstream.URL})
+				response := doProxyRequest(t, env.engine, "/v1beta/models/"+target+":generateContent", map[string]any{
+					key:        map[string]any{"parts": []any{map[string]any{}, map[string]any{"text": "Keep this instruction."}, map[string]any{}, map[string]any{"text": ""}}},
+					"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
+				}, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+				}
+			})
+		}
+	}
+}
+
+func TestProxy_AntigravityClaude55ThinkingLevel(t *testing.T) {
+	t.Parallel()
+	for _, target := range []string{"claude-opus-5-5-high", "claude-sonnet-5-5-high"} {
+		for _, stream := range []bool{false, true} {
+			for _, automatic := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stream=%t/automatic=%t", target, stream, automatic), func(t *testing.T) {
+					t.Parallel()
+					upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						wire, err := io.ReadAll(r.Body)
+						if err != nil {
+							t.Errorf("read Antigravity request: %v", err)
+						}
+						if gjson.GetBytes(wire, "model").String() != target || gjson.GetBytes(wire, "request.generationConfig.thinkingConfig.thinkingLevel").String() != "MEDIUM" {
+							t.Errorf("Claude 5.5 thinking level was lost: %s", wire)
+						}
+						if gjson.GetBytes(wire, "request.generationConfig.thinkingConfig.thinkingBudget").Exists() {
+							t.Errorf("budget overrode the requested thinking level: %s", wire)
+						}
+						response := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking level ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}}`
+						if stream {
+							if r.URL.Path != "/v1internal:streamGenerateContent" {
+								t.Errorf("stream path=%s", r.URL.Path)
+							}
+							w.Header().Set("Content-Type", "text/event-stream")
+							_, _ = fmt.Fprintf(w, "data: %s\n\n", response)
+						} else {
+							if r.URL.Path != "/v1internal:generateContent" {
+								t.Errorf("non-stream path=%s", r.URL.Path)
+							}
+							w.Header().Set("Content-Type", "application/json")
+							_, _ = io.WriteString(w, response)
+						}
+					}))
+					t.Cleanup(upstream.Close)
+					channel := testChannel{name: "claude-55-thinking", upstreamProtocol: "gemini", models: target,
+						authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-claude-55-thinking")}
+					body := map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Explain the scheduler."}}}}}
+					var env *proxyTestEnv
+					if automatic {
+						judge := newReasoningAutoJudge(t, "medium")
+						env = setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{channel}, []string{upstream.URL})
+						editReasoningAuto(env.server, func(cfg *model.ReasoningAutoConfig) { cfg.BusinessModels = []string{target} })
+					} else {
+						env = setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: upstream.URL})
+						body["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingLevel": "medium", "includeThoughts": true}}
+					}
+					action := "generateContent"
+					if stream {
+						action = "streamGenerateContent?alt=sse"
+					}
+					response := doProxyRequest(t, env.engine, "/v1beta/models/"+target+":"+action, body, nil)
+					if response.Code != http.StatusOK {
+						t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+					}
+					payload := response.Body.Bytes()
+					if stream {
+						_, payload = parseSSEEventChunk(payload)
+					}
+					if gjson.GetBytes(payload, "candidates.0.content.parts.0.text").String() != "thinking level ok" {
+						t.Fatalf("response lost content: %s", response.Body.String())
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -4175,11 +6970,8 @@ func TestProxy_AntigravityOAuthSeparatesThreadsAcrossSessionSources(t *testing.T
 				t.Fatalf("thread-scoped Antigravity session IDs=%v", sessionIDs)
 			}
 			for _, providerSessionID := range sessionIDs {
-				if !strings.HasPrefix(providerSessionID, "-") {
-					t.Fatalf("Antigravity sessionId=%q, want negative decimal", providerSessionID)
-				}
-				if _, err := strconv.ParseUint(strings.TrimPrefix(providerSessionID, "-"), 10, 63); err != nil {
-					t.Fatalf("Antigravity sessionId=%q, want negative decimal: %v", providerSessionID, err)
+				if _, err := strconv.ParseInt(providerSessionID, 10, 64); err != nil {
+					t.Fatalf("Antigravity sessionId=%q, want signed int64 decimal: %v", providerSessionID, err)
 				}
 			}
 		})
@@ -4220,84 +7012,136 @@ func TestProxy_AntigravityProviderAdapterNonStreamResponse(t *testing.T) {
 	}
 }
 
-func TestProxy_AntigravityNonStreamMalformedFunctionCall(t *testing.T) {
+/**
+ * @brief 验证 Antigravity 非流响应的空对象与异常终止处理、用量及冷却契约。
+ * @param t 测试上下文
+ */
+func TestProxy_AntigravityNonStreamZeroOutput(t *testing.T) {
 	t.Parallel()
 	for _, adapter := range antigravityProviderAdapterCases() {
-		for _, test := range []struct {
-			name       string
-			candidates string
-			fallback   bool
-		}{
-			{name: "without-parts", candidates: `[{"finishReason":"MALFORMED_FUNCTION_CALL"}]`},
-			{name: "with-text", candidates: `[{"content":{"role":"model","parts":[{"text":"not a successful answer"}]},"finishReason":"MALFORMED_FUNCTION_CALL"}]`},
-			{name: "later-candidate", candidates: `[{"content":{"role":"model","parts":[{"text":"not a successful answer"}]},"finishReason":"STOP"},{"finishReason":"MALFORMED_FUNCTION_CALL"}]`},
-			{name: "channel-fallback", candidates: `[{"finishReason":"MALFORMED_FUNCTION_CALL"}]`, fallback: true},
-		} {
-			t.Run(adapter.name+"/"+test.name, func(t *testing.T) {
-				t.Parallel()
-				var primaryHits, fallbackHits atomic.Int64
-				primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					primaryHits.Add(1)
-					if r.URL.Path != "/v1internal:generateContent" {
-						t.Errorf("non-stream URL=%s", r.URL.Path)
-					}
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, `{"response":{"candidates":`+test.candidates+`,"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":5,"totalTokenCount":14},"modelVersion":"gemini-3-flash"}}`)
-				}))
-				fallback := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					fallbackHits.Add(1)
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"fallback answer"}]},"finishReason":"STOP"}]}}`)
-				}))
-				channels := []testChannel{{
-					name: "antigravity-malformed", upstreamProtocol: "gemini", models: "gemini-3-flash,gemini-other", priority: 100,
-					authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-malformed"),
-				}}
-				if test.fallback {
-					channels = append(channels, testChannel{
-						name: "antigravity-fallback", upstreamProtocol: "gemini", models: "gemini-3-flash", priority: 10,
-						authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-malformed-fallback"),
-					})
+		t.Run(adapter.name, func(t *testing.T) {
+			t.Parallel()
+			testAntigravityNonStreamZeroOutput(t, adapter)
+		})
+	}
+}
+
+/**
+ * @brief 同一协议的场景复用服务，每次按独立渠道核对异步日志和冷却。
+ * @param t 协议子测试。
+ * @param adapter 客户端请求和回复格式。
+ */
+func testAntigravityNonStreamZeroOutput(t *testing.T, adapter antigravityProviderAdapterCase) {
+	env := setupProxyTestEnv(t, nil, nil)
+	const abnormalMessage = "Gemini response finished with MALFORMED_FUNCTION_CALL"
+	const emptyMessage = "Antigravity returned an empty response object"
+	const usage = `"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":5,"totalTokenCount":14},"modelVersion":"gemini-3-flash"`
+	for _, test := range []struct {
+		name         string
+		payload      string
+		text         string
+		errorMessage string
+		fallback     bool
+		hasUsage     bool
+	}{
+		{name: "without-parts", payload: `{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],` + usage + "}", errorMessage: abnormalMessage, hasUsage: true},
+		{name: "with-text", payload: `{"candidates":[{"content":{"role":"model","parts":[{"text":"not a successful answer"}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],` + usage + "}", text: "not a successful answer", hasUsage: true},
+		{name: "later-candidate", payload: `{"candidates":[{"content":{"role":"model","parts":[{"text":"not a successful answer"}]},"finishReason":"STOP"},{"finishReason":"MALFORMED_FUNCTION_CALL"}],` + usage + "}", text: "not a successful answer", hasUsage: true},
+		{name: "channel-fallback", payload: `{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],` + usage + "}", errorMessage: abnormalMessage, fallback: true, hasUsage: true},
+		{name: "empty-object", payload: "{}", errorMessage: emptyMessage},
+		{name: "empty-object-fallback", payload: "{ \t\r\n }", errorMessage: emptyMessage, fallback: true},
+		{name: "usage-only", payload: "{" + usage + "}", hasUsage: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var primaryHits, fallbackHits atomic.Int64
+			primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				primaryHits.Add(1)
+				if r.URL.Path != "/v1internal:generateContent" {
+					t.Errorf("non-stream URL=%s", r.URL.Path)
 				}
-				env := setupProxyTestEnv(t, channels, map[int]string{0: primary.URL, 1: fallback.URL})
-				response := doProxyRequest(t, env.engine, adapter.path, adapter.body, nil)
-				if test.fallback {
-					if response.Code != http.StatusOK || gjson.Get(response.Body.String(), adapter.nonStreamTextPath).String() != "fallback answer" {
-						t.Fatalf("fallback status=%d body=%s", response.Code, response.Body.String())
-					}
-				} else if response.Code != http.StatusBadGateway || gjson.Get(response.Body.String(), "error.code").String() != "malformed_function_call" {
-					t.Fatalf("status=%d body=%s, want structured 502", response.Code, response.Body.String())
-				}
-				var wantFallbackHits int64
-				if test.fallback {
-					wantFallbackHits = 1
-				}
-				if primaryHits.Load() != 1 || fallbackHits.Load() != wantFallbackHits {
-					t.Fatalf("primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
-				}
-				entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
-					return entry.StatusCode == http.StatusBadGateway && entry.ChannelID > 0
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"response":`+test.payload+`}`)
+			}))
+			fallback := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fallbackHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"fallback answer"}]},"finishReason":"STOP"}]}}`)
+			}))
+			channels := []testChannel{{
+				name: "antigravity-malformed", upstreamProtocol: "gemini", models: "gemini-3-flash,gemini-other", priority: 100,
+				authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-malformed"),
+			}}
+			if test.fallback {
+				channels = append(channels, testChannel{
+					name: "antigravity-fallback", upstreamProtocol: "gemini", models: "gemini-3-flash", priority: 10,
+					authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-malformed-fallback"),
 				})
-				if entry.Cost != 0 || entry.InputTokens != 9 || entry.OutputTokens != 5 || !strings.Contains(entry.Message, "MALFORMED_FUNCTION_CALL") {
-					t.Fatalf("failed generation log=%+v, want usage preserved and no charge", entry)
+			}
+			ids := env.scenarioChannels(t, channels, map[int]string{0: primary.URL, 1: fallback.URL})
+			response := doProxyRequest(t, env.engine, adapter.path, adapter.body, nil)
+			switch {
+			case test.fallback:
+				if response.Code != http.StatusOK || gjson.Get(response.Body.String(), adapter.nonStreamTextPath).String() != "fallback answer" {
+					t.Fatalf("fallback status=%d body=%s", response.Code, response.Body.String())
 				}
-				ctx := context.Background()
-				cooldowns, err := env.store.GetAllModelCooldowns(ctx)
-				if err != nil {
-					t.Fatal(err)
+			case test.errorMessage != "":
+				if response.Code != http.StatusBadGateway ||
+					gjson.Get(response.Body.String(), "error.code").String() != "gemini_zero_output" ||
+					gjson.Get(response.Body.String(), "error.message").String() != test.errorMessage {
+					t.Fatalf("status=%d body=%s, want structured 502: %q", response.Code, response.Body, test.errorMessage)
 				}
-				if until := cooldowns[entry.ChannelID]["gemini-3-flash"]; !until.After(time.Now()) || len(cooldowns[entry.ChannelID]) != 1 {
-					t.Fatalf("model cooldowns=%v, want only failed model", cooldowns[entry.ChannelID])
+			default:
+				if response.Code != http.StatusOK || gjson.Get(response.Body.String(), adapter.nonStreamTextPath).String() != test.text {
+					t.Fatalf("output status=%d body=%s, want text=%q", response.Code, response.Body, test.text)
 				}
-				stored, err := env.store.GetConfig(ctx, entry.ChannelID)
-				if err != nil {
-					t.Fatal(err)
+			}
+			var wantFallbackHits int64
+			if test.fallback {
+				wantFallbackHits = 1
+			}
+			if primaryHits.Load() != 1 || fallbackHits.Load() != wantFallbackHits {
+				t.Fatalf("primary=%d fallback=%d", primaryHits.Load(), fallbackHits.Load())
+			}
+			entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
+				wantStatus := http.StatusOK
+				if test.errorMessage != "" {
+					wantStatus = http.StatusBadGateway
 				}
-				if time.Unix(stored.CooldownUntil, 0).After(time.Now()) {
-					t.Fatalf("channel unexpectedly cooled until %d", stored.CooldownUntil)
-				}
+				return entry.StatusCode == wantStatus && entry.ChannelID == ids[0]
 			})
-		}
+			if entry == nil {
+				t.Fatal("missing primary generation log")
+			}
+			wantInput, wantOutput := 0, 0
+			if test.hasUsage {
+				wantInput, wantOutput = 9, 5
+			}
+			if entry.InputTokens != wantInput || entry.OutputTokens != wantOutput {
+				t.Fatalf("generation log=%+v, want usage preserved", entry)
+			}
+			if test.errorMessage != "" && (entry.Cost != 0 || !strings.Contains(entry.Message, test.errorMessage)) {
+				t.Fatalf("failed generation log=%+v, want usage preserved and no charge", entry)
+			}
+			ctx := context.Background()
+			cooldowns, err := env.store.GetAllModelCooldowns(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.errorMessage == "" {
+				if len(cooldowns[entry.ChannelID]) != 0 {
+					t.Fatalf("partial output unexpectedly cooled models: %v", cooldowns[entry.ChannelID])
+				}
+			} else if until := cooldowns[entry.ChannelID]["gemini-3-flash"]; !until.After(time.Now()) || len(cooldowns[entry.ChannelID]) != 1 {
+				t.Fatalf("model cooldowns=%v, want only failed model", cooldowns[entry.ChannelID])
+			}
+			stored, err := env.store.GetConfig(ctx, entry.ChannelID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if time.Unix(stored.CooldownUntil, 0).After(time.Now()) {
+				t.Fatalf("channel unexpectedly cooled until %d", stored.CooldownUntil)
+			}
+		})
 	}
 }
 
@@ -4342,7 +7186,7 @@ func TestProxy_AntigravityProviderAdapterStreamResponse(t *testing.T) {
 					t.Errorf("Antigravity stream client used URL %s?%s", r.URL.Path, r.URL.RawQuery)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, `data: {"response":{"responseId":"gravity-stream","candidates":[{"content":{"role":"model","parts":[{"text":"provider stream"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5},"modelVersion":"gemini-3-flash"}}`+"\n\n")
+				_, _ = io.WriteString(w, "data: {\"response\":{}}\n\n"+`data: {"response":{"responseId":"gravity-stream","candidates":[{"content":{"role":"model","parts":[{"text":"provider stream"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5},"modelVersion":"gemini-3-flash"}}`+"\n\n")
 			}))
 			t.Cleanup(upstream.Close)
 
@@ -4364,7 +7208,7 @@ func TestProxy_AntigravityProviderAdapterStreamResponse(t *testing.T) {
 
 			found := false
 			complete := testCase.name != "Claude"
-			for _, block := range strings.Split(response.Body.String(), "\n\n") {
+			for block := range strings.SplitSeq(response.Body.String(), "\n\n") {
 				event, data := parseSSEEventChunk([]byte(block))
 				if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 					continue
@@ -4387,6 +7231,74 @@ func TestProxy_AntigravityProviderAdapterStreamResponse(t *testing.T) {
 			}
 			if !complete {
 				t.Fatalf("translated Claude stream missing message_stop: %s", response.Body.String())
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Antigravity 工具续片在 Chat 客户端拼成一次调用，尚未收全的参数不能成为成功终态。
+ * @param t 测试上下文
+ */
+func TestProxy_AntigravityChatToolContinuation(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"complete", "truncated"} {
+		t.Run(name, func(t *testing.T) {
+			complete := name == "complete"
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				frames := []string{
+					`{"candidates":[{"content":{"parts":[{"text":"Looking up"}]}}]}`,
+					`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call-1","name":"lookup","willContinue":true,"partialArgs":[{"jsonPath":"$.city","stringValue":"Tok","willContinue":true}]}}]}}]}`,
+				}
+				if complete {
+					frames = append(frames, `{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call-1","willContinue":false,"partialArgs":[{"jsonPath":"$.city","stringValue":"yo"}]}}]}}]}`)
+				}
+				frames = append(frames, `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}`)
+				for _, frame := range frames {
+					_, _ = fmt.Fprintf(w, "data: {\"response\":%s}\n\n", frame)
+				}
+			}))
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "antigravity", upstreamProtocol: "gemini", models: "gemini-3-flash",
+				authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-lookup"),
+			}}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "gemini-3-flash", "stream": true, "messages": []map[string]string{{"role": "user", "content": "look up city"}},
+			}, nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("HTTP %d: %s", response.Code, response.Body)
+			}
+			var arguments strings.Builder
+			var starts, finishes, failures int
+			for block := range strings.SplitSeq(response.Body.String(), "\n\n") {
+				_, data := parseSSEEventChunk([]byte(block))
+				choice := gjson.GetBytes(data, "choices.0")
+				for _, call := range choice.Get("delta.tool_calls").Array() {
+					if call.Get("index").Raw != "0" {
+						t.Fatalf("unexpected tool index in %s", data)
+					}
+					if call.Get("id").String() == "call-1" && call.Get("function.name").String() == "lookup" {
+						starts++
+					}
+					arguments.WriteString(call.Get("function.arguments").String())
+				}
+				if choice.Get("finish_reason").String() != "" {
+					if choice.Get("finish_reason").String() != "tool_calls" {
+						t.Fatalf("unexpected finish reason in %s", data)
+					}
+					finishes++
+				}
+				if gjson.GetBytes(data, "error").Exists() {
+					failures++
+				}
+			}
+			if complete {
+				if starts != 1 || finishes != 1 || failures != 0 || !gjson.Valid(arguments.String()) || gjson.Get(arguments.String(), "city").String() != "Tokyo" {
+					t.Fatalf("invalid completed call: %s", response.Body)
+				}
+			} else if finishes != 0 || failures != 1 {
+				t.Fatalf("unfinished tool call should end in a single client error: %s", response.Body)
 			}
 		})
 	}
@@ -4480,7 +7392,7 @@ func TestProxy_AntigravityStreamErrorFrames(t *testing.T) {
 
 				var texts []string
 				var errorEvents int
-				for _, block := range strings.Split(response.Body.String(), "\n\n") {
+				for block := range strings.SplitSeq(response.Body.String(), "\n\n") {
 					event, data := parseSSEEventChunk([]byte(block))
 					if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 						continue
@@ -4732,6 +7644,299 @@ func TestProxy_AntigravityOAuthRejectsSignatureWithoutRewritingHistory(t *testin
 	}
 }
 
+/**
+ * @brief 验证 Antigravity 明确拒绝历史 thinking 签名时省略全部历史 thinking 并仅重试一次
+ * @param t 测试上下文
+ */
+func TestProxy_AntigravityOAuthRetriesRejectedThinkingSignature(t *testing.T) {
+	t.Parallel()
+	const rejection = "{\"error\":{\"code\":400,\"message\":\"messages.1.content.28: Invalid `signature` in `thinking` block\",\"status\":\"INVALID_ARGUMENT\"}}"
+	const success = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"retry ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}}`
+	cases := []struct {
+		name         string
+		streaming    bool
+		httpError    bool
+		thoughts     int
+		sameTurn     bool
+		soleThought  bool
+		structured   bool
+		nestedError  bool
+		rejectRetry  bool
+		committed    bool
+		wantAttempts int
+		wantStatus   int
+	}{
+		{name: "HTTP rejection", thoughts: 1, nestedError: true, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "SSE rejection before commit", streaming: true, thoughts: 1, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "sole thinking turn", thoughts: 1, soleThought: true, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "Claude 5.5 structured output", thoughts: 1, structured: true, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "HTTP rejection persists", thoughts: 2, rejectRetry: true, wantAttempts: 2, wantStatus: http.StatusBadRequest},
+		{name: "SSE rejection persists", streaming: true, thoughts: 2, rejectRetry: true, wantAttempts: 2, wantStatus: http.StatusBadRequest},
+		{name: "multiple thinking turns", thoughts: 2, nestedError: true, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "multiple thinking parts in one turn", thoughts: 2, sameTurn: true, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "multiple thinking with sole thinking turn", thoughts: 2, soleThought: true, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "streaming HTTP rejection with multiple thinking", streaming: true, httpError: true, thoughts: 2, nestedError: true, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "SSE rejection with multiple thinking", streaming: true, thoughts: 2, wantAttempts: 2, wantStatus: http.StatusOK},
+		{name: "no thinking history", wantAttempts: 1, wantStatus: http.StatusBadRequest},
+		{name: "SSE rejection after commit", streaming: true, thoughts: 2, committed: true, wantAttempts: 1, wantStatus: http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			targetModel := "claude-sonnet-4-6"
+			settings := map[string]string(nil)
+			if tc.structured {
+				targetModel = "claude-opus-5-5-high"
+				settings = map[string]string{"antigravity_sensitive_words": `["answer"]`}
+			}
+			var mu sync.Mutex
+			var bodies [][]byte
+			var paths []string
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read upstream request: %v", err)
+					return
+				}
+				mu.Lock()
+				bodies = append(bodies, body)
+				paths = append(paths, r.URL.RequestURI())
+				attempt := len(bodies)
+				mu.Unlock()
+				if tc.streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				if attempt == 1 || tc.rejectRetry {
+					errorBody := rejection
+					if tc.nestedError {
+						message, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{
+							"type": "invalid_request_error", "message": gjson.Get(rejection, "error.message").String(),
+						}})
+						body, _ := json.Marshal(map[string]any{"error": map[string]any{"code": 400, "message": string(message), "status": "INVALID_ARGUMENT"}})
+						errorBody = string(body)
+					}
+					if tc.streaming && !tc.httpError {
+						if tc.committed {
+							_, _ = io.WriteString(w, "data: "+`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}}`+"\n\n")
+							w.(http.Flusher).Flush()
+						}
+						_, _ = io.WriteString(w, "data: "+errorBody+"\n\n")
+					} else {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, errorBody)
+					}
+					return
+				}
+				if tc.streaming {
+					_, _ = io.WriteString(w, "data: "+success+"\n\n")
+				} else {
+					_, _ = io.WriteString(w, success)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			env := setupProxyTestEnvWithSettings(t, []testChannel{{
+				name: "rejected-thinking-signature", upstreamProtocol: "gemini", models: targetModel, priority: 100,
+				authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-rejected-thinking"),
+			}}, map[int]string{0: upstream.URL}, settings)
+			assistantContent := []any{map[string]any{"type": "text", "text": "before the tool call"}}
+			signature := antigravityProxyClaudeThoughtSignature(targetModel)
+			if tc.thoughts > 0 && !tc.soleThought {
+				assistantContent = append(assistantContent, map[string]any{"type": "thinking", "thinking": "inspect the file", "signature": signature})
+			}
+			if tc.sameTurn {
+				assistantContent = append(assistantContent,
+					map[string]any{"type": "text", "text": "between the thinking blocks"},
+					map[string]any{"type": "thinking", "thinking": "inspect another detail", "signature": signature})
+			}
+			assistantContent = append(assistantContent, map[string]any{
+				"type": "tool_use", "id": "toolu_lookup", "name": "lookup", "input": map[string]any{"path": "/tmp/file"},
+			})
+			followupContent := []any{map[string]any{"type": "text", "text": "after the tool result"}}
+			if tc.thoughts > 1 && !tc.sameTurn {
+				followupContent = append(followupContent, map[string]any{"type": "thinking", "thinking": "inspect the result", "signature": signature})
+			}
+			messages := []any{map[string]any{"role": "user", "content": "review the file"}}
+			if tc.soleThought {
+				messages = append(messages,
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "thinking", "thinking": "inspect the file", "signature": signature}}},
+					map[string]any{"role": "user", "content": "use the tool"})
+			}
+			messages = append(messages,
+				map[string]any{"role": "assistant", "content": assistantContent},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "toolu_lookup", "content": "file contents"},
+				}},
+				map[string]any{"role": "assistant", "content": followupContent},
+				map[string]any{"role": "user", "content": "continue the review"})
+			path := "/v1/messages"
+			request := map[string]any{
+				"model": targetModel, "max_tokens": 128, "stream": tc.streaming,
+				"thinking": map[string]any{"type": "adaptive"},
+				"messages": messages,
+				"tools": []any{map[string]any{
+					"name": "lookup", "description": "read a file",
+					"input_schema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}},
+				}},
+			}
+			var schema map[string]any
+			if tc.structured {
+				path = "/v1beta/models/" + targetModel + ":generateContent"
+				schema = map[string]any{"type": "object", "properties": map[string]any{"answer": map[string]any{"type": "string"}}, "required": []any{"answer"}, "additionalProperties": false}
+				request = map[string]any{
+					"contents": []any{
+						map[string]any{"role": "user", "parts": []any{map[string]any{"text": "review the file"}}},
+						map[string]any{"role": "model", "parts": []any{
+							map[string]any{"text": "before the tool call"},
+							map[string]any{"thought": true, "text": "inspect the file", "thoughtSignature": signature},
+							map[string]any{"functionCall": map[string]any{"name": "lookup", "args": map[string]any{"path": "/tmp/file"}}},
+						}},
+						map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "lookup", "response": map[string]any{"result": "file contents"}}}}},
+						map[string]any{"role": "model", "parts": []any{map[string]any{"text": "after the tool result"}}},
+						map[string]any{"role": "user", "parts": []any{map[string]any{"text": "continue the review"}}},
+					},
+					"tools":      []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "lookup", "parameters": map[string]any{"type": "object"}}}}},
+					"toolConfig": map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY", "allowedFunctionNames": []any{"lookup"}}},
+					"generationConfig": map[string]any{
+						"thinkingConfig":   map[string]any{"includeThoughts": true, "thinkingLevel": "high"},
+						"responseMimeType": "application/json", "responseSchema": schema,
+					},
+				}
+			}
+			response := doProxyRequest(t, env.engine, path, request, nil)
+			if response.Code != tc.wantStatus {
+				t.Fatalf("status=%d, want %d: %s", response.Code, tc.wantStatus, response.Body.String())
+			}
+			mu.Lock()
+			sent := slices.Clone(bodies)
+			sentPaths := slices.Clone(paths)
+			mu.Unlock()
+			if len(sent) != tc.wantAttempts {
+				t.Fatalf("upstream attempts=%d, want %d", len(sent), tc.wantAttempts)
+			}
+			wantPath := "/v1internal:generateContent"
+			if tc.streaming {
+				wantPath = "/v1internal:streamGenerateContent?alt=sse"
+			}
+			for _, sentPath := range sentPaths {
+				if sentPath != wantPath {
+					t.Fatalf("upstream path=%q, want %q", sentPath, wantPath)
+				}
+			}
+			var first map[string]any
+			if err := json.Unmarshal(sent[0], &first); err != nil {
+				t.Fatalf("decode first upstream request: %v", err)
+			}
+			firstRequest := first["request"].(map[string]any)
+			thoughts, calls, results := 0, 0, 0
+			var retainedContents []any
+			for _, rawContent := range firstRequest["contents"].([]any) {
+				content := rawContent.(map[string]any)
+				parts := content["parts"].([]any)
+				retained := make([]any, 0, len(parts))
+				for _, rawPart := range parts {
+					part := rawPart.(map[string]any)
+					if part["thought"] == true {
+						thoughts++
+						thoughtSignature, _ := part["thoughtSignature"].(string)
+						if content["role"] != "model" || thoughtSignature == "" {
+							t.Fatalf("fixture did not send signed model thinking: %+v", content)
+						}
+						continue
+					}
+					if part["functionCall"] != nil {
+						calls++
+					}
+					if part["functionResponse"] != nil {
+						results++
+					}
+					retained = append(retained, rawPart)
+				}
+				content["parts"] = retained
+				if len(retained) > 0 {
+					retainedContents = append(retainedContents, rawContent)
+				}
+			}
+			firstRequest["contents"] = retainedContents
+			if thoughts != tc.thoughts || calls != 1 || results != 1 {
+				t.Fatalf("wire fixture thoughts=%d calls=%d results=%d, want %d/1/1", thoughts, calls, results, tc.thoughts)
+			}
+			if !gjson.GetBytes(sent[0], "request.generationConfig.thinkingConfig").Exists() {
+				t.Fatal("fixture did not retain thinking settings on the wire")
+			}
+			if tc.structured {
+				if got := gjson.GetBytes(sent[0], "request.toolConfig.functionCallingConfig.mode").String(); got != "AUTO" {
+					t.Fatalf("Claude 5.5 tool mode=%q, want AUTO", got)
+				}
+				parts := gjson.GetBytes(sent[0], "request.systemInstruction.parts").Array()
+				prompt := parts[len(parts)-1].Get("text").String()
+				start := strings.IndexByte(prompt, '{')
+				if start < 0 {
+					t.Fatalf("structured output prompt has no schema: %q", prompt)
+				}
+				var promptSchema map[string]any
+				if err := json.NewDecoder(strings.NewReader(prompt[start:])).Decode(&promptSchema); err != nil {
+					t.Fatalf("decode structured output prompt schema: %v", err)
+				}
+				if !reflect.DeepEqual(promptSchema, schema) {
+					t.Fatalf("structured output schema changed: got=%v want=%v", promptSchema, schema)
+				}
+			}
+			if len(sent) == 2 {
+				var second map[string]any
+				if err := json.Unmarshal(sent[1], &second); err != nil {
+					t.Fatalf("decode retry upstream request: %v", err)
+				}
+				if !reflect.DeepEqual(firstRequest, second["request"]) {
+					t.Fatalf("retry changed fields beyond the rejected thinking: first=%s second=%s", sent[0], sent[1])
+				}
+			}
+			if response.Code == http.StatusOK {
+				wantText := "retry ok"
+				if tc.committed {
+					wantText = "partial"
+				}
+				text := gjson.GetBytes(response.Body.Bytes(), "content.0.text").String()
+				if tc.structured {
+					text = gjson.GetBytes(response.Body.Bytes(), "candidates.0.content.parts.0.text").String()
+				}
+				if tc.streaming {
+					var output strings.Builder
+					for block := range strings.SplitSeq(response.Body.String(), "\n\n") {
+						_, data := parseSSEEventChunk([]byte(block))
+						if len(data) == 0 {
+							continue
+						}
+						if !gjson.ValidBytes(data) {
+							t.Fatalf("invalid SSE JSON payload: %q", data)
+						}
+						if gjson.GetBytes(data, "type").String() == "content_block_delta" {
+							output.WriteString(gjson.GetBytes(data, "delta.text").String())
+						}
+					}
+					text = output.String()
+				}
+				if text != wantText {
+					t.Fatalf("response text=%q, want %q: %s", text, wantText, response.Body.String())
+				}
+			}
+			if len(sent) == 2 && !tc.rejectRetry {
+				assertNoProxyCooldowns(t, env)
+				entry := waitForProxyLog(t, env, targetModel)
+				if entry.StatusCode != http.StatusOK || !strings.Contains(entry.Message, "[strip_antigravity_invalid_thinking_signature]") {
+					t.Fatalf("success log status=%d message=%q", entry.StatusCode, entry.Message)
+				}
+				logs, err := env.store.ListLogs(context.Background(), time.Now().Add(-time.Minute), 20, 0,
+					&model.LogFilter{LogSource: model.LogSourceProxy})
+				if err != nil || len(logs) != 1 {
+					t.Fatalf("proxy logs=%d err=%v, want only final success", len(logs), err)
+				}
+			}
+		})
+	}
+}
+
 func TestProxy_AntigravityOAuthSanitizesClaudeSignatureHistoryBeforeForward(t *testing.T) {
 	t.Parallel()
 	var attempts atomic.Int32
@@ -4789,8 +7994,9 @@ func TestProxy_AntigravityOAuthSanitizesClaudeSignatureHistoryBeforeForward(t *t
 func TestProxy_AntigravityOAuthClampsAnthropicThinkingLevelOnWire(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		effort string
-		want   string
+		effort    string
+		want      string
+		directive string
 	}{
 		{effort: "minimal", want: "low"},
 		{effort: "xhigh", want: "high"},
@@ -4798,19 +8004,26 @@ func TestProxy_AntigravityOAuthClampsAnthropicThinkingLevelOnWire(t *testing.T) 
 		{effort: "low", want: "low"},
 		{effort: "medium", want: "medium"},
 		{effort: "high", want: "high"},
+		{effort: "medium", directive: "high", want: "high"},
+		{effort: "medium", directive: "none", want: ""},
 	}
 	for _, tt := range tests {
-		t.Run(tt.effort, func(t *testing.T) {
+		t.Run(tt.effort+tt.directive, func(t *testing.T) {
 			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				wireBody, err := io.ReadAll(r.Body)
 				if err != nil {
 					t.Fatalf("read Antigravity wire body: %v", err)
 				}
-				if got := gjson.GetBytes(wireBody, "request.generationConfig.thinkingConfig.thinkingLevel").String(); got != tt.want {
-					t.Errorf("Antigravity thinkingLevel=%q, want %s; body=%s", got, tt.want, wireBody)
+				if got := gjson.GetBytes(wireBody, "request.generationConfig.thinkingConfig.thinkingLevel").String(); got != strings.ToUpper(tt.want) {
+					t.Errorf("Antigravity thinkingLevel=%q, want %s; body=%s", got, strings.ToUpper(tt.want), wireBody)
 				}
 				if !gjson.GetBytes(wireBody, "request.generationConfig.thinkingConfig.includeThoughts").Bool() {
 					t.Errorf("Antigravity includeThoughts=false; body=%s", wireBody)
+				}
+				if tt.directive == "none" {
+					if budget := gjson.GetBytes(wireBody, "request.generationConfig.thinkingConfig.thinkingBudget"); budget.Type != gjson.Number || budget.Int() != 0 {
+						t.Errorf("none directive did not disable Antigravity thinking: %s", wireBody)
+					}
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"gravity thinking ok"}]},"finishReason":"STOP"}]}}`)
@@ -4822,9 +8035,13 @@ func TestProxy_AntigravityOAuthClampsAnthropicThinkingLevelOnWire(t *testing.T) 
 				authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-thinking"),
 			}}, map[int]string{0: upstream.URL})
 
+			messages := []any{map[string]any{"role": "user", "content": "think"}}
+			if tt.directive != "" {
+				messages = append(messages, map[string]any{"role": "system", "content": "think harder", "output_config": map[string]any{"effort": tt.directive}})
+			}
 			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
 				"model": "gemini-3.1-pro-low", "max_tokens": 100,
-				"messages":      []any{map[string]any{"role": "user", "content": "think"}},
+				"messages":      messages,
 				"thinking":      map[string]any{"type": "adaptive"},
 				"output_config": map[string]any{"effort": tt.effort},
 			}, nil)
@@ -4925,104 +8142,62 @@ func TestProxy_AntigravityOAuthBaseURLFallbackConditions(t *testing.T) {
 	}
 }
 
-func TestProxy_AntigravityOAuthUsesDefaultBaseURLFallbackOrder(t *testing.T) {
+/**
+ * @brief 验证内置地址只请求 daily，保留限流和容量错误，避免沙箱拒绝覆盖原始错误。
+ * @param t 测试生命周期。
+ */
+func TestProxy_AntigravityOAuthDefaultEndpointKeepsDailyError(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name          string
-		requestPath   string
-		upstreamPath  string
-		upstreamQuery string
-		streaming     bool
+	for _, tc := range []struct {
+		name, urls, action, body string
+		status                   int
 	}{
-		{name: "non-stream", requestPath: "/v1beta/models/claude-sonnet-4-6:generateContent", upstreamPath: "/v1internal:generateContent"},
-		{name: "stream", requestPath: "/v1beta/models/claude-sonnet-4-6:streamGenerateContent?alt=sse", upstreamPath: "/v1internal:streamGenerateContent", upstreamQuery: "alt=sse", streaming: true},
-	}
-
-	for _, tc := range tests {
+		{"stream rate limit", antigravityDailyBaseURL, "streamGenerateContent?alt=sse", `{"error":{"code":429,"message":"rate limited"}}`, http.StatusTooManyRequests},
+		{"legacy capacity", antigravityDailyBaseURL + "\n" + antigravityProdBaseURL, "generateContent", `{"error":{"code":503,"message":"No capacity available for model claude-sonnet-4-6 on the server"}}`, http.StatusServiceUnavailable},
+		{"legacy sandbox", antigravitySandboxDailyBaseURL, "generateContent", `{"error":{"code":404,"message":"model not found"}}`, http.StatusNotFound},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-
-			var mu sync.Mutex
-			requestBaseURLs := make([]string, 0, 2)
 			env := setupProxyTestEnv(t, []testChannel{{
-				name: "antigravity-default-fallback-" + tc.name, upstreamProtocol: "gemini", models: "claude-sonnet-4-6", priority: 100,
-				authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-default-fallback"),
-			}}, map[int]string{0: antigravityDailyBaseURL + "\n" + antigravityProdBaseURL})
-			env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-				if req.URL.Path != tc.upstreamPath || req.URL.RawQuery != tc.upstreamQuery {
-					t.Errorf("Antigravity %s fallback URL = %s?%s", tc.name, req.URL.Path, req.URL.RawQuery)
+				name: "antigravity-default", upstreamProtocol: "gemini", models: "claude-sonnet-4-6",
+				authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-default"),
+			}}, map[int]string{0: tc.urls})
+			var calls atomic.Int32
+			env.server.antigravityClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				status, body := tc.status, tc.body
+				header := http.Header{"Content-Type": []string{"application/json"}}
+				if req.URL.String() != antigravityDailyBaseURL+"/v1internal:"+tc.action {
+					t.Errorf("unexpected upstream URL %s", req.URL)
+					status, body = http.StatusForbidden, "<html>Sandbox Service Lockdown</html>"
+					header.Set("Content-Type", "text/html")
+					header.Set("X-Uberproxy-Code", "4065")
 				}
-				baseURL := req.URL.Scheme + "://" + req.URL.Host
-				mu.Lock()
-				requestBaseURLs = append(requestBaseURLs, baseURL)
-				mu.Unlock()
-				status := http.StatusOK
-				contentType := "application/json"
-				body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"sandbox ok"}]},"finishReason":"STOP"}]}}`
-				if tc.streaming {
-					contentType = "text/event-stream"
-					body = "data: " + body + "\n\n"
-				}
-				switch baseURL {
-				case antigravityDailyBaseURL:
-					status = http.StatusServiceUnavailable
-					contentType = "application/json"
-					body = `{"error":{"code":503,"message":"No capacity available for model claude-sonnet-4-6 on the server"}}`
-				case antigravitySandboxDailyBaseURLForTest:
-				case antigravityProdBaseURL:
-					t.Errorf("production Antigravity URL was called: %s", baseURL)
-				default:
-					t.Errorf("unexpected Antigravity base URL: %s", baseURL)
-				}
-				return &http.Response{
-					StatusCode: status,
-					Header:     http.Header{"Content-Type": []string{contentType}},
-					Body:       io.NopCloser(strings.NewReader(body)),
-					Request:    req,
-				}, nil
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
-			env.server.antigravityClient = env.server.client
-
-			response := doProxyRequest(t, env.engine, tc.requestPath, map[string]any{
+			response := doProxyRequest(t, env.engine, "/v1beta/models/claude-sonnet-4-6:"+tc.action, map[string]any{
 				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
 			}, nil)
-			if response.Code != http.StatusOK {
-				t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
-			}
-			if tc.streaming {
-				found := false
-				for _, block := range strings.Split(response.Body.String(), "\n\n") {
-					_, data := parseSSEEventChunk([]byte(block))
-					if gjson.ValidBytes(data) && gjson.GetBytes(data, "candidates.0.content.parts.0.text").String() == "sandbox ok" {
-						found = true
-					}
-				}
-				if !found {
-					t.Fatalf("stream response missing sandbox payload: %s", response.Body.String())
-				}
-			} else if got := gjson.Get(response.Body.String(), "candidates.0.content.parts.0.text").String(); got != "sandbox ok" {
-				t.Fatalf("non-stream response text=%q body=%s", got, response.Body.String())
-			}
-
-			want := []string{antigravityDailyBaseURL, antigravitySandboxDailyBaseURLForTest}
-			mu.Lock()
-			got := append([]string(nil), requestBaseURLs...)
-			mu.Unlock()
-			if !slices.Equal(got, want) {
-				t.Fatalf("Antigravity %s base URL order=%v, want %v", tc.name, got, want)
+			if response.Code != tc.status || calls.Load() != 1 {
+				t.Fatalf("status=%d calls=%d, want %d after one call: %s", response.Code, calls.Load(), tc.status, response.Body.String())
 			}
 		})
 	}
 }
 
+/**
+ * @brief 多地址渠道跳过手动禁用的 URL，仅记录最终成功请求。
+ * @param t 测试生命周期。
+ */
 func TestProxy_AntigravityOAuthSkipsDisabledURLAndLogsOnlyFinalSuccess(t *testing.T) {
 	t.Parallel()
+	const relay = "https://relay.example.com"
 	var mu sync.Mutex
 	requestBaseURLs := make([]string, 0, 2)
 	env := setupProxyTestEnv(t, []testChannel{{
 		name: "antigravity-disabled-fallback", upstreamProtocol: "gemini", models: "gemini-3.6-flash-high", priority: 100,
 		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-disabled-fallback"),
-	}}, map[int]string{0: antigravityDailyBaseURL + "\n" + antigravityProdBaseURL})
+	}}, map[int]string{0: antigravityDailyBaseURL + "\n" + relay})
 
 	configs, err := env.store.ListConfigs(context.Background())
 	if err != nil || len(configs) != 1 {
@@ -5036,14 +8211,7 @@ func TestProxy_AntigravityOAuthSkipsDisabledURLAndLogsOnlyFinalSuccess(t *testin
 		mu.Unlock()
 
 		status := http.StatusOK
-		body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"sandbox ok"}]},"finishReason":"STOP"}]}}`
-		switch baseURL {
-		case antigravitySandboxDailyBaseURLForTest:
-		case antigravityDailyBaseURL, antigravityProdBaseURL:
-			t.Errorf("disabled Antigravity URL was called: %s", baseURL)
-		default:
-			t.Errorf("unexpected Antigravity base URL: %s", baseURL)
-		}
+		body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"relay ok"}]},"finishReason":"STOP"}]}}`
 		return &http.Response{
 			StatusCode: status,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -5056,14 +8224,14 @@ func TestProxy_AntigravityOAuthSkipsDisabledURLAndLogsOnlyFinalSuccess(t *testin
 	response := doProxyRequest(t, env.engine, "/v1beta/models/gemini-3.6-flash-high:generateContent", map[string]any{
 		"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
 	}, nil)
-	if response.Code != http.StatusOK || gjson.Get(response.Body.String(), "candidates.0.content.parts.0.text").String() != "sandbox ok" {
+	if response.Code != http.StatusOK || gjson.Get(response.Body.String(), "candidates.0.content.parts.0.text").String() != "relay ok" {
 		t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
 	}
 
 	mu.Lock()
 	gotURLs := append([]string(nil), requestBaseURLs...)
 	mu.Unlock()
-	wantURLs := []string{antigravitySandboxDailyBaseURLForTest}
+	wantURLs := []string{relay}
 	if !slices.Equal(gotURLs, wantURLs) {
 		t.Fatalf("Antigravity base URLs=%v, want disabled URL skipped: %v", gotURLs, wantURLs)
 	}
@@ -5114,6 +8282,10 @@ func TestProxy_AntigravityOAuthDoesNotCallDisabledOnlyURL(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 自定义地址发生容量不足后可回退，成功时清除模型冷却并只写一次日志。
+ * @param t 测试生命周期。
+ */
 func TestProxy_AntigravityOAuthCapacityRetrySuccessWritesOneLog(t *testing.T) {
 	t.Parallel()
 
@@ -5122,7 +8294,7 @@ func TestProxy_AntigravityOAuthCapacityRetrySuccessWritesOneLog(t *testing.T) {
 	env := setupProxyTestEnv(t, []testChannel{{
 		name: "antigravity-capacity-retry", upstreamProtocol: "gemini", models: "claude-sonnet-4-6", priority: 100,
 		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-capacity-retry"),
-	}}, map[int]string{0: antigravityProdBaseURL})
+	}}, map[int]string{0: "https://first.example.com\nhttps://second.example.com"})
 	env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		status := http.StatusOK
 		body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"retry ok"}]},"finishReason":"STOP"}]}}`
@@ -5201,6 +8373,10 @@ func TestProxy_AntigravityOAuthCapacityRetrySuccessWritesOneLog(t *testing.T) {
 	}
 }
 
+/**
+ * @brief RPM 拦截自定义地址回退时保留首个上游错误的日志。
+ * @param t 测试生命周期。
+ */
 func TestProxy_AntigravityOAuthCapacityRetryBlockedBeforeNextRequestPreservesLog(t *testing.T) {
 	t.Parallel()
 
@@ -5208,7 +8384,7 @@ func TestProxy_AntigravityOAuthCapacityRetryBlockedBeforeNextRequestPreservesLog
 	env := setupProxyTestEnv(t, []testChannel{{
 		name: "antigravity-capacity-rpm", upstreamProtocol: "gemini", models: "claude-sonnet-4-6", priority: 100,
 		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-capacity-rpm"),
-	}}, map[int]string{0: antigravityDailyBaseURL + "\n" + antigravityProdBaseURL})
+	}}, map[int]string{0: "https://first.example.com\nhttps://second.example.com"})
 	env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		body := `{"error":{"code":503,"message":"No capacity available for model claude-sonnet-4-6 on the server","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"error_number":"2010","model":"claude-sonnet-4-6"}}]}}`
@@ -5257,12 +8433,15 @@ func TestProxy_AntigravityOAuthCapacityRetryBlockedBeforeNextRequestPreservesLog
 	}
 }
 
-func TestProxy_AntigravityOAuthModelCapacityExhaustionBecomes429AfterDefaultBaseURLs(t *testing.T) {
+/**
+ * @brief 旧生产地址按 daily 单次请求，结构化容量错误触发模型冷却和 429。
+ * @param t 测试生命周期。
+ */
+func TestProxy_AntigravityOAuthModelCapacityExhaustionBecomes429OnDaily(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex
-	requestBaseURLs := make([]string, 0, antigravityModelCapacityAttempts)
-	requestTimes := make([]time.Time, 0, antigravityModelCapacityAttempts)
+	var requestBaseURLs []string
 	env := setupProxyTestEnv(t, []testChannel{{
 		name: "antigravity-capacity", upstreamProtocol: "gemini", models: "claude-opus-4-6-thinking", priority: 100,
 		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-capacity"),
@@ -5270,7 +8449,6 @@ func TestProxy_AntigravityOAuthModelCapacityExhaustionBecomes429AfterDefaultBase
 	env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		mu.Lock()
 		requestBaseURLs = append(requestBaseURLs, req.URL.Scheme+"://"+req.URL.Host)
-		requestTimes = append(requestTimes, time.Now())
 		mu.Unlock()
 		body := `{"error":{"code":503,"message":"No capacity available for model claude-opus-4-6-thinking on the server","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"error_number":"2010","model":"claude-opus-4-6-thinking"}}]}}`
 		return &http.Response{
@@ -5291,16 +8469,10 @@ func TestProxy_AntigravityOAuthModelCapacityExhaustionBecomes429AfterDefaultBase
 
 	mu.Lock()
 	gotURLs := append([]string(nil), requestBaseURLs...)
-	gotTimes := append([]time.Time(nil), requestTimes...)
 	mu.Unlock()
-	wantURLs := []string{antigravityDailyBaseURL, antigravitySandboxDailyBaseURLForTest}
+	wantURLs := []string{antigravityDailyBaseURL}
 	if !slices.Equal(gotURLs, wantURLs) {
 		t.Fatalf("Antigravity capacity attempts=%v, want %v", gotURLs, wantURLs)
-	}
-	for i := 1; i < len(gotTimes); i++ {
-		if delay := gotTimes[i].Sub(gotTimes[i-1]); delay < antigravityBaseURLFallbackDelay {
-			t.Fatalf("Antigravity fallback delay[%d]=%v, want >= %v", i, delay, antigravityBaseURLFallbackDelay)
-		}
 	}
 
 	configs, err := env.store.ListConfigs(context.Background())
@@ -5378,47 +8550,48 @@ func TestProxy_AntigravityOAuthSingleURLModelCapacityExhaustionBecomes429(t *tes
 
 func TestProxy_AntigravityOAuthCapacityCountResetsAfterDifferentError(t *testing.T) {
 	t.Parallel()
-
-	baseURLs := []string{
-		"https://capacity-1.test",
-		"https://not-found.test",
-		"https://capacity-2.test",
-		"https://capacity-3.test",
-		"https://ordinary-503.test",
-	}
-	var calls atomic.Int32
-	env := setupProxyTestEnv(t, []testChannel{{
-		name: "antigravity-capacity-reset", upstreamProtocol: "gemini", models: "claude-opus-4-6-thinking", priority: 100,
-		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-capacity-reset"),
-	}}, map[int]string{0: strings.Join(baseURLs, "\n")})
-	env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		call := calls.Add(1)
-		status := http.StatusServiceUnavailable
-		body := `{"error":{"code":503,"message":"No capacity available for model claude-opus-4-6-thinking on the server","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"error_number":"2010","model":"claude-opus-4-6-thinking"}}]}}`
-		if call == 2 {
-			status = http.StatusNotFound
-			body = `{"error":{"code":404,"message":"not found"}}`
-		} else if call == int32(len(baseURLs)) {
-			body = `{"error":{"code":503,"message":"service unavailable"}}`
+	synctest.Test(t, func(t *testing.T) {
+		baseURLs := []string{
+			"https://capacity-1.test",
+			"https://not-found.test",
+			"https://capacity-2.test",
+			"https://capacity-3.test",
+			"https://ordinary-503.test",
 		}
-		return &http.Response{
-			StatusCode: status,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Request:    req,
-		}, nil
-	})}
-	env.server.antigravityClient = env.server.client
+		var calls atomic.Int32
+		env := setupProxyTestEnv(t, []testChannel{{
+			name: "antigravity-capacity-reset", upstreamProtocol: "gemini", models: "claude-opus-4-6-thinking", priority: 100,
+			authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-capacity-reset"),
+		}}, map[int]string{0: strings.Join(baseURLs, "\n")})
+		env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			call := calls.Add(1)
+			status := http.StatusServiceUnavailable
+			body := `{"error":{"code":503,"message":"No capacity available for model claude-opus-4-6-thinking on the server","status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"error_number":"2010","model":"claude-opus-4-6-thinking"}}]}}`
+			if call == 2 {
+				status = http.StatusNotFound
+				body = `{"error":{"code":404,"message":"not found"}}`
+			} else if call == int32(len(baseURLs)) {
+				body = `{"error":{"code":503,"message":"service unavailable"}}`
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		})}
+		env.server.antigravityClient = env.server.client
 
-	response := doProxyRequest(t, env.engine, "/v1beta/models/claude-opus-4-6-thinking:generateContent", map[string]any{
-		"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
-	}, nil)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status=%d, want 503 after interrupted capacity sequence; body=%s", response.Code, response.Body.String())
-	}
-	if got := calls.Load(); got != int32(len(baseURLs)) {
-		t.Fatalf("attempts=%d, want %d", got, len(baseURLs))
-	}
+		response := doProxyRequest(t, env.engine, "/v1beta/models/claude-opus-4-6-thinking:generateContent", map[string]any{
+			"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
+		}, nil)
+		if response.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d, want 503 after interrupted capacity sequence; body=%s", response.Code, response.Body.String())
+		}
+		if got := calls.Load(); got != int32(len(baseURLs)) {
+			t.Fatalf("attempts=%d, want %d", got, len(baseURLs))
+		}
+	})
 }
 
 func TestProxy_AntigravityOAuthUnwrapsStreamingGeminiResponse(t *testing.T) {
@@ -5451,8 +8624,132 @@ func TestProxy_AntigravityOAuthUnwrapsStreamingGeminiResponse(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证项目查询和开户限流均冷却凭证，而模型请求尚未发出。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityProjectDiscoveryRetryAfter(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		endpoint         string
+		projectRecovered bool
+	}{
+		{name: "loadCodeAssist", endpoint: "loadCodeAssist"},
+		{name: "onboardUser", endpoint: "onboardUser"},
+		{name: "token", endpoint: "token"},
+		{name: "project recovered during discovery", endpoint: "loadCodeAssist", projectRecovered: true},
+		{name: "project recovered during token refresh", endpoint: "token", projectRecovered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const baseURL = "https://antigravity.test"
+			recovered := antigravityProxyTestCredential(t, "project-test")
+			credential := string(setJSONValue([]byte(recovered), "project_id", ""))
+			retryAt := time.Now().Add(5 * time.Minute).UTC().Truncate(time.Second)
+			wantUntil := retryAt
+			if tc.projectRecovered && tc.endpoint != "token" {
+				wantUntil = time.Time{}
+			}
+			var attempted atomic.Int32
+			var recoverProject func(context.Context) error
+			client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, ":"+tc.endpoint) || tc.endpoint == "token" && r.URL.Path == "/token" {
+					attempted.Add(1)
+					if tc.projectRecovered {
+						if err := recoverProject(r.Context()); err != nil {
+							return nil, err
+						}
+					}
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Retry-After": {retryAt.Format(http.TimeFormat)}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"status":"RESOURCE_EXHAUSTED"}}`)),
+						Request:    r,
+					}, nil
+				}
+				if tc.endpoint == "onboardUser" && strings.HasSuffix(r.URL.Path, ":loadCodeAssist") {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+						Request:    r,
+					}, nil
+				}
+				if tc.endpoint == "token" && strings.HasSuffix(r.URL.Path, ":loadCodeAssist") {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"status":"UNAUTHENTICATED"}}`)),
+						Request:    r,
+					}, nil
+				}
+				t.Errorf("unexpected Antigravity request: %s", r.URL.Path)
+				return nil, errors.New("unexpected request")
+			})}
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "project-discovery", upstreamProtocol: "gemini", models: "gemini-3-flash",
+				authType: model.AuthTypeAntigravityOAuth, oauthCredential: credential,
+			}}, map[int]string{0: baseURL})
+			if tc.projectRecovered {
+				recoverProject = func(ctx context.Context) error {
+					configs, err := env.store.ListConfigs(ctx)
+					if err != nil {
+						return err
+					}
+					if len(configs) != 1 {
+						return fmt.Errorf("reload project credential: got %d channels", len(configs))
+					}
+					cfg := configs[0]
+					updated, err := env.store.CompareAndSwapOAuthCredential(ctx, cfg.ID, cfg.GetAuthType(), cfg.OAuthCredential, recovered)
+					if err != nil {
+						return err
+					}
+					if !updated {
+						return errors.New("project credential changed unexpectedly")
+					}
+					return nil
+				}
+			}
+			service := antigravityauth.NewService(client)
+			service.DailyAPIBaseURL = baseURL
+			service.TokenURL = baseURL + "/token"
+			env.server.antigravityCredentials.service = service
+			env.server.antigravityCredentials.clientFor = func(*model.Config) *http.Client { return client }
+			env.server.antigravityClient = client
+			response := doProxyRequest(t, env.engine, "/v1beta/models/gemini-3-flash:generateContent", map[string]any{
+				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
+			}, nil)
+			if response.Code != http.StatusServiceUnavailable || attempted.Load() != 1 {
+				t.Fatalf("status=%d %s calls=%d body=%s", response.Code, tc.endpoint, attempted.Load(), response.Body)
+			}
+			configs, err := env.store.ListConfigs(t.Context())
+			if err != nil || len(configs) != 1 || !configs[0].Enabled {
+				t.Fatalf("ListConfigs = %#v, %v; expected one enabled channel", configs, err)
+			}
+			cooldowns, err := env.store.GetAllChannelCooldowns(t.Context())
+			if err != nil || !cooldowns[configs[0].ID].Equal(wantUntil) {
+				t.Fatalf("channel cooldowns=%v err=%v, want %v", cooldowns, err, wantUntil)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证普通 HTTP 401 与非流式 2xx 内嵌 401 都会刷新凭据并重试。
+ * @param t 测试上下文。
+ */
 func TestProxy_AntigravityOAuthRefreshesAfterUnauthorized(t *testing.T) {
 	t.Parallel()
+	t.Run("HTTP 401", func(t *testing.T) { testAntigravityOAuthRefreshAfterUnauthorized(t, http.StatusUnauthorized) })
+	t.Run("HTTP 200 with error", func(t *testing.T) { testAntigravityOAuthRefreshAfterUnauthorized(t, http.StatusOK) })
+}
+
+/**
+ * @brief 通过实际代理请求检查拒绝后使用更新的令牌发送推理请求。
+ * @param t 测试上下文。
+ * @param status 第一次推理的传输 HTTP 状态。
+ */
+func testAntigravityOAuthRefreshAfterUnauthorized(t *testing.T, status int) {
+	t.Helper()
 	var upstreamAttempts atomic.Int32
 	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempt := upstreamAttempts.Add(1)
@@ -5461,7 +8758,7 @@ func TestProxy_AntigravityOAuthRefreshesAfterUnauthorized(t *testing.T) {
 				t.Errorf("first Authorization = %q", got)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
+			w.WriteHeader(status)
 			_, _ = io.WriteString(w, `{"error":{"code":401,"message":"expired"}}`)
 			return
 		}
@@ -5524,6 +8821,43 @@ func TestProxy_AntigravityOAuthRefreshesAfterUnauthorized(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 HTTP 200 中的 Antigravity TOS 拒绝只停用失败账号，并切换到可用账号。
+ * @param t 测试上下文。
+ */
+func TestProxy_AntigravityInBandTOSViolation(t *testing.T) {
+	t.Parallel()
+	primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Account suspended","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`)
+	}))
+	backup := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"backup account"}]},"finishReason":"STOP"}]}}`)
+	}))
+	const modelName = "gemini-3-flash"
+	backupCredential := setJSONValue([]byte(antigravityProxyTestCredential(t, "at-tos-backup")), "refresh_token", "rt-tos-backup")
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "tos-primary", upstreamProtocol: "gemini", models: modelName, priority: 100, authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-tos-primary")},
+		{name: "tos-backup", upstreamProtocol: "gemini", models: modelName, priority: 10, authType: model.AuthTypeAntigravityOAuth, oauthCredential: string(backupCredential)},
+	}, map[int]string{0: primary.URL, 1: backup.URL})
+	res := doProxyRequest(t, env.engine, "/v1beta/models/"+modelName+":generateContent", map[string]any{
+		"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
+	}, nil)
+	if res.Code != http.StatusOK || gjson.GetBytes(res.Body.Bytes(), "candidates.0.content.parts.0.text").String() != "backup account" {
+		t.Fatalf("response=%d body=%s", res.Code, res.Body.String())
+	}
+	configs, err := env.store.ListConfigs(t.Context())
+	if err != nil || len(configs) != 2 {
+		t.Fatalf("ListConfigs=%v, err=%v", configs, err)
+	}
+	for _, cfg := range configs {
+		if cfg.Enabled != (cfg.Name == "tos-backup") || cfg.CooldownUntil != 0 {
+			t.Fatalf("%s enabled=%t, cooldown=%d", cfg.Name, cfg.Enabled, cfg.CooldownUntil)
+		}
+	}
+}
+
 func TestProxy_CodexOAuthChannelRefreshes401AndReassemblesNonStream(t *testing.T) {
 	t.Parallel()
 	var upstreamAttempts atomic.Int32
@@ -5564,12 +8898,12 @@ func TestProxy_CodexOAuthChannelRefreshes401AndReassemblesNonStream(t *testing.T
 		w.Header().Set("X-Codex-Primary-Reset-At", "1786851417")
 		w.Header().Set("X-Codex-Secondary-Used-Percent", "0")
 		w.Header().Set("X-Codex-Secondary-Window-Minutes", "0")
-		w.Header().Set("X-Codex-Bengalfox-Limit-Name", "GPT-5.3-Codex-Spark")
-		w.Header().Set("X-Codex-Bengalfox-Primary-Used-Percent", "0")
-		w.Header().Set("X-Codex-Bengalfox-Primary-Window-Minutes", "10080")
-		w.Header().Set("X-Codex-Bengalfox-Primary-Reset-At", "1786876398000")
-		w.Header().Set("X-Codex-Bengalfox-Secondary-Used-Percent", "0")
-		w.Header().Set("X-Codex-Bengalfox-Secondary-Window-Minutes", "0")
+		w.Header().Set("X-Codex-Reserve-Limit-Name", "gpt-reserve")
+		w.Header().Set("X-Codex-Reserve-Primary-Used-Percent", "0")
+		w.Header().Set("X-Codex-Reserve-Primary-Window-Minutes", "10080")
+		w.Header().Set("X-Codex-Reserve-Primary-Reset-At", "1786876398000")
+		w.Header().Set("X-Codex-Reserve-Secondary-Used-Percent", "0")
+		w.Header().Set("X-Codex-Reserve-Secondary-Window-Minutes", "0")
 		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp-oauth","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}`+"\n\n")
 	}))
 	defer upstream.Close()
@@ -5615,7 +8949,7 @@ func TestProxy_CodexOAuthChannelRefreshes401AndReassemblesNonStream(t *testing.T
 	windows := persistedCredential.PassiveUsage.Windows
 	if windows[0].LimitName != "codex" || windows[0].UsedPercent != 6 ||
 		windows[0].LimitWindowSeconds != 7*24*60*60 || windows[0].ResetAt != 1786851417 ||
-		windows[1].LimitName != "GPT-5.3-Codex-Spark" || windows[1].UsedPercent != 0 ||
+		windows[1].LimitName != "gpt-reserve" || windows[1].UsedPercent != 0 ||
 		windows[1].LimitWindowSeconds != 7*24*60*60 || windows[1].ResetAt != 1786876398 {
 		t.Fatalf("persisted Codex quota windows = %#v", windows)
 	}
@@ -5633,7 +8967,7 @@ func TestProxy_CodexOAuthChannelRefreshes401AndReassemblesNonStream(t *testing.T
 func TestProxy_CodexFastModeBillsByRateCard(t *testing.T) {
 	t.Parallel()
 	const modelName = "gpt-6-astra"
-	standard := util.CalculateStandardCostBreakdownWithPrice(modelName, "", util.OpenAIRateCardAPI, nil, 1000, 100, 0, 0, 0).Total
+	standard := util.CalculateStandardCostBreakdownWithPrice(modelName, "", util.OpenAIRateCardAPI, time.Time{}, nil, 1000, 100, 0, 0, 0, 0, 0).Total
 	for _, tc := range []struct {
 		name       string
 		authType   string
@@ -5702,10 +9036,10 @@ func TestProxy_CodexOAuthQuotaMergesIndependentResponseGroups(t *testing.T) {
 		w.Header().Set("X-Codex-Primary-Window-Minutes", "10080")
 		w.Header().Set("X-Codex-Primary-Reset-At", "1786851417")
 		if call == 1 {
-			w.Header().Set("X-Codex-Bengalfox-Limit-Name", "GPT-5.3-Codex-Spark")
-			w.Header().Set("X-Codex-Bengalfox-Primary-Used-Percent", "25")
-			w.Header().Set("X-Codex-Bengalfox-Primary-Window-Minutes", "10080")
-			w.Header().Set("X-Codex-Bengalfox-Primary-Reset-At", "1786876398")
+			w.Header().Set("X-Codex-Reserve-Limit-Name", "gpt-reserve")
+			w.Header().Set("X-Codex-Reserve-Primary-Used-Percent", "25")
+			w.Header().Set("X-Codex-Reserve-Primary-Window-Minutes", "10080")
+			w.Header().Set("X-Codex-Reserve-Primary-Reset-At", "1786876398")
 		}
 		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp-quota","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`+"\n\n")
 	}))
@@ -5733,7 +9067,7 @@ func TestProxy_CodexOAuthQuotaMergesIndependentResponseGroups(t *testing.T) {
 		t.Fatalf("merged Codex quota = (%#v, %v)", persisted, err)
 	}
 	if persisted.PassiveUsage.Windows[0].UsedPercent != 7 ||
-		persisted.PassiveUsage.Windows[1].LimitName != "GPT-5.3-Codex-Spark" ||
+		persisted.PassiveUsage.Windows[1].LimitName != "gpt-reserve" ||
 		persisted.PassiveUsage.Windows[1].UsedPercent != 25 {
 		t.Fatalf("independent quota groups were overwritten: %#v", persisted.PassiveUsage.Windows)
 	}
@@ -5918,7 +9252,7 @@ func TestProxy_CodexOAuthImage25Snapshots(t *testing.T) {
 					continue
 				}
 				completed := false
-				for _, block := range strings.Split(response.Body.String(), "\n\n") {
+				for block := range strings.SplitSeq(response.Body.String(), "\n\n") {
 					_, data := parseSSEEventChunk([]byte(block + "\n\n"))
 					if gjson.GetBytes(data, "type").String() == "image_generation.completed" {
 						completed = gjson.GetBytes(data, "b64_json").String() == "aW1hZ2U="
@@ -5932,10 +9266,17 @@ func TestProxy_CodexOAuthImage25Snapshots(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 Codex OAuth 的 Image 2.5/2.6 原生生成、编辑与用量计费
+ * @param t 测试上下文
+ */
 func TestProxy_CodexOAuthImage25Direct(t *testing.T) {
 	t.Parallel()
 
-	for _, imageModel := range []string{"gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"} {
+	for _, imageModel := range []string{
+		"gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+		"gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+	} {
 		for _, endpoint := range []string{"generations", "edits"} {
 			for _, stream := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/stream=%t", imageModel, endpoint, stream), func(t *testing.T) {
@@ -6004,7 +9345,7 @@ func TestProxy_CodexOAuthImage25Direct(t *testing.T) {
 					if entry.StatusCode != http.StatusOK || entry.InputTokens != 3 || entry.OutputTokens != 5 {
 						t.Fatalf("image log: %+v", entry)
 					}
-					if imageModel != "gpt-image-2.5" && !floatEquals(entry.Cost, 0.000174) {
+					if imageModel != "gpt-image-2.5" && imageModel != "gpt-image-2.6" && !floatEquals(entry.Cost, 0.000174) {
 						t.Fatalf("image cost=%g, want 0.000174", entry.Cost)
 					}
 				})
@@ -6570,15 +9911,17 @@ func TestProxy_XAIResponsesClientToolsRoundTrip(t *testing.T) {
 func TestProxy_XAIOAuthRefreshReplayBoundary(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name          string
-		status        int
-		body          string
-		wantRefresh   bool
-		lateRejection bool
+		name            string
+		status          int
+		body            string
+		wantRefresh     bool
+		lateRejection   bool
+		replayRejection bool
 	}{
 		{name: "unauthorized", status: http.StatusUnauthorized, body: `{"error":{"type":"authentication_error","code":"invalid_token"}}`, wantRefresh: true},
 		{name: "late unauthorized after another refresh", status: http.StatusUnauthorized, body: `{"error":{"type":"authentication_error","code":"invalid_token"}}`, wantRefresh: true, lateRejection: true},
 		{name: "structured bad credential", status: http.StatusForbidden, body: `{"code":"invalid_token"}`, wantRefresh: true},
+		{name: "structured bad credential from replaced replay", status: http.StatusForbidden, body: `{"code":"invalid_token"}`, wantRefresh: true, replayRejection: true},
 		{name: "ordinary forbidden", status: http.StatusForbidden, body: `{"error":{"message":"forbidden"}}`},
 		{name: "entitlement forbidden", status: http.StatusForbidden, body: `{"code":"subscription_required"}`},
 		{name: "quota", status: http.StatusTooManyRequests, body: `{"code":"quota_exceeded"}`},
@@ -6589,6 +9932,7 @@ func TestProxy_XAIOAuthRefreshReplayBoundary(t *testing.T) {
 			var upstreamAttempts atomic.Int32
 			var firstExecutionID string
 			var refreshBeforeRejection func(context.Context) error
+			var replaceReplayCredential func(context.Context) error
 			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				attempt := upstreamAttempts.Add(1)
 				wantToken := "xai-old"
@@ -6611,7 +9955,11 @@ func TestProxy_XAIOAuthRefreshReplayBoundary(t *testing.T) {
 				} else if executionID != firstExecutionID {
 					t.Errorf("retry execution identity changed: first=%q retry=%q", firstExecutionID, executionID)
 				}
-				if tt.wantRefresh && attempt == 2 {
+				if tt.replayRejection && attempt == 2 {
+					if err := replaceReplayCredential(r.Context()); err != nil {
+						t.Errorf("replace replay credential: %v", err)
+					}
+				} else if tt.wantRefresh && attempt == 2 {
 					w.Header().Set("Content-Type", "text/event-stream")
 					_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp-refreshed","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`+"\n\n")
 					return
@@ -6662,6 +10010,21 @@ func TestProxy_XAIOAuthRefreshReplayBoundary(t *testing.T) {
 				_, err := env.server.xaiCredentials.credentialAfterUnauthorized(ctx, configs[0], "xai-old")
 				return err
 			}
+			replacement := mustXAICredentialJSON(t, &xaiauth.Credential{
+				Type: xaiauth.ChannelType, AuthKind: "oauth", AccessToken: "xai-replacement", RefreshToken: "replacement-grant",
+				Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+			replaceReplayCredential = func(ctx context.Context) error {
+				cfg, err := env.store.GetConfig(ctx, configs[0].ID)
+				if err != nil {
+					return err
+				}
+				updated, err := env.store.CompareAndSwapOAuthCredential(ctx, cfg.ID, cfg.AuthType, cfg.OAuthCredential, replacement)
+				if err == nil && !updated {
+					return errors.New("could not replace the xAI replay credential")
+				}
+				return err
+			}
 
 			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
 				"model": "grok-4.5", "stream": false, "input": "hello",
@@ -6671,7 +10034,15 @@ func TestProxy_XAIOAuthRefreshReplayBoundary(t *testing.T) {
 			if tt.wantRefresh {
 				wantAttempts = 2
 				wantRefreshes = 1
-				if response.Code != http.StatusOK || gjson.Get(response.Body.String(), "id").String() != "resp-refreshed" {
+				if tt.replayRejection {
+					if response.Code != http.StatusForbidden || gjson.GetBytes(response.Body.Bytes(), "code").String() != "invalid_token" {
+						t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
+					}
+					cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+					if err != nil || !cooldowns[configs[0].ID].IsZero() {
+						t.Fatalf("replacement credential was cooled: cooldowns=%v err=%v", cooldowns, err)
+					}
+				} else if response.Code != http.StatusOK || gjson.Get(response.Body.String(), "id").String() != "resp-refreshed" {
 					t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
 				}
 			}
@@ -6685,6 +10056,10 @@ func TestProxy_XAIOAuthRefreshReplayBoundary(t *testing.T) {
 	}
 }
 
+/**
+ * @brief Verifies fallback to a usable bearer and distinguishes terminal Antigravity revocation from ambiguous refusal.
+ * @param t Test context.
+ */
 func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -6735,12 +10110,27 @@ func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		for _, rejectAccessToken := range []bool{false, true} {
-			outcome := "existing access token succeeds"
-			if rejectAccessToken {
-				outcome = "existing access token rejected"
+		env := setupProxyTestEnv(t, nil, nil)
+		for index, outcome := range []struct {
+			name                string
+			rejectAccessToken   bool
+			refreshStatus       int
+			deleteDuringRefresh bool
+			ambiguousGrant      bool
+		}{
+			{name: "existing access token succeeds", refreshStatus: http.StatusBadRequest},
+			{name: "existing access token rejected", refreshStatus: http.StatusBadRequest, rejectAccessToken: true},
+			{name: "existing access token rejected with ambiguous grant", refreshStatus: http.StatusBadRequest, rejectAccessToken: true, ambiguousGrant: true},
+			{name: "transient refresh failure", refreshStatus: http.StatusBadGateway},
+			{name: "rate limited with usable access token", refreshStatus: http.StatusTooManyRequests},
+			{name: "rate limited with rejected access token", refreshStatus: http.StatusTooManyRequests, rejectAccessToken: true},
+			{name: "channel deleted during failed refresh", refreshStatus: http.StatusBadGateway, deleteDuringRefresh: true},
+			{name: "channel deleted during successful refresh", refreshStatus: http.StatusOK, deleteDuringRefresh: true},
+		} {
+			if outcome.ambiguousGrant && tt.authType != model.AuthTypeAntigravityOAuth {
+				continue
 			}
-			t.Run(tt.name+"/"+outcome, func(t *testing.T) {
+			t.Run(tt.name+"/"+outcome.name, func(t *testing.T) {
 				const accessToken = "stale-access-token"
 				var upstreamAttempts atomic.Int32
 				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -6749,7 +10139,7 @@ func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 						t.Errorf("Authorization = %q", got)
 					}
 					w.Header().Set("Content-Type", tt.successType)
-					if rejectAccessToken {
+					if outcome.rejectAccessToken {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(http.StatusUnauthorized)
 						_, _ = io.WriteString(w, tt.rejectedBody)
@@ -6763,19 +10153,59 @@ func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 				if tt.xaiBaseURL {
 					upstreamURL += "/v1"
 				}
-				env := setupProxyTestEnv(t, []testChannel{{
+				credentialJSON := expiredProxyOAuthCredential(t, tt.authType, accessToken)
+				if tt.authType == model.AuthTypeCodexOAuth {
+					// A terminally rejected Codex grant can retain only an unexpired
+					// access token. Keep this case inside the early refresh window.
+					credential, err := codexauth.ParseCredential([]byte(credentialJSON))
+					if err != nil {
+						t.Fatal(err)
+					}
+					// 刷新记录按 grant 持久化，删除渠道后仍在各场景间生效。
+					credential.RefreshToken += "-" + strconv.Itoa(index)
+					credential.Expired = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+					credentialJSON, err = credential.JSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				env.scenarioChannels(t, []testChannel{{
 					name: tt.name + "-refresh-failure", upstreamProtocol: tt.upstreamProtocol,
 					models: tt.model, priority: 100, authType: tt.authType,
-					oauthCredential: expiredProxyOAuthCredential(t, tt.authType, accessToken),
+					oauthCredential: credentialJSON,
 				}}, map[int]string{0: upstreamURL})
+				configs, err := env.store.ListConfigs(t.Context())
+				if err != nil || len(configs) != 1 {
+					t.Fatalf("ListConfigs = %#v, %v", configs, err)
+				}
+				channelID := configs[0].ID
 
 				var refreshAttempts atomic.Int32
 				refreshClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 					refreshAttempts.Add(1)
+					if outcome.deleteDuringRefresh {
+						if deleted, err := env.server.deleteChannelByID(req.Context(), channelID); err != nil || !deleted {
+							t.Errorf("delete refreshing channel = %v, %v", deleted, err)
+						}
+					}
+					body := `{"error":"invalid_grant"}`
+					if tt.authType == model.AuthTypeAntigravityOAuth && !outcome.ambiguousGrant {
+						body = `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`
+					}
+					header := http.Header{"Content-Type": {"application/json"}}
+					switch outcome.refreshStatus {
+					case http.StatusBadGateway:
+						body = `{"error":"temporarily_unavailable"}`
+					case http.StatusTooManyRequests:
+						body = `{"error":"temporarily_unavailable"}`
+						header.Set("Retry-After", "333")
+					case http.StatusOK:
+						body = `{"access_token":"at-new","refresh_token":"rt-new","expires_in":604800}`
+					}
 					return &http.Response{
-						StatusCode: http.StatusBadRequest,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+						StatusCode: outcome.refreshStatus,
+						Header:     header,
+						Body:       io.NopCloser(strings.NewReader(body)),
 						Request:    req,
 					}, nil
 				})}
@@ -6806,11 +10236,23 @@ func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 				if got := refreshAttempts.Load(); got != 1 {
 					t.Fatalf("refresh attempts=%d, want 1", got)
 				}
+				if outcome.deleteDuringRefresh {
+					if got := upstreamAttempts.Load(); got != 0 {
+						t.Fatalf("upstream attempts for deleted channel=%d, want 0", got)
+					}
+					if response.Code != http.StatusServiceUnavailable {
+						t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+					}
+					if _, err := env.store.GetConfig(t.Context(), channelID); !errors.Is(err, model.ErrChannelNotFound) {
+						t.Fatalf("GetConfig after delete = %v, want missing channel", err)
+					}
+					return
+				}
 				if got := upstreamAttempts.Load(); got != 1 {
 					t.Fatalf("upstream attempts=%d, want 1", got)
 				}
 
-				configs, err := env.store.ListConfigs(context.Background())
+				configs, err = env.store.ListConfigs(context.Background())
 				if err != nil || len(configs) != 1 {
 					t.Fatalf("ListConfigs = %#v, %v", configs, err)
 				}
@@ -6819,7 +10261,7 @@ func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 					t.Fatalf("GetAllChannelCooldowns: %v", err)
 				}
 				until, cooling := cooldowns[configs[0].ID]
-				if !rejectAccessToken {
+				if !outcome.rejectAccessToken {
 					if response.Code != http.StatusOK {
 						t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 					}
@@ -6834,7 +10276,13 @@ func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 				if response.Code != http.StatusUnauthorized {
 					t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 				}
-				if tt.authType == model.AuthTypeCodexOAuth || tt.authType == model.AuthTypeAntigravityOAuth ||
+				if outcome.refreshStatus == http.StatusTooManyRequests {
+					if !configs[0].Enabled || !cooling || until.Before(startedAt.Add(333*time.Second)) || until.After(time.Now().Add(334*time.Second)) {
+						t.Fatalf("rate-limited refresh left enabled=%v cooldown=%v, want about 333s", configs[0].Enabled, until)
+					}
+					return
+				}
+				if tt.authType == model.AuthTypeCodexOAuth || tt.authType == model.AuthTypeAntigravityOAuth && !outcome.ambiguousGrant ||
 					tt.authType == model.AuthTypeAnthropicOAuth {
 					if configs[0].Enabled {
 						t.Fatal("terminally rejected credential left channel enabled")
@@ -6859,6 +10307,117 @@ func TestProxy_OAuthRefreshFailureChecksExistingAccessToken(t *testing.T) {
 				}
 				if until.Before(startedAt.Add(24*time.Hour-time.Minute)) || until.After(time.Now().Add(24*time.Hour+time.Minute)) {
 					t.Fatalf("cooldown until=%s, want about 24 hours", until)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 真实令牌接口的限流与服务端错误按有效 Retry-After 冷却，认证拒绝保留原语义。
+ * @param t 测试上下文。
+ */
+func TestProxy_OAuthRefreshRetryAfterAccioQoderCursor(t *testing.T) {
+	t.Parallel()
+	for _, authType := range []string{model.AuthTypeAccioOAuth, model.AuthTypeQoderOAuth, model.AuthTypeCursorOAuth} {
+		for _, tt := range []struct {
+			name       string
+			status     int
+			retryAfter string
+			wait       time.Duration
+		}{
+			{name: "rate limit seconds", status: http.StatusTooManyRequests, retryAfter: "75", wait: 75 * time.Second},
+			{name: "service unavailable date", status: http.StatusServiceUnavailable, wait: 90 * time.Second},
+			{name: "missing hint", status: http.StatusTooManyRequests, wait: 24 * time.Hour},
+			{name: "past hint", status: http.StatusServiceUnavailable, retryAfter: "Thu, 01 Jan 1970 00:00:00 GMT", wait: 24 * time.Hour},
+			{name: "credential rejection", status: http.StatusUnauthorized, retryAfter: "75", wait: 24 * time.Hour},
+			{name: "Accio business rejection", status: http.StatusOK, retryAfter: "75", wait: 24 * time.Hour},
+		} {
+			if tt.status == http.StatusOK && authType != model.AuthTypeAccioOAuth {
+				continue
+			}
+			t.Run(authType+"/"+tt.name, func(t *testing.T) {
+				var credentialJSON, modelName, upstreamURL string
+				var err error
+				switch authType {
+				case model.AuthTypeAccioOAuth:
+					credentialJSON = accioTestCredential(t, "cn", "at-before-refresh")
+					modelName = "accio-test"
+					upstreamURL = "https://phoenix-gw.alibaba.com/v1/chat/completions"
+				case model.AuthTypeQoderOAuth:
+					credentialJSON = qoderIntegrationJSON(t, qoderIntegrationCredential(t, "cn", "at-before-refresh"))
+					modelName = "QwenTest"
+					upstreamURL = "https://gateway.qoder.com.cn/v1/chat/completions"
+				case model.AuthTypeCursorOAuth:
+					credentialJSON, err = (&cursorauth.Credential{APIKey: "test-cursor-key", AccessToken: "at-before-refresh"}).JSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+					modelName = "grok-4.6"
+					upstreamURL = "https://unused.invalid"
+				}
+				env := setupProxyTestEnv(t, []testChannel{{name: "refresh", authType: authType, oauthCredential: credentialJSON, models: modelName, upstreamProtocol: "openai"}}, map[int]string{0: upstreamURL})
+				var chats, refreshes atomic.Int32
+				expectedUntil := time.Now().Truncate(time.Second).Add(tt.wait)
+				transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/api/llm/config":
+						return accioTestResponse(r, http.StatusOK, accioTestCatalog), nil
+					case "/algo/api/v2/model/list":
+						return qoderIntegrationResponse(r, http.StatusOK, `{"chat":[{"key":"native-key","display_name":"Qwen Test","enable":true}]}`), nil
+					case "/api/auth/refresh_token", "/api/v1/deviceToken/refresh", cursorauth.ExchangeAPIKeyPath:
+						refreshes.Add(1)
+						res := qoderIntegrationResponse(r, tt.status, `{"success":false,"code":"429"}`)
+						if tt.retryAfter != "" {
+							res.Header.Set("Retry-After", tt.retryAfter)
+						} else if tt.status == http.StatusServiceUnavailable {
+							res.Header.Set("Retry-After", expectedUntil.UTC().Format(http.TimeFormat))
+						}
+						return res, nil
+					default:
+						chats.Add(1)
+						if authType == model.AuthTypeAccioOAuth {
+							return accioTestResponse(r, http.StatusOK, "data: {\"error_code\":\"401\",\"error_message\":\"token expired\"}\n\n"), nil
+						}
+						res := qoderIntegrationResponse(r, http.StatusOK, "data: {\"statusCodeValue\":403,\"body\":{\"code\":105,\"message\":\"expired\"}}\n\n")
+						res.Header.Set("Content-Type", "text/event-stream")
+						return res, nil
+					}
+				})
+				runner := &cursorRefreshOnceRunner{}
+				switch authType {
+				case model.AuthTypeAccioOAuth:
+					accioTestClient(env.server, transport)
+				case model.AuthTypeQoderOAuth:
+					qoderIntegrationClient(env.server, transport)
+				case model.AuthTypeCursorOAuth:
+					env.server.client = &http.Client{Transport: transport}
+					env.server.cursorRunner = runner
+				}
+				response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+					"model": modelName, "messages": []any{map[string]string{"role": "user", "content": "hello"}},
+				}, nil)
+				if response.Code != http.StatusUnauthorized || refreshes.Load() != 1 || int(chats.Load())+runner.calls != 1 {
+					t.Fatalf("status=%d chats=%d sdk runs=%d refreshes=%d body=%s", response.Code, chats.Load(), runner.calls, refreshes.Load(), response.Body.String())
+				}
+				configs, err := env.store.ListConfigs(t.Context())
+				if err != nil || len(configs) != 1 {
+					t.Fatalf("ListConfigs = %v, %v", configs, err)
+				}
+				cfg := configs[0]
+				if tt.status == http.StatusUnauthorized && authType != model.AuthTypeCursorOAuth {
+					if cfg.Enabled || cfg.CooldownUntil != 0 {
+						t.Fatalf("terminal refresh enabled=%v cooldown=%d", cfg.Enabled, cfg.CooldownUntil)
+					}
+					return
+				}
+				until := time.Unix(cfg.CooldownUntil, 0)
+				latestUntil := time.Now().Add(tt.wait + time.Second)
+				if tt.status == http.StatusServiceUnavailable && tt.retryAfter == "" {
+					latestUntil = expectedUntil
+				}
+				if !cfg.Enabled || until.Before(expectedUntil) || until.After(latestUntil) {
+					t.Fatalf("enabled=%v cooldown=%v, want between %v and %v", cfg.Enabled, until, expectedUntil, latestUntil)
 				}
 			})
 		}
@@ -6992,92 +10551,479 @@ func TestProxy_CodexTransientRefreshFailureCoolsInsteadOfDisables(t *testing.T) 
 	}
 }
 
-func TestProxy_RejectedCodexPersonalAccessTokenDisablesChannel(t *testing.T) {
+/**
+ * @brief 注入一次更新，使刷新失败前的凭证读取与之后的条件冷却之间发生真实写入。
+ */
+type codexFailureSnapshotStore struct {
+	storage.Store
+	refreshFailed atomic.Bool               ///< 已返回刷新失败，下一次读取返回旧快照后注入更新。
+	replace       func(*model.Config) error ///< 写入测试指定的新凭证。
+}
+
+/**
+ * @brief 返回刷新器读取的凭证快照，并在预定的失败读取后写入替换凭证。
+ * @param ctx 凭证读取上下文。
+ * @param id 目标渠道。
+ * @return 替换前读取的渠道配置。
+ * @return 读取或测试数据写入失败时返回错误。
+ */
+func (s *codexFailureSnapshotStore) GetConfig(ctx context.Context, id int64) (*model.Config, error) {
+	cfg, err := s.Store.GetConfig(ctx, id)
+	if err == nil && s.refreshFailed.Swap(false) {
+		err = s.replace(cfg)
+	}
+	return cfg, err
+}
+
+/**
+ * @brief 验证失效访问令牌和临时刷新失败只会冷却本次失败的认证材料。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodexOAuthCooldownUsesFailedCredential(t *testing.T) {
 	t.Parallel()
-	const accessToken = "at-static-rejected"
-	var upstreamAttempts atomic.Int32
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamAttempts.Add(1)
-		if got := r.Header.Get("Authorization"); got != "Bearer "+accessToken {
-			t.Errorf("Authorization = %q", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"error":{"type":"authentication_error","message":"expired"}}`)
-	}))
-	defer upstream.Close()
+	for _, tc := range []struct {
+		name        string
+		stream      bool
+		refreshFail bool
+		update      string
+	}{
+		{name: "current replay token"},
+		{name: "metadata update", update: "metadata"},
+		{name: "reauthorized before HTTP 401", update: "reauthorize"},
+		{name: "reauthorized before SSE 401", stream: true, update: "reauthorize"},
+		{name: "reauthorized after refresh failure", refreshFail: true, update: "reauthorize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts, refreshes atomic.Int32
+			var updateCredential func() error
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt := attempts.Add(1)
+				want := "Bearer original-token"
+				if attempt == 2 {
+					want = "Bearer replay-token"
+					if tc.update != "" {
+						if err := updateCredential(); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+				if got := r.Header.Get("Authorization"); got != want {
+					t.Errorf("attempt %d authorization = %q, want %q", attempt, got, want)
+				}
+				if tc.stream && attempt == 2 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"type\":\"error\",\"status\":401,\"error\":{\"type\":\"authentication_error\",\"message\":\"expired\"}}\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":{"type":"authentication_error","message":"expired"}}`)
+			}))
+			defer upstream.Close()
 
-	credential, err := (&codexauth.Credential{
-		Type: codexauth.ChannelType, AuthMode: codexauth.AuthModePersonalAccessToken,
-		AccessToken: accessToken, ChatGPTUserID: "pat-user", AccountID: "pat-account",
-	}).JSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := setupProxyTestEnv(t, []testChannel{{
-		name: "codex-pat-rejected", upstreamProtocol: "codex", models: "gpt-test", priority: 100,
-		authType: model.AuthTypeCodexOAuth, oauthCredential: credential,
-	}}, map[int]string{0: upstream.URL})
-	var tokenEndpointCalls atomic.Int32
-	refreshClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		tokenEndpointCalls.Add(1)
-		return nil, fmt.Errorf("unexpected token endpoint request: %s", req.URL)
-	})}
-	env.server.codexCredentials.service = codexauth.NewService(refreshClient)
-	env.server.codexCredentials.clientFor = func(*model.Config) *http.Client { return refreshClient }
-
-	response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model": "gpt-test", "stream": false, "input": "hello",
-	}, nil)
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	if got := upstreamAttempts.Load(); got != 1 {
-		t.Fatalf("upstream attempts=%d, want 1", got)
-	}
-	if got := tokenEndpointCalls.Load(); got != 0 {
-		t.Fatalf("PAT token endpoint calls=%d, want 0", got)
-	}
-	configs, err := env.store.ListConfigs(context.Background())
-	if err != nil || len(configs) != 1 || configs[0].Enabled {
-		t.Fatalf("rejected PAT channel was not disabled: configs=%+v err=%v", configs, err)
+			const backupResponse = `{"id":"resp-backup","object":"response","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"backup"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+			backup := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":"+backupResponse+"}\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, backupResponse)
+			}))
+			defer backup.Close()
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "oauth", upstreamProtocol: "codex", models: "gpt-test", priority: 100, authType: model.AuthTypeCodexOAuth,
+					oauthCredential: codexProxyTestCredential(t, "original-token", "original-grant", "original-account")},
+				{name: "backup", upstreamProtocol: "codex", models: "gpt-test", priority: 50},
+			}, map[int]string{0: upstream.URL, 1: backup.URL})
+			ctx := context.Background()
+			configs, err := env.store.ListConfigs(ctx)
+			if err != nil || len(configs) != 2 || configs[0].Name != "oauth" {
+				t.Fatalf("primary channel setup: configs=%v err=%v", configs, err)
+			}
+			channelID := configs[0].ID
+			replacement := codexProxyTestCredential(t, "replacement-token", "replacement-grant", "replacement-account")
+			replace := func(cfg *model.Config) error {
+				next := replacement
+				if tc.update == "metadata" {
+					credential, err := codexauth.ParseCredential([]byte(cfg.OAuthCredential))
+					if err != nil {
+						return err
+					}
+					credential.Email = "metadata@example.test"
+					next, err = credential.JSON()
+					if err != nil {
+						return err
+					}
+				}
+				updated, err := env.store.CompareAndSwapOAuthCredential(ctx, cfg.ID, cfg.AuthType, cfg.OAuthCredential, next)
+				if err == nil && !updated {
+					return errors.New("test credential update lost its compare-and-swap")
+				}
+				return err
+			}
+			updateCredential = func() error {
+				cfg, err := env.store.GetConfig(ctx, channelID)
+				if err != nil {
+					return err
+				}
+				return replace(cfg)
+			}
+			refreshStore := &codexFailureSnapshotStore{Store: env.store, replace: replace}
+			env.server.codexCredentials.store = refreshStore
+			refreshClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				refreshes.Add(1)
+				status, body := http.StatusOK, `{"access_token":"replay-token","refresh_token":"replay-grant","expires_in":604800}`
+				if tc.refreshFail {
+					refreshStore.refreshFailed.Store(true)
+					status, body = http.StatusInternalServerError, `{"error":"temporarily_unavailable"}`
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+			env.server.codexCredentials.service = codexauth.NewService(refreshClient)
+			env.server.codexCredentials.clientFor = func(*model.Config) *http.Client { return refreshClient }
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model": "gpt-test", "stream": tc.stream, "input": "hello",
+			}, nil)
+			id := gjson.GetBytes(response.Body.Bytes(), "id").String()
+			if tc.stream {
+				for event := range bytes.SplitSeq(response.Body.Bytes(), []byte("\n\n")) {
+					payload := gjson.ParseBytes(sseEventData(event))
+					if payload.Get("type").String() == "response.completed" {
+						id = payload.Get("response.id").String()
+					}
+				}
+			}
+			if response.Code != http.StatusOK || id != "resp-backup" {
+				t.Fatalf("failover status=%d body=%s", response.Code, response.Body.String())
+			}
+			wantAttempts := int32(2)
+			if tc.refreshFail {
+				wantAttempts = 1
+			}
+			if attempts.Load() != wantAttempts || refreshes.Load() != 1 {
+				t.Fatalf("business attempts=%d, want %d; refreshes=%d, want 1", attempts.Load(), wantAttempts, refreshes.Load())
+			}
+			cfg, err := env.store.GetConfig(ctx, channelID)
+			if err != nil || !cfg.Enabled {
+				t.Fatalf("read OAuth channel: cfg=%v err=%v", cfg, err)
+			}
+			cooldowns, err := env.store.GetAllChannelCooldowns(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			until := cooldowns[channelID]
+			if tc.update == "reauthorize" {
+				if cfg.OAuthCredential != replacement || !until.IsZero() {
+					t.Fatalf("replacement credential changed or cooled until %v", until)
+				}
+			} else if until.Before(time.Now().Add(23 * time.Hour)) {
+				t.Fatalf("current rejected token cooldown=%v, want 24 hours", until)
+			}
+		})
 	}
 }
 
-func TestProxy_XAIOAuthDoesNotReplayAfterCommittedSemanticOutput(t *testing.T) {
-	var upstreamAttempts atomic.Int32
+/**
+ * @brief 验证 token 端点的客户端 401 错误不会被刷新未知结果错误链误判为个人凭据终态
+ * @param t 测试上下文
+ */
+func TestProxy_CodexUnknownClientFailureKeepsChannelEnabled(t *testing.T) {
+	t.Parallel()
 	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		upstreamAttempts.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		largeDelta := strings.Repeat("x", SSEBufferSize)
-		_, _ = fmt.Fprintf(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", largeDelta)
-		_, _ = io.WriteString(w, "event: error\n"+`data: {"type":"error","error":{"type":"authentication_error","code":"invalid_token","message":"expired"}}`+"\n\n")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"message":"access rejected"}}`)
 	}))
 	defer upstream.Close()
-
-	credential := mustXAICredentialJSON(t, &xaiauth.Credential{
-		Type: xaiauth.ChannelType, AuthKind: "oauth", AccessToken: "committed-access", RefreshToken: "committed-refresh",
-		Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-	})
 	env := setupProxyTestEnv(t, []testChannel{{
-		name: "xai-committed", upstreamProtocol: "codex", models: "grok-4.5", priority: 100,
-		authType: model.AuthTypeXAIOAuth, oauthCredential: credential,
-	}}, map[int]string{0: upstream.URL + "/v1"})
-	var refreshes atomic.Int32
-	env.server.xaiCredentials = newXAICredentialManager(env.store, func(*model.Config) *http.Client {
-		refreshes.Add(1)
-		return http.DefaultClient
-	}, nil)
-
-	response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model": "grok-4.5", "stream": true, "input": "hello",
-	}, nil)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"type":"response.output_text.delta"`) {
-		t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
+		name: "codex-invalid-client", upstreamProtocol: "codex", models: "gpt-test", priority: 100,
+		authType: model.AuthTypeCodexOAuth, oauthCredential: codexProxyTestCredential(t, "old-access", "old-grant", "account"),
+	}}, map[int]string{0: upstream.URL})
+	var calls atomic.Int32
+	client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":"invalid_client"}`)), Request: req}, nil
+	})}
+	env.server.codexCredentials.service = codexauth.NewService(client)
+	env.server.codexCredentials.clientFor = func(*model.Config) *http.Client { return client }
+	response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{"model": "gpt-test", "input": "hello", "stream": false}, nil)
+	if response.Code != http.StatusUnauthorized || calls.Load() != 1 {
+		t.Fatalf("client failure status=%d calls=%d body=%s", response.Code, calls.Load(), response.Body.String())
 	}
-	if upstreamAttempts.Load() != 1 || refreshes.Load() != 0 {
-		t.Fatalf("upstream attempts=%d refreshes=%d, want 1/0", upstreamAttempts.Load(), refreshes.Load())
+	configs, err := env.store.ListConfigs(context.Background())
+	if err != nil || len(configs) != 1 || !configs[0].Enabled {
+		t.Fatalf("unknown client failure disabled channel: configs=%+v err=%v", configs, err)
+	}
+	cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+	if err != nil || cooldowns[configs[0].ID].IsZero() || cooldowns[configs[0].ID].After(time.Now().Add(time.Hour)) {
+		t.Fatalf("unknown client failure caused long cooldown: %v %v", cooldowns, err)
+	}
+}
+
+/**
+ * @brief 验证另一个刷新 owner 的 pending 状态仅触发短冷却，成功回执不会被永久内存状态遮蔽
+ * @param t 测试上下文
+ */
+func TestProxy_CodexPendingRefreshUsesShortCooldown(t *testing.T) {
+	t.Parallel()
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"message":"old access rejected"}}`)
+	}))
+	defer upstream.Close()
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "codex-pending", upstreamProtocol: "codex", models: "gpt-test", priority: 100,
+		authType: model.AuthTypeCodexOAuth, oauthCredential: expiredProxyOAuthCredential(t, model.AuthTypeCodexOAuth, "old-access"),
+	}}, map[int]string{0: upstream.URL})
+	configs, err := env.store.ListConfigs(context.Background())
+	if err != nil || len(configs) != 1 {
+		t.Fatalf("configs=%+v err=%v", configs, err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var calls atomic.Int32
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		close(entered)
+		<-release
+		_, _ = io.WriteString(w, `{"access_token":"new-access","refresh_token":"new-grant","expires_in":604800}`)
+	}))
+	defer tokens.Close()
+	defer once.Do(func() { close(release) })
+	service := codexauth.NewService(tokens.Client())
+	service.TokenURL = tokens.URL
+	env.server.codexCredentials.service = service
+	env.server.codexCredentials.clientFor = func(*model.Config) *http.Client { return tokens.Client() }
+	owner := newTestServer(&Server{store: env.store, codexCredentials: newCodexCredentialManager(service, env.store, nil, nil)})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- requestCodexRefresh(t, owner, configs[0].ID) }()
+	<-entered
+	response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{"model": "gpt-test", "input": "hello", "stream": false}, nil)
+	if response.Code != http.StatusUnauthorized || calls.Load() != 1 {
+		t.Fatalf("pending status=%d calls=%d body=%s", response.Code, calls.Load(), response.Body.String())
+	}
+	once.Do(func() { close(release) })
+	if response := <-done; response.Code != http.StatusOK {
+		t.Fatalf("owner status=%d body=%s", response.Code, response.Body.String())
+	}
+	cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+	if err != nil || cooldowns[configs[0].ID].IsZero() || cooldowns[configs[0].ID].After(time.Now().Add(time.Hour)) {
+		t.Fatalf("pending refresh left long cooldown: %v %v", cooldowns, err)
+	}
+}
+
+/**
+ * @brief 验证被拒绝的 PAT 只禁用匹配快照，认证类型已切换的渠道继续可用。
+ * @param t 当前测试上下文。
+ * @details 普通编辑接口禁止切换认证类型；在隔离测试库模拟旧请求返回 401 前身份已变化，通过持久状态和后续代理响应验证防御性保护。
+ */
+func TestProxy_RejectedCodexPersonalAccessTokenDisablesChannel(t *testing.T) {
+	t.Parallel()
+	for _, changeAuthType := range []bool{false, true} {
+		t.Run(fmt.Sprintf("change-auth-type=%t", changeAuthType), func(t *testing.T) {
+			const accessToken = "at-static-rejected"
+			var upstreamAttempts atomic.Int32
+			var switchAuthType func(context.Context) error
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt := upstreamAttempts.Add(1)
+				if got := r.Header.Get("Authorization"); got != "Bearer "+accessToken {
+					t.Errorf("Authorization = %q", got)
+				}
+				if attempt > 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"new-provider-ok","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`+"\n\n")
+					return
+				}
+				if switchAuthType != nil {
+					if err := switchAuthType(r.Context()); err != nil {
+						t.Errorf("switch authentication type: %v", err)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":{"type":"authentication_error","message":"expired"}}`)
+			}))
+			defer upstream.Close()
+
+			credential, err := (&codexauth.Credential{
+				Type: codexauth.ChannelType, AuthMode: codexauth.AuthModePersonalAccessToken,
+				AccessToken: accessToken, ChatGPTUserID: "pat-user", AccountID: "pat-account",
+			}).JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "codex-pat-rejected", upstreamProtocol: "codex", models: "gpt-test", priority: 100,
+				authType: model.AuthTypeCodexOAuth, oauthCredential: credential,
+			}}, map[int]string{0: upstream.URL + "/v1"})
+			var replacement string
+			if changeAuthType {
+				replacement = mustXAICredentialJSON(t, &xaiauth.Credential{
+					Type: xaiauth.ChannelType, AccessToken: accessToken, RefreshToken: "new-refresh",
+					Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				})
+				/**
+				                 * @brief 在隔离测试库注入认证身份变化，使旧请求携带的快照失效。
+								 * @param ctx 当前请求上下文。
+								 * @return 配置读取或保存失败返回错误，成功返回 nil。
+								 * @note 写入真实存储并失效列表缓存，使后续代理请求使用新的认证配置。
+				*/
+				switchAuthType = func(ctx context.Context) error {
+					configs, err := env.store.ListConfigs(ctx)
+					if err != nil {
+						return err
+					}
+					if len(configs) != 1 {
+						return fmt.Errorf("channel count=%d, want 1", len(configs))
+					}
+					if _, err := env.store.(*sqlstore.SQLStore).ExecContext(ctx,
+						`UPDATE channels SET auth_type = ?, oauth_credential = ? WHERE id = ?`,
+						model.AuthTypeXAIOAuth, replacement, configs[0].ID); err != nil {
+						return err
+					}
+					env.server.InvalidateChannelListCache()
+					return nil
+				}
+			}
+			var tokenEndpointCalls atomic.Int32
+			refreshClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				tokenEndpointCalls.Add(1)
+				return nil, fmt.Errorf("unexpected token endpoint request: %s", req.URL)
+			})}
+			env.server.codexCredentials.service = codexauth.NewService(refreshClient)
+			env.server.codexCredentials.clientFor = func(*model.Config) *http.Client { return refreshClient }
+
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model": "gpt-test", "stream": false, "input": "hello",
+			}, nil)
+			if response.Code != http.StatusUnauthorized {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			if got := upstreamAttempts.Load(); got != 1 {
+				t.Fatalf("upstream attempts=%d, want 1", got)
+			}
+			if got := tokenEndpointCalls.Load(); got != 0 {
+				t.Fatalf("PAT token endpoint calls=%d, want 0", got)
+			}
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil || len(configs) != 1 || configs[0].Enabled != changeAuthType {
+				t.Fatalf("unexpected channel state after old request rejection: configs=%+v err=%v", configs, err)
+			}
+			if changeAuthType {
+				if configs[0].GetAuthType() != model.AuthTypeXAIOAuth || configs[0].OAuthCredential != replacement {
+					t.Fatal("old request changed the replacement provider credential")
+				}
+				response = doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+					"model": "gpt-test", "stream": false, "input": "hello",
+				}, nil)
+				var result struct {
+					ID string `json:"id"` ///< 新提供商返回的响应标识。
+				}
+				if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil || result.ID != "new-provider-ok" {
+					t.Fatalf("replacement OAuth channel unavailable: status=%d body=%s", response.Code, response.Body.String())
+				}
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证已提交的 xAI 响应不续期或重放，明确的令牌拒绝只冷却同一凭证。
+ * @param t 测试上下文。
+ */
+func TestProxy_XAIOAuthDoesNotReplayAfterCommittedSemanticOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		forbidden   bool
+		reauthorize bool
+	}{
+		{name: "authentication error without status"},
+		{name: "current credential rejected", forbidden: true},
+		{name: "reauthorized before error frame", forbidden: true, reauthorize: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamAttempts, refreshes atomic.Int32
+			var replaceCredential func(context.Context) error
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamAttempts.Add(1)
+				if r.Header.Get("Authorization") != "Bearer xai-committed-token" {
+					t.Errorf("unexpected credential in committed request")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: response.output_text.delta\n"+`data: {"type":"response.output_text.delta","delta":"partial answer"}`+"\n\n")
+				w.(http.Flusher).Flush()
+				if tc.reauthorize {
+					if err := replaceCredential(r.Context()); err != nil {
+						t.Error(err)
+					}
+				}
+				status := ""
+				if tc.forbidden {
+					status = `"status":403,`
+				}
+				_, _ = io.WriteString(w, "event: error\ndata: {"+status+`"type":"error","error":{"type":"authentication_error","code":"invalid_token","message":"expired"}}`+"\n\n")
+			}))
+			defer upstream.Close()
+
+			credential := mustXAICredentialJSON(t, &xaiauth.Credential{
+				Type: xaiauth.ChannelType, AuthKind: "oauth", AccessToken: "xai-committed-token", RefreshToken: "xai-committed-grant",
+				Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "xai-committed", upstreamProtocol: "codex", models: "grok-4.5", priority: 100,
+				authType: model.AuthTypeXAIOAuth, oauthCredential: credential,
+			}}, map[int]string{0: upstream.URL + "/v1"})
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil || len(configs) != 1 {
+				t.Fatalf("configured channels=%d, err=%v", len(configs), err)
+			}
+			channel := configs[0]
+			replacement := mustXAICredentialJSON(t, &xaiauth.Credential{
+				Type: xaiauth.ChannelType, AuthKind: "oauth", AccessToken: "xai-new-token", RefreshToken: "xai-new-grant",
+				Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+			replaceCredential = func(ctx context.Context) error {
+				updated, err := env.store.CompareAndSwapOAuthCredential(ctx, channel.ID, channel.AuthType, channel.OAuthCredential, replacement)
+				if err == nil && !updated {
+					return errors.New("could not replace the xAI credential during streaming")
+				}
+				return err
+			}
+			env.server.xaiCredentials = newXAICredentialManager(env.store, func(*model.Config) *http.Client {
+				refreshes.Add(1)
+				return &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					return nil, errors.New("unexpected refresh")
+				})}
+			}, nil)
+
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model": "grok-4.5", "stream": true, "input": "hello",
+			}, nil)
+			var text string
+			for event := range bytes.SplitSeq(response.Body.Bytes(), []byte("\n\n")) {
+				payload := gjson.ParseBytes(sseEventData(event))
+				if payload.Get("type").String() == "response.output_text.delta" {
+					text += payload.Get("delta").String()
+				}
+			}
+			if response.Code != http.StatusOK || text != "partial answer" {
+				t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
+			}
+			if upstreamAttempts.Load() != 1 || refreshes.Load() != 0 {
+				t.Fatalf("upstream attempts=%d refreshes=%d, want 1/0", upstreamAttempts.Load(), refreshes.Load())
+			}
+			if tc.forbidden {
+				cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+				if err != nil || cooldowns[channel.ID].IsZero() != tc.reauthorize {
+					t.Fatalf("unexpected cooldown=%v after explicit 403 (reauthorized=%t): %v", cooldowns[channel.ID], tc.reauthorize, err)
+				}
+			}
+		})
 	}
 }
 
@@ -7196,6 +11142,147 @@ func TestProxy_CodexOAuthNonStreamingOpenAIClientReassemblesAndTranslates(t *tes
 	}
 }
 
+/**
+ * @brief 工作区主额度耗尽后，同池请求直接切换渠道，独立额度仍走首选账号。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodexOAuthQuotaPoolFailover(t *testing.T) {
+	t.Parallel()
+	const models = "gpt-6.1-sol,gpt-6.1-terra,gpt-reserve"
+	var primary, backup atomic.Int32
+	upstream := func(preferred bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if preferred {
+				primary.Add(1)
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if strings.HasPrefix(gjson.GetBytes(body, "model").Str, "gpt-6.1-") {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-Codex-Rate-Limit-Reached-Type", "workspace_owner_credits_depleted")
+					w.Header().Set("X-Codex-Active-Limit", "premium")
+					w.Header().Set("X-Codex-Primary-Used-Percent", "100")
+					w.Header().Set("X-Codex-Primary-Window-Minutes", "300")
+					w.Header().Set("X-Codex-Primary-Reset-After-Seconds", "2946")
+					w.Header().Set("X-Codex-Secondary-Used-Percent", "98")
+					w.Header().Set("X-Codex-Credits-Has-Credits", "False")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","limit_window_minutes":300,"resets_in_seconds":2945}}`)
+					return
+				}
+			} else {
+				backup.Add(1)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp-quota","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`+"\n\n")
+		}
+	}
+	first := newTestHTTPServer(t, upstream(true))
+	defer first.Close()
+	second := newTestHTTPServer(t, upstream(false))
+	defer second.Close()
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "primary", upstreamProtocol: "codex", models: models, priority: 100, authType: model.AuthTypeCodexOAuth,
+			oauthCredential: codexProxyTestCredential(t, "at-primary", "rt-primary", "account-primary")},
+		{name: "backup", upstreamProtocol: "codex", models: models, priority: 90, authType: model.AuthTypeCodexOAuth,
+			oauthCredential: codexProxyTestCredential(t, "at-backup", "rt-backup", "account-backup")},
+	}, map[int]string{0: first.URL, 1: second.URL})
+	for _, tc := range []struct {
+		modelName     string
+		first, second int32
+	}{
+		{"gpt-6.1-sol", 1, 1},
+		{"gpt-6.1-terra", 1, 2},
+		{"gpt-reserve", 2, 2},
+	} {
+		response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+			"model": tc.modelName, "stream": true, "input": "hello",
+		}, nil)
+		if response.Code != http.StatusOK || primary.Load() != tc.first || backup.Load() != tc.second {
+			t.Fatalf("%s status=%d primary=%d backup=%d, want 200/%d/%d", tc.modelName, response.Code, primary.Load(), backup.Load(), tc.first, tc.second)
+		}
+	}
+}
+
+/**
+ * @brief 检查 Codex 的额度身份、实际模型和渠道自定义规则共同决定的冷却范围。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodexOAuthQuotaPoolScope(t *testing.T) {
+	t.Parallel()
+	const depleted = "workspace_owner_credits_depleted"
+	const standard = "gpt-6.1-sol"
+	const reserve = "gpt-reserve"
+	for _, tc := range []struct {
+		name, active, actual, reason, percent string
+		override                              bool
+		want                                  []string
+	}{
+		{name: "weekly main via alias", active: "codex", actual: standard, reason: depleted, percent: "100", want: []string{standard, "gpt-6.1-terra"}},
+		{name: "named main pool", active: "codex_standard", actual: standard, reason: depleted, percent: "100", want: []string{standard, "gpt-6.1-terra"}},
+		{name: "reserve", active: "base_model_inference", actual: reserve, reason: depleted, percent: "100", want: []string{reserve}},
+		{name: "unknown quota", active: "other", actual: standard, reason: depleted, percent: "100", want: []string{standard}},
+		{name: "no identity", actual: standard, reason: depleted, percent: "100", want: []string{standard}},
+		{name: "conflicting identity", active: "premium", actual: reserve, reason: depleted, percent: "100", want: []string{reserve}},
+		{name: "window not exhausted", active: "premium", actual: standard, reason: depleted, percent: "98", want: []string{standard}},
+		{name: "ordinary limit", active: "premium", actual: standard, percent: "100", want: []string{standard}},
+		{name: "configured rule wins", active: "premium", actual: standard, reason: depleted, percent: "100", override: true, want: []string{standard}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Codex-Rate-Limit-Reached-Type", tc.reason)
+				w.Header().Set("X-Codex-Active-Limit", tc.active)
+				if tc.active == "codex_standard" {
+					w.Header().Set("X-Codex-Standard-Limit-Name", "premium")
+					w.Header().Set("X-Codex-Standard-Secondary-Used-Percent", tc.percent)
+				} else {
+					w.Header().Set("X-Codex-Secondary-Used-Percent", tc.percent)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":2945}}`)
+			}))
+			defer upstream.Close()
+			channel := testChannel{name: "codex", upstreamProtocol: "codex", authType: model.AuthTypeCodexOAuth,
+				oauthCredential: codexProxyTestCredential(t, "at-pool", "rt-pool", "account-pool"),
+				modelEntries: []model.ModelEntry{
+					{Model: "alias", RedirectModel: tc.actual}, {Model: standard}, {Model: "gpt-6.1-terra"},
+					{Model: reserve}, {Model: "disabled", Disabled: true},
+				},
+			}
+			seconds := 2945
+			if tc.override {
+				seconds = 60
+				channel.cooldownDetectionRules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "test", StatusCodes: []int{429}, Scope: model.CooldownScopeModel, Mode: model.CooldownModeFixed, CooldownSeconds: 60,
+				}}}
+			}
+			env := setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: upstream.URL})
+			before := time.Now()
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{"model": "alias", "input": "hello"}, nil)
+			if response.Code != http.StatusTooManyRequests {
+				t.Fatalf("status=%d, body=%s", response.Code, response.Body)
+			}
+			cooldowns, err := env.store.GetAllModelCooldowns(t.Context())
+			if err != nil || len(cooldowns) != 1 {
+				t.Fatalf("cooldowns=%v err=%v", cooldowns, err)
+			}
+			for _, models := range cooldowns {
+				if len(models) != len(tc.want) {
+					t.Fatalf("cooled %v, want %v", models, tc.want)
+				}
+				for _, name := range tc.want {
+					if remaining := models[name].Sub(before); remaining < time.Duration(seconds-2)*time.Second || remaining > time.Duration(seconds+2)*time.Second {
+						t.Errorf("%s cooldown=%v, want %ds", name, remaining, seconds)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestProxy_CodexOAuthUsageLimitCoolsActualModel(t *testing.T) {
 	t.Parallel()
 	for _, streaming := range []bool{false, true} {
@@ -7258,6 +11345,59 @@ func TestProxy_CodexOAuthUsageLimitCoolsActualModel(t *testing.T) {
 				t.Fatalf("Codex quota = (%#v, %v)", persistedCredential, err)
 			}
 		})
+	}
+}
+
+/**
+ * @brief 多 Key 渠道收到 6004 后使用备用 Key 重试同一模型。
+ * @param t 测试上下文。
+ */
+func TestProxy_Codex6004RetriesWithAnotherKey(t *testing.T) {
+	t.Parallel()
+	const modelName = "gpt-6-astra"
+	resetAt := time.Now().In(time.FixedZone("UTC+8", 8*60*60)).Add(24 * time.Hour).Truncate(time.Second)
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer backup-key" {
+			_, _ = io.WriteString(w, `{"id":"backup","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprintf(w, `{"code":6004,"msg":"您的使用量已超出频率限制，将在 %s UTC+8 重置，您也可以切换其他模型继续使用。"}`, resetAt.Format("2006-01-02 15:04:05"))
+	}))
+	defer upstream.Close()
+
+	env := setupProxyTestEnv(t, []testChannel{{name: "codex-relay", models: modelName}}, map[int]string{0: upstream.URL})
+	ctx := t.Context()
+	configs, err := env.store.ListConfigs(ctx)
+	if err != nil || len(configs) != 1 {
+		t.Fatalf("ListConfigs: configs=%d err=%v", len(configs), err)
+	}
+	channelID := configs[0].ID
+	if err := env.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{
+		ChannelID: channelID, KeyIndex: 1, APIKey: "backup-key", Priority: -1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+		"model": modelName, "messages": []map[string]string{{"role": "user", "content": "hi"}},
+	}, nil)
+	if response.Code != http.StatusOK || gjson.GetBytes(response.Body.Bytes(), "id").String() != "backup" {
+		t.Fatalf("status=%d body=%s, want success from backup key", response.Code, response.Body.String())
+	}
+	keyCooldowns, err := env.store.GetAllKeyCooldowns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys := keyCooldowns[channelID]; len(keys) != 1 || !keys[0].Equal(resetAt) {
+		t.Fatalf("key cooldowns=%v, want only key 0 cooled until %v", keys, resetAt)
+	}
+	modelCooldowns, err := env.store.GetAllModelCooldowns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(modelCooldowns[channelID]) != 0 {
+		t.Fatalf("unexpected model cooldowns: %v", modelCooldowns[channelID])
 	}
 }
 
@@ -7349,6 +11489,10 @@ func TestProxy_RetryOtherKeysOnFailure(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证同渠道重试仅适用于可恢复故障，独立 Key 限流立即生效。
+ * @param t 测试上下文。
+ */
 func TestProxy_SameChannelRetries(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -7423,6 +11567,20 @@ func TestProxy_SameChannelRetries(t *testing.T) {
 			modelCooldowns, err := env.store.GetAllModelCooldowns(ctx)
 			if err != nil {
 				t.Fatalf("get model cooldowns: %v", err)
+			}
+			if tt.failStatus == http.StatusTooManyRequests {
+				keyCooldowns, err := env.store.GetAllKeyCooldowns(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				until := keyCooldowns[1][0]
+				if remaining := time.Until(until); remaining < 58*time.Second || remaining > 61*time.Second {
+					t.Fatalf("remaining Key cooldown=%s, want one minute", remaining)
+				}
+				if len(modelCooldowns[1]) != 0 || cfg.CooldownUntil != until.Unix() {
+					t.Fatalf("after only Key cooled: model cooldowns=%v, channel until=%d, Key until=%v", modelCooldowns[1], cfg.CooldownUntil, until)
+				}
+				return
 			}
 			cooledUntil := time.Unix(cfg.CooldownUntil, 0)
 			for _, until := range modelCooldowns[1] {
@@ -7738,6 +11896,62 @@ func TestProxy_GlobalCooldownDetectionRulesFallbackAndChannelOverride(t *testing
 	})
 }
 
+/**
+ * @brief 纯文本 429 按消息优先规则冷却渠道，而不是命中状态码兜底规则。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_PlainText429CooldownRuleUsesMessagePriority(t *testing.T) {
+	const upstreamMessage = "您当前时间周期Token数已用完，请换个时间使用"
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, upstreamMessage)
+	}))
+	defer upstream.Close()
+
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "plain-text-token-limit", models: "gpt-4",
+		cooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{
+			{
+				Enabled: true, Name: "Token window exhausted", Priority: 0,
+				StatusCodes: []int{http.StatusTooManyRequests}, MessagePattern: "Token",
+				Scope: model.CooldownScopeChannel, Mode: model.CooldownModeFixed, CooldownSeconds: 60,
+			},
+			{
+				Enabled: true, Name: "429 fallback", Priority: 1,
+				StatusCodes: []int{http.StatusTooManyRequests},
+				Scope:       model.CooldownScopeChannel, Mode: model.CooldownModeFixed, CooldownSeconds: 20,
+			},
+		}},
+	}}, map[int]string{0: upstream.URL})
+
+	requestStartedAt := time.Now().Unix()
+	response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+		"model": "gpt-4", "messages": []map[string]string{{"role": "user", "content": "hi"}},
+	}, nil)
+	requestFinishedAt := time.Now().Unix()
+	if response.Code != http.StatusTooManyRequests || !strings.Contains(response.Body.String(), upstreamMessage) {
+		t.Fatalf("status=%d body=%q, want upstream 429 text body", response.Code, response.Body.String())
+	}
+
+	configs, err := env.store.ListConfigs(t.Context())
+	if err != nil || len(configs) != 1 {
+		t.Fatalf("ListConfigs() = (%d, %v), want one channel", len(configs), err)
+	}
+	cooldowns, err := env.store.GetAllChannelCooldowns(t.Context())
+	if err != nil {
+		t.Fatalf("GetAllChannelCooldowns: %v", err)
+	}
+	until, exists := cooldowns[configs[0].ID]
+	if !exists {
+		t.Fatalf("expected channel %d to be cooled", configs[0].ID)
+	}
+	if got := until.Unix(); got < requestStartedAt+59 || got > requestFinishedAt+60 {
+		t.Fatalf("channel cooldown until=%d, want about 60s from request [%d, %d] (not 20s fallback)",
+			got, requestStartedAt, requestFinishedAt)
+	}
+}
+
 // doProxyRequest 发送代理请求并返回响应
 func TestProxy_DecodesCompressedRequestBody(t *testing.T) {
 	t.Parallel()
@@ -7940,6 +12154,101 @@ func TestProxy_ResponseFailedSSERateLimitReturns429(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 Codex 账单耗尽冷却凭据，只有客户端尚未收到输出时切换渠道。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodexBillingQuotaFailure(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, code string
+		httpStatus int
+		committed  bool
+		reset      int
+	}{
+		{"HTTP 400 with quota code", "insufficient_quota", http.StatusBadRequest, false, 0},
+		{"SSE with metadata only", "credit_balance_exhausted", http.StatusOK, false, 0},
+		{"SSE with output", "insufficient_quota", http.StatusOK, true, 0},
+		{"HTTP subscription sharing limit", "subscription_sharing_usage_limit_exceeded", http.StatusBadRequest, false, 147},
+		{"SSE subscription sharing limit", "subscription_sharing_usage_limit_exceeded", http.StatusOK, false, 147},
+		{"SSE subscription sharing limit after output", "subscription_sharing_usage_limit_exceeded", http.StatusOK, true, 147},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var primaryCalls, backupCalls atomic.Int32
+			primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				primaryCalls.Add(1)
+				if tc.httpStatus != http.StatusOK {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.httpStatus)
+					_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"message":"account quota reached","resets_in_seconds":%d}}`, tc.code, tc.reset)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+`{"type":"response.created","response":{"id":"resp_primary","status":"in_progress"}}`+"\n\n")
+				w.(http.Flusher).Flush()
+				if tc.committed {
+					_, _ = io.WriteString(w, "data: "+`{"type":"response.output_text.delta","delta":"partial"}`+"\n\n")
+					w.(http.Flusher).Flush()
+				}
+				_, _ = fmt.Fprintf(w, "data: "+`{"type":"response.failed","response":{"status":"failed","error":{"code":%q,"message":"account quota reached","resets_in_seconds":%d}}}`+"\n\n", tc.code, tc.reset)
+			}))
+			backup := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				backupCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","response":{"id":"resp_backup","status":"completed","output":[]}}`+"\n\n")
+			}))
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "billing-quota", upstreamProtocol: "codex", models: "gpt-test", apiKey: "primary", priority: 100},
+				{name: "backup", upstreamProtocol: "codex", models: "gpt-test", apiKey: "backup", priority: 50},
+			}, map[int]string{0: primary.URL, 1: backup.URL})
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{"model": "gpt-test", "stream": true, "input": "hi"}, nil)
+			if response.Code != http.StatusOK || primaryCalls.Load() != 1 {
+				t.Fatalf("status=%d primary calls=%d body=%s", response.Code, primaryCalls.Load(), response.Body)
+			}
+			events := make(map[string]gjson.Result)
+			for block := range strings.SplitSeq(response.Body.String(), "\n\n") {
+				_, body := parseSSEEventChunk([]byte(block))
+				event := gjson.ParseBytes(body)
+				events[event.Get("type").String()] = event
+			}
+			if tc.committed {
+				if backupCalls.Load() != 0 || events["response.output_text.delta"].Get("delta").String() != "partial" ||
+					events["response.failed"].Get("response.error.code").String() != tc.code {
+					t.Fatalf("backup calls=%d body=%s, want partial output and failure without replay", backupCalls.Load(), response.Body)
+				}
+			} else if backupCalls.Load() != 1 || events["response.created"].Exists() ||
+				events["response.failed"].Exists() || events["response.completed"].Get("response.id").String() != "resp_backup" {
+				t.Fatalf("backup calls=%d body=%s, want only backup result", backupCalls.Load(), response.Body)
+			}
+			primaryID := proxyTestChannelID(t, env, "billing-quota")
+			keyCooldowns, err := env.store.GetAllKeyCooldowns(t.Context())
+			if err != nil || !keyCooldowns[primaryID][0].After(time.Now()) {
+				t.Fatalf("Key cooldowns=%v err=%v", keyCooldowns, err)
+			}
+			if tc.reset > 0 {
+				left := time.Until(keyCooldowns[primaryID][0])
+				if want := time.Duration(tc.reset) * time.Second; left < want-3*time.Second || left > want {
+					t.Fatalf("Key cooldown remaining=%v, want approximately %v", left, want)
+				}
+			}
+			modelCooldowns, err := env.store.GetAllModelCooldowns(t.Context())
+			if err != nil || len(modelCooldowns[primaryID]) != 0 {
+				t.Fatalf("model cooldowns=%v err=%v", modelCooldowns, err)
+			}
+			if entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
+				return entry.StatusCode == http.StatusTooManyRequests
+			}); entry == nil {
+				t.Fatal("missing HTTP 429 attempt log")
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证显式模型冷却规则使用实际发给上游的模型名。
+ * @param t 测试上下文。
+ */
 func TestProxy_ModelCooldownUsesCustomRuleFinalModelKey(t *testing.T) {
 	t.Parallel()
 	const finalModel = "shared-upstream-model"
@@ -7975,8 +12284,12 @@ func TestProxy_ModelCooldownUsesCustomRuleFinalModelKey(t *testing.T) {
 			name:               "custom-rule-primary",
 			upstreamProtocol:   util.ProtocolCodex,
 			customRequestRules: rules,
-			models:             "external-model-a,external-model-b",
-			priority:           100,
+			cooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+				Enabled: true, Name: "Shared upstream model", StatusCodes: []int{http.StatusTooManyRequests},
+				Scope: model.CooldownScopeModel, Mode: model.CooldownModeFixed, CooldownSeconds: 300,
+			}}},
+			models:   "external-model-a,external-model-b",
+			priority: 100,
 		},
 		{
 			name:             "fallback-secondary",
@@ -8248,7 +12561,7 @@ func TestProxy_AlphaSearchUnsupportedFallsBackToNextChannel(t *testing.T) {
 			"query": "codegraph",
 		}, nil)
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		w := request()
 		if w.Code != http.StatusOK {
 			t.Fatalf("request %d status=%d, want 200: %s", i+1, w.Code, w.Body.String())
@@ -8425,7 +12738,7 @@ func TestDashboardProxy_UsesBoundTokenAndStreams(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	env := setupProxyTestEnv(t, []testChannel{
+	env := setupDashboardProxyTestEnv(t, []testChannel{
 		{name: "dashboard-stream", models: "gpt-dashboard", apiKey: "sk-dashboard-upstream"},
 	}, map[int]string{0: upstream.URL})
 	configs, err := env.store.ListConfigs(context.Background())
@@ -8465,32 +12778,87 @@ func TestDashboardProxy_UsesBoundTokenAndStreams(t *testing.T) {
 
 func TestDashboardProxy_EnforcesModelAndChannelRestrictions(t *testing.T) {
 	t.Parallel()
-	t.Run("model", func(t *testing.T) {
+	t.Run("model blacklist", func(t *testing.T) {
 		var hits atomic.Int64
 		upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"must-not-run"}`))
+			_, _ = w.Write([]byte(`{"id":"allowed-model","choices":[{"message":{"content":"ok"}}]}`))
 		}))
 		defer upstream.Close()
 
-		env := setupProxyTestEnv(t, []testChannel{
-			{name: "model-restricted", models: "allowed-model,blocked-model"},
-		}, map[int]string{0: upstream.URL})
+		env := setupDashboardProxyTestEnv(t, []testChannel{{name: "model-restricted", modelEntries: []model.ModelEntry{
+			{Model: "allowed-model", RedirectModel: "blocked-model"}, {Model: "blocked-model"},
+		}}}, map[int]string{0: upstream.URL})
+		env.server.modelFuzzyMatch = true
 		webSession := createDashboardSession(t, env, "sk-dashboard-model-owner", &model.AuthToken{
-			Description:   "model restricted",
-			AllowedModels: []string{"allowed-model"},
+			Description:          "model restricted",
+			AllowedModels:        []string{"BLOCKED-MODEL(high)"},
+			ModelRestrictionMode: model.ModelRestrictionModeDeny,
 		})
 
-		w := doProxyRequest(t, env.engine, "/dashboard/v1/chat/completions", map[string]any{
-			"model":    "blocked-model",
-			"messages": []map[string]string{{"role": "user", "content": "hi"}},
-		}, map[string]string{"Authorization": "Bearer " + webSession})
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("status=%d, want 403: %s", w.Code, w.Body.String())
+		for _, tc := range []struct {
+			path             string
+			anthropicVersion string
+			want             string
+		}{
+			{path: "/dashboard/v1/models", want: "allowed-model"},
+			{path: "/v1/models", anthropicVersion: "2023-06-01", want: "allowed-model"},
+			{path: "/v1beta/models", want: "models/allowed-model"},
+		} {
+			catalogRequest := newRequest(http.MethodGet, tc.path, nil)
+			if tc.path == "/dashboard/v1/models" {
+				catalogRequest.Header.Set("Authorization", "Bearer "+webSession)
+			} else {
+				catalogRequest.Header.Set("Authorization", "Bearer sk-dashboard-model-owner")
+			}
+			if tc.anthropicVersion != "" {
+				catalogRequest.Header.Set("anthropic-version", tc.anthropicVersion)
+			}
+			catalogResponse := httptest.NewRecorder()
+			env.engine.ServeHTTP(catalogResponse, catalogRequest)
+			if catalogResponse.Code != http.StatusOK {
+				t.Fatalf("%s status=%d, want 200: %s", tc.path, catalogResponse.Code, catalogResponse.Body.String())
+			}
+			var catalog struct {
+				Data []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+				Models []struct {
+					Name string `json:"name"`
+				} `json:"models"`
+			}
+			mustUnmarshalJSON(t, catalogResponse.Body.Bytes(), &catalog)
+			var names []string
+			for _, entry := range catalog.Data {
+				names = append(names, entry.ID)
+			}
+			for _, entry := range catalog.Models {
+				names = append(names, entry.Name)
+			}
+			if len(names) != 1 || names[0] != tc.want {
+				t.Fatalf("%s models=%v, want only %q", tc.path, names, tc.want)
+			}
+		}
+
+		for _, requested := range []string{"blocked-model(high)", "blocked"} {
+			w := doProxyRequest(t, env.engine, "/dashboard/v1/chat/completions", map[string]any{
+				"model":    requested,
+				"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			}, map[string]string{"Authorization": "Bearer " + webSession})
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("%s status=%d, want 403: %s", requested, w.Code, w.Body.String())
+			}
 		}
 		if hits.Load() != 0 {
 			t.Fatalf("disallowed model reached upstream %d times", hits.Load())
+		}
+		w := doProxyRequest(t, env.engine, "/dashboard/v1/chat/completions", map[string]any{
+			"model":    "allowed",
+			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+		}, map[string]string{"Authorization": "Bearer " + webSession})
+		if w.Code != http.StatusOK || hits.Load() != 1 {
+			t.Fatalf("allowed model status=%d hits=%d, want 200 and one upstream request: %s", w.Code, hits.Load(), w.Body.String())
 		}
 	})
 
@@ -8509,7 +12877,7 @@ func TestDashboardProxy_EnforcesModelAndChannelRestrictions(t *testing.T) {
 		}))
 		defer allowed.Close()
 
-		env := setupProxyTestEnv(t, []testChannel{
+		env := setupDashboardProxyTestEnv(t, []testChannel{
 			{name: "blocked-channel", models: "gpt-dashboard", priority: 100},
 			{name: "allowed-channel", models: "gpt-dashboard", priority: 90},
 		}, map[int]string{0: blocked.URL, 1: allowed.URL})
@@ -8554,7 +12922,7 @@ func TestDashboardProxy_RejectsRevokedToken(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	env := setupProxyTestEnv(t, []testChannel{
+	env := setupDashboardProxyTestEnv(t, []testChannel{
 		{name: "revoked-dashboard", models: "gpt-dashboard"},
 	}, map[int]string{0: upstream.URL})
 	authToken := &model.AuthToken{Description: "revoked dashboard owner"}
@@ -8593,11 +12961,14 @@ func TestProxy_NoAvailableUpstreamLogKeepsAuthTokenID(t *testing.T) {
 		"model":    "no-upstream-model",
 		"messages": []map[string]string{{"role": "user", "content": "hi"}},
 	}, nil)
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
 	}
 
 	entry := waitForProxyLog(t, env, "no-upstream-model")
+	if entry.StatusCode != http.StatusNotFound {
+		t.Fatalf("logged status=%d, want 404", entry.StatusCode)
+	}
 	if entry.AuthTokenID != 77 {
 		t.Fatalf("AuthTokenID=%d, want 77", entry.AuthTokenID)
 	}
@@ -8715,166 +13086,80 @@ func TestProxy_LogsThinkingEffortFromRequestAndSSEOverride(t *testing.T) {
 	}
 }
 
-func TestProxy_CodexPriorityRequestBillsFastModeWithoutResponseTier(t *testing.T) {
+/**
+ * @brief Priority 请求遇到缺省或默认响应档位时保留请求费率，显式加速档位按实际档位计费。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodexPriorityRequestBilling(t *testing.T) {
 	t.Parallel()
-
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "event: response.completed\n"+
-			`data: {"type":"response.completed","response":{"id":"resp-fast","status":"completed","model":"gpt-5.6","output":[],"usage":{"input_tokens":1000,"output_tokens":1000,"total_tokens":2000}}}`+"\n\n")
-	}))
-	defer upstream.Close()
-
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "codex-fast", models: "gpt-5.6", upstreamProtocol: util.ProtocolCodex},
-	}, map[int]string{0: upstream.URL})
-
-	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model":        "gpt-5.6",
-		"stream":       true,
-		"service_tier": "priority",
-		"input":        "hi",
-	}, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200: %s", w.Code, w.Body.String())
-	}
-
-	entry := waitForProxyLog(t, env, "gpt-5.6")
-	if entry.ServiceTier != "priority" {
-		t.Fatalf("ServiceTier=%q, want priority", entry.ServiceTier)
-	}
-	wantCost := util.CalculateCostDetailed("gpt-5.6", 1000, 1000, 0, 0, 0) * 2
-	if !floatEquals(entry.Cost, wantCost) {
-		t.Fatalf("Cost=%v, want fast-mode cost %v", entry.Cost, wantCost)
-	}
-}
-
-func TestProxy_CodexPriorityRequestBillsFastModeDespiteUpstreamDefaultTier(t *testing.T) {
-	t.Parallel()
-
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "event: response.completed\n"+
-			`data: {"type":"response.completed","response":{"id":"resp-standard","status":"completed","model":"gpt-5.6","service_tier":"default","output":[],"usage":{"input_tokens":1000,"output_tokens":1000,"total_tokens":2000}}}`+"\n\n")
-	}))
-	defer upstream.Close()
-
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "codex-standard", models: "gpt-5.6", upstreamProtocol: util.ProtocolCodex},
-	}, map[int]string{0: upstream.URL})
-
-	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model":        "gpt-5.6",
-		"stream":       true,
-		"service_tier": "priority",
-		"input":        "hi",
-	}, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200: %s", w.Code, w.Body.String())
-	}
-
-	entry := waitForProxyLog(t, env, "gpt-5.6")
-	if entry.ServiceTier != "priority" {
-		t.Fatalf("ServiceTier=%q, want priority", entry.ServiceTier)
-	}
-	wantCost := util.CalculateCostDetailed("gpt-5.6", 1000, 1000, 0, 0, 0) * 2
-	if !floatEquals(entry.Cost, wantCost) {
-		t.Fatalf("Cost=%v, want fast-mode cost %v", entry.Cost, wantCost)
-	}
-}
-
-func TestProxy_CodexAutoResponseChargesFastMode(t *testing.T) {
-	t.Parallel()
-
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "event: response.completed\n"+
-			`data: {"type":"response.completed","response":{"id":"resp-auto","status":"completed","model":"gpt-5.6-sol","service_tier":"auto","output":[],"usage":{"input_tokens":1000,"output_tokens":1000,"total_tokens":2000}}}`+"\n\n")
-	}))
-	defer upstream.Close()
-
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "codex-auto", models: "gpt-5.6-sol", upstreamProtocol: util.ProtocolCodex},
-	}, map[int]string{0: upstream.URL})
-
-	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model":        "gpt-5.6-sol",
-		"stream":       true,
-		"service_tier": "priority",
-		"input":        "hi",
-	}, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200: %s", w.Code, w.Body.String())
-	}
-
-	entry := waitForProxyLog(t, env, "gpt-5.6-sol")
-	if entry.ServiceTier != "auto" {
-		t.Fatalf("ServiceTier=%q, want auto", entry.ServiceTier)
-	}
-	wantCost := util.CalculateCostDetailed("gpt-5.6-sol", 1000, 1000, 0, 0, 0) * 2
-	if !floatEquals(entry.Cost, wantCost) {
-		t.Fatalf("Cost=%v, want auto fast-mode cost %v", entry.Cost, wantCost)
-	}
-}
-
-func TestProxy_CodexUltrafastResponseChargesSixfold(t *testing.T) {
-	t.Parallel()
-
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "event: response.completed\n"+
-			`data: {"type":"response.completed","response":{"id":"resp-ultrafast","status":"completed","model":"gpt-5.6","service_tier":"ultrafast","output":[],"usage":{"input_tokens":1000,"output_tokens":1000,"total_tokens":2000}}}`+"\n\n")
-	}))
-	defer upstream.Close()
-
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "codex-ultrafast", models: "gpt-5.6", upstreamProtocol: util.ProtocolCodex},
-	}, map[int]string{0: upstream.URL})
-
-	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model":        "gpt-5.6",
-		"stream":       true,
-		"service_tier": "priority",
-		"input":        "hi",
-	}, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200: %s", w.Code, w.Body.String())
-	}
-
-	entry := waitForProxyLog(t, env, "gpt-5.6")
-	if entry.ServiceTier != "ultrafast" {
-		t.Fatalf("ServiceTier=%q, want ultrafast", entry.ServiceTier)
-	}
-	wantCost := util.CalculateCostDetailed("gpt-5.6", 1000, 1000, 0, 0, 0) * 6
-	if !floatEquals(entry.Cost, wantCost) {
-		t.Fatalf("Cost=%v, want ultrafast cost %v", entry.Cost, wantCost)
-	}
-}
-
-func waitForProxyLog(t testing.TB, env *proxyTestEnv, modelName string) *model.LogEntry {
-	t.Helper()
-
-	ctx := context.Background()
-	since := time.Now().Add(-time.Minute)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		logs, err := env.store.ListLogs(ctx, since, 20, 0, &model.LogFilter{LogSource: model.LogSourceProxy})
-		if err != nil {
-			t.Fatalf("ListLogs failed: %v", err)
-		}
-		for _, entry := range logs {
-			if entry.Model == modelName {
-				return entry
+	for _, tc := range []struct {
+		name         string
+		model        string
+		responseTier string
+		wantTier     string
+		multiplier   float64
+	}{
+		{"missing", "gpt-5.6", "", "priority", 2},
+		{"default", "gpt-5.6", "default", "priority", 2},
+		{"auto", "gpt-5.6-sol", "auto", "auto", 2},
+		{"ultrafast", "gpt-5.6", "ultrafast", "ultrafast", 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			response := map[string]any{
+				"id": "resp-" + tc.name, "status": "completed", "model": tc.model, "output": []any{},
+				"usage": map[string]int{"input_tokens": 1000, "output_tokens": 1000, "total_tokens": 2000},
 			}
-		}
-		time.Sleep(20 * time.Millisecond)
+			if tc.responseTier != "" {
+				response["service_tier"] = tc.responseTier
+			}
+			event, err := json.Marshal(map[string]any{"type": "response.completed", "response": response})
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "event: response.completed\ndata: %s\n\n", event)
+			}))
+
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "codex-" + tc.name, models: tc.model, upstreamProtocol: util.ProtocolCodex},
+			}, map[int]string{0: upstream.URL})
+			w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model": tc.model, "stream": true, "service_tier": "priority", "input": "hi",
+			}, nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d, want 200: %s", w.Code, w.Body.String())
+			}
+			entry := waitForProxyLog(t, env, tc.model)
+			if entry.ServiceTier != tc.wantTier {
+				t.Fatalf("ServiceTier=%q, want %q", entry.ServiceTier, tc.wantTier)
+			}
+			wantCost := util.CalculateCostDetailed(tc.model, 1000, 1000, 0, 0, 0) * tc.multiplier
+			if !floatEquals(entry.Cost, wantCost) {
+				t.Fatalf("Cost=%v, want %v", entry.Cost, wantCost)
+			}
+		})
 	}
-	t.Fatalf("proxy log for model %q not found within deadline", modelName)
-	return nil
+}
+
+/**
+ * @brief 等待模型的代理日志，复用服务时可限定当前场景的渠道。
+ * @param t 测试上下文
+ * @param env 代理测试环境
+ * @param modelName 业务模型名
+ * @param channelIDs 当前场景的渠道 ID
+ * @return 匹配的代理日志
+ */
+func waitForProxyLog(t testing.TB, env *proxyTestEnv, modelName string, channelIDs ...int64) *model.LogEntry {
+	t.Helper()
+	entry := waitForProxyLogMatching(t, env, func(e *model.LogEntry) bool {
+		return e.Model == modelName && (len(channelIDs) == 0 || slices.Contains(channelIDs, e.ChannelID))
+	})
+	if entry == nil {
+		t.Fatalf("proxy log for model %q channels %v not found within deadline", modelName, channelIDs)
+	}
+	return entry
 }
 
 // waitForCountTokensLogs 等待 count_tokens 来源的日志条数达到 want，按时间倒序返回。
@@ -9123,6 +13408,7 @@ func TestProxy_GeminiRejectsOnlyVertexBareTinkSignatures(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]}`))}, nil
 			})}
 			response := doProxyRequest(t, env.engine, "/v1beta/models/gemini-3-pro:generateContent", map[string]any{
+				"systemInstruction": map[string]any{"parts": []any{map[string]any{}, map[string]any{"text": "Keep this instruction."}, map[string]any{}, map[string]any{"text": ""}}},
 				"contents": []any{map[string]any{"role": "model", "parts": []any{
 					map[string]any{"text": "native thought", "thought": true, "thoughtSignature": "native-opaque-untouched"},
 					map[string]any{"functionCall": map[string]any{"name": "lookup", "args": map[string]any{}}, "thoughtSignature": vertexSignature},
@@ -9135,6 +13421,14 @@ func TestProxy_GeminiRejectsOnlyVertexBareTinkSignatures(t *testing.T) {
 			parts := gjson.GetBytes(got, "contents.0.parts").Array()
 			if len(parts) != 3 || parts[0].Get("thoughtSignature").String() != "native-opaque-untouched" || parts[1].Get("thoughtSignature").String() != tc.wantSignature || parts[2].Get("thoughtSignature").Exists() {
 				t.Fatalf("endpoint signature isolation failed: %s", got)
+			}
+			systemParts := gjson.GetBytes(got, "systemInstruction.parts").Array()
+			if tc.name == "Gemini API" {
+				if len(systemParts) != 2 || systemParts[0].Get("text").String() != "Keep this instruction." || !systemParts[1].Get("text").Exists() || systemParts[1].Get("text").String() != "" {
+					t.Fatalf("Gemini API empty system Part survived or nonempty Part changed: %s", got)
+				}
+			} else if len(systemParts) != 4 {
+				t.Fatalf("unknown Gemini relay request changed: %s", got)
 			}
 		})
 	}
@@ -9213,15 +13507,12 @@ func TestProxy_DebugLogDistinguishesTransportErrorFromEmptyHTTPResponse(t *testi
 	t.Run("transport error before response", func(t *testing.T) {
 		t.Parallel()
 
-		env := setupProxyTestEnv(t, []testChannel{
+		env := setupProxyTestEnvWithSettings(t, []testChannel{
 			{name: "transport-debug", upstreamProtocol: "openai", models: "gpt-transport-debug", apiKey: "sk-test"},
-		}, map[int]string{0: "https://transport-error.example.com"})
+		}, map[int]string{0: "https://transport-error.example.com"}, debugLogEnabledSettings)
 		env.server.client = &http.Client{Transport: roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 			return nil, io.ErrUnexpectedEOF
 		})}
-		env.server.configService.mu.Lock()
-		env.server.configService.cache["debug_log_enabled"] = &model.SystemSetting{Key: "debug_log_enabled", Value: "true"}
-		env.server.configService.mu.Unlock()
 
 		w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
 			"model":    "gpt-transport-debug",
@@ -9232,7 +13523,7 @@ func TestProxy_DebugLogDistinguishesTransportErrorFromEmptyHTTPResponse(t *testi
 		}
 
 		entry := waitForProxyLog(t, env, "gpt-transport-debug")
-		if !strings.Contains(entry.Message, "before HTTP response (no response body)") ||
+		if !strings.HasPrefix(entry.Message, "upstream connection failed before HTTP response") ||
 			!strings.Contains(entry.Message, "unexpected EOF") {
 			t.Fatalf("log message=%q", entry.Message)
 		}
@@ -9251,9 +13542,9 @@ func TestProxy_DebugLogDistinguishesTransportErrorFromEmptyHTTPResponse(t *testi
 	t.Run("empty HTTP response", func(t *testing.T) {
 		t.Parallel()
 
-		env := setupProxyTestEnv(t, []testChannel{
+		env := setupProxyTestEnvWithSettings(t, []testChannel{
 			{name: "empty-response-debug", upstreamProtocol: "openai", models: "gpt-empty-response", apiKey: "sk-test"},
-		}, map[int]string{0: "https://empty-response.example.com"})
+		}, map[int]string{0: "https://empty-response.example.com"}, debugLogEnabledSettings)
 		env.server.client = &http.Client{Transport: roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -9261,9 +13552,6 @@ func TestProxy_DebugLogDistinguishesTransportErrorFromEmptyHTTPResponse(t *testi
 				Body:       io.NopCloser(strings.NewReader("")),
 			}, nil
 		})}
-		env.server.configService.mu.Lock()
-		env.server.configService.cache["debug_log_enabled"] = &model.SystemSetting{Key: "debug_log_enabled", Value: "true"}
-		env.server.configService.mu.Unlock()
 
 		w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
 			"model":    "gpt-empty-response",
@@ -9287,13 +13575,17 @@ func TestProxy_DebugLogDistinguishesTransportErrorFromEmptyHTTPResponse(t *testi
 	})
 }
 
+/**
+ * @brief 验证上游返回的 HTML 维护页在跨协议时按 502 处理，原文只进入调试日志。
+ * @param t 测试上下文。
+ */
 func TestProxy_LocalTransformRejectsHTMLSuccessResponse(t *testing.T) {
 	t.Parallel()
 
 	const maintenancePage = `<!DOCTYPE html><html lang="zh-CN"><head><title>维护中</title></head><body><h1>正在进行系统维护</h1></body></html>`
-	env := setupProxyTestEnv(t, []testChannel{
+	env := setupProxyTestEnvWithSettings(t, []testChannel{
 		{name: "gemini-html", upstreamProtocol: "gemini", models: "gemini-2.5-pro", apiKey: "sk-gem"},
-	}, map[int]string{0: "https://gemini-upstream.example.com"})
+	}, map[int]string{0: "https://gemini-upstream.example.com"}, map[string]string{"debug_log_enabled": "true"})
 	env.server.client = &http.Client{
 		Transport: roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -9315,9 +13607,6 @@ func TestProxy_LocalTransformRejectsHTMLSuccessResponse(t *testing.T) {
 		t.Fatalf("UpdateConfig failed: %v", err)
 	}
 	env.server.InvalidateChannelListCache()
-	env.server.configService.mu.Lock()
-	env.server.configService.cache["debug_log_enabled"] = &model.SystemSetting{Key: "debug_log_enabled", Value: "true"}
-	env.server.configService.mu.Unlock()
 
 	w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
 		"model":    "gemini-2.5-pro",
@@ -9549,9 +13838,9 @@ func TestProxy_Success_Streaming_OpenAIToGeminiTransform(t *testing.T) {
 	var gotBody []byte
 	rawUpstreamBody := "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello\"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" World\"}]}}]}\n\ndata: [DONE]\n\n"
 
-	env := setupProxyTestEnv(t, []testChannel{
+	env := setupProxyTestEnvWithSettings(t, []testChannel{
 		{name: "gemini-ch", upstreamProtocol: "gemini", models: "gemini-2.5-pro", apiKey: "sk-gem"},
-	}, map[int]string{0: "https://gemini-upstream.example.com"})
+	}, map[int]string{0: "https://gemini-upstream.example.com"}, debugLogEnabledSettings)
 
 	env.server.client = &http.Client{
 		Transport: automaticFallbackToPath("/v1beta/models/gemini-2.5-pro:streamGenerateContent", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -9578,9 +13867,6 @@ func TestProxy_Success_Streaming_OpenAIToGeminiTransform(t *testing.T) {
 		t.Fatalf("UpdateConfig failed: %v", err)
 	}
 	env.server.InvalidateChannelListCache()
-	env.server.configService.mu.Lock()
-	env.server.configService.cache["debug_log_enabled"] = &model.SystemSetting{Key: "debug_log_enabled", Value: "true"}
-	env.server.configService.mu.Unlock()
 
 	w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
 		"model":    "gemini-2.5-pro",
@@ -9884,6 +14170,164 @@ func TestProxy_URLProtocolsSkipNativeProbeAndUseDeclaredChannelProtocol(t *testi
 	}
 }
 
+/**
+ * @brief 各代理入口跳过不兼容 URL 时保留上游错误、状态码和响应头。
+ * @param t 测试上下文。
+ */
+func TestProxy_IncompatibleURLPreservesUpstreamFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, path, body string
+		websocket, invalidGzip     bool
+	}{
+		{name: "messages", protocol: "anthropic", path: "/v1/messages", body: `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`},
+		{name: "messages_gzip", protocol: "anthropic", path: "/v1/messages", body: `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`, invalidGzip: true},
+		{name: "chat", protocol: "openai", path: "/v1/chat/completions", body: `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`},
+		{name: "responses", protocol: "codex", path: "/v1/responses", body: `{"model":"claude-sonnet-4-5","input":"hello"}`},
+		{name: "gemini", protocol: "gemini", path: "/v1beta/models/claude-sonnet-4-5:generateContent", body: `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`},
+		{name: "responses_websocket", protocol: "codex", path: "/v1/responses", body: `{"type":"response.create","model":"claude-sonnet-4-5","input":"hello"}`, websocket: true},
+	} {
+		for _, compatibleFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/compatible_first=%v", tc.name, compatibleFirst), func(t *testing.T) {
+				var paths []string
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					paths = append(paths, r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-Request-Id", "original-failure")
+					if tc.invalidGzip {
+						w.Header().Set("Content-Encoding", "gzip")
+					} else {
+						w.WriteHeader(http.StatusNotFound)
+					}
+					_, _ = io.WriteString(w, `{"error":{"type":"not_found_error","message":"original endpoint failure"}}`)
+				}))
+				env := setupProxyTestEnv(t, []testChannel{{
+					name: "preserve-error", upstreamProtocol: tc.protocol,
+					protocolTransformMode: model.ProtocolTransformModeUpstream, models: "claude-sonnet-4-5",
+				}}, map[int]string{0: upstream.URL})
+				configs, err := env.store.ListConfigs(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := configs[0]
+				compatible := model.ChannelURL{URL: upstream.URL, Protocols: []string{tc.protocol}}
+				incompatible := model.ChannelURL{URL: upstream.URL + "/incompatible", Protocols: []string{"codex"}}
+				if tc.protocol == "codex" {
+					incompatible.Protocols = []string{"anthropic"}
+				}
+				cfg.URLs = model.ChannelURLs{compatible, incompatible}
+				if !compatibleFirst {
+					cfg.URLs = model.ChannelURLs{incompatible, compatible}
+				}
+				if _, err := env.store.UpdateConfig(context.Background(), cfg.ID, cfg); err != nil {
+					t.Fatal(err)
+				}
+				env.server.InvalidateChannelListCache()
+
+				var payload struct {
+					Type   string `json:"type"`   ///< WebSocket 错误事件类型。
+					Status int    `json:"status"` ///< WebSocket 保留的失败状态码。
+					Error  struct {
+						Message string `json:"message"` ///< 原始失败原因。
+					} `json:"error"` ///< 客户端协议错误。
+					Headers map[string]string `json:"headers"` ///< WebSocket 透传的安全响应头。
+				}
+				status, requestID := 0, ""
+				if tc.websocket {
+					conn := dialResponsesWebsocket(t, env.engine)
+					if err := conn.WriteJSON(json.RawMessage(tc.body)); err != nil {
+						t.Fatal(err)
+					}
+					if err := conn.ReadJSON(&payload); err != nil {
+						t.Fatal(err)
+					}
+					if payload.Type != "error" {
+						t.Errorf("event type=%q, want error", payload.Type)
+					}
+					status, requestID = payload.Status, payload.Headers["X-Request-Id"]
+				} else {
+					response := doProxyRequest(t, env.engine, tc.path, json.RawMessage(tc.body), nil)
+					if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+						t.Fatal(err)
+					}
+					status, requestID = response.Code, response.Header().Get("X-Request-Id")
+				}
+				wantStatus, wantMessage := http.StatusNotFound, "original endpoint failure"
+				if tc.invalidGzip {
+					wantStatus, wantMessage = http.StatusBadGateway, "decode gzip body: gzip: invalid header"
+				} else if requestID != "original-failure" {
+					t.Errorf("X-Request-Id=%q, want original-failure", requestID)
+				}
+				if status != wantStatus || payload.Error.Message != wantMessage {
+					t.Errorf("status=%d error=%q, want %d %q", status, payload.Error.Message, wantStatus, wantMessage)
+				}
+				if !slices.Equal(paths, []string{tc.path}) {
+					t.Errorf("requested paths=%v, want [%s]", paths, tc.path)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 已缓存为不支持的渠道不发送请求，也不覆盖其他渠道的真实失败。
+ * @param t 测试上下文。
+ */
+func TestProxy_CachedUnsupportedChannelPreservesUpstreamFailure(t *testing.T) {
+	for _, realFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("real_first=%v", realFirst), func(t *testing.T) {
+			var realHits, skippedHits atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				realHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Request-Id", "real-channel-error")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"real channel unavailable"}}`)
+			}))
+			skipped := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				skippedHits.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			realPriority, skippedPriority := 100, 90
+			if !realFirst {
+				realPriority, skippedPriority = skippedPriority, realPriority
+			}
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "real", upstreamProtocol: "anthropic", protocolTransformMode: model.ProtocolTransformModeUpstream, models: "claude-sonnet-4-5", priority: realPriority},
+				{name: "cached", upstreamProtocol: "anthropic", protocolTransformMode: model.ProtocolTransformModeAuto, models: "claude-sonnet-4-5", priority: skippedPriority},
+			}, map[int]string{0: upstream.URL, 1: skipped.URL})
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, cfg := range configs {
+				if cfg.Name == "cached" {
+					env.server.protocolCapabilities.set(protocolCapabilityKey{
+						channelID: cfg.ID, baseURL: skipped.URL, clientProtocol: protocol.Anthropic,
+						requestFamily: protocol.RequestFamilyMessages, upstreamModel: "claude-sonnet-4-5",
+					}, protocolUnsupported)
+				}
+			}
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": "claude-sonnet-4-5", "messages": []map[string]string{{"role": "user", "content": "hello"}},
+			}, nil)
+			var payload struct {
+				Error struct {
+					Message string `json:"message"` ///< 原始上游失败原因。
+				} `json:"error"` ///< Anthropic 协议错误。
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if response.Code != http.StatusServiceUnavailable || payload.Error.Message != "real channel unavailable" || response.Header().Get("X-Request-Id") != "real-channel-error" {
+				t.Errorf("status=%d body=%s headers=%v", response.Code, response.Body.String(), response.Header())
+			}
+			if realHits.Load() != 1 || skippedHits.Load() != 0 {
+				t.Errorf("requests: real=%d cached=%d, want 1/0", realHits.Load(), skippedHits.Load())
+			}
+		})
+	}
+}
+
 func TestProxy_URLProtocolsSkipIncompatibleEndpointWithoutCoolingChannel(t *testing.T) {
 	t.Parallel()
 	var incompatibleHits atomic.Int64
@@ -10012,7 +14456,7 @@ func TestProxy_AutomaticProtocolFallback_AllClientProtocolsCacheLearnedPath(t *t
 				protocolTransformMode: model.ProtocolTransformModeAuto, models: modelName,
 			}}, map[int]string{0: upstream.URL})
 
-			for i := 0; i < 2; i++ {
+			for i := range 2 {
 				w := doProxyRequest(t, env.engine, tc.clientPath, tc.requestBody, tc.headers)
 				if w.Code != http.StatusOK {
 					t.Fatalf("request %d status=%d body=%s", i+1, w.Code, w.Body.String())
@@ -10343,8 +14787,6 @@ func TestProxy_AutoModePrioritizesAutomaticURLBeforeDeclaredConversion(t *testin
 		t.Fatalf("UpdateConfig: %v", err)
 	}
 	env.server.InvalidateChannelListCache()
-	// 固定配置顺序，证明 auto 模式会主动把自动检测 URL 提到转换 URL 之前。
-	env.server.urlSelector = nil
 
 	w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
 		"model": "shared-model", "messages": []map[string]string{{"role": "user", "content": "hi"}},
@@ -10758,6 +15200,96 @@ func TestProxy_AutomaticProtocolFallback_DoesNotTranslateOrdinaryErrors(t *testi
 	}
 }
 
+/**
+ * @brief 验证 Sub2API 分组拒绝时复用当前 Key 回退，并保留另一 Key 的原生 Messages 路径。
+ * @param t 测试上下文。
+ */
+func TestProxy_AutomaticProtocolFallback_Sub2APIMessagesGroupPermission(t *testing.T) {
+	t.Parallel()
+	var restrictedMessages, restrictedChat, nativeMessages atomic.Int64
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		key := headerValueFold(r.Header, "x-api-key")
+		switch {
+		case r.URL.Path == "/v1/messages" && key == "sk-restricted":
+			restrictedMessages.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"permission_error","message":"This group does not allow /v1/messages dispatch"}}`)
+		case r.URL.Path == "/v1/chat/completions" && headerValueFold(r.Header, "Authorization") == "Bearer sk-restricted":
+			restrictedChat.Add(1)
+			_, _ = io.WriteString(w, `{"id":"chatcmpl_1","model":"shared-model","choices":[{"message":{"role":"assistant","content":"converted"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+		case r.URL.Path == "/v1/messages" && key == "sk-native":
+			nativeMessages.Add(1)
+			_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"shared-model","content":[{"type":"text","text":"native"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			t.Errorf("unexpected upstream attempt: %s (restricted key=%t, native key=%t)", r.URL.Path,
+				key == "sk-restricted", key == "sk-native")
+		}
+	}))
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "sub2api", upstreamProtocol: util.ProtocolAnthropic,
+		protocolTransformMode: model.ProtocolTransformModeAuto, models: "shared-model", apiKey: "sk-restricted",
+	}}, map[int]string{0: upstream.URL})
+	ctx := context.Background()
+	if err := env.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{
+		ChannelID: 1, KeyIndex: 1, APIKey: "sk-native",
+	}}); err != nil {
+		t.Fatalf("create native key: %v", err)
+	}
+	env.editAPIKeys(t, 1, func(key *model.APIKey) { key.KeyStrategy = model.KeyStrategyRoundRobin })
+
+	var converted, native int
+	for range 4 {
+		response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+			"model": "shared-model", "max_tokens": 128,
+			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+		}, map[string]string{"anthropic-version": "2023-06-01"})
+		if response.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		switch got := gjson.Get(response.Body.String(), "content.0.text").String(); got {
+		case "converted":
+			converted++
+		case "native":
+			native++
+		default:
+			t.Fatalf("unexpected assistant text %q", got)
+		}
+	}
+	if converted != 2 || native != 2 {
+		t.Fatalf("converted responses=%d, native responses=%d, want two of each", converted, native)
+	}
+	if restrictedMessages.Load() != 2 || restrictedChat.Load() != 2 || nativeMessages.Load() != 2 {
+		t.Fatalf("upstream attempts restricted Messages=%d, restricted Chat=%d, native Messages=%d",
+			restrictedMessages.Load(), restrictedChat.Load(), nativeMessages.Load())
+	}
+	keys, err := env.store.GetAPIKeys(ctx, 1)
+	if err != nil {
+		t.Fatalf("get relay keys: %v", err)
+	}
+	for _, key := range keys {
+		if key.CooldownUntil > time.Now().Unix() {
+			t.Fatalf("key %d has a cooldown after successful protocol fallback", key.KeyIndex)
+		}
+	}
+
+	cfg, err := env.store.GetConfig(ctx, 1)
+	if err != nil {
+		t.Fatalf("get relay config: %v", err)
+	}
+	result := env.server.testChannelAPI(ctx, cfg, "sk-restricted", &testutil.TestChannelRequest{
+		Model: "shared-model", ClientProtocol: util.ProtocolAnthropic, Content: "hi",
+	})
+	if result["success"] != true || result["upstream_protocol"] != util.ProtocolOpenAI {
+		t.Fatalf("channel test should fall back to Chat, result=%v", result)
+	}
+}
+
+/**
+ * @brief 验证最终 429 按客户端配置映射，同时保留冷却恢复时间。
+ * @param t 测试上下文。
+ */
 func TestProxy_CodexMap429To503Setting(t *testing.T) {
 	t.Parallel()
 
@@ -10801,7 +15333,7 @@ func TestProxy_CodexMap429To503Setting(t *testing.T) {
 			upstreamBody := `{"error":{"type":"rate_limit_error","message":"retry later"}}`
 			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Retry-After", "60")
+				w.Header().Set("Retry-After", "73")
 				w.WriteHeader(http.StatusTooManyRequests)
 				_, _ = io.WriteString(w, upstreamBody)
 			}))
@@ -10816,8 +15348,9 @@ func TestProxy_CodexMap429To503Setting(t *testing.T) {
 				t.Fatalf("client protocol %s status=%d, want %d; body=%s",
 					tt.clientProtocol, response.Code, tt.wantStatus, response.Body.String())
 			}
-			if response.Header().Get("Retry-After") != "60" || response.Body.String() != upstreamBody {
-				t.Fatalf("upstream response changed: headers=%v body=%s", response.Header(), response.Body.String())
+			seconds, err := strconv.Atoi(response.Header().Get("Retry-After"))
+			if err != nil || seconds < 71 || seconds > 73 || response.Body.String() != upstreamBody {
+				t.Fatalf("unexpected pool retry time or upstream body: headers=%v body=%s", response.Header(), response.Body.String())
 			}
 		})
 	}
@@ -10863,6 +15396,236 @@ func TestProxy_CodexMap429To503Setting(t *testing.T) {
 		}
 		t.Fatal("proxy summary log not found within deadline")
 	})
+}
+
+/**
+ * @brief 验证 HTTP、流式 HTTP 和 WebSocket 的最终限流使用整个合格池的真实恢复时间
+ * @param t 测试上下文
+ */
+func TestProxy_TerminalRateLimitPoolRetryAfter(t *testing.T) {
+	t.Parallel()
+	for _, transport := range []string{"http", "http-stream", "websocket"} {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			firstDelay  int64
+			wantSeconds int
+			wantCalls   int32
+		}{
+			{name: "earliest attempted channel", status: 429, firstDelay: 40, wantSeconds: 40, wantCalls: 2},
+			{name: "fallback has no usable credential", status: 429, firstDelay: 89, wantSeconds: 89, wantCalls: 1},
+			{name: "already cooled model key and channel", status: 429, firstDelay: 120, wantSeconds: 30, wantCalls: 1},
+			{name: "confirmed Accio window recovers first", status: 429, firstDelay: 120, wantSeconds: 20, wantCalls: 1},
+			{name: "candidate recovered during request", status: 429, firstDelay: 120, wantSeconds: 777, wantCalls: 1},
+			{name: "requested channel", status: 429, firstDelay: 40, wantSeconds: 40, wantCalls: 1},
+			{name: "token channel restriction", status: 429, firstDelay: 40, wantSeconds: 40, wantCalls: 1},
+			{name: "unauthorized key", status: 429, firstDelay: 40, wantSeconds: 40, wantCalls: 1},
+			{name: "outside availability window", status: 429, firstDelay: 40, wantSeconds: 40, wantCalls: 1},
+			{name: "cost limit", status: 429, firstDelay: 40, wantSeconds: 40, wantCalls: 1},
+			{name: "fuzzy candidate available", status: 429, firstDelay: 40, wantSeconds: 777, wantCalls: 1},
+			{name: "fuzzy Antigravity ordinary candidate available", status: 429, firstDelay: 40, wantSeconds: 777, wantCalls: 1},
+			{name: "cooled Credits candidate recovers first", status: 429, firstDelay: 40, wantSeconds: 20, wantCalls: 1},
+			{name: "non 429 preserves hint", status: 503, firstDelay: 40, wantSeconds: 777, wantCalls: 2},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				const requestModel = "claude-sonnet-4-5"
+				const upstreamBody = `{"error":{"type":"rate_limit_error","code":"pool_test","message":"retry later"}}`
+				ctx := context.Background()
+				var env *proxyTestEnv
+				var calls atomic.Int32
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					calls.Add(1)
+					if tc.name == "candidate recovered during request" {
+						if err := env.store.ResetAllCooldowns(ctx, 2); err != nil {
+							t.Error(err)
+						}
+						env.server.invalidateChannelRelatedCache(2)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Retry-After", "777")
+					w.Header().Set("X-Request-Id", "pool-request")
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, upstreamBody)
+				}))
+				defer upstream.Close()
+				channels := []testChannel{
+					{name: "pool-first", upstreamProtocol: util.ProtocolCodex, modelEntries: []model.ModelEntry{{Model: requestModel, RedirectModel: "actual-first"}}},
+					{name: "pool-second", upstreamProtocol: util.ProtocolCodex, modelEntries: []model.ModelEntry{{Model: requestModel, RedirectModel: "actual-second"}}},
+				}
+				for i := range channels {
+					delay := int64(120)
+					if i == 0 {
+						delay = tc.firstDelay
+					}
+					channels[i].cooldownDetectionRules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+						Enabled: true, Name: "pool recovery", StatusCodes: []int{tc.status}, Scope: model.CooldownScopeModel,
+						Mode: model.CooldownModeFixed, CooldownSeconds: delay,
+					}}}
+				}
+				if tc.name == "fuzzy candidate available" {
+					channels[1].modelEntries[0].Model = requestModel + "-20250929"
+				}
+				if tc.name == "fallback has no usable credential" {
+					channels[1].authType = model.AuthTypeCodexOAuth
+					channels[1].oauthCredential = "{}"
+				}
+				if tc.name == "confirmed Accio window recovers first" {
+					channels[1].authType = model.AuthTypeAccioOAuth
+					channels[1].oauthCredential = accioTestCredential(t, "global", "pool-accio-token")
+					channels[1].upstreamProtocol = util.ProtocolOpenAI
+					channels[1].modelEntries = append(channels[1].modelEntries, model.ModelEntry{Model: "another-accio-model"})
+				}
+				if tc.name == "fuzzy Antigravity ordinary candidate available" || tc.name == "cooled Credits candidate recovers first" {
+					credential, err := antigravityauth.ParseCredential([]byte(antigravityProxyTestCredential(t, "pool-antigravity")))
+					if err != nil {
+						t.Fatal(err)
+					}
+					credential.StandardQuota = map[string]time.Time{"claude-opus-4-6": time.Now().Add(5 * time.Minute)}
+					channels[1].oauthCredential, err = credential.JSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+					channels[1].authType = model.AuthTypeAntigravityOAuth
+					channels[1].upstreamProtocol = util.ProtocolGemini
+					channels[1].modelEntries = []model.ModelEntry{
+						{Model: requestModel + "-20250929", RedirectModel: "claude-sonnet-4-6"},
+						{Model: requestModel + "-20250929", RedirectModel: "claude-opus-4-6"},
+					}
+					if tc.name == "cooled Credits candidate recovers first" {
+						channels[1].modelEntries = channels[1].modelEntries[1:]
+					}
+				}
+				env = setupProxyTestEnv(t, channels, map[int]string{0: upstream.URL, 1: upstream.URL})
+				headers := map[string]string{"User-Agent": "openai-python/2.21.0"}
+				switch tc.name {
+				case "confirmed Accio window recovers first":
+					client := env.server.client
+					accioTestClient(env.server, func(r *http.Request) (*http.Response, error) {
+						if !strings.HasPrefix(r.URL.String(), upstream.URL+"/") {
+							t.Errorf("unexpected Accio request during confirmed window: %s", r.URL.Path)
+							return accioTestResponse(r, http.StatusBadGateway, "{}"), nil
+						}
+						return client.Do(r)
+					})
+					credential := channels[1].oauthCredential
+					now := time.Now()
+					temporary, query, err := env.store.BeginAccioQuotaCooldown(ctx, 2, credential, "another-accio-model", now)
+					if err != nil || !query {
+						t.Fatalf("temporary model cooldown: query=%v, err=%v", query, err)
+					}
+					confirmed, err := env.store.ConfirmAccioQuotaWindow(ctx, 2, credential, "another-accio-model", temporary, now.Add(20*time.Second))
+					if err != nil || !confirmed {
+						t.Fatalf("Accio quota window: confirmed=%v, err=%v", confirmed, err)
+					}
+					if err := env.store.ResetChannelCooldown(ctx, 2); err != nil {
+						t.Fatal(err)
+					}
+				case "already cooled model key and channel", "candidate recovered during request":
+					for _, err := range []error{
+						env.store.SetModelCooldown(ctx, 2, "actual-second", time.Now().Add(15*time.Second)),
+						env.store.SetKeyCooldown(ctx, 2, 0, time.Now().Add(30*time.Second)),
+						env.store.SetChannelCooldown(ctx, 2, time.Now().Add(20*time.Second)),
+					} {
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "requested channel":
+					headers["X-Ccload-Channel-Id"] = "1"
+				case "token channel restriction":
+					env.server.authService.authTokensMux.Lock()
+					env.server.authService.authTokenChannels[model.HashToken("test-api-key")] = mustChannelRestriction(t, model.ChannelRestrictionModeAllow, 1)
+					env.server.authService.authTokensMux.Unlock()
+				case "unauthorized key":
+					if err := env.store.UpdateAPIKeyModelScopes(ctx, 2, map[int]model.APIKeyModelScope{0: {AllowedModels: []string{"another-model"}}}); err != nil {
+						t.Fatal(err)
+					}
+				case "outside availability window", "cost limit":
+					cfg, err := env.store.GetConfig(ctx, 2)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.name == "outside availability window" {
+						cfg.AvailableTimeStart = time.Now().Add(time.Hour).Format("15:04")
+						cfg.AvailableTimeEnd = time.Now().Add(2 * time.Hour).Format("15:04")
+					} else {
+						cfg.DailyCostLimit = 1
+						env.server.costCache.Add(2, 2)
+					}
+					if _, err := env.store.UpdateConfig(ctx, 2, cfg); err != nil {
+						t.Fatal(err)
+					}
+				case "fuzzy candidate available":
+					env.server.modelFuzzyMatch = true
+				case "fuzzy Antigravity ordinary candidate available", "cooled Credits candidate recovers first":
+					env.server.modelFuzzyMatch = true
+					delay := 2 * time.Minute
+					if tc.name == "cooled Credits candidate recovers first" {
+						delay = 20 * time.Second
+					}
+					if err := env.store.SetModelCooldown(ctx, 2, "claude-opus-4-6", time.Now().Add(delay)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				env.server.InvalidateChannelListCache()
+				env.server.InvalidateAPIKeysCache(2)
+				env.server.invalidateCooldownCache()
+				body := map[string]any{"model": requestModel, "input": "hello", "stream": transport != "http"}
+				var status int
+				var retryAfter, requestID string
+				var responseError map[string]any
+				if transport == "websocket" {
+					wsHeaders := make(http.Header)
+					for name, value := range headers {
+						wsHeaders.Set(name, value)
+					}
+					conn := dialResponsesWebsocketWithTokenAndHeaders(t, env.engine, "test-api-key", wsHeaders)
+					if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					body["type"] = "response.create"
+					if err := conn.WriteJSON(body); err != nil {
+						t.Fatal(err)
+					}
+					var event struct {
+						Status  int               `json:"status"`  ///< 最终上游状态
+						Error   map[string]any    `json:"error"`   ///< 保留的上游错误对象
+						Headers map[string]string `json:"headers"` ///< 可透传的响应头
+					}
+					if err := conn.ReadJSON(&event); err != nil {
+						t.Fatal(err)
+					}
+					status, responseError = event.Status, event.Error
+					retryAfter, requestID = event.Headers["Retry-After"], event.Headers["X-Request-Id"]
+				} else {
+					response := doProxyRequest(t, env.engine, "/v1/responses", body, headers)
+					status = response.Code
+					retryAfter, requestID = response.Header().Get("Retry-After"), response.Header().Get("X-Request-Id")
+					var payload struct {
+						Error map[string]any `json:"error"` ///< 保留的上游错误对象
+					}
+					if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+						t.Fatalf("invalid error response: %v: %s", err, response.Body.String())
+					}
+					responseError = payload.Error
+				}
+				if status != tc.status || requestID != "pool-request" || !reflect.DeepEqual(responseError, map[string]any{"type": "rate_limit_error", "code": "pool_test", "message": "retry later"}) {
+					t.Fatalf("status=%d request-id=%q error=%v", status, requestID, responseError)
+				}
+				seconds, err := strconv.Atoi(retryAfter)
+				if err != nil || seconds < tc.wantSeconds-2 || seconds > tc.wantSeconds {
+					t.Fatalf("Retry-After=%q, want %d seconds (within 2s processing time)", retryAfter, tc.wantSeconds)
+				}
+				if tc.wantSeconds == 777 && seconds != tc.wantSeconds {
+					t.Fatalf("upstream Retry-After changed to %q without an exhausted cooldown pool", retryAfter)
+				}
+				if got := calls.Load(); got != tc.wantCalls {
+					t.Fatalf("upstream calls=%d, want %d", got, tc.wantCalls)
+				}
+			})
+		}
+	}
 }
 
 func TestProxy_AutomaticProtocolFallback_UnsupportedAnthropicBeta(t *testing.T) {
@@ -11783,6 +16546,58 @@ func TestProxy_StreamingAnthropicClientNormalizesOpenAISSEFromUpstreamMode(t *te
 	}
 }
 
+/**
+ * @brief 验证 Claude 客户端经过 OpenAI 渠道时，中途用量不结束回复，截断会收到错误。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicStreamWaitsForOpenAIFinishAfterUsage(t *testing.T) {
+	t.Parallel()
+	const prefix = `data: {"id":"chatcmpl-1","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-1","model":"gpt-4o","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n"
+	const suffix = `data: {"id":"chatcmpl-1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, stream, wantText, terminal string
+	}{
+		{"finish follows usage", prefix + suffix, "hello world", "message_stop"},
+		{"EOF follows usage", prefix, "hello", "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tc.stream)
+			}))
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "openai", upstreamProtocol: "openai", models: "gpt-4o", apiKey: "sk-test"},
+			}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": "gpt-4o", "max_tokens": 64, "stream": true,
+				"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			}, nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			var text strings.Builder
+			var eventTypes []string
+			for frame := range strings.SplitSeq(response.Body.String(), "\n\n") {
+				_, data := parseSSEEventChunk([]byte(frame))
+				if len(data) == 0 {
+					continue
+				}
+				event := gjson.ParseBytes(data)
+				eventTypes = append(eventTypes, event.Get("type").String())
+				if event.Get("delta.type").String() == "text_delta" {
+					text.WriteString(event.Get("delta.text").String())
+				}
+			}
+			if text.String() != tc.wantText || len(eventTypes) == 0 ||
+				eventTypes[len(eventTypes)-1] != tc.terminal || slices.Contains(eventTypes[:len(eventTypes)-1], "message_stop") {
+				t.Fatalf("events=%v text=%q body=%s", eventTypes, text.String(), response.Body.String())
+			}
+		})
+	}
+}
+
 func TestProxy_StreamingGeminiClientNormalizesOpenAISSEFromUpstreamMode(t *testing.T) {
 	t.Parallel()
 
@@ -11795,7 +16610,8 @@ func TestProxy_StreamingGeminiClientNormalizesOpenAISSEFromUpstreamMode(t *testi
 		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			gotPath = r.URL.Path
 			body := bytes.NewBufferString(
-				"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n" +
+				"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":\"   \"}]}\n\n" +
+					"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n" +
 					"data: [DONE]\n\n",
 			)
 			return &http.Response{
@@ -11829,12 +16645,27 @@ func TestProxy_StreamingGeminiClientNormalizesOpenAISSEFromUpstreamMode(t *testi
 	if gotPath != "/v1beta/models/gpt-4o:streamGenerateContent" {
 		t.Fatalf("expected upstream mode to keep Gemini path, got %s", gotPath)
 	}
-	body := w.Body.String()
-	if strings.Contains(body, `"chat.completion.chunk"`) || strings.Contains(body, `"choices"`) {
-		t.Fatalf("expected Gemini SSE, got raw OpenAI SSE: %s", body)
+	var content strings.Builder
+	var stops int
+	for frame := range strings.SplitSeq(w.Body.String(), "\n\n") {
+		_, data := parseSSEEventChunk([]byte(frame))
+		if gjson.GetBytes(data, "choices").Exists() {
+			t.Fatalf("expected Gemini SSE, got Chat choices: %s", data)
+		}
+		for _, candidate := range gjson.GetBytes(data, "candidates").Array() {
+			for _, part := range candidate.Get("content.parts").Array() {
+				content.WriteString(part.Get("text").String())
+			}
+			if reason := candidate.Get("finishReason").String(); reason != "" {
+				stops++
+				if reason != "STOP" || content.String() != "Hello" {
+					t.Fatalf("finishReason=%q after %q: %s", reason, content.String(), data)
+				}
+			}
+		}
 	}
-	if !strings.Contains(body, `"text":"Hello"`) || !strings.Contains(body, `"finishReason":"STOP"`) {
-		t.Fatalf("unexpected normalized Gemini SSE: %s", body)
+	if stops != 1 || content.String() != "Hello" {
+		t.Fatalf("got %d terminal events and content %q", stops, content.String())
 	}
 }
 
@@ -12157,18 +16988,221 @@ func TestProxy_Success_NonStreaming_OpenAIToCodexTransform(t *testing.T) {
 	}
 }
 
+func TestProxy_ResponsesForeignResourceRepairsOptionalItemIDs(t *testing.T) {
+	t.Parallel()
+	const message = "The requested item was created under a different Azure OpenAI resource. Use the same resource that created the item to access it."
+	const rejection = `{"error":{"type":"invalid_request_error","code":null,"message":"` + message + `"}}`
+	for _, tc := range []struct {
+		name          string
+		status        int
+		errorBody     string
+		stream        bool
+		rejectAgain   bool
+		wantRetry     bool
+		noOptionalIDs bool
+		committed     bool
+	}{
+		{name: "HTTP", status: 400, errorBody: rejection, wantRetry: true},
+		{name: "redacted relay", status: 400, errorBody: strings.ReplaceAll(rejection, "Azure", "***"), wantRetry: true},
+		{name: "SSE error without status", status: 200, stream: true, errorBody: `{"type":"error","error":{"message":"` + message + `"}}`, wantRetry: true},
+		{name: "SSE failed without status", status: 200, stream: true, errorBody: `{"type":"response.failed","response":{"status":"failed","error":{"message":"` + message + `"}}}`, wantRetry: true},
+		{name: "rejected again", status: 400, errorBody: rejection, rejectAgain: true, wantRetry: true},
+		{name: "generic 400", status: 400, errorBody: `{"error":{"type":"upstream_error","message":"bad response status code 400"}}`},
+		{name: "HTTP 502", status: 502, errorBody: rejection},
+		{name: "no optional IDs", status: 400, errorBody: rejection, noOptionalIDs: true},
+		{name: "committed SSE", status: 200, stream: true, errorBody: `{"type":"error","error":{"message":"` + message + `"}}`, committed: true},
+		{name: "SSE explicit 429", status: 200, stream: true, errorBody: `{"type":"error","status":429,"error":{"message":"` + message + `"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests [][]byte
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "resource-recovery", upstreamProtocol: "codex", models: "gpt-test", apiKey: "sk-resource",
+				customRequestRules: &model.CustomRequestRules{Body: []model.CustomBodyRule{
+					{Action: model.RuleActionRemove, Path: "tools.0"},
+				}},
+			}}, map[int]string{0: "https://resource.example.com"})
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				requests = append(requests, body)
+				if r.Header.Get("Authorization") != "Bearer sk-resource" || r.URL.Host != "resource.example.com" {
+					t.Errorf("repair changed credential or target")
+				}
+				status, contentType := http.StatusOK, "application/json"
+				response := `{"id":"resp_recovered","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"42"}]}]}`
+				if len(requests) == 1 || tc.rejectAgain {
+					status, response = tc.status, tc.errorBody
+				} else if tc.stream {
+					response = `{"type":"response.completed","response":` + response + `}`
+				}
+				if tc.stream {
+					contentType = "text/event-stream"
+					response = "data: " + response + "\n\n"
+					if tc.committed {
+						response = "data: " + `{"type":"response.output_text.delta","delta":"already sent","output_index":0,"content_index":0}` + "\n\n" + response
+					}
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(response))}, nil
+			})}
+			request := map[string]any{
+				"model": "gpt-test", "stream": tc.stream, "store": false, "previous_response_id": "resp_keep",
+				"tools": []any{
+					map[string]any{"type": "function", "name": "remove_once", "parameters": map[string]any{"type": "object"}},
+					map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}},
+				},
+				"input": []map[string]any{
+					{"type": "message", "id": "msg_user", "role": "user", "content": "look up 42"},
+					{"type": "function_call", "id": "fc_history", "call_id": "call_history", "name": "lookup", "arguments": "{}", "status": "completed"},
+					{"type": "function_call_output", "id": "fco_history", "call_id": "call_history", "output": "42"},
+					{"type": "custom_tool_call", "id": "ctc_history", "call_id": "call_custom", "name": "lookup", "input": "42"},
+					{"type": "custom_tool_call_output", "id": "ctco_history", "call_id": "call_custom", "output": "42"},
+					{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "42", "annotations": []any{}}}},
+					{"type": "reasoning", "id": "rs_keep", "summary": []any{}, "encrypted_content": "keep-reasoning"},
+					{"type": "compaction", "id": "cmp_keep", "encrypted_content": "keep-compaction"},
+					{"type": "item_reference", "id": "msg_reference"},
+					{"type": "web_search_call", "id": "ws_keep", "status": "completed", "action": map[string]any{"type": "search", "query": "keep"}},
+					{"type": "agent_message", "id": "amsg_keep", "author": "/root", "recipient": "/root/worker", "content": []any{map[string]any{"type": "encrypted_content", "encrypted_content": "keep-task"}}},
+				},
+			}
+			if tc.noOptionalIDs {
+				request["input"] = request["input"].([]map[string]any)[6:]
+			}
+			w := doProxyRequest(t, env.engine, "/v1/responses", request, nil)
+			wantCalls := 1
+			if tc.wantRetry {
+				wantCalls = 2
+			}
+			if len(requests) != wantCalls {
+				t.Fatalf("upstream calls=%d, want %d: %s", len(requests), wantCalls, w.Body.String())
+			}
+			if !tc.noOptionalIDs && gjson.GetBytes(requests[0], "input.1.id").String() != "fc_history" {
+				t.Fatalf("initial request changed resource ID: %s", requests[0])
+			}
+			if tc.wantRetry {
+				var before, after map[string]any
+				if err := json.Unmarshal(requests[0], &before); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(requests[1], &after); err != nil {
+					t.Fatal(err)
+				}
+				for _, item := range before["input"].([]any)[:6] {
+					delete(item.(map[string]any), "id")
+				}
+				if !reflect.DeepEqual(before, after) {
+					t.Fatalf("repair changed more than optional resource IDs: %s", requests[1])
+				}
+				if gjson.GetBytes(requests[1], "tools.#").Int() != 1 || gjson.GetBytes(requests[1], "tools.0.name").String() != "lookup" {
+					t.Fatalf("channel rules reapplied on repair: %s", requests[1])
+				}
+				entry := waitForProxyLog(t, env, "gpt-test")
+				if !strings.Contains(entry.Message, "strip_responses_resource_item_ids") {
+					t.Fatalf("repair strategy missing: %s", entry.Message)
+				}
+				assertNoProxyCooldowns(t, env)
+			}
+			if tc.wantRetry && !tc.rejectAgain {
+				body := w.Body.Bytes()
+				path := "status"
+				if tc.stream {
+					_, body = parseSSEEventChunk(body)
+					path = "response.status"
+				}
+				if w.Code != http.StatusOK || gjson.GetBytes(body, path).String() != "completed" {
+					t.Fatalf("repair failed: %d %s", w.Code, w.Body.String())
+				}
+			} else if tc.rejectAgain && w.Code != http.StatusBadRequest {
+				t.Fatalf("second rejection not returned: %d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestProxy_CodexInvalidEncryptedContentRetriesWithoutEncryptedInputItems(t *testing.T) {
 	t.Parallel()
 
 	const invalidEncryptedContentBody = `{"error":{"message":"Could not decrypt the provided encrypted_content. Ensure the value is the unmodified encrypted_content from a previous response.","type":"packy_invalid-argument","code":"invalid-argument"}}`
+	const functionOutputMessage = "Encrypted function output content could not be decrypted or decoded."
+
+	for _, tt := range []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+	}{
+		{"legacy HTTP 400", http.StatusBadRequest, "application/json", invalidEncryptedContentBody},
+		{"HTTP 400 function output message", http.StatusBadRequest, "application/json", `{"error":{"message":"` + functionOutputMessage + `"}}`},
+		{"HTTP 502 error code", http.StatusBadGateway, "application/json", `{"error":{"message":"` + functionOutputMessage + `","code":"invalid_encrypted_content"}}`},
+		{"HTTP 502 function output message", http.StatusBadGateway, "application/json", `{"error":{"message":"` + functionOutputMessage + `"}}`},
+		{"HTTP 502 plain text", http.StatusBadGateway, "text/plain", functionOutputMessage},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var bodies [][]byte
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "codex-ch", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-codex"},
+			}, map[int]string{0: "https://codex-upstream.example.com"})
+			env.server.client = &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					body, _ := io.ReadAll(r.Body)
+					bodies = append(bodies, body)
+					status, contentType, response := http.StatusOK, "application/json", `{"id":"resp_1","object":"response","status":"completed","model":"gpt-5.5","output":[]}`
+					if len(bodies) == 1 {
+						status, contentType, response = tt.status, tt.contentType, tt.body
+					}
+					return &http.Response{
+						StatusCode: status,
+						Header:     http.Header{"Content-Type": []string{contentType}},
+						Body:       io.NopCloser(strings.NewReader(response)),
+					}, nil
+				}),
+			}
+
+			w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model": "gpt-5.5",
+				"input": []map[string]any{
+					{"type": "compaction", "encrypted_content": "keep-compaction"},
+					{"type": "reasoning", "summary": []any{}, "content": nil, "encrypted_content": "drop-reasoning"},
+					{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "hi"}}},
+				},
+			}, nil)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected retry success, got %d: %s", w.Code, w.Body.String())
+			}
+			if len(bodies) != 2 {
+				t.Fatalf("upstream sends=%d, want 2", len(bodies))
+			}
+			if !gjson.GetBytes(bodies[0], `input.#(type=="reasoning")`).Exists() {
+				t.Fatalf("first request should include reasoning item, got %s", bodies[0])
+			}
+			if gjson.GetBytes(bodies[1], `input.#(type=="reasoning")`).Exists() ||
+				gjson.GetBytes(bodies[1], `input.#(type=="compaction").encrypted_content`).String() != "keep-compaction" ||
+				gjson.GetBytes(bodies[1], `input.#(type=="message").content.0.text`).String() != "hi" {
+				t.Fatalf("retry should remove encrypted reasoning and preserve other input, got %s", bodies[1])
+			}
+			assertNoProxyCooldowns(t, env)
+		})
+	}
+}
+
+// A multi-agent sub-agent turn served by a relay leaves a forged
+// "c2a-msg-v1:" agent_message part that the official upstream cannot verify.
+func TestProxy_CodexInvalidEncryptedContentRetriesWithDecodedRelayAgentMessage(t *testing.T) {
+	t.Parallel()
+
+	const rejection = `{"error":{"message":"The encrypted content for item amsg_relay could not be verified. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed.","type":"invalid_request_error","param":null,"code":"invalid_encrypted_content"}}`
+	const payload = "收到任务\n继续"
 
 	var attempts atomic.Int32
 	var bodies [][]byte
-
 	env := setupProxyTestEnv(t, []testChannel{
 		{name: "codex-ch", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-codex"},
 	}, map[int]string{0: "https://codex-upstream.example.com"})
-
 	env.server.client = &http.Client{
 		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			body, _ := io.ReadAll(r.Body)
@@ -12177,15 +17211,15 @@ func TestProxy_CodexInvalidEncryptedContentRetriesWithoutEncryptedInputItems(t *
 				return &http.Response{
 					StatusCode: http.StatusBadRequest,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(bytes.NewReader([]byte(invalidEncryptedContentBody))),
+					Body:       io.NopCloser(strings.NewReader(rejection)),
 				}, nil
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body: io.NopCloser(bytes.NewReader([]byte(
+				Body: io.NopCloser(strings.NewReader(
 					`{"id":"resp_1","object":"response","status":"completed","model":"gpt-5.5","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`,
-				))),
+				)),
 			}, nil
 		}),
 	}
@@ -12193,34 +17227,153 @@ func TestProxy_CodexInvalidEncryptedContentRetriesWithoutEncryptedInputItems(t *
 	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
 		"model": "gpt-5.5",
 		"input": []map[string]any{
-			{"type": "compaction", "encrypted_content": "keep-compaction"},
-			{"type": "reasoning", "summary": []any{}, "content": nil, "encrypted_content": "drop-reasoning"},
-			{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "hi"}}},
+			{"type": "agent_message", "id": "amsg_relay", "author": "/root/worker", "recipient": "/root", "content": []map[string]any{
+				{"type": "input_text", "text": "Message Type: MESSAGE\nPayload:\n"},
+				{"type": "encrypted_content", "encrypted_content": "c2a-msg-v1:" + base64.StdEncoding.EncodeToString([]byte(payload))},
+			}},
+			{"type": "agent_message", "id": "amsg_genuine", "content": []map[string]any{
+				{"type": "encrypted_content", "encrypted_content": "gAAAAABgenuine"},
+			}},
 		},
 	}, nil)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected retry success, got %d: %s", w.Code, w.Body.String())
 	}
-	if attempts.Load() != 2 {
-		t.Fatalf("attempts=%d, want 2", attempts.Load())
-	}
 	if len(bodies) != 2 {
-		t.Fatalf("captured bodies=%d, want 2", len(bodies))
+		t.Fatalf("upstream sends=%d, want 2", len(bodies))
 	}
-	if !bytes.Contains(bodies[0], []byte(`"type":"reasoning"`)) {
-		t.Fatalf("first request should include reasoning item, got %s", bodies[0])
+	if got := gjson.GetBytes(bodies[0], "input.0.content.1.type").String(); got != "encrypted_content" {
+		t.Fatalf("first send should forward the client body unchanged, part type=%q", got)
 	}
-	if bytes.Contains(bodies[1], []byte(`"type":"reasoning"`)) {
-		t.Fatalf("retry request should remove reasoning item, got %s", bodies[1])
+	retried := gjson.GetBytes(bodies[1], "input.0.content.1")
+	if retried.Get("type").String() != "input_text" || retried.Get("text").String() != payload || retried.Get("encrypted_content").Exists() {
+		t.Fatalf("retry should send the relay payload as plaintext, got %s", retried.Raw)
 	}
-	if bytes.Contains(bodies[1], []byte(`"type":"reasoning"`)) ||
-		!bytes.Contains(bodies[1], []byte(`"type":"compaction"`)) ||
-		!bytes.Contains(bodies[1], []byte(`"encrypted_content":"keep-compaction"`)) {
-		t.Fatalf("retry request should remove encrypted reasoning while preserving compaction, got %s", bodies[1])
+	if got := gjson.GetBytes(bodies[1], "input.1.content.0.encrypted_content").String(); got != "gAAAAABgenuine" {
+		t.Fatalf("retry must keep genuine encrypted agent_message content, got %q", got)
 	}
-	if !bytes.Contains(bodies[1], []byte(`"type":"message"`)) {
-		t.Fatalf("retry request should keep non-encrypted input items, got %s", bodies[1])
+}
+
+func TestProxy_CodexInvalidEncryptedContentPreservesCurrentAgentTask(t *testing.T) {
+	t.Parallel()
+
+	const taskRejection = `{"error":{"message":"Encrypted function output content could not be decrypted or decoded.","type":"invalid_request_error","code":"invalid_encrypted_content"}}`
+	const compactionRejection = `{"error":{"message":"Could not decode the compaction blob. Ensure it is unmodified from the compact response.","type":"invalid_request_error"}}`
+	currentTask := map[string]any{
+		"type": "agent_message", "id": "amsg_current", "author": "/root", "recipient": "/root/worker",
+		"content": []map[string]any{
+			{"type": "input_text", "text": "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n"},
+			{"type": "encrypted_content", "encrypted_content": "gAAAAAB-current-task"},
+		},
+	}
+	taskJSON, err := json.Marshal(currentTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyReasoning := map[string]any{"type": "reasoning", "summary": []any{}, "encrypted_content": "gAAAAAB-history-reasoning"}
+	historyAgent := map[string]any{
+		"type": "agent_message", "id": "amsg_history", "author": "/root", "recipient": "/root/worker",
+		"content": []map[string]any{{"type": "encrypted_content", "encrypted_content": "gAAAAAB-history-agent"}},
+	}
+
+	for _, tt := range []struct {
+		name         string
+		rejection    string
+		history      []map[string]any
+		trailing     []map[string]any
+		wantAttempts int
+	}{
+		{name: "current task only", wantAttempts: 1},
+		// 修复保留 compaction 条目；其解码失败不能归因到当前任务，按上游原文返回。
+		{name: "compaction blob error", rejection: compactionRejection, history: []map[string]any{
+			{"type": "compaction", "encrypted_content": "gAAAAAB-compaction"}, historyReasoning,
+		}, wantAttempts: 2},
+		{name: "configuration after task", trailing: []map[string]any{{"type": "configuration_update", "instructions": "repo rules"}}, wantAttempts: 1},
+		{name: "tools after task", trailing: []map[string]any{{"type": "additional_tools", "tools": []any{}}}, wantAttempts: 1},
+		{name: "historical reasoning", history: []map[string]any{historyReasoning}, wantAttempts: 2},
+		{name: "historical agent message", history: []map[string]any{historyAgent}, wantAttempts: 2},
+		{name: "both history repairs before metadata", history: []map[string]any{historyAgent, historyReasoning}, trailing: []map[string]any{
+			{"type": "configuration_update", "instructions": "repo rules"},
+			{"type": "additional_tools", "tools": []any{}},
+		}, wantAttempts: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			rejection := tt.rejection
+			if rejection == "" {
+				rejection = taskRejection
+			}
+			var bodies [][]byte
+			var backupAttempts atomic.Int32
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "primary", upstreamProtocol: "codex", models: "gpt-5.5"},
+				{name: "backup", upstreamProtocol: "codex", models: "gpt-5.5"},
+			}, map[int]string{0: "https://primary.example.com", 1: "https://backup.example.com"})
+			env.server.client = &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					body, _ := io.ReadAll(r.Body)
+					status, response := http.StatusBadRequest, rejection
+					if r.URL.Host == "backup.example.com" {
+						backupAttempts.Add(1)
+						status, response = http.StatusOK, `{"id":"resp_backup","object":"response","status":"completed","output":[]}`
+					} else {
+						bodies = append(bodies, body)
+					}
+					return &http.Response{
+						StatusCode: status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(response)),
+					}, nil
+				}),
+			}
+			input := []map[string]any{{"type": "message", "role": "user", "content": "repository instructions"}}
+			input = append(input, tt.history...)
+			if len(tt.history) != 0 {
+				input = append(input, map[string]any{"type": "message", "role": "assistant", "content": "previous task finished"})
+			}
+			input = append(input, currentTask)
+			input = append(input, tt.trailing...)
+
+			w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{"model": "gpt-5.5", "input": input}, nil)
+
+			for i, body := range bodies {
+				if got := gjson.GetBytes(body, `input.#(id=="amsg_current")`); !reflect.DeepEqual(got.Value(), gjson.ParseBytes(taskJSON).Value()) {
+					t.Errorf("send %d changed the current encrypted task: %s", i+1, got.Raw)
+				}
+			}
+			if tt.rejection != "" {
+				if w.Code != http.StatusBadRequest || w.Body.String() != rejection {
+					t.Fatalf("expected the upstream rejection, got %d: %s", w.Code, w.Body.String())
+				}
+			} else {
+				if w.Code != http.StatusBadRequest || gjson.GetBytes(w.Body.Bytes(), "error.code").String() != "unreadable_encrypted_agent_task" {
+					t.Fatalf("expected an explicit unreadable-task error, got %d: %s", w.Code, w.Body.String())
+				}
+				// 合成体替换了客户端响应，日志仍须保留上游原文。
+				if entry := waitForProxyLog(t, env, "gpt-5.5"); !strings.Contains(entry.Message, codexEncryptedFunctionOutputError) {
+					t.Fatalf("log message lost the upstream error: %q", entry.Message)
+				}
+			}
+			if len(bodies) != tt.wantAttempts {
+				t.Fatalf("primary sends=%d, want %d", len(bodies), tt.wantAttempts)
+			}
+			if got := backupAttempts.Load(); got != 0 {
+				t.Fatalf("backup sends=%d, want 0", got)
+			}
+			last := bodies[len(bodies)-1]
+			if len(tt.history) != 0 && gjson.GetBytes(last, `input.#(type=="reasoning")`).Exists() {
+				t.Fatalf("historical encrypted reasoning must be repaired first: %s", last)
+			}
+			if gjson.GetBytes(bodies[0], `input.#(id=="amsg_history")`).Exists() {
+				history := gjson.GetBytes(last, `input.#(id=="amsg_history").content.0`)
+				if history.Get("type").String() != "input_text" || history.Get("encrypted_content").Exists() || history.Get("text").String() == "" {
+					t.Fatalf("historical encrypted agent message must be repaired first: %s", history.Raw)
+				}
+			}
+			assertNoProxyCooldowns(t, env)
+		})
 	}
 }
 
@@ -12284,6 +17437,104 @@ func TestProxy_CodexSSEInvalidEncryptedContentRetriesWithoutEncryptedInputItems(
 	if !bytes.Contains(bodies[1], []byte(`"type":"message"`)) ||
 		!strings.Contains(w.Body.String(), `"delta":"ok"`) {
 		t.Fatalf("retry should preserve user message and return second response, body=%s response=%s", bodies[1], w.Body.String())
+	}
+}
+
+// 中转站先发不带 error 的 response.failed，再发带错误码的 error（真实事件没有 status）。
+const codexRelayOrderedInvalidEncryptedContentSSE = "event: response.created\n" +
+	`data: {"type":"response.created","response":{"id":"resp_relay","status":"in_progress"}}` + "\n\n" +
+	"event: response.failed\n" +
+	`data: {"response":{"id":"resp_relay","model":"gpt-5.5","object":"response","output":[],"status":"failed"},"type":"response.failed"}` + "\n\n" +
+	"event: error\n" +
+	`data: {"type":"error","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded.","param":null},"sequence_number":2}` + "\n\n"
+
+// 代理必须读到 response.failed 之后的错误码并按 400 修复重试：先去掉加密推理，
+// 仍失败再把工具输出里的加密片段换成占位文字；失败事件不能漏给客户端。
+func TestProxy_CodexSSERelayOrderedInvalidEncryptedContentRepairsInTiers(t *testing.T) {
+	t.Parallel()
+
+	var bodies [][]byte
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "codex-relay-ch", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-codex"},
+	}, map[int]string{0: "https://codex-relay.example.com"})
+	env.server.client = &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, body)
+			stream := codexRelayOrderedInvalidEncryptedContentSSE
+			if len(bodies) == 3 {
+				stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n" +
+					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-ok\",\"status\":\"completed\"}}\n\n"
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(stream)),
+			}, nil
+		}),
+	}
+
+	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+		"model":  "gpt-5.5",
+		"stream": true,
+		"input": []map[string]any{
+			{"type": "reasoning", "summary": []any{}, "encrypted_content": "gAAAAABreasoning"},
+			{"type": "function_call", "call_id": "call-1", "name": "view_image", "arguments": "{}"},
+			{"type": "function_call_output", "call_id": "call-1", "output": []map[string]any{
+				{"type": "encrypted_content", "encrypted_content": "gAAAAABfunction-output"},
+			}},
+			{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "continue"}}},
+		},
+	}, nil)
+
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"delta":"ok"`) || strings.Contains(w.Body.String(), "resp_relay") {
+		t.Fatalf("expected only the repaired response, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("upstream requests=%d, want 3", len(bodies))
+	}
+	if gjson.GetBytes(bodies[1], `input.#(type=="reasoning")`).Exists() ||
+		gjson.GetBytes(bodies[1], `input.#(type=="function_call_output").output.0.type`).String() != "encrypted_content" {
+		t.Fatalf("first repair should only drop encrypted reasoning, got %s", bodies[1])
+	}
+	output := gjson.GetBytes(bodies[2], `input.#(type=="function_call_output")`)
+	if output.Get("call_id").String() != "call-1" || output.Get("output.0.type").String() != "input_text" ||
+		output.Get("output.0.encrypted_content").Exists() {
+		t.Fatalf("second repair should replace the encrypted tool output part, got %s", bodies[2])
+	}
+	if entry := waitForProxyLog(t, env, "gpt-5.5"); entry.StatusCode != http.StatusOK {
+		t.Fatalf("log status=%d, want 200", entry.StatusCode)
+	}
+}
+
+// 无可修复内容时，同一错误按 HTTP 400 处理，而不是 597 流内错误。
+func TestProxy_CodexSSERelayOrderedInvalidEncryptedContentIsRequestError(t *testing.T) {
+	t.Parallel()
+
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "codex-relay-unrepairable", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-codex"},
+	}, map[int]string{0: "https://codex-relay.example.com"})
+	env.server.client = &http.Client{
+		Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(codexRelayOrderedInvalidEncryptedContentSSE)),
+			}, nil
+		}),
+	}
+
+	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+		"model":  "gpt-5.5",
+		"stream": true,
+		"input":  []map[string]any{{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "hi"}}}},
+	}, nil)
+
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_encrypted_content") {
+		t.Fatalf("expected 400 with the upstream error code, got %d: %s", w.Code, w.Body.String())
+	}
+	if entry := waitForProxyLog(t, env, "gpt-5.5"); entry.StatusCode != http.StatusBadRequest {
+		t.Fatalf("log status=%d, want 400", entry.StatusCode)
 	}
 }
 
@@ -12597,6 +17848,72 @@ func TestProxy_AnyrouterCodexStripsToolSearchBeforeForwardThenRetriesEncryptedCo
 	}
 }
 
+func TestProxy_AnyrouterCodexInvalidResponsesRequestPreservesCurrentAgentTask(t *testing.T) {
+	t.Parallel()
+
+	const rejection = `{"error":{"message":"invalid_responses_request","type":"invalid_request_error","code":"invalid_responses_request"}}`
+	currentTask := map[string]any{
+		"type": "agent_message", "id": "amsg_current", "author": "/root", "recipient": "/root/worker",
+		"content": []map[string]any{{"type": "encrypted_content", "encrypted_content": "gAAAAAB-current-task"}},
+	}
+	taskJSON, err := json.Marshal(currentTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, withHistory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("historical reasoning=%v", withHistory), func(t *testing.T) {
+			t.Parallel()
+
+			var bodies [][]byte
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "anyrouter-codex", upstreamProtocol: "codex", models: "gpt-5.5"},
+			}, map[int]string{0: "https://anyrouter.example.com"})
+			env.server.client = &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					body, _ := io.ReadAll(r.Body)
+					bodies = append(bodies, body)
+					status, response := http.StatusOK, `{"id":"resp_repaired","object":"response","status":"completed","output":[]}`
+					if len(bodies) == 1 {
+						status, response = http.StatusBadRequest, rejection
+					}
+					return &http.Response{
+						StatusCode: status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(response)),
+					}, nil
+				}),
+			}
+			input := []map[string]any{{"type": "message", "role": "user", "content": "repository instructions"}}
+			wantStatus, wantAttempts := http.StatusBadRequest, 1
+			if withHistory {
+				input = append(input, map[string]any{"type": "reasoning", "id": "rs_history", "summary": []any{}, "encrypted_content": "gAAAAAB-history"})
+				wantStatus, wantAttempts = http.StatusOK, 2
+			}
+			input = append(input, currentTask)
+
+			w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{"model": "gpt-5.5", "input": input}, nil)
+
+			for i, body := range bodies {
+				if got := gjson.GetBytes(body, `input.#(id=="amsg_current")`); !reflect.DeepEqual(got.Value(), gjson.ParseBytes(taskJSON).Value()) {
+					t.Errorf("send %d changed the current encrypted task: %s", i+1, got.Raw)
+				}
+			}
+			if w.Code != wantStatus || len(bodies) != wantAttempts {
+				t.Fatalf("status=%d sends=%d, want status=%d sends=%d: %s", w.Code, len(bodies), wantStatus, wantAttempts, w.Body.String())
+			}
+			if !withHistory && gjson.GetBytes(w.Body.Bytes(), "error.code").String() != "invalid_responses_request" {
+				t.Fatalf("generic rejection must retain the upstream error code: %s", w.Body.String())
+			}
+			if withHistory {
+				history := gjson.GetBytes(bodies[1], `input.#(id=="rs_history")`)
+				if !history.Exists() || history.Get("encrypted_content").Exists() {
+					t.Fatalf("retry must retain historical reasoning without its encrypted content: %s", bodies[1])
+				}
+			}
+		})
+	}
+}
+
 func TestProxy_CodexInvalidEncryptedContentWrappedRequestErrorRetries(t *testing.T) {
 	t.Parallel()
 
@@ -12656,62 +17973,121 @@ func TestProxy_CodexInvalidEncryptedContentWrappedRequestErrorRetries(t *testing
 	}
 }
 
-func TestProxy_CodexInvalidEncryptedContentRetryFailureReturnsUpstreamError(t *testing.T) {
+func TestProxy_CodexInvalidEncryptedContentRetryFailureHonorsCooldownRules(t *testing.T) {
 	t.Parallel()
 
 	const firstError = `{"error":{"message":"The encrypted content could not be verified. Reason: Encrypted content could not be decrypted or parsed.","type":"invalid_request_error","param":"","code":"invalid_encrypted_content"}}`
 	const secondError = `{"error":{"message":"still invalid after retry","type":"invalid_request_error","code":"invalid_encrypted_content"}}`
 
-	var attempts, backupAttempts atomic.Int32
+	for _, tt := range []struct {
+		name        string
+		status      int
+		contentType string
+		ruleStatus  int
+		wantBackup  bool
+	}{
+		{name: "HTTP 400", status: http.StatusBadRequest, contentType: "application/json"},
+		{name: "HTTP 200 SSE", status: http.StatusOK, contentType: "text/event-stream"},
+		{name: "HTTP 400 matching rule", status: http.StatusBadRequest, contentType: "application/json", ruleStatus: http.StatusBadRequest, wantBackup: true},
+		{name: "SSE original HTTP 200 rule", status: http.StatusOK, contentType: "text/event-stream", ruleStatus: http.StatusOK, wantBackup: true},
+		{name: "SSE normalized 400 does not match rule", status: http.StatusOK, contentType: "text/event-stream", ruleStatus: http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "codex-ch", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-codex"},
-		{name: "codex-backup", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-backup"},
-	}, map[int]string{0: "https://codex-upstream.example.com", 1: "https://codex-backup.example.com"})
-
-	env.server.client = &http.Client{
-		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == "codex-backup.example.com" {
-				backupAttempts.Add(1)
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"id":"resp_backup","object":"response","status":"completed","output":[]}`)),
-				}, nil
+			var attempts, backupAttempts atomic.Int32
+			var rules *model.CooldownDetectionRules
+			if tt.ruleStatus != 0 {
+				rules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "original upstream status", StatusCodes: []int{tt.ruleStatus},
+					MessagePattern: "still invalid after retry", Scope: model.CooldownScopeChannel,
+					Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+				}}}
 			}
-			body := firstError
-			if attempts.Add(1) == 2 {
-				body = secondError
+
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "codex-ch", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-codex", cooldownDetectionRules: rules},
+				{name: "codex-backup", upstreamProtocol: "codex", models: "gpt-5.5", apiKey: "sk-backup"},
+			}, map[int]string{0: "https://codex-upstream.example.com", 1: "https://codex-backup.example.com"})
+
+			env.server.client = &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "codex-backup.example.com" {
+						backupAttempts.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"id":"resp_backup","object":"response","status":"completed","output":[]}`)),
+						}, nil
+					}
+					body := firstError
+					if attempts.Add(1) == 2 {
+						body = secondError
+					}
+					if tt.status == http.StatusOK {
+						body = "event: error\ndata: " + body + "\n\n"
+					}
+					return &http.Response{
+						StatusCode: tt.status,
+						Header:     http.Header{"Content-Type": []string{tt.contentType}},
+						Body:       io.NopCloser(bytes.NewReader([]byte(body))),
+					}, nil
+				}),
 			}
-			return &http.Response{
-				StatusCode: http.StatusBadRequest,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(bytes.NewReader([]byte(body))),
-			}, nil
-		}),
-	}
 
-	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model": "gpt-5.5",
-		"input": []map[string]any{
-			{"type": "reasoning", "summary": []any{}, "content": nil, "encrypted_content": "drop-reasoning"},
-			{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "hi"}}},
-		},
-	}, nil)
+			w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model":  "gpt-5.5",
+				"stream": tt.status == http.StatusOK,
+				"input": []map[string]any{
+					{"type": "reasoning", "summary": []any{}, "content": nil, "encrypted_content": "drop-reasoning"},
+					{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "hi"}}},
+				},
+			}, nil)
 
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected retry failure to return upstream 400, got %d: %s", w.Code, w.Body.String())
+			if attempts.Load() != 2 {
+				t.Fatalf("attempts=%d, want 2", attempts.Load())
+			}
+			if tt.wantBackup {
+				if w.Code != http.StatusOK || backupAttempts.Load() != 1 {
+					t.Fatalf("status=%d backup attempts=%d, want 200 and 1: %s", w.Code, backupAttempts.Load(), w.Body.String())
+				}
+				configs, err := env.store.ListConfigs(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var primaryID int64
+				for _, cfg := range configs {
+					if cfg.Name == "codex-ch" {
+						primaryID = cfg.ID
+						break
+					}
+				}
+				cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				until, exists := cooldowns[primaryID]
+				if !exists || len(cooldowns) != 1 {
+					t.Fatalf("expected only primary channel %d to cool, got %v", primaryID, cooldowns)
+				}
+				if remaining := time.Until(until); remaining < 85*time.Second || remaining > 95*time.Second {
+					t.Fatalf("configured cooldown remaining=%v, want about 90s", remaining)
+				}
+				return
+			}
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected retry failure to return upstream 400, got %d: %s", w.Code, w.Body.String())
+			}
+			if gjson.GetBytes(w.Body.Bytes(), "error.message").String() != "still invalid after retry" ||
+				gjson.GetBytes(w.Body.Bytes(), "error.code").String() != "invalid_encrypted_content" {
+				t.Fatalf("expected second upstream error body, got %s", w.Body.String())
+			}
+			if got := backupAttempts.Load(); got != 0 {
+				t.Fatalf("backup attempts=%d, want 0: repaired request rejection must not fail over", got)
+			}
+			assertNoProxyCooldowns(t, env)
+		})
 	}
-	if attempts.Load() != 2 {
-		t.Fatalf("attempts=%d, want 2", attempts.Load())
-	}
-	if !strings.Contains(w.Body.String(), "still invalid after retry") {
-		t.Fatalf("expected second upstream error body, got %s", w.Body.String())
-	}
-	if got := backupAttempts.Load(); got != 0 {
-		t.Fatalf("backup attempts=%d, want 0: repaired request rejection must not fail over", got)
-	}
-	assertNoProxyCooldowns(t, env)
 }
 
 func TestProxy_RepairRetryNonRequestFailureFailsOver(t *testing.T) {
@@ -12760,6 +18136,16 @@ func TestProxy_RepairRetryNonRequestFailureFailsOver(t *testing.T) {
 			request:       openAIRequest,
 			primary:       []upstreamReply{{http.StatusBadRequest, maxTokensRejected}, {http.StatusServiceUnavailable, serviceUnavailable}},
 			backupBody:    `{"id":"from-backup","object":"chat.completion","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`,
+			wantModelCool: true,
+		},
+		{
+			name:          "ordinary codex 502",
+			protocol:      "codex",
+			model:         "gpt-5.5",
+			path:          "/v1/responses",
+			request:       codexRequest,
+			primary:       []upstreamReply{{http.StatusBadGateway, serviceUnavailable}},
+			backupBody:    `{"id":"from-backup","object":"response","status":"completed","model":"gpt-5.5","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`,
 			wantModelCool: true,
 		},
 		{
@@ -13230,7 +18616,7 @@ func TestProxy_TranslatedStreamCleanEOFRequiresTerminal(t *testing.T) {
 				}
 				switch testCase.path {
 				case "/v1/responses":
-					assertResponsesStreamEndsFailed(t, body, "upstream stream interrupted before completion")
+					assertResponsesStreamEndsFailed(t, body, "upstream_stream_interrupted", "upstream stream interrupted before completion")
 				case "/v1/chat/completions":
 					assertOpenAIStreamEndsWithError(t, body, "upstream stream interrupted before completion")
 				}
@@ -13245,7 +18631,7 @@ func TestProxy_TranslatedStreamCleanEOFRequiresTerminal(t *testing.T) {
 			}
 			if testCase.wantStop != "" {
 				var stopReason string
-				for _, frame := range strings.Split(body, "\n\n") {
+				for frame := range strings.SplitSeq(body, "\n\n") {
 					_, data := parseSSEEventChunk([]byte(frame))
 					if gjson.GetBytes(data, "type").String() == "message_delta" {
 						stopReason = gjson.GetBytes(data, "delta.stop_reason").String()
@@ -13254,6 +18640,83 @@ func TestProxy_TranslatedStreamCleanEOFRequiresTerminal(t *testing.T) {
 				if stopReason != testCase.wantStop {
 					t.Fatalf("stop_reason=%q, want %q; body=%s", stopReason, testCase.wantStop, body)
 				}
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证原生 Responses HTTP 流的终态、部分用量与断流错误。
+ * @param t 测试上下文。
+ */
+func TestProxy_NativeResponsesStreamCleanEOFRequiresTerminal(t *testing.T) {
+	t.Parallel()
+
+	const created = "event: response.created\ndata: " +
+		`{"sequence_number":5,"response":{"id":"resp-native","status":"in_progress","usage":{"input_tokens":7,"output_tokens":2}}}` + "\n\n"
+	const delta = "event: response.output_text.delta\ndata: " +
+		`{"type":"response.output_text.delta","sequence_number":6,"delta":"partial"}` + "\n\n"
+	const failed = "event: response.failed\ndata: " +
+		`{"sequence_number":7,"response":{"id":"resp-native","status":"failed","error":{"type":"server_error","code":"upstream_failure","message":"generation failed"}}}` + "\n\n"
+	tests := []struct {
+		name, tail       string
+		wantStatus       int
+		wantDisconnected bool
+		metadataOnly     bool
+		crlf             bool
+	}{
+		{name: "missing terminal", wantStatus: util.StatusStreamIncomplete, wantDisconnected: true},
+		{name: "metadata only", wantStatus: util.StatusStreamIncomplete, metadataOnly: true},
+		{name: "unfinished frame", tail: "event: response.completed\ndata: {\"type\":", wantStatus: util.StatusStreamIncomplete, wantDisconnected: true},
+		{name: "CRLF", wantStatus: util.StatusStreamIncomplete, wantDisconnected: true, crlf: true},
+		{name: "header-typed completed", tail: "event: response.completed\ndata: " +
+			`{"sequence_number":7,"response":{"id":"resp-native","status":"completed","output":[]}}` + "\n\n", wantStatus: http.StatusOK},
+		{name: "valid incomplete", tail: "event: response.incomplete\ndata: " +
+			`{"sequence_number":7,"response":{"id":"resp-native","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}` + "\n\n", wantStatus: http.StatusOK},
+		{name: "upstream failure", tail: failed, wantStatus: util.StatusSSEError},
+		{name: "legacy done", tail: "data: [DONE]\n\n", wantStatus: http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "native-responses", upstreamProtocol: util.ProtocolCodex, models: "gpt-test",
+			}}, map[int]string{0: "https://responses-upstream.example.com"})
+			upstream := created + delta + tc.tail
+			if tc.metadataOnly {
+				upstream = created
+			}
+			if tc.crlf {
+				upstream = strings.ReplaceAll(upstream, "\n", "\r\n")
+			}
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != "/v1/responses" {
+					t.Errorf("upstream path=%q, want /v1/responses", req.URL.Path)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(upstream)),
+				}, nil
+			})}
+			rec := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model": "gpt-test", "input": "hi", "stream": true,
+			}, nil)
+			wantHTTPStatus := http.StatusOK
+			if tc.metadataOnly {
+				wantHTTPStatus = http.StatusBadGateway
+			}
+			if rec.Code != wantHTTPStatus {
+				t.Fatalf("http status=%d, want %d; body=%s", rec.Code, wantHTTPStatus, rec.Body.String())
+			}
+			if tc.wantDisconnected {
+				assertResponsesStreamEndsFailed(t, strings.ReplaceAll(rec.Body.String(), "\r\n", "\n"), "upstream_stream_interrupted", "upstream stream interrupted before completion")
+			} else if got := rec.Body.String(); !tc.metadataOnly && got != upstream {
+				t.Fatalf("response body=%q, want upstream stream unchanged", got)
+			}
+			entry := waitForProxyLog(t, env, "gpt-test")
+			if entry.StatusCode != tc.wantStatus || entry.InputTokens != 7 || entry.OutputTokens != 2 {
+				t.Fatalf("log status=%d usage=(%d,%d), want %d usage=(7,2)", entry.StatusCode, entry.InputTokens, entry.OutputTokens, tc.wantStatus)
 			}
 		})
 	}
@@ -13338,9 +18801,9 @@ func TestProxy_TranslatedGeminiPromptBlockReturnsClientError(t *testing.T) {
 	}
 }
 
-// assertResponsesStreamEndsFailed 断言 Responses 流以补写的 response.failed 收尾，
-// 且沿用流内 response id、紧接最后一个 sequence_number。
-func assertResponsesStreamEndsFailed(t *testing.T, body, wantMessage string) {
+// assertResponsesStreamEndsFailed 断言 Responses 流以 response.failed 收尾，
+// 携带指定错误码与消息，且沿用流内 response id、紧接最后一个 sequence_number。
+func assertResponsesStreamEndsFailed(t *testing.T, body, wantCode, wantMessage string) {
 	t.Helper()
 	frames := strings.Split(strings.TrimSpace(body), "\n\n")
 	var responseID string
@@ -13359,7 +18822,7 @@ func assertResponsesStreamEndsFailed(t *testing.T, body, wantMessage string) {
 		responseID == "" || gjson.GetBytes(failed, "response.id").String() != responseID ||
 		gjson.GetBytes(failed, "sequence_number").Int() != lastSequence+1 ||
 		gjson.GetBytes(failed, "response.status").String() != "failed" ||
-		gjson.GetBytes(failed, "response.error.code").String() != "upstream_stream_interrupted" ||
+		gjson.GetBytes(failed, "response.error.code").String() != wantCode ||
 		gjson.GetBytes(failed, "response.error.message").String() != wantMessage {
 		t.Fatalf("Responses stream did not end with a continuous response.failed (id=%q last_seq=%d): %s", responseID, lastSequence, body)
 	}
@@ -13395,7 +18858,10 @@ func TestProxy_TranslatedStreamUpstreamErrorAfterOutputEndsWithClientError(t *te
 		body   map[string]any
 		assert func(*testing.T, string, string)
 	}{
-		{path: "/v1/responses", body: map[string]any{"input": []any{map[string]any{"role": "user", "content": "hi"}}}, assert: assertResponsesStreamEndsFailed},
+		{path: "/v1/responses", body: map[string]any{"input": []any{map[string]any{"role": "user", "content": "hi"}}}, assert: func(t *testing.T, body, message string) {
+			// 转换器把 Claude error 事件直接收尾为携带上游错误码的 response.failed。
+			assertResponsesStreamEndsFailed(t, body, "overloaded_error", message)
+		}},
 		{path: "/v1/chat/completions", body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hi"}}}, assert: assertOpenAIStreamEndsWithError},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
@@ -13417,6 +18883,35 @@ func TestProxy_TranslatedStreamUpstreamErrorAfterOutputEndsWithClientError(t *te
 			}
 			tc.assert(t, response.Body.String(), "Overloaded")
 		})
+	}
+}
+
+/**
+ * @brief 上游已给出 finish_reason 与 [DONE]、但工具参数仍是半截 JSON 时，转换器不会输出终态，
+ * 客户端必须收到 response.failed，而不是一条没有结尾的成功流。
+ * @param t 测试上下文
+ */
+func TestProxy_TranslatedStreamUnfinishedToolArgumentsEndWithResponsesFailure(t *testing.T) {
+	t.Parallel()
+	const sse = `data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "unfinished-tool-arguments", upstreamProtocol: util.ProtocolOpenAI, models: "gpt-4o", apiKey: "sk-oai",
+	}}, map[int]string{0: "https://unfinished-tool-arguments.example.com"})
+	env.server.client = &http.Client{Transport: automaticFallbackToPath("/v1/chat/completions", roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	}))}
+	response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+		"model": "gpt-4o", "stream": true, "input": "hi",
+		"tools": []any{map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}}},
+	}, nil)
+	body := response.Body.String()
+	if strings.Contains(body, "event: response.completed") || strings.Count(body, "event: response.failed") != 1 {
+		t.Fatalf("unfinished tool arguments must end with exactly one response.failed: %s", body)
 	}
 }
 
@@ -13627,6 +19122,159 @@ func TestProxy_ThinkingSuffixUsesResolvedModelCapabilities(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 Anthropic 原生请求在重定向后使用目标模型的思考模式和档位。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicThinkingSuffixUsesTargetCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		model, suffix, mode, effort string
+		maxTokens, budget           int
+		status                      int
+		overrideMax, overrideBudget int
+		errText                     string
+		wireModel                   string
+	}{
+		{model: "claude-sonnet-4-5", wireModel: "claude-sonnet-4-5-20250929", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 4095, status: http.StatusOK},
+		{model: "claude-haiku-4-5", wireModel: "claude-haiku-4-5-20251001", suffix: "auto", maxTokens: 4096, status: http.StatusOK},
+		{model: "claude-opus-4-1", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 4095, status: http.StatusOK},
+		{model: "claude-opus-4-0", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 4095, status: http.StatusOK},
+		{model: "claude-sonnet-4-0", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 4095, status: http.StatusOK},
+		{model: "claude-3-7-sonnet-latest", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 4095, status: http.StatusOK},
+		{model: "claude-opus-4", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 4095, status: http.StatusOK},
+		{model: "claude-sonnet-4", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 4095, status: http.StatusOK},
+		{model: "claude-opus-4-7", suffix: "xhigh", mode: "adaptive", effort: "xhigh", maxTokens: 4096, status: http.StatusOK},
+		{model: "claude-fable-5.1", suffix: "xhigh", mode: "adaptive", effort: "xhigh", maxTokens: 4096, status: http.StatusOK},
+		{model: "claude-opus-5-6", suffix: "max", mode: "adaptive", effort: "max", maxTokens: 4096, status: http.StatusOK},
+		{model: "claude-sonnet-5-6", suffix: "none", maxTokens: 4096, status: http.StatusOK},
+		{model: "claude-opus-4-6", suffix: "8192", mode: "enabled", maxTokens: 16384, budget: 8192, status: http.StatusOK},
+		{model: "claude-sonnet-4-5", suffix: "high", maxTokens: 1024, status: http.StatusBadRequest, errText: "max_tokens must exceed 1024"},
+		{model: "claude-sonnet-4-5", wireModel: "claude-sonnet-4-5-20250929", suffix: "high", mode: "enabled", maxTokens: 1024, budget: 2047, status: http.StatusOK, overrideMax: 2048},
+		{model: "claude-sonnet-4-5", wireModel: "claude-sonnet-4-5-20250929", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 2047, status: http.StatusOK, overrideMax: 2048},
+		{model: "claude-sonnet-4-5", wireModel: "claude-sonnet-4-5-20250929", suffix: "high", mode: "enabled", maxTokens: 4096, budget: 1500, status: http.StatusOK, overrideMax: 2048, overrideBudget: 1500},
+		{model: "claude-sonnet-4-5", suffix: "high", maxTokens: 4096, status: http.StatusBadRequest, overrideMax: 2048, overrideBudget: 2200, errText: "max_tokens must exceed 2200"},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/%d/maxRule=%d/budgetRule=%d", tc.model, tc.suffix, tc.maxTokens, tc.overrideMax, tc.overrideBudget), func(t *testing.T) {
+			channel := testChannel{
+				name: "claude", upstreamProtocol: "anthropic",
+				modelEntries: []model.ModelEntry{{Model: "latest", RedirectModel: tc.model}},
+			}
+			if tc.overrideMax > 0 {
+				channel.customRequestRules = &model.CustomRequestRules{Body: []model.CustomBodyRule{{
+					Action: model.RuleActionOverride, Path: "max_tokens", Value: json.RawMessage(strconv.Itoa(tc.overrideMax)),
+				}}}
+			}
+			if tc.overrideBudget > 0 {
+				channel.customRequestRules.Body = append(channel.customRequestRules.Body, model.CustomBodyRule{
+					Action: model.RuleActionOverride, Path: "thinking.budget_tokens", Value: json.RawMessage(strconv.Itoa(tc.overrideBudget)),
+				})
+			}
+			env := setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: "https://upstream.example.com"})
+			var outbound []byte
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				var err error
+				outbound, err = io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_a","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`)),
+					Request:    r,
+				}, nil
+			})}
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": "latest(" + tc.suffix + ")", "max_tokens": tc.maxTokens,
+				"messages": []map[string]string{{"role": "user", "content": "hello"}},
+				"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "medium"},
+			}, nil)
+			if response.Code != tc.status {
+				t.Fatalf("status=%d, want %d: %s", response.Code, tc.status, response.Body)
+			}
+			if tc.status != http.StatusOK {
+				if outbound != nil || !strings.Contains(response.Body.String(), tc.errText) {
+					t.Fatalf("invalid manual budget reached upstream or returned wrong error: %s / %s", outbound, response.Body)
+				}
+				return
+			}
+			wire := gjson.ParseBytes(outbound)
+			if want := cmp.Or(tc.wireModel, tc.model); wire.Get("model").Str != want {
+				t.Fatalf("upstream model = %q, want %q", wire.Get("model").Str, want)
+			}
+			if wire.Get("thinking.type").Str != tc.mode || wire.Get("output_config.effort").Str != tc.effort ||
+				wire.Get("thinking.budget_tokens").Int() != int64(tc.budget) {
+				t.Fatalf("wrong Claude thinking mode or effort: %s", outbound)
+			}
+			if tc.overrideMax > 0 && wire.Get("max_tokens").Int() != int64(tc.overrideMax) {
+				t.Fatalf("output limit rule missing: %s", outbound)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 四种客户端协议经模型重定向后都将 Hydrogen 的 xhigh 后缀发送为真实等级。
+ * @param t 测试上下文。
+ */
+func TestProxy_GeminiHydrogenThinkingSuffix(t *testing.T) {
+	for _, client := range []string{"gemini", "openai", "codex", "anthropic"} {
+		t.Run(client, func(t *testing.T) {
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "hydrogen", upstreamProtocol: "gemini", models: "latest", apiKey: "sk-gem",
+			}}, map[int]string{0: "https://gemini-upstream.example.com"})
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := configs[0]
+			cfg.ModelEntries = []model.ModelEntry{{Model: "latest", RedirectModel: "gemini-4-hydrogen"}}
+			if _, err := env.store.UpdateConfig(context.Background(), cfg.ID, cfg); err != nil {
+				t.Fatal(err)
+			}
+			env.server.InvalidateChannelListCache()
+			var gotBody []byte
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if !strings.Contains(r.URL.Path, "/models/gemini-4-hydrogen:") {
+					t.Errorf("unexpected upstream path: %s", r.URL.Path)
+				}
+				gotBody, err = io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5},"modelVersion":"gemini-4-hydrogen"}`)),
+				}, nil
+			})}
+			path := "/v1/chat/completions"
+			body := map[string]any{"model": "latest(xhigh)", "messages": []map[string]string{{"role": "user", "content": "hi"}}}
+			switch client {
+			case "gemini":
+				path = "/v1beta/models/latest(xhigh):generateContent"
+				body = map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]string{"text": "hi"}}}}}
+			case "codex":
+				path = "/v1/responses"
+				body = map[string]any{"model": "latest(xhigh)", "input": "hi"}
+			case "anthropic":
+				path = "/v1/messages"
+				body["max_tokens"] = 128
+			}
+			w := doProxyRequest(t, env.engine, path, body, nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d: %s", w.Code, w.Body.String())
+			}
+			if got := gjson.GetBytes(gotBody, geminiThinkingLevelPath).String(); got != "xhigh" {
+				t.Fatalf("thinkingLevel=%q, want xhigh: %s", got, gotBody)
+			}
+			if gjson.GetBytes(gotBody, geminiThinkingBudgetPath).Exists() {
+				t.Fatalf("Hydrogen request unexpectedly contains a thinking budget: %s", gotBody)
+			}
+		})
+	}
+}
+
 func TestProxy_Success_Streaming_OpenAIToGeminiTransform_TextPlainSSE(t *testing.T) {
 	t.Parallel()
 
@@ -13823,167 +19471,51 @@ func TestProxy_StructuredCodexFunctionFamilyTransformHitsUpstream(t *testing.T) 
 	}
 }
 
+/**
+ * @brief 验证各客户端协议的未知结构化内容返回 400 且不请求上游
+ * @param t 测试上下文
+ */
 func TestProxy_UnsupportedStructuredTransformRequestReturns400(t *testing.T) {
 	t.Parallel()
 
-	var called bool
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "gemini-ch", upstreamProtocol: "gemini", models: "gemini-2.5-pro", apiKey: "sk-gem"},
-	}, map[int]string{0: "https://gemini-upstream.example.com"})
+	content := []map[string]any{{"type": "mystery", "value": true}}
+	messages := []map[string]any{{"role": "user", "content": content}}
+	for _, tt := range []struct {
+		name    string
+		path    string
+		payload map[string]any
+		headers map[string]string
+	}{
+		{"openai", "/v1/chat/completions", map[string]any{"model": "gemini-2.5-pro", "messages": messages}, nil},
+		{"anthropic", "/v1/messages", map[string]any{"model": "gemini-2.5-pro", "messages": messages}, map[string]string{"anthropic-version": "2023-06-01"}},
+		{"codex", "/v1/responses", map[string]any{
+			"model": "gemini-2.5-pro",
+			"input": []map[string]any{{"type": "message", "role": "user", "content": content}},
+		}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	env.server.client = &http.Client{
-		Transport: automaticFallbackToPath("/v1beta/models/gemini-2.5-pro:generateContent", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			called = true
-			return nil, fmt.Errorf("should not hit upstream")
-		})),
-	}
+			var called atomic.Bool
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "gemini-ch", upstreamProtocol: "gemini", models: "gemini-2.5-pro", apiKey: "sk-gem"},
+			}, map[int]string{0: "https://gemini-upstream.example.com"})
+			env.server.client = &http.Client{
+				Transport: automaticFallbackToPath("/v1beta/models/gemini-2.5-pro:generateContent", roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					called.Store(true)
+					return nil, fmt.Errorf("should not hit upstream")
+				})),
+			}
 
-	configs, err := env.store.ListConfigs(context.Background())
-	if err != nil {
-		t.Fatalf("ListConfigs failed: %v", err)
-	}
-	cfg := configs[0]
-	if _, err := env.store.UpdateConfig(context.Background(), cfg.ID, cfg); err != nil {
-		t.Fatalf("UpdateConfig failed: %v", err)
-	}
-	env.server.InvalidateChannelListCache()
+			w := doProxyRequest(t, env.engine, tt.path, tt.payload, tt.headers)
 
-	w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
-		"model": "gemini-2.5-pro",
-		"messages": []map[string]any{{
-			"role": "user",
-			"content": []map[string]any{{
-				"type":  "mystery",
-				"value": true,
-			}},
-		}},
-	}, nil)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
-	}
-	if called {
-		t.Fatal("upstream should not be called for unsupported structured transform request")
-	}
-}
-
-func TestProxy_UnsupportedStructuredAnthropicTransformRequestReturns400(t *testing.T) {
-	t.Parallel()
-
-	var called bool
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "gemini-ch", upstreamProtocol: "gemini", models: "gemini-2.5-pro", apiKey: "sk-gem"},
-	}, map[int]string{0: "https://gemini-upstream.example.com"})
-
-	env.server.client = &http.Client{
-		Transport: automaticFallbackToPath("/v1beta/models/gemini-2.5-pro:generateContent", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			called = true
-			return nil, fmt.Errorf("should not hit upstream")
-		})),
-	}
-
-	configs, err := env.store.ListConfigs(context.Background())
-	if err != nil {
-		t.Fatalf("ListConfigs failed: %v", err)
-	}
-	cfg := configs[0]
-	if _, err := env.store.UpdateConfig(context.Background(), cfg.ID, cfg); err != nil {
-		t.Fatalf("UpdateConfig failed: %v", err)
-	}
-	env.server.InvalidateChannelListCache()
-
-	w := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
-		"model": "gemini-2.5-pro",
-		"messages": []map[string]any{{
-			"role": "user",
-			"content": []map[string]any{{
-				"type":  "mystery",
-				"value": true,
-			}},
-		}},
-	}, map[string]string{"anthropic-version": "2023-06-01"})
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
-	}
-	if called {
-		t.Fatal("upstream should not be called for unsupported anthropic structured transform request")
-	}
-}
-
-func TestProxy_UnsupportedStructuredCodexTransformRequestReturns400(t *testing.T) {
-	t.Parallel()
-
-	var called bool
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "gemini-ch", upstreamProtocol: "gemini", models: "gemini-2.5-pro", apiKey: "sk-gem"},
-	}, map[int]string{0: "https://gemini-upstream.example.com"})
-
-	env.server.client = &http.Client{
-		Transport: automaticFallbackToPath("/v1beta/models/gemini-2.5-pro:generateContent", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			called = true
-			return nil, fmt.Errorf("should not hit upstream")
-		})),
-	}
-
-	configs, err := env.store.ListConfigs(context.Background())
-	if err != nil {
-		t.Fatalf("ListConfigs failed: %v", err)
-	}
-	cfg := configs[0]
-	if _, err := env.store.UpdateConfig(context.Background(), cfg.ID, cfg); err != nil {
-		t.Fatalf("UpdateConfig failed: %v", err)
-	}
-	env.server.InvalidateChannelListCache()
-
-	w := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
-		"model": "gemini-2.5-pro",
-		"input": []map[string]any{{
-			"type":    "message",
-			"role":    "user",
-			"content": []map[string]any{{"type": "mystery", "value": true}},
-		}},
-	}, nil)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
-	}
-	if called {
-		t.Fatal("upstream should not be called for unsupported codex structured transform request")
-	}
-}
-
-func TestProxy_ChannelRetry_On503(t *testing.T) {
-	t.Parallel()
-
-	// 渠道1：返回 503
-	upstream1 := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"service unavailable"}`))
-	}))
-	defer upstream1.Close()
-
-	// 渠道2：返回 200
-	upstream2 := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"from-ch2","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
-	}))
-	defer upstream2.Close()
-
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "ch1-fail", models: "gpt-4", apiKey: "sk-1", priority: 100},
-		{name: "ch2-ok", models: "gpt-4", apiKey: "sk-2", priority: 50},
-	}, map[int]string{0: upstream1.URL, 1: upstream2.URL})
-
-	w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
-		"model":    "gpt-4",
-		"messages": []map[string]string{{"role": "user", "content": "hi"}},
-	}, nil)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 (fallback to ch2), got %d: %s", w.Code, w.Body.String())
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+			}
+			if called.Load() {
+				t.Fatal("upstream should not be called for unsupported structured transform request")
+			}
+		})
 	}
 }
 
@@ -14084,6 +19616,125 @@ func TestProxy_StreamingEmpty200RetriesNextChannel(t *testing.T) {
 	}
 	if got := okCalls.Load(); got != 1 {
 		t.Fatalf("ok upstream calls=%d, want 1", got)
+	}
+}
+
+/**
+ * @brief 中转 Chat 的空流可能发送 role 与用量，最后给出 [DONE] 或直接关闭。
+ */
+const chatMetadataOnlyStream = "data: {\"id\":\"empty-chat\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n" +
+	"data: {\"id\":\"empty-chat\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0}}\n\n"
+
+/**
+ * @brief 验证没有实际输出的 Chat SSE 在提交前换渠，候选耗尽时返回 502。
+ * @param t 测试上下文。
+ */
+func TestProxy_ChatMetadataOnlyStreamRetriesNextChannel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, path, end string
+		fallback        bool
+	}{
+		{name: "Chat DONE", path: "/v1/chat/completions", end: "data: [DONE]\n\n", fallback: true},
+		{name: "Chat EOF", path: "/v1/chat/completions", fallback: true},
+		{name: "Messages DONE", path: "/v1/messages", end: "data: [DONE]\n\n", fallback: true},
+		{name: "Messages EOF", path: "/v1/messages", fallback: true},
+		{name: "no fallback", path: "/v1/chat/completions", end: "data: [DONE]\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var emptyCalls, backupCalls atomic.Int32
+			var waitedForEOF atomic.Bool
+			empty := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				emptyCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, chatMetadataOnlyStream+tc.end)
+				if tc.end != "" && tc.fallback {
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-time.After(2 * time.Second):
+						waitedForEOF.Store(true)
+					}
+				}
+			}))
+			defer empty.Close()
+			backup := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				backupCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"id\":\"backup-chat\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"from backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer backup.Close()
+			channels := []testChannel{{name: "empty", upstreamProtocol: "openai", models: "gpt-test", apiKey: "sk-empty", priority: 100}}
+			urls := map[int]string{0: empty.URL}
+			if tc.fallback {
+				channels = append(channels, testChannel{name: "backup", upstreamProtocol: "openai", models: "gpt-test", apiKey: "sk-backup", priority: 50})
+				urls[1] = backup.URL
+			}
+			env := setupProxyTestEnvWithSettings(t, channels, urls, map[string]string{"cooldown_fallback_enabled": "false"})
+			response := doProxyRequest(t, env.engine, tc.path, map[string]any{
+				"model": "gpt-test", "stream": true, "max_tokens": 32,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			}, nil)
+			if got := emptyCalls.Load(); got != 1 {
+				t.Fatalf("empty upstream calls=%d, want 1", got)
+			}
+			if waitedForEOF.Load() {
+				t.Fatal("proxy waited for EOF after receiving [DONE]")
+			}
+			if !tc.fallback {
+				if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), util.ErrUpstreamEmptyResponse.Error()) {
+					t.Fatalf("empty stream without fallback status=%d body=%s", response.Code, response.Body.String())
+				}
+				return
+			}
+			if response.Code != http.StatusOK || backupCalls.Load() != 1 {
+				t.Fatalf("status=%d backup calls=%d body=%s", response.Code, backupCalls.Load(), response.Body.String())
+			}
+			var text strings.Builder
+			for event := range strings.SplitSeq(response.Body.String(), "\n\n") {
+				_, data := parseSSEEventChunk([]byte(event))
+				payload := gjson.ParseBytes(data)
+				if payload.Get("id").String() == "empty-chat" || payload.Get("message.id").String() == "empty-chat" {
+					t.Fatalf("failed attempt reached client: %s", event)
+				}
+				text.WriteString(payload.Get("choices.0.delta.content").String())
+				text.WriteString(payload.Get("delta.text").String())
+			}
+			if text.String() != "from backup" {
+				t.Fatalf("backup content=%q body=%s", text.String(), response.Body.String())
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证思考输出和只有明确 stop 的 Chat SSE 仍可成功透传。
+ * @param t 测试上下文。
+ */
+func TestProxy_ChatStreamKeepsReasoningAndExplicitStop(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, data string }{
+		{name: "reasoning", data: `{"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"working"}]}}]}`},
+		{name: "stop", data: `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`},
+		{name: "legacy function call", data: `{"choices":[{"index":0,"delta":{"function_call":{"name":"lookup"}}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wire := chatMetadataOnlyStream + "data: " + tc.data + "\n\ndata: [DONE]\n\n"
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, wire)
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{{name: "chat", upstreamProtocol: "openai", models: "gpt-test", apiKey: "sk-test"}}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "gpt-test", "stream": true, "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			}, nil)
+			if response.Code != http.StatusOK || response.Body.String() != wire {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+		})
 	}
 }
 
@@ -14333,6 +19984,180 @@ func TestProxy_MultiURLFallbackOn598_DoesNotChannelCooldownEarly(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证上游 408 冷却实际模型并用备用渠道完成请求。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_Upstream408CoolsModelAndFailsOver(t *testing.T) {
+	t.Parallel()
+
+	var primaryCalls, fallbackCalls atomic.Int32
+	primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		primaryCalls.Add(1)
+		http.Error(w, "upstream request timed out", http.StatusRequestTimeout)
+	}))
+	fallback := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fallbackCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"from-backup","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	env := setupProxyTestEnvWithSettings(t, []testChannel{
+		{name: "timeout", models: "gpt-4,gpt-other", priority: 100},
+		{name: "backup", models: "gpt-4", priority: 1},
+	}, map[int]string{0: primary.URL, 1: fallback.URL}, map[string]string{"cooldown_timeout_seconds": "17", "cooldown_rate_limit_seconds": "42"})
+
+	started := time.Now()
+	response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+		"model": "gpt-4", "messages": []map[string]string{{"role": "user", "content": "hi"}},
+	}, nil)
+	if response.Code != http.StatusOK || gjson.GetBytes(response.Body.Bytes(), "id").String() != "from-backup" ||
+		primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("status=%d body=%s calls=%d/%d, want 200 from backup after one attempt per channel", response.Code, response.Body, primaryCalls.Load(), fallbackCalls.Load())
+	}
+	entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool { return entry.StatusCode == http.StatusRequestTimeout })
+	if entry == nil || entry.ChannelID == 0 {
+		t.Fatalf("upstream 408 attempt log=%+v", entry)
+	}
+	modelCooldowns, err := env.store.GetAllModelCooldowns(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryCooldowns := modelCooldowns[entry.ChannelID]
+	until := primaryCooldowns["gpt-4"]
+	if len(primaryCooldowns) != 1 || until.Before(started.Add(16*time.Second)) || until.After(time.Now().Add(17*time.Second)) {
+		t.Fatalf("cooldowns=%v, want only gpt-4 cooled for 17s", primaryCooldowns)
+	}
+	channelCooldowns, err := env.store.GetAllChannelCooldowns(t.Context())
+	if err != nil || len(channelCooldowns) != 0 {
+		t.Fatalf("channel cooldowns=%v err=%v, want no channel cooldown", channelCooldowns, err)
+	}
+}
+
+/**
+ * @brief 上游 499 在日志中保留原始状态，支持复制到冷却规则测试。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_Upstream499LogSupportsCooldownDetection(t *testing.T) {
+	t.Parallel()
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(499)
+		_, _ = io.WriteString(w, `{"error":{"message":"context canceled"}}`)
+	}))
+	defer upstream.Close()
+	env := setupProxyTestEnv(t, []testChannel{{name: "primary", models: "gpt-4"}}, map[int]string{0: upstream.URL})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer test-api-key")
+	response := httptest.NewRecorder()
+	env.engine.ServeHTTP(response, req)
+	entry := waitForProxyLog(t, env, "gpt-4")
+	if response.Code != http.StatusBadGateway || entry.StatusCode != 499 || !strings.HasPrefix(entry.Message, "upstream status 499: ") {
+		t.Fatalf("response=%d log=%d %q", response.Code, entry.StatusCode, entry.Message)
+	}
+
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/cooldown-detection/test",
+		map[string]any{"status_code": 200, "error_body": entry.Message}))
+	env.server.HandleCooldownDetectionTest(c)
+	var data struct {
+		StatusCode int  `json:"status_code"`
+		ParsedLog  bool `json:"parsed_log"`
+	}
+	mustUnmarshalAPIResponseData(t, w.Body.Bytes(), &data)
+	if !data.ParsedLog || data.StatusCode != 499 {
+		t.Fatalf("cooldown test did not recognize upstream 499: %+v", data)
+	}
+}
+
+/**
+ * @brief 验证上游 broken pipe 在取消或下游提交前后的换渠边界。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_UpstreamBrokenPipe(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		op           string
+		cancel       bool
+		committed    bool
+		wantLog      int
+		wantResponse int
+	}{
+		{name: "write", op: "write", wantLog: http.StatusBadGateway, wantResponse: http.StatusOK},
+		{name: "read", op: "read", wantLog: http.StatusBadGateway, wantResponse: http.StatusOK},
+		{name: "canceled", op: "write", cancel: true, wantLog: StatusClientClosedRequest, wantResponse: StatusClientClosedRequest},
+		{name: "committed", op: "read", committed: true, wantLog: util.StatusStreamIncomplete, wantResponse: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "primary", models: "gpt-4", priority: 100},
+				{name: "backup", models: "gpt-4", priority: 1},
+			}, map[int]string{0: "https://primary.example", 1: "https://backup.example"})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var primaryCalls, backupCalls int
+			env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				_ = r.Body.Close()
+				if r.URL.Host == "backup.example" {
+					backupCalls++
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+						Body: io.NopCloser(strings.NewReader(`{"id":"from-backup","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))}, nil
+				}
+				primaryCalls++
+				pipeErr := &net.OpError{Op: tc.op, Net: "tcp", Err: syscall.EPIPE}
+				if tc.cancel {
+					cancel()
+				}
+				if tc.committed {
+					body := io.MultiReader(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"), iotest.ErrReader(pipeErr))
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(body)}, nil
+				}
+				return nil, pipeErr
+			})}
+			body := fmt.Sprintf(`{"model":"gpt-4","stream":%t,"messages":[{"role":"user","content":"hi"}]}`, tc.committed)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer test-api-key")
+			response := httptest.NewRecorder()
+			env.engine.ServeHTTP(response, req)
+			wantBackup := 1
+			if tc.cancel || tc.committed {
+				wantBackup = 0
+			}
+			if response.Code != tc.wantResponse || primaryCalls != 1 || backupCalls != wantBackup {
+				t.Fatalf("status=%d body=%s calls=%d/%d, want status=%d calls=1/%d", response.Code, response.Body, primaryCalls, backupCalls, tc.wantResponse, wantBackup)
+			}
+			if tc.committed && !strings.Contains(response.Body.String(), `"content":"partial"`) {
+				t.Fatalf("expected committed partial stream, got %s", response.Body)
+			}
+			if wantBackup != 0 && gjson.GetBytes(response.Body.Bytes(), "id").String() != "from-backup" {
+				t.Fatalf("expected backup response, got %s", response.Body)
+			}
+			entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool { return entry.StatusCode != http.StatusOK })
+			if entry == nil || entry.StatusCode != tc.wantLog {
+				t.Fatalf("primary attempt log=%+v, want status %d", entry, tc.wantLog)
+			}
+			wantSource := "upstream connection failed "
+			if tc.cancel {
+				wantSource = "downstream: "
+			} else if tc.committed {
+				wantSource = "upstream: "
+			}
+			if !strings.HasPrefix(entry.Message, wantSource) {
+				t.Fatalf("log message=%q, want source %q", entry.Message, wantSource)
+			}
+			if tc.cancel {
+				cooldowns, err := env.store.GetAllChannelCooldowns(t.Context())
+				if err != nil || len(cooldowns) != 0 {
+					t.Fatalf("channel cooldowns=%v err=%v, want no cancellation cooldown", cooldowns, err)
+				}
+			}
+		})
+	}
+}
+
 func TestProxy_StreamTimeoutDoesNotRetryAfterResponseCommit(t *testing.T) {
 	t.Parallel()
 
@@ -14406,67 +20231,68 @@ func TestProxy_StreamTimeoutDoesNotRetryAfterResponseCommit(t *testing.T) {
 
 func TestProxy_MultiURLFirstAttempt_UsesWeightedRandom(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var fastCalls atomic.Int64
+		var slowCalls atomic.Int64
 
-	var fastCalls atomic.Int64
-	var slowCalls atomic.Int64
+		upstreamFast := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fastCalls.Add(1)
+			time.Sleep(5 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"from-fast","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+		}))
+		defer upstreamFast.Close()
 
-	upstreamFast := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fastCalls.Add(1)
-		time.Sleep(5 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"from-fast","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
-	}))
-	defer upstreamFast.Close()
+		upstreamSlow := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			slowCalls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"from-slow","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+		}))
+		defer upstreamSlow.Close()
 
-	upstreamSlow := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		slowCalls.Add(1)
-		time.Sleep(30 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"from-slow","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
-	}))
-	defer upstreamSlow.Close()
+		env := setupProxyTestEnv(t, []testChannel{
+			{name: "ch-weighted-first", models: "gpt-4", apiKey: "sk-1"},
+		}, map[int]string{
+			0: upstreamSlow.URL + "\n" + upstreamFast.URL,
+		})
 
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "ch-weighted-first", models: "gpt-4", apiKey: "sk-1"},
-	}, map[int]string{
-		0: upstreamSlow.URL + "\n" + upstreamFast.URL,
-	})
-
-	ctx := context.Background()
-	configs, err := env.store.ListConfigs(ctx)
-	if err != nil {
-		t.Fatalf("ListConfigs: %v", err)
-	}
-	if len(configs) != 1 {
-		t.Fatalf("expected 1 config, got %d", len(configs))
-	}
-	channelID := configs[0].ID
-
-	// 预热EWMA，确保不是“未探索优先”分支
-	env.server.urlSelector.RecordLatency(channelID, upstreamFast.URL, 5*time.Millisecond)
-	env.server.urlSelector.RecordLatency(channelID, upstreamSlow.URL, 30*time.Millisecond)
-
-	const rounds = 120
-	for range rounds {
-		w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
-			"model":    "gpt-4",
-			"messages": []map[string]string{{"role": "user", "content": "hi"}},
-		}, nil)
-		if w.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		ctx := context.Background()
+		configs, err := env.store.ListConfigs(ctx)
+		if err != nil {
+			t.Fatalf("ListConfigs: %v", err)
 		}
-	}
+		if len(configs) != 1 {
+			t.Fatalf("expected 1 config, got %d", len(configs))
+		}
+		channelID := configs[0].ID
 
-	fast := fastCalls.Load()
-	slow := slowCalls.Load()
-	if fast <= slow {
-		t.Fatalf("expected weighted random to prefer fast URL, fast=%d slow=%d", fast, slow)
-	}
-	if slow < 5 {
-		t.Fatalf("expected slow URL to be selected sometimes (not deterministic first pick), fast=%d slow=%d", fast, slow)
-	}
+		// 预热EWMA，确保不是“未探索优先”分支
+		env.server.urlSelector.RecordLatency(channelID, upstreamFast.URL, 5*time.Millisecond)
+		env.server.urlSelector.RecordLatency(channelID, upstreamSlow.URL, 30*time.Millisecond)
+
+		const rounds = 120
+		for range rounds {
+			w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model":    "gpt-4",
+				"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			}, nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+		}
+
+		fast := fastCalls.Load()
+		slow := slowCalls.Load()
+		if fast <= slow {
+			t.Fatalf("expected weighted random to prefer fast URL, fast=%d slow=%d", fast, slow)
+		}
+		if slow < 5 {
+			t.Fatalf("expected slow URL to be selected sometimes (not deterministic first pick), fast=%d slow=%d", fast, slow)
+		}
+	})
 }
 
 func TestProxy_KeyRetry_On401(t *testing.T) {
@@ -15475,7 +21301,7 @@ func TestProxy_ModelNotAllowed_Returns403(t *testing.T) {
 	// 限制 token 只能使用 gpt-3.5-turbo
 	tokenHash := model.HashToken("test-api-key")
 	env.server.authService.authTokensMux.Lock()
-	env.server.authService.authTokenModels[tokenHash] = []string{"gpt-3.5-turbo"}
+	env.server.authService.authTokenModels[tokenHash] = mustModelRestriction(t, model.ModelRestrictionModeAllow, "gpt-3.5-turbo")
 	env.server.authService.authTokensMux.Unlock()
 
 	w := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
@@ -15616,8 +21442,8 @@ func TestProxy_ChannelRestriction_PreservesNoCandidateResponse(t *testing.T) {
 		"messages": []map[string]string{{"role": "user", "content": "hi"}},
 	}, nil)
 
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
 	}
 	if got := upstreamHits.Load(); got != 0 {
 		t.Fatalf("upstream hits=%d, want 0", got)
@@ -15661,27 +21487,34 @@ func TestProxy_CostLimitExceeded_Returns429(t *testing.T) {
 	}
 }
 
-func TestProxy_NoChannels_Returns503(t *testing.T) {
+/**
+ * @brief 检查未配置模型的 HTTP 状态和各下游协议的错误信封。
+ * @param t Go 测试上下文。
+ */
+func TestProxy_ModelNotFound(t *testing.T) {
 	t.Parallel()
-
-	// 创建没有渠道的环境
-	srv := newInMemoryServer(t)
-	injectAPIToken(srv.authService, "test-api-key", 0, 1)
-
-	gin.SetMode(gin.TestMode)
-	engine := gin.New()
-	srv.SetupRoutes(engine)
-
-	w := doProxyRequest(t, engine, "/v1/chat/completions", map[string]any{
-		"model":    "gpt-4",
-		"messages": []map[string]string{{"role": "user", "content": "hi"}},
-	}, nil)
-
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503, got %d: %s", w.Code, w.Body.String())
+	env := setupProxyTestEnv(t, nil, nil)
+	for _, tc := range []struct {
+		path, errorField, want string
+		body                   map[string]any
+	}{
+		{"/v1/chat/completions", "error.code", "model_not_found", map[string]any{"model": "missing", "messages": []any{}}},
+		{"/v1/responses", "error.code", "model_not_found", map[string]any{"model": "missing", "input": "hello"}},
+		{"/v1beta/models/missing:generateContent", "error.status", "NOT_FOUND", map[string]any{"contents": []any{}}},
+	} {
+		w := doProxyRequest(t, env.engine, tc.path, tc.body, nil)
+		body := gjson.Parse(w.Body.String())
+		if w.Code != http.StatusNotFound || body.Get(tc.errorField).String() != tc.want ||
+			!strings.Contains(body.Get("error.message").String(), "missing") {
+			t.Errorf("%s: status=%d body=%s", tc.path, w.Code, w.Body.String())
+		}
 	}
 }
 
+/**
+ * @brief 验证已提交 SSE 的限流冷却当前 Key，唯一 Key 耗尽时渠道一起冷却。
+ * @param t 测试上下文。
+ */
 func TestProxy_SSEErrorEvent_TriggersCooldown(t *testing.T) {
 	t.Parallel()
 
@@ -15762,14 +21595,296 @@ func TestProxy_SSEErrorEvent_TriggersCooldown(t *testing.T) {
 	if time.Until(until) <= 0 {
 		t.Fatalf("expected channel cooldown until in the future, got %v", until)
 	}
+	keys, err := env.store.GetAllKeyCooldowns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keyUntil := keys[channelID][0]; !keyUntil.Equal(until) {
+		t.Fatalf("Key cooldown until=%s, want channel deadline %s", keyUntil, until)
+	}
+	models, err := env.store.GetAllModelCooldowns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models[channelID]) != 0 {
+		t.Fatalf("model cooldowns=%v, want none", models[channelID])
+	}
 }
 
-func TestProxy_AnthropicSSERateLimitUsesUnifiedResetForModelCooldown(t *testing.T) {
+/**
+ * @brief Fable 独立周额度耗尽后别名与同族模型共用冷却，其他模型仍可用。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicFableQuotaPoolFailover(t *testing.T) {
+	t.Parallel()
+	const fable, sibling, sonnet = "claude-fable-5-2", "claude-fable-5-1", "claude-sonnet-4-6"
+	reset := time.Now().Add(3 * time.Hour).Unix()
+	var primary, backup atomic.Int32
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/primary/") {
+			primary.Add(1)
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if gjson.GetBytes(body, "model").Str != sonnet {
+				w.Header().Set("Anthropic-Ratelimit-Unified-Status", "rejected")
+				w.Header().Set("Anthropic-Ratelimit-Unified-5h-Status", "allowed")
+				w.Header().Set("Anthropic-Ratelimit-Unified-7d-Status", "allowed")
+				w.Header().Set("Anthropic-Ratelimit-Unified-Representative-Claim", "seven_day_overage_included")
+				w.Header().Set("Anthropic-Ratelimit-Unified-7d_oi-Status", "rejected")
+				w.Header().Set("Anthropic-Ratelimit-Unified-7d_oi-Utilization", "1.0")
+				w.Header().Set("Anthropic-Ratelimit-Unified-7d_oi-Reset", strconv.FormatInt(reset, 10))
+				w.Header().Set("Anthropic-Ratelimit-Unified-Reset", strconv.FormatInt(reset+3600, 10))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`)
+				return
+			}
+		} else {
+			backup.Add(1)
+		}
+		_, _ = io.WriteString(w, `{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`)
+	}))
+	defer upstream.Close()
+	entries := []model.ModelEntry{{Model: "alias", RedirectModel: fable}, {Model: sibling}, {Model: sonnet}}
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "primary", upstreamProtocol: "anthropic", modelEntries: entries, authType: model.AuthTypeAnthropicOAuth,
+			oauthCredential: anthropicProxyTestCredential(t, "primary-token")},
+		{name: "backup", upstreamProtocol: "anthropic", modelEntries: entries, authType: model.AuthTypeAnthropicOAuth,
+			oauthCredential: anthropicProxyTestCredential(t, "backup-token")},
+	}, map[int]string{0: upstream.URL + "/primary", 1: upstream.URL + "/backup"})
+	for _, tc := range []struct {
+		name          string
+		first, second int32
+	}{{"alias", 1, 1}, {sibling, 1, 2}, {sonnet, 2, 2}} {
+		response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+			"model": tc.name, "max_tokens": 64, "messages": []map[string]string{{"role": "user", "content": "hello"}},
+		}, nil)
+		if response.Code != http.StatusOK || primary.Load() != tc.first || backup.Load() != tc.second {
+			t.Fatalf("%s status=%d primary=%d backup=%d, want 200/%d/%d", tc.name, response.Code, primary.Load(), backup.Load(), tc.first, tc.second)
+		}
+	}
+	cooldowns, err := env.store.GetAllModelCooldowns(t.Context())
+	if err != nil || len(cooldowns) != 1 || len(cooldowns[1]) != 2 || cooldowns[1][fable].Unix() != reset || cooldowns[1][sibling].Unix() != reset {
+		t.Fatalf("expected both Fable models to cool until %d, got %v, err=%v", reset, cooldowns, err)
+	}
+}
+
+/**
+ * @brief 验证 Fable 周窗口、共享窗口与自定义规则各自的冷却范围。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicFableQuotaPoolScope(t *testing.T) {
+	t.Parallel()
+	const fable, sibling, opus = "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5"
+	const prefix = "Anthropic-Ratelimit-Unified-"
+	reset := time.Now().Add(time.Hour).Unix()
+	for _, tc := range []struct {
+		name, actual, window string
+		override, channel    bool
+		want                 []string
+	}{
+		{name: "representative reset", actual: fable, window: "7d_oi", want: []string{fable, sibling}},
+		{name: "overage alone", actual: fable, window: "Overage", want: []string{fable}},
+		{name: "unrelated model", actual: opus, window: "7d_oi", want: []string{opus}},
+		{name: "shared five hours", actual: fable, window: "5h", channel: true},
+		{name: "shared week", actual: fable, window: "7d", channel: true},
+		{name: "configured rule wins", actual: fable, window: "7d_oi", override: true, want: []string{fable}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(prefix+"Status", "rejected")
+				w.Header().Set(prefix+"7d-Status", "allowed")
+				w.Header().Set(prefix+"Representative-Claim", "seven_day_overage_included")
+				w.Header().Set(prefix+"Reset", strconv.FormatInt(reset, 10))
+				if tc.window != "Overage" {
+					w.Header().Set(prefix+"7d_oi-Status", "rejected")
+				}
+				w.Header().Set(prefix+tc.window+"-Status", "rejected")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`)
+			}))
+			defer upstream.Close()
+			channel := testChannel{name: "claude", upstreamProtocol: "anthropic", authType: model.AuthTypeAnthropicOAuth,
+				oauthCredential: anthropicProxyTestCredential(t, "primary-token"),
+				modelEntries:    []model.ModelEntry{{Model: fable}, {Model: sibling}, {Model: opus}},
+			}
+			if tc.override {
+				channel.cooldownDetectionRules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "fixed", StatusCodes: []int{429}, Scope: model.CooldownScopeModel, Mode: model.CooldownModeFixed, CooldownSeconds: 60,
+				}}}
+			}
+			env := setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": tc.actual, "max_tokens": 64, "messages": []map[string]string{{"role": "user", "content": "hello"}},
+			}, nil)
+			if response.Code != http.StatusTooManyRequests {
+				t.Fatalf("status=%d, body=%s", response.Code, response.Body)
+			}
+			channels, err := env.store.GetAllChannelCooldowns(t.Context())
+			if err != nil || (len(channels) > 0) != tc.channel {
+				t.Fatalf("channel cooldowns=%v, want channel=%v, err=%v", channels, tc.channel, err)
+			}
+			models, err := env.store.GetAllModelCooldowns(t.Context())
+			if err != nil || len(models[1]) != len(tc.want) {
+				t.Fatalf("model cooldowns=%v, want %v, err=%v", models, tc.want, err)
+			}
+			for _, name := range tc.want {
+				until := models[1][name]
+				if tc.override {
+					if remaining := time.Until(until); remaining < 58*time.Second || remaining > time.Minute {
+						t.Errorf("configured cooldown=%v, want 60s", remaining)
+					}
+				} else if until.Unix() != reset {
+					t.Errorf("%s reset=%v, want %d", name, until, reset)
+				}
+			}
+		})
+	}
+}
+
+/**
+ * @brief 缺少 Fast 积分时冷却限流 Key，备用渠道沿用当前请求的速度档。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicFastCreditsFallback(t *testing.T) {
+	t.Parallel()
+	const modelName = "claude-opus-4-6"
+	const success = `{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`
+	var primaryCalls, backupCalls atomic.Int32
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		speed := gjson.GetBytes(body, "speed").String()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/primary/") {
+			primaryCalls.Add(1)
+			if speed == "fast" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for fast mode."}}`)
+				return
+			}
+		} else {
+			call := backupCalls.Add(1)
+			wantSpeed := ""
+			if call == 1 {
+				wantSpeed = "fast"
+			}
+			if speed != wantSpeed {
+				t.Errorf("backup request %d speed=%q, want %q", call, speed, wantSpeed)
+			}
+		}
+		_, _ = io.WriteString(w, success)
+	}))
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "standard", upstreamProtocol: "anthropic", models: modelName, apiKey: "primary"},
+		{name: "fast", upstreamProtocol: "anthropic", models: modelName, apiKey: "backup"},
+	}, map[int]string{0: upstream.URL + "/primary/a\n" + upstream.URL + "/primary/b", 1: upstream.URL})
+	body := map[string]any{"model": modelName, "speed": "fast", "max_tokens": 16, "messages": []map[string]string{{"role": "user", "content": "hello"}}}
+	response := doProxyRequest(t, env.engine, "/v1/messages", body, nil)
+	if response.Code != http.StatusOK || primaryCalls.Load() != 1 || backupCalls.Load() != 1 {
+		t.Fatalf("fast response=%d primary=%d backup=%d body=%s", response.Code, primaryCalls.Load(), backupCalls.Load(), response.Body.String())
+	}
+	keyCooldowns, err := env.store.GetAllKeyCooldowns(t.Context())
+	if err != nil || len(keyCooldowns) != 1 || !keyCooldowns[1][0].After(time.Now()) {
+		t.Fatalf("Key cooldowns=%v err=%v, want only primary Key cooled", keyCooldowns, err)
+	}
+	delete(body, "speed")
+	response = doProxyRequest(t, env.engine, "/v1/messages", body, nil)
+	if response.Code != http.StatusOK || primaryCalls.Load() != 1 || backupCalls.Load() != 2 {
+		t.Fatalf("standard response=%d primary=%d backup=%d body=%s", response.Code, primaryCalls.Load(), backupCalls.Load(), response.Body.String())
+	}
+}
+
+/**
+ * @brief 验证 Fast 请求跳过会丢失速度档的协议，并允许保留等价速度档的跨协议备用。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicFastCreditsCrossProtocolFallback(t *testing.T) {
+	t.Parallel()
+	const modelName = "claude-opus-4-6"
+	const creditError = `{"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for fast mode."}}`
+	for _, tc := range []struct {
+		upstreamProtocol string
+		equivalentTier   bool
+	}{
+		{upstreamProtocol: "openai"},
+		{upstreamProtocol: "codex", equivalentTier: true},
+	} {
+		t.Run(tc.upstreamProtocol, func(t *testing.T) {
+			t.Parallel()
+			primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, creditError)
+			}))
+			var backupCalls atomic.Int32
+			backup := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				backupCalls.Add(1)
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if tier := gjson.GetBytes(body, "service_tier").String(); tier != "priority" {
+					t.Errorf("backup service_tier = %q, want priority", tier)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"resp-fast","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fast response"}]}]}`)
+			}))
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "primary", upstreamProtocol: "anthropic", models: modelName, apiKey: "primary", priority: 100},
+				{name: "backup", upstreamProtocol: tc.upstreamProtocol, models: modelName, apiKey: "backup"},
+			}, map[int]string{0: primary.URL, 1: backup.URL})
+			response := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+				"model": modelName, "speed": "fast", "max_tokens": 16,
+				"messages": []map[string]string{{"role": "user", "content": "hello"}},
+			}, nil)
+			if tc.equivalentTier {
+				if response.Code != http.StatusOK || backupCalls.Load() != 1 ||
+					gjson.GetBytes(response.Body.Bytes(), "content.0.text").String() != "fast response" {
+					t.Fatalf("status=%d backup calls=%d body=%s", response.Code, backupCalls.Load(), response.Body)
+				}
+			} else if response.Code != http.StatusTooManyRequests || backupCalls.Load() != 0 ||
+				gjson.GetBytes(response.Body.Bytes(), "error.message").String() != "Usage credits are required for fast mode." {
+				t.Fatalf("status=%d backup calls=%d body=%s", response.Code, backupCalls.Load(), response.Body)
+			}
+			keyCooldowns, err := env.store.GetAllKeyCooldowns(t.Context())
+			if err != nil || len(keyCooldowns) != 1 || !keyCooldowns[1][0].After(time.Now()) {
+				t.Fatalf("Key cooldowns=%v err=%v, want only primary Key cooled", keyCooldowns, err)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Anthropic SSE 限流按统一重置时间冷却当前 Key 并允许使用备用 Key。
+ * @param t 测试上下文。
+ */
+func TestProxy_AnthropicSSERateLimitUsesUnifiedResetForKeyCooldown(t *testing.T) {
 	t.Parallel()
 	resetAt := time.Now().Add(2 * time.Hour).Truncate(time.Second)
 	var upstreamCalls atomic.Int32
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
+		if r.Header.Get("X-Api-Key") == "sk-ant-second" || r.Header.Get("Authorization") == "Bearer sk-ant-second" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_start\ndata: "+
+				`{"type":"message_start","message":{"id":"msg-second-key","type":"message","role":"assistant","content":[]}}`+
+				"\n\nevent: content_block_start\ndata: "+
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+
+				"\n\nevent: content_block_delta\ndata: "+
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`+
+				"\n\nevent: content_block_stop\ndata: "+`{"type":"content_block_stop","index":0}`+
+				"\n\nevent: message_stop\ndata: "+`{"type":"message_stop"}`+"\n\n")
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Anthropic-Ratelimit-Unified-Reset", strconv.FormatInt(resetAt.Unix(), 10))
 		_, _ = fmt.Fprint(w, "event: error\n")
@@ -15779,14 +21894,14 @@ func TestProxy_AnthropicSSERateLimitUsesUnifiedResetForModelCooldown(t *testing.
 
 	env := setupProxyTestEnv(t, []testChannel{{
 		name: "anthropic-sse-rate-limit", upstreamProtocol: util.ProtocolAnthropic,
-		models: "claude-sonnet-4-6", apiKey: "sk-ant", retryOtherKeysOnFailure: true,
+		models: "claude-sonnet-4-6", apiKey: "sk-ant",
 	}}, map[int]string{0: upstream.URL})
 	configs, err := env.store.ListConfigs(context.Background())
 	if err != nil || len(configs) != 1 {
 		t.Fatalf("ListConfigs()=(%d, %v), want one channel", len(configs), err)
 	}
 	if err := env.store.CreateAPIKeysBatch(context.Background(), []*model.APIKey{{
-		ChannelID: configs[0].ID, KeyIndex: 1, APIKey: "sk-ant-second",
+		ChannelID: configs[0].ID, KeyIndex: 1, APIKey: "sk-ant-second", Priority: -1,
 	}}); err != nil {
 		t.Fatalf("CreateAPIKeysBatch: %v", err)
 	}
@@ -15795,29 +21910,334 @@ func TestProxy_AnthropicSSERateLimitUsesUnifiedResetForModelCooldown(t *testing.
 		"model": "claude-sonnet-4-6", "stream": true, "max_tokens": 16,
 		"messages": []map[string]string{{"role": "user", "content": "hi"}},
 	}, nil)
-	if response.Code != http.StatusTooManyRequests {
-		t.Fatalf("status=%d body=%s, want 429", response.Code, response.Body.String())
+	var messageID string
+	for event := range strings.SplitSeq(response.Body.String(), "\n\n") {
+		name, payload := parseSSEEventChunk([]byte(event))
+		if name == "message_start" {
+			messageID = gjson.GetBytes(payload, "message.id").String()
+			break
+		}
 	}
-	if got := upstreamCalls.Load(); got != 1 {
-		t.Fatalf("upstream calls=%d, want 1 without rotating keys", got)
+	if response.Code != http.StatusOK || messageID != "msg-second-key" {
+		t.Fatalf("status=%d body=%s, want response from second Key", response.Code, response.Body.String())
+	}
+	if got := upstreamCalls.Load(); got != 2 {
+		t.Fatalf("upstream calls=%d, want 2 with Key rotation", got)
 	}
 	cooldowns, err := env.store.GetAllModelCooldowns(context.Background())
 	if err != nil {
 		t.Fatalf("GetAllModelCooldowns: %v", err)
 	}
-	got, exists := cooldowns[configs[0].ID]["claude-sonnet-4-6"]
-	if !exists {
-		t.Fatal("expected Anthropic SSE rate limit to cool the model")
-	}
-	if !got.Equal(resetAt) {
-		t.Fatalf("model cooldown=%s, want header reset %s", got, resetAt)
+	if len(cooldowns[configs[0].ID]) != 0 {
+		t.Fatalf("model cooldowns=%v, want none", cooldowns[configs[0].ID])
 	}
 	keyCooldowns, err := env.store.GetAllKeyCooldowns(context.Background())
 	if err != nil {
 		t.Fatalf("GetAllKeyCooldowns: %v", err)
 	}
-	if len(keyCooldowns[configs[0].ID]) != 0 {
-		t.Fatalf("key cooldowns=%v, want none for model-wide Anthropic limit", keyCooldowns[configs[0].ID])
+	if keys := keyCooldowns[configs[0].ID]; len(keys) != 1 || !keys[0].Equal(resetAt) {
+		t.Fatalf("Key cooldowns=%v, want only first Key cooled until %s", keys, resetAt)
+	}
+	channels, err := env.store.GetAllChannelCooldowns(t.Context())
+	if err != nil || !channels[configs[0].ID].IsZero() {
+		t.Fatalf("channel cooldowns=%v err=%v, want none", channels, err)
+	}
+}
+
+/**
+ * @brief 成功状态正文命中显式冷却规则时，在输出前冷却当前 Key 并切换同渠道 Key。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_SuccessBodyRuleRetriesKeyBeforeOutput(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string ///< 响应及客户端协议组合。
+		contentType string ///< 上游响应媒体类型。
+		stream      bool   ///< 是否返回 SSE。
+		anthropic   bool   ///< 是否转换为 Anthropic 客户端协议。
+		status      int    ///< 伪成功响应的原始状态码。
+	}{
+		{name: "sse_split_text", contentType: "text/event-stream", stream: true, status: http.StatusOK},
+		{name: "sse_openai_to_anthropic", contentType: "text/event-stream", stream: true, anthropic: true, status: http.StatusOK},
+		{name: "json_created", contentType: "application/json", status: http.StatusCreated},
+		{name: "plain_text", contentType: "text/plain", status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var badCalls, goodCalls atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				bad := r.Header.Get("Authorization") == "Bearer sk-low-balance"
+				text := "recovered answer"
+				w.Header().Set("Content-Type", tc.contentType)
+				if bad {
+					badCalls.Add(1)
+					text = "余额不够这次调用。当前余额：0"
+					w.WriteHeader(tc.status)
+				} else {
+					goodCalls.Add(1)
+				}
+				if tc.stream {
+					_, _ = fmt.Fprint(w, "data: {\"id\":\"chat-body-rule\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n")
+					parts := []string{text}
+					if bad {
+						parts = []string{"余额不够这次", "调用。当前余额：0"}
+					}
+					for _, part := range parts {
+						_, _ = fmt.Fprintf(w, "data: {\"id\":\"chat-body-rule\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", part)
+						w.(http.Flusher).Flush()
+					}
+					_, _ = fmt.Fprint(w, "data: {\"id\":\"chat-body-rule\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n")
+				} else if tc.contentType == "application/json" {
+					_, _ = fmt.Fprintf(w, `{"id":"chat-body-rule","object":"chat.completion","model":"gpt-4","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, text)
+				} else {
+					_, _ = io.WriteString(w, text)
+				}
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnvWithSettings(t, []testChannel{{
+				name: "success-body-rule", models: "gpt-4", apiKey: "sk-low-balance",
+				cooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "Low balance", StatusCodes: []int{tc.status},
+					MessagePattern: "^余额不够这次调用。当前余额", Scope: model.CooldownScopeKey,
+					Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+				}}},
+			}}, map[int]string{0: upstream.URL}, map[string]string{"debug_log_enabled": "true"})
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil || len(configs) != 1 {
+				t.Fatalf("ListConfigs: configs=%v err=%v", configs, err)
+			}
+			channelID := configs[0].ID
+			if err := env.store.CreateAPIKeysBatch(context.Background(), []*model.APIKey{{
+				ChannelID: channelID, KeyIndex: 1, APIKey: "sk-recovered", Priority: -10,
+			}}); err != nil {
+				t.Fatalf("CreateAPIKeysBatch: %v", err)
+			}
+			path := "/v1/chat/completions"
+			if tc.anthropic {
+				path = "/v1/messages"
+			}
+			response := doProxyRequest(t, env.engine, path, map[string]any{
+				"model": "gpt-4", "stream": tc.stream, "max_tokens": 128,
+				"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			}, nil)
+			var answer strings.Builder
+			if tc.stream {
+				for frame := range strings.SplitSeq(response.Body.String(), "\n\n") {
+					_, data := parseSSEEventChunk([]byte(frame))
+					if tc.anthropic {
+						answer.WriteString(gjson.GetBytes(data, "delta.text").String())
+					} else {
+						answer.WriteString(gjson.GetBytes(data, "choices.0.delta.content").String())
+					}
+				}
+			} else if tc.contentType == "application/json" {
+				answer.WriteString(gjson.GetBytes(response.Body.Bytes(), "choices.0.message.content").String())
+			} else {
+				answer.Write(response.Body.Bytes())
+			}
+			if response.Code != http.StatusOK || answer.String() != "recovered answer" {
+				t.Fatalf("status=%d answer=%q body=%s, want only recovered answer", response.Code, answer.String(), response.Body.String())
+			}
+			if badCalls.Load() != 1 || goodCalls.Load() != 1 {
+				t.Fatalf("bad/good key calls=%d/%d, want 1/1", badCalls.Load(), goodCalls.Load())
+			}
+			cooldowns, err := env.store.GetAllKeyCooldowns(context.Background())
+			if err != nil {
+				t.Fatalf("GetAllKeyCooldowns: %v", err)
+			}
+			if remaining := time.Until(cooldowns[channelID][0]); remaining < 85*time.Second || remaining > 95*time.Second {
+				t.Fatalf("old key cooldown=%v, want about 90s", remaining)
+			}
+			if until := cooldowns[channelID][1]; !until.IsZero() {
+				t.Fatalf("healthy key unexpectedly cooled until %s", until)
+			}
+			channels, err := env.store.GetAllChannelCooldowns(context.Background())
+			if err != nil || len(channels) != 0 {
+				t.Fatalf("channel cooldowns=%v err=%v, want none with a healthy key", channels, err)
+			}
+			failedLog := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
+				return entry.Model == "gpt-4" && entry.StatusCode == util.StatusSSEError
+			})
+			successLog := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
+				return entry.Model == "gpt-4" && entry.StatusCode == http.StatusOK
+			})
+			if failedLog == nil || successLog == nil {
+				t.Fatalf("missing rejected attempt or successful retry log: failed=%v success=%v", failedLog, successLog)
+			}
+			if !strings.Contains(failedLog.Message, "余额不够这次调用。当前余额") {
+				t.Fatalf("failed attempt lost matched body: %q", failedLog.Message)
+			}
+			debug, err := env.store.GetDebugLogByLogID(context.Background(), failedLog.ID)
+			if err != nil || debug == nil || debug.RespStatus != tc.status {
+				t.Fatalf("failed attempt debug=%+v err=%v, want original HTTP status %d", debug, err, tc.status)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 成功正文命中冷却规则且候选耗尽时，返回媒体类型与内容一致的 502 JSON 错误。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_SuccessBodyRuleExhaustedCandidatesReturnsJSON(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string ///< 上游成功响应格式。
+		contentType string ///< 原始上游媒体类型。
+		body        string ///< 余额不足正文及完整协议终态。
+	}{
+		{
+			name: "sse", contentType: "text/event-stream",
+			body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"余额不够这次调用。当前余额：0\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+		},
+		{name: "plain_text", contentType: "text/plain", body: "余额不够这次调用。当前余额：0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", tc.contentType)
+				w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+				w.Header().Set("Content-Encoding", "identity")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "exhausted-success-body", models: "gpt-4",
+				cooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "Low balance", StatusCodes: []int{http.StatusOK},
+					MessagePattern: "^余额不够这次调用。当前余额", Scope: model.CooldownScopeKey,
+					Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+				}}},
+			}}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "gpt-4", "stream": true, "messages": []map[string]string{{"role": "user", "content": "hi"}},
+			}, nil)
+			if response.Code != http.StatusBadGateway || response.Header().Get("Content-Type") != "application/json" || !json.Valid(response.Body.Bytes()) {
+				t.Fatalf("status=%d headers=%v body=%q, want 502 application/json with valid JSON", response.Code, response.Header(), response.Body.String())
+			}
+			if response.Header().Get("Content-Length") != "" || response.Header().Get("Content-Encoding") != "" {
+				t.Fatalf("replaced response retained upstream representation headers: %v", response.Header())
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("upstream calls=%d, want one rejected success response", calls.Load())
+			}
+		})
+	}
+}
+
+/**
+ * @brief 成功响应只受显式状态及正文规则影响，未命中或不可执行时保持原始 SSE。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_SuccessBodyRulesPreserveUnmatchedResponses(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"unmatched", "no_status", "no_pattern", "disabled", "other_status", "expired_reset"} {
+		t.Run(scenario, func(t *testing.T) {
+			rule := model.CooldownDetectionRule{
+				Enabled: true, Name: "Explicit success body", StatusCodes: []int{http.StatusOK},
+				MessagePattern: "^余额不够这次调用。当前余额", Scope: model.CooldownScopeKey,
+				Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+			}
+			text := "余额不够这次调用。当前余额：0"
+			switch scenario {
+			case "unmatched":
+				text = "normal answer"
+			case "no_status":
+				rule.StatusCodes = nil
+			case "no_pattern":
+				rule.MessagePattern = ""
+			case "disabled":
+				rule.Enabled = false
+			case "other_status":
+				rule.StatusCodes = []int{http.StatusCreated}
+			case "expired_reset":
+				rule.MessagePattern = `^余额不够这次调用。当前余额：(?P<reset>\d+)`
+				rule.Mode, rule.TimeCapture, rule.TimeFormat = model.CooldownModeResetTime, "reset", model.CooldownTimeFormatUnix
+			}
+			body := fmt.Sprintf("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n", text)
+			var calls atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, body)
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "preserve-success", models: "gpt-4",
+				cooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{rule}},
+			}}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "gpt-4", "stream": true, "messages": []map[string]string{{"role": "user", "content": "hi"}},
+			}, nil)
+			if response.Code != http.StatusOK || response.Body.String() != body || calls.Load() != 1 {
+				t.Fatalf("status=%d calls=%d body=%s, want unchanged upstream SSE", response.Code, calls.Load(), response.Body.String())
+			}
+			cooldowns, err := env.store.GetAllKeyCooldowns(context.Background())
+			if err != nil || len(cooldowns) != 0 {
+				t.Fatalf("key cooldowns=%v err=%v, want none", cooldowns, err)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 成功响应正文检测继承全局规则，渠道规则仍完整覆盖全局配置。
+ * @param t 当前测试上下文。
+ */
+func TestProxy_SuccessBodyRulesGlobalFallbackAndChannelOverride(t *testing.T) {
+	t.Parallel()
+	for _, override := range []bool{false, true} {
+		t.Run(fmt.Sprintf("channel_override_%v", override), func(t *testing.T) {
+			var firstCalls, fallbackCalls atomic.Int32
+			first := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				firstCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"low-balance","choices":[{"message":{"role":"assistant","content":"余额不够这次调用。当前余额：0"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+			}))
+			defer first.Close()
+			fallback := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fallbackCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"global-recovered","choices":[{"message":{"role":"assistant","content":"recovered answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+			}))
+			defer fallback.Close()
+			var channelRules *model.CooldownDetectionRules
+			if override {
+				channelRules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "Local success body", StatusCodes: []int{http.StatusOK},
+					MessagePattern: "^local maintenance", Scope: model.CooldownScopeChannel,
+					Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+				}}}
+			}
+			env := setupProxyTestEnvWithSettings(t, []testChannel{
+				{name: "global-first", models: "gpt-4", priority: 100, cooldownDetectionRules: channelRules},
+				{name: "global-fallback", models: "gpt-4", priority: 50},
+			}, map[int]string{0: first.URL, 1: fallback.URL}, map[string]string{
+				"global_cooldown_detection_rules": `{"rules":[{"enabled":true,"name":"Global success balance","status_codes":[200],"message_pattern":"^余额不够这次调用。当前余额","scope":"channel","mode":"fixed","cooldown_seconds":90}]}`,
+			})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "gpt-4", "messages": []map[string]string{{"role": "user", "content": "hi"}},
+			}, nil)
+			wantAnswer, wantFallbackCalls := "recovered answer", int32(1)
+			if override {
+				wantAnswer, wantFallbackCalls = "余额不够这次调用。当前余额：0", 0
+			}
+			answer := gjson.GetBytes(response.Body.Bytes(), "choices.0.message.content").String()
+			if response.Code != http.StatusOK || answer != wantAnswer || firstCalls.Load() != 1 || fallbackCalls.Load() != wantFallbackCalls {
+				t.Fatalf("status=%d answer=%q first/fallback=%d/%d, want answer=%q calls=1/%d", response.Code, answer, firstCalls.Load(), fallbackCalls.Load(), wantAnswer, wantFallbackCalls)
+			}
+			cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+			if err != nil {
+				t.Fatalf("GetAllChannelCooldowns: %v", err)
+			}
+			wantCooldowns := 1
+			if override {
+				wantCooldowns = 0
+			}
+			if len(cooldowns) != wantCooldowns {
+				t.Fatalf("channel cooldowns=%v, want %d cooled channels", cooldowns, wantCooldowns)
+			}
+		})
 	}
 }
 
@@ -16017,6 +22437,132 @@ func TestProxy_SSEErrorEventBeforeClientOutput_RetriesNextChannel(t *testing.T) 
 	}
 }
 
+/**
+ * @brief 观察客户端已收到的流事件，并在指定事件到达时取消请求。
+ */
+type cancelOnSSEOutput struct {
+	*httptest.ResponseRecorder
+	firstOutput chan struct{}
+	firstOnce   sync.Once
+	cancelOn    []byte
+	cancel      context.CancelFunc
+}
+
+/**
+ * @brief 先记录已送达的字节，再通知上游测试用例或取消客户端。
+ * @param p 本次响应写入的字节。
+ * @return 已写入字节数。
+ * @return 响应写入错误。
+ */
+func (w *cancelOnSSEOutput) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if bytes.Contains(p, []byte("partial-answer")) {
+		w.firstOnce.Do(func() { close(w.firstOutput) })
+	}
+	if bytes.Contains(p, w.cancelOn) {
+		w.cancel()
+	}
+	return n, err
+}
+
+/**
+ * @brief 验证客户端取消前已收到的可信限流仍设置冷却，取消本身保持 499 且不重放。
+ * @param t 测试上下文。
+ */
+func TestProxy_CanceledCommittedStreamKeepsRateLimitCooldown(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		rateLimit  bool
+		retryAfter string
+		cooldown   time.Duration
+	}{
+		{name: "explicit deadline", rateLimit: true, retryAfter: "45", cooldown: 45 * time.Second},
+		{name: "rate limit without deadline", rateLimit: true, cooldown: time.Minute},
+		{name: "cancel without rate-limit event", retryAfter: "45"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cancelOn := "partial-answer"
+			if tc.rateLimit {
+				cancelOn = "turn_rate_limit_exceeded"
+			}
+			client := &cancelOnSSEOutput{
+				ResponseRecorder: httptest.NewRecorder(), firstOutput: make(chan struct{}),
+				cancelOn: []byte(cancelOn), cancel: cancel,
+			}
+			var upstreamCalls atomic.Int32
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				upstreamCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial-answer\"}}]}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-client.firstOutput:
+				case <-req.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					t.Error("stream did not reach the downstream")
+					return
+				}
+				if tc.rateLimit {
+					_, _ = io.WriteString(w, "event: error\ndata: "+
+						`{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"at capacity"}}`+"\n\n")
+					w.(http.Flusher).Flush()
+				}
+				select {
+				case <-req.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Error("client cancellation did not close the upstream stream")
+				}
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnvWithSettings(t, []testChannel{
+				{name: "primary", models: "gpt-4"}, {name: "fallback", models: "gpt-4"},
+			}, map[int]string{0: upstream.URL, 1: upstream.URL}, debugLogEnabledSettings)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-4","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer test-api-key")
+			env.engine.ServeHTTP(client, req)
+			if client.Code != http.StatusOK || !strings.Contains(client.Body.String(), cancelOn) || upstreamCalls.Load() != 1 {
+				t.Fatalf("status=%d body=%s upstream calls=%d", client.Code, client.Body, upstreamCalls.Load())
+			}
+			entry := waitForProxyLog(t, env, "gpt-4")
+			if entry.StatusCode != 499 {
+				t.Fatalf("client cancel status=%d, want 499", entry.StatusCode)
+			}
+			want := fmt.Sprintf("downstream: canceled | in=%dB out=%dB | last read/write/flush=", client.Body.Len(), client.Body.Len())
+			if !strings.HasPrefix(entry.Message, want) || !strings.HasSuffix(entry.Message, "ms") {
+				t.Fatalf("499 log=%q, want %q and timing in ms", entry.Message, want)
+			}
+			debugLog, err := env.store.GetDebugLogByLogID(t.Context(), entry.ID)
+			if err != nil || debugLog == nil {
+				t.Fatalf("missing 499 debug log: %v", err)
+			}
+			if !strings.Contains(debugLog.UpstreamError, "context canceled (last read=") || !strings.Contains(debugLog.UpstreamError, "flush=") {
+				t.Fatalf("cancellation lost stream timings: %q", debugLog.UpstreamError)
+			}
+			cooldowns, err := env.store.GetAllKeyCooldowns(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.cooldown > 0 {
+				if remaining := time.Until(cooldowns[1][0]); len(cooldowns) != 1 || remaining < tc.cooldown-3*time.Second || remaining > tc.cooldown+time.Second {
+					t.Fatalf("Key cooldowns=%v, want about %s on the primary channel", cooldowns, tc.cooldown)
+				}
+			} else if len(cooldowns) != 0 {
+				t.Fatalf("client cancellation caused Key cooldown: %v", cooldowns)
+			}
+		})
+	}
+}
+
 func TestProxy_ResponsesMetadataThenSSEError_RetriesNextChannel(t *testing.T) {
 	t.Parallel()
 
@@ -16075,20 +22621,173 @@ func TestProxy_ResponsesMetadataThenSSEError_RetriesNextChannel(t *testing.T) {
 	}
 }
 
-// 上游静默中止：response.incomplete 无 output 且 output_tokens=0，首包前按流中断切渠道；
-// content_filter 与 interrupted（上游确认 response.interrupt）原样返回不切渠道。
+/**
+ * @brief 保活先于模型输出到达客户端，后续仍可切换渠道或回传 SSE 失败终态。
+ * @param t 测试上下文。
+ */
+func TestProxy_CodexKeepaliveBeforeFailover(t *testing.T) {
+	t.Parallel()
+
+	const overload = "event: error\n" + `data: {"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Overloaded"}}` + "\n\n"
+	for _, tc := range []struct {
+		name         string
+		secondSSE    string
+		secondJSON   string
+		wantCode     string
+		successRules *model.CooldownDetectionRules
+	}{
+		{
+			name: "second channel completes after first channel success body probe",
+			secondSSE: "event: response.output_text.delta\n" + `data: {"type":"response.output_text.delta","delta":"backup"}` + "\n\n" +
+				"event: response.completed\n" + `data: {"type":"response.completed","response":{"id":"resp-second","status":"completed","output":[]}}` + "\n\n",
+			successRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+				Enabled: true, Name: "Explicit success body", StatusCodes: []int{http.StatusOK},
+				MessagePattern: "^quota unavailable", Scope: model.CooldownScopeChannel,
+				Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+			}}},
+		},
+		{name: "all channels fail", secondSSE: overload, wantCode: "server_is_overloaded"},
+		{name: "flat error", secondSSE: "event: error\n" + `data: {"type":"error","code":"server_is_overloaded","message":"Overloaded"}` + "\n\n", wantCode: "server_is_overloaded"},
+		{name: "wrapped error", secondSSE: "event: error\n" + `data: {"type":"error","body":{"error":{"code":"server_is_overloaded","message":"Overloaded"}}}` + "\n\n", wantCode: "server_is_overloaded"},
+		{name: "second channel returns JSON", secondJSON: `{"id":"resp-json","status":"completed","output":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("X-Codex-Turn-State", "first-channel-state")
+				_, _ = io.WriteString(w, "event: response.created\n"+`data: {"type":"response.created","response":{"id":"resp-first","status":"in_progress"}}`+"\n\n"+
+					"event: keepalive\n"+`data: {"type":"keepalive","timestamp":123}`+"\n\n")
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					return
+				}
+				select {
+				case <-release:
+					_, _ = io.WriteString(w, overload)
+				case <-r.Context().Done():
+				}
+			}))
+			defer first.Close()
+			var secondCalls atomic.Int32
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				secondCalls.Add(1)
+				if tc.secondJSON != "" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.secondJSON)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tc.secondSSE)
+			}))
+			defer second.Close()
+
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "first", upstreamProtocol: util.ProtocolCodex, models: "gpt-test", priority: 100, cooldownDetectionRules: tc.successRules},
+				{name: "second", upstreamProtocol: util.ProtocolCodex, models: "gpt-test", priority: 50},
+			}, map[int]string{0: first.URL, 1: second.URL})
+			env.server.client = first.Client()
+			proxy := httptest.NewServer(env.engine)
+			defer proxy.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/responses",
+				strings.NewReader(`{"model":"gpt-test","stream":true,"input":"hi"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer test-api-key")
+			req.Header.Set("User-Agent", "codex_cli_rs/0.153.4")
+			resp, err := proxy.Client().Do(req)
+			if err != nil {
+				t.Fatalf("wait for keepalive before releasing upstream failure: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+				t.Fatalf("status=%d headers=%v, want 200 SSE", resp.StatusCode, resp.Header)
+			}
+			if state := resp.Header.Get("X-Codex-Turn-State"); state != "" {
+				t.Fatalf("keepalive exposed first channel turn state %q", state)
+			}
+
+			reader := bufio.NewReader(resp.Body)
+			heartbeat, err := readSSEBlock(reader)
+			if err != nil {
+				t.Fatalf("read keepalive before releasing upstream failure: %v", err)
+			}
+			event, data := parseSSEEventChunk([]byte(heartbeat))
+			if event != "keepalive" || gjson.GetBytes(data, "type").String() != "keepalive" || gjson.GetBytes(data, "timestamp").Int() != 123 {
+				t.Fatalf("first visible SSE frame = %q, want keepalive", heartbeat)
+			}
+			active := env.server.activeRequests.List()
+			if len(active) != 1 || active[0].ClientFirstByteTime != 0 {
+				t.Fatalf("keepalive changed active request first-byte time: %+v", active)
+			}
+
+			close(release)
+			remaining, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("read remaining SSE stream: %v", err)
+			}
+			if calls := secondCalls.Load(); calls != 1 {
+				t.Fatalf("second channel called %d times, want 1", calls)
+			}
+			var types []string
+			var terminal []byte
+			for frame := range strings.SplitSeq(strings.TrimSpace(string(remaining)), "\n\n") {
+				for line := range strings.SplitSeq(frame, "\n") {
+					if !strings.HasPrefix(line, "event:") && !strings.HasPrefix(line, "data:") {
+						t.Fatalf("invalid SSE field %q in %s", line, remaining)
+					}
+				}
+				event, terminal = parseSSEEventChunk([]byte(frame))
+				if !gjson.ValidBytes(terminal) {
+					t.Fatalf("invalid SSE data in %q", frame)
+				}
+				types = append(types, gjson.GetBytes(terminal, "type").String())
+			}
+			if tc.wantCode != "" || tc.secondJSON != "" {
+				if !slices.Equal(types, []string{"response.failed"}) || event != "response.failed" ||
+					gjson.GetBytes(terminal, "response.status").String() != "failed" ||
+					gjson.GetBytes(terminal, "response.error.message").String() == "" {
+					t.Fatalf("expected a single Responses failure event, got %s", remaining)
+				}
+				if tc.wantCode != "" && (gjson.GetBytes(terminal, "response.error.code").String() != tc.wantCode ||
+					gjson.GetBytes(terminal, "response.error.message").String() != "Overloaded" ||
+					gjson.GetBytes(terminal, "response.error.type").String() == "error") {
+					t.Fatalf("lost upstream error details in %s", terminal)
+				}
+				return
+			}
+			if !slices.Equal(types, []string{"response.output_text.delta", "response.completed"}) ||
+				gjson.GetBytes(terminal, "response.id").String() != "resp-second" {
+				t.Fatalf("expected only second-channel output and completion, got %s", remaining)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Responses 在首包前静默中止会切渠道，内容过滤与客户端取消保留终态事件。
+ * @param t 测试上下文。
+ */
 func TestProxy_ResponsesEmptyIncompleteBeforeOutput(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name       string
+		eventType  string
+		status     string
 		reason     string
 		wantRetry  bool
 		wantInBody string
 	}{
-		{name: "silent abort retries next channel", reason: "max_output_tokens", wantRetry: true, wantInBody: "resp-ch2"},
-		{name: "content filter is returned", reason: "content_filter", wantRetry: false, wantInBody: "resp-ch1-incomplete"},
-		{name: "interrupt acknowledgement is returned", reason: "interrupted", wantRetry: false, wantInBody: "resp-ch1-incomplete"},
+		{name: "silent abort retries next channel", eventType: "response.incomplete", status: "incomplete", reason: "max_output_tokens", wantRetry: true, wantInBody: "resp-ch2"},
+		{name: "content filter is returned", eventType: "response.incomplete", status: "incomplete", reason: "content_filter", wantInBody: "resp-ch1-incomplete"},
+		{name: "interrupt acknowledgement is returned", eventType: "response.incomplete", status: "incomplete", reason: "interrupted", wantInBody: "resp-ch1-incomplete"},
+		{name: "done alias with silent abort retries", eventType: "response.done", status: "incomplete", reason: "max_output_tokens", wantRetry: true, wantInBody: "resp-ch2"},
+		{name: "done alias with cancellation is returned", eventType: "response.done", status: "cancelled", wantInBody: "resp-ch1-incomplete"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -16098,7 +22797,7 @@ func TestProxy_ResponsesEmptyIncompleteBeforeOutput(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
 				_, _ = fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"resp-ch1-incomplete","status":"in_progress"}}`+"\n\n")
-				_, _ = fmt.Fprint(w, `data: {"type":"response.incomplete","response":{"id":"resp-ch1-incomplete","status":"incomplete","incomplete_details":{"reason":"`+tc.reason+`"},"output":[],"usage":{"input_tokens":5,"output_tokens":0,"total_tokens":5}}}`+"\n\n")
+				_, _ = fmt.Fprintf(w, `data: {"type":%q,"response":{"id":"resp-ch1-incomplete","status":%q,"incomplete_details":{"reason":%q},"output":[],"usage":{"input_tokens":5,"output_tokens":0,"total_tokens":5}}}`+"\n\n", tc.eventType, tc.status, tc.reason)
 			}))
 			defer upstream1.Close()
 
@@ -16128,6 +22827,19 @@ func TestProxy_ResponsesEmptyIncompleteBeforeOutput(t *testing.T) {
 			if body := w.Body.String(); !strings.Contains(body, tc.wantInBody) {
 				t.Fatalf("body missing %q: %s", tc.wantInBody, body)
 			}
+			if !tc.wantRetry {
+				var terminal gjson.Result
+				for frame := range strings.SplitSeq(w.Body.String(), "\n\n") {
+					_, data := parseSSEEventChunk([]byte(frame))
+					payload := gjson.ParseBytes(data)
+					if payload.Get("type").String() == tc.eventType {
+						terminal = payload
+					}
+				}
+				if terminal.Get("response.status").String() != tc.status {
+					t.Fatalf("native terminal = %s, want %s with status %s", terminal.Raw, tc.eventType, tc.status)
+				}
+			}
 			if got := secondCalls.Load() == 1; got != tc.wantRetry {
 				t.Fatalf("second channel called = %v, want %v", got, tc.wantRetry)
 			}
@@ -16135,9 +22847,205 @@ func TestProxy_ResponsesEmptyIncompleteBeforeOutput(t *testing.T) {
 	}
 }
 
-// Codex 上游在响应开始与终态之间会插入 `event: keepalive`（data: {"type":"keepalive",...}）。
-// 它既不是 ping 心跳，也不在 Responses 元数据事件列表里，修复前会被算成语义输出，
-// 导致 deferredWriter 提前 commit，随后的 server_is_overloaded 无法切渠道。
+/**
+ * @brief 验证 .done 内嵌失败经过跨协议代理后按实际错误分类，保留原因。
+ * @param t 测试上下文。
+ */
+func TestProxy_ResponsesDoneFailureAcrossProtocols(t *testing.T) {
+	t.Parallel()
+
+	const terminal = `{"type":"response.done","response":{"id":"resp-failed","status":"failed","error":{"code":"rate_limit_exceeded","message":"Upstream rate limit exceeded"},"output":[]}}`
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			t.Parallel()
+
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/responses" {
+					t.Errorf("upstream path = %q, want /v1/responses", r.URL.Path)
+				}
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "event: keepalive\ndata: "+terminal+"\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, terminal)
+			}))
+			defer upstream.Close()
+
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "responses-done-failure", upstreamProtocol: util.ProtocolCodex, models: "gpt-test"},
+			}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "gpt-test", "stream": stream,
+				"messages": []map[string]string{{"role": "user", "content": "hello"}},
+			}, nil)
+			if response.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429: %s", response.Code, response.Body.String())
+			}
+			if got := gjson.GetBytes(response.Body.Bytes(), "response.error.message").String(); got != "Upstream rate limit exceeded" {
+				t.Fatalf("upstream error missing from response: %s", response.Body.String())
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Responses 已提交的流按客户端协议发出一条带原始原因的错误。
+ * @param t 测试上下文。
+ */
+func TestProxy_ResponsesFailureAfterOutput(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, path string
+		body       map[string]any
+	}{
+		{"chat", "/v1/chat/completions", map[string]any{"model": "gpt-test", "stream": true, "messages": []map[string]string{{"role": "user", "content": "hello"}}}},
+		{"claude", "/v1/messages", map[string]any{"model": "gpt-test", "stream": true, "max_tokens": 32, "messages": []map[string]string{{"role": "user", "content": "hello"}}}},
+		{"gemini", "/v1beta/models/gpt-test:streamGenerateContent?alt=sse", map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []map[string]string{{"text": "hello"}}}}}},
+	} {
+		for _, eventType := range []string{"response.done", "response.failed", "error"} {
+			for _, typed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/typed=%t", tc.name, eventType, typed), func(t *testing.T) {
+					t.Parallel()
+
+					release := make(chan struct{})
+					upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "text/event-stream")
+						header := eventType
+						const upstreamError = `{"code":"server_error","message":"upstream failed\u0000after output"}`
+						payload := `{"response":{"id":"resp-failed","status":"failed","error":` + upstreamError + `}}`
+						if eventType == "error" {
+							payload = `{"error":` + upstreamError + `}`
+						}
+						if typed {
+							payload = fmt.Sprintf(`{"type":%q,%s`, eventType, payload[1:])
+							header = "keepalive"
+						}
+						const followup = `data: {"type":"error","error":{"code":"server_error","message":"second error must stay upstream"}}`
+						_, _ = io.WriteString(w, "event: keepalive\n"+`data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"partial"}`+"\n\n"+
+							"event: "+header+"\ndata: "+payload+"\n\n"+followup+"\n\n")
+						if err := http.NewResponseController(w).Flush(); err != nil {
+							return
+						}
+						select {
+						case <-r.Context().Done():
+						case <-release:
+						}
+					}))
+					defer upstream.Close()
+
+					env := setupProxyTestEnv(t, []testChannel{
+						{name: "responses-failure-after-output", upstreamProtocol: util.ProtocolCodex, models: "gpt-test"},
+					}, map[int]string{0: upstream.URL})
+					done := make(chan *httptest.ResponseRecorder, 1)
+					go func() { done <- doProxyRequest(t, env.engine, tc.path, tc.body, nil) }()
+					var response *httptest.ResponseRecorder
+					select {
+					case response = <-done:
+						close(release)
+					case <-time.After(3 * time.Second):
+						close(release)
+						<-done
+						t.Fatal("translated stream waited for upstream EOF after an explicit error")
+					}
+					if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "partial") {
+						t.Fatalf("status = %d, want 200: %s", response.Code, response.Body.String())
+					}
+					if tc.name == "gemini" {
+						frames := strings.Split(strings.TrimSpace(response.Body.String()), "\n\n")
+						if len(frames) != 2 {
+							t.Fatalf("want one output frame and one terminal error: %s", response.Body)
+						}
+						_, data := parseSSEEventChunk([]byte(frames[0]))
+						if got := gjson.GetBytes(data, "candidates.0.content.parts.0.text").Str; got != "partial" {
+							t.Fatalf("Gemini output text = %q, want partial", got)
+						}
+						requireGeminiStreamError(t, frames[1], http.StatusBadGateway, "UNAVAILABLE", "upstream failed\x00after output")
+						return
+					}
+					var messages []string
+					for frame := range strings.SplitSeq(response.Body.String(), "\n\n") {
+						_, data := parseSSEEventChunk([]byte(frame))
+						if message := gjson.GetBytes(data, "error.message").String(); message != "" {
+							if !json.Valid(data) {
+								t.Fatalf("invalid error JSON: %s", data)
+							}
+							messages = append(messages, message)
+						}
+					}
+					if !slices.Equal(messages, []string{"upstream failed\x00after output"}) {
+						t.Fatalf("want one terminal error with upstream message: %s", response.Body.String())
+					}
+				})
+			}
+		}
+	}
+}
+
+/**
+ * @brief 验证名义 Chat 上游在首个心跳之后发送 Responses SSE 时，Gemini 仍收到原始错误。
+ * @param t 测试上下文。
+ */
+func TestProxy_ResponsesFailureAfterHeartbeatOnChatChannel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, payload string }{
+		{"failed", `{"type":"response.failed","response":{"status":"failed","error":{"message":"upstream reason"}}}`},
+		{"done", `{"type":"response.done","response":{"status":"failed","error":{"message":"upstream reason"}}}`},
+		{"error", `{"type":"error","error":{"message":"upstream reason"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const delta = `data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"partial"}`
+			body := newDataThenBlockReadCloser([]byte(delta+"\n\ndata: "+tc.payload+"\n\n"), 0)
+			defer func() { _ = body.Close() }()
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "nominal-chat", upstreamProtocol: util.ProtocolOpenAI, models: "gpt-test"},
+			}, map[int]string{0: "https://nominal-chat.example"})
+			env.server.client = &http.Client{
+				Transport: automaticFallbackToPath("/v1/chat/completions", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body: readerWithCloser{
+							Reader: io.MultiReader(strings.NewReader(": heartbeat\n\n"), body),
+							Closer: body,
+						},
+						Request: r,
+					}, nil
+				})),
+			}
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- doProxyRequest(t, env.engine, "/v1beta/models/gpt-test:streamGenerateContent?alt=sse",
+					map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []map[string]string{{"text": "hello"}}}}}, nil)
+			}()
+			var response *httptest.ResponseRecorder
+			select {
+			case response = <-done:
+			case <-time.After(3 * time.Second):
+				_ = body.Close()
+				<-done
+				t.Fatal("Responses compatibility stream waited for upstream EOF")
+			}
+			frames := strings.Split(strings.TrimSpace(response.Body.String()), "\n\n")
+			if response.Code != http.StatusOK || len(frames) != 2 {
+				t.Fatalf("status = %d, unexpected SSE: %s", response.Code, response.Body.String())
+			}
+			_, data := parseSSEEventChunk([]byte(frames[0]))
+			if got := gjson.GetBytes(data, "candidates.0.content.parts.0.text").Str; got != "partial" {
+				t.Fatalf("Gemini output text = %q, want partial", got)
+			}
+			requireGeminiStreamError(t, frames[1], http.StatusBadGateway, "UNAVAILABLE", "upstream reason")
+		})
+	}
+}
+
+/**
+ * @brief 验证 Codex 上游心跳对客户端可见，同时保留过载时切换渠道的能力。
+ * @param t 测试上下文。
+ */
 func TestProxy_ResponsesKeepaliveThenSSEError_RetriesNextChannel(t *testing.T) {
 	t.Parallel()
 
@@ -16192,8 +23100,16 @@ func TestProxy_ResponsesKeepaliveThenSSEError_RetriesNextChannel(t *testing.T) {
 	if !strings.Contains(body, "resp-ch2") {
 		t.Fatalf("expected completed response from second channel, got: %s", body)
 	}
+	heartbeat, err := readSSEBlock(bufio.NewReader(strings.NewReader(body)))
+	if err != nil {
+		t.Fatalf("read first frame: %v", err)
+	}
+	event, data := parseSSEEventChunk([]byte(heartbeat))
+	if event != "keepalive" || gjson.GetBytes(data, "type").String() != "keepalive" {
+		t.Fatalf("first visible SSE frame = %q, want keepalive", heartbeat)
+	}
 	if strings.Contains(body, "resp-ch1-created") || strings.Contains(body, "server_is_overloaded") {
-		t.Fatalf("expected first channel metadata/keepalive/error not to leak to client, body: %s", body)
+		t.Fatalf("expected first channel metadata/error not to leak to client, body: %s", body)
 	}
 	if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
 		t.Fatalf("upstream calls first=%d second=%d, want 1/1", firstCalls.Load(), secondCalls.Load())
@@ -16883,6 +23799,37 @@ func TestProxy_SSEContextLengthExceededReturns400WithoutRetryOrCooldown(t *testi
 	}
 }
 
+/**
+ * @brief 验证签名拒绝不会跨渠道重试，计数请求仍返回本地估算。
+ * @param t 测试上下文。
+ */
+func TestProxy_Cloudflare1010StopsAtFirstChannel(t *testing.T) {
+	t.Parallel()
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "primary", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "first", priority: 100},
+		{name: "backup", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "second", priority: 50},
+	}, map[int]string{0: "https://api.anthropic.com", 1: "https://api.anthropic.com"})
+	var calls atomic.Int32
+	env.server.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": {"text/plain"}},
+			Body: io.NopCloser(strings.NewReader("error code: 1010"))}, nil
+	})}
+	body := map[string]any{
+		"model": "claude-sonnet-4-6", "max_tokens": 32,
+		"messages": []map[string]any{{"role": "user", "content": "hello"}},
+	}
+	w := doProxyRequest(t, env.engine, "/v1/messages", body, nil)
+	if w.Code != http.StatusForbidden || calls.Load() != 1 {
+		t.Fatalf("messages status=%d, calls=%d, body=%s", w.Code, calls.Load(), w.Body.String())
+	}
+	count := doProxyRequest(t, env.engine, "/v1/messages/count_tokens", body, nil)
+	if count.Code != http.StatusOK || gjson.GetBytes(count.Body.Bytes(), "input_tokens").Int() <= 0 || calls.Load() != 2 {
+		t.Fatalf("count_tokens status=%d, total calls=%d, body=%s", count.Code, calls.Load(), count.Body.String())
+	}
+	assertNoProxyCooldowns(t, env)
+}
+
 func TestProxy_GeminiCachedContentNotFoundReturns403WithoutRetryOrCooldown(t *testing.T) {
 	t.Parallel()
 	const notFound = `{"error":{"code":403,"message":"CachedContent not found (or permission denied)","status":"PERMISSION_DENIED"}}`
@@ -17014,6 +23961,10 @@ func TestProxy_MultimodalFallbackRewritesRequestModel(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证思考签名恢复受会话、文本、有效期及 HTTP/SSE 拒绝结果约束
+ * @param t 测试上下文
+ */
 func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 	t.Parallel()
 	for _, streaming := range []bool{false, true} {
@@ -17022,10 +23973,16 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 			var bodies [][]byte
 			rejected := false
 			truncated := false
+			replyThought := "private reasoning"
 			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
 				bodies = append(bodies, raw)
 				if rejected {
+					if streaming {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, "data: "+`{"error":{"code":400,"message":"Invalid thought signature","status":"INVALID_ARGUMENT"}}`+"\n\n")
+						return
+					}
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(400)
 					_, _ = io.WriteString(w, `{"error":{"message":"Invalid thought signature"}}`)
@@ -17033,7 +23990,7 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 				}
 				if streaming {
 					w.Header().Set("Content-Type", "text/event-stream")
-					_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"private reasoning"}]}}]}}`)
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"`+replyThought+`"}]}}]}}`)
 					if truncated {
 						return
 					}
@@ -17042,7 +23999,7 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 					_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 				} else {
 					w.Header().Set("Content-Type", "application/json")
-					data, _ := json.Marshal(map[string]any{"response": map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"role": "model", "parts": []any{map[string]any{"thought": true, "text": "private reasoning", "thoughtSignature": signature}, map[string]any{"text": "answer"}}}, "finishReason": "STOP"}}}})
+					data, _ := json.Marshal(map[string]any{"response": map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"role": "model", "parts": []any{map[string]any{"thought": true, "text": replyThought, "thoughtSignature": signature}, map[string]any{"text": "answer"}}}, "finishReason": "STOP"}}}})
 					_, _ = w.Write(data)
 				}
 			}))
@@ -17050,7 +24007,7 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 			env := setupProxyTestEnv(t, []testChannel{{name: "replay", upstreamProtocol: "gemini", models: "claude-sonnet-4-6", priority: 100, authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-replay")}}, map[int]string{0: upstream.URL})
 			now := time.Now()
 			env.server.antigravityReplay.now = func() time.Time { return now }
-			send := func(session, text, explicit string, history bool) *httptest.ResponseRecorder {
+			sendScoped := func(session, text, explicit string, history bool, agent string, fields map[string]any) *httptest.ResponseRecorder {
 				messages := []any{map[string]any{"role": "user", "content": "question"}}
 				if history {
 					block := map[string]any{"type": "thinking", "thinking": text}
@@ -17059,7 +24016,16 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 					}
 					messages = append(messages, map[string]any{"role": "assistant", "content": []any{block, map[string]any{"type": "text", "text": "answer"}}}, map[string]any{"role": "user", "content": "continue"})
 				}
-				return doProxyRequest(t, env.engine, "/v1/messages", map[string]any{"model": "claude-sonnet-4-6", "max_tokens": 128, "stream": streaming, "messages": messages}, map[string]string{"Session-Id": session})
+				body := map[string]any{"model": "claude-sonnet-4-6", "max_tokens": 128, "stream": streaming, "messages": messages}
+				maps.Copy(body, fields)
+				headers := map[string]string{"X-Claude-Code-Session-Id": session}
+				if agent != "" {
+					headers["X-Claude-Code-Agent-Id"] = agent
+				}
+				return doProxyRequest(t, env.engine, "/v1/messages", body, headers)
+			}
+			send := func(session, text, explicit string, history bool) *httptest.ResponseRecorder {
+				return sendScoped(session, text, explicit, history, "", nil)
 			}
 			hasSignature := func() bool {
 				for _, content := range gjson.GetBytes(bodies[len(bodies)-1], "request.contents").Array() {
@@ -17071,10 +24037,31 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 				}
 				return false
 			}
-			if res := send("session-a", "", "", false); res.Code != 200 {
+			firstSystem := map[string]any{"system": []map[string]any{
+				{"type": "text", "text": "x-anthropic-billing-header: cch=11111; cc_prompt_id=first;"},
+				{"type": "text", "text": "You are Claude Code."},
+			}}
+			nextSystem := map[string]any{"system": []map[string]any{
+				{"type": "text", "text": "x-anthropic-billing-header: cch=22222; cc_prompt_id=next;"},
+				{"type": "text", "text": "You are Claude Code.", "cache_control": map[string]any{"type": "ephemeral"}},
+			}}
+			if res := sendScoped("session-a", "", "", false, "", firstSystem); res.Code != 200 {
 				t.Fatalf("initial response %d %s", res.Code, res.Body.String())
 			}
-			if res := send("session-a", "private reasoning", "", true); res.Code != 200 || !hasSignature() {
+			titleFormat := map[string]any{"output_config": map[string]any{"format": map[string]any{
+				"type": "json_schema", "schema": map[string]any{
+					"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string"}}, "required": []string{"title"},
+				},
+			}}}
+			rejected = true
+			if res := sendScoped("session-a", "private reasoning", "", true, "subagent", nil); res.Code != 400 || hasSignature() {
+				t.Fatalf("subagent accessed main session signature: status=%d upstream=%s", res.Code, bodies[len(bodies)-1])
+			}
+			if res := sendScoped("session-a", "private reasoning", "", true, "main", titleFormat); res.Code != 400 || hasSignature() {
+				t.Fatalf("title helper accessed main session signature: status=%d upstream=%s", res.Code, bodies[len(bodies)-1])
+			}
+			rejected = false
+			if res := sendScoped("session-a", "private reasoning", "", true, "main", nextSystem); res.Code != 200 || !hasSignature() {
 				t.Fatalf("missing recovered signature: status=%d body=%s upstream=%s", res.Code, res.Body.String(), bodies[len(bodies)-1])
 			}
 			send("session-b", "private reasoning", "", true)
@@ -17089,13 +24076,25 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 			if hasSignature() {
 				t.Fatal("explicit invalid signature silently replaced")
 			}
+			// 后续轮次的回复不再重写早期签名，只有命中续期才能让它撑过写入后的 3h。
+			replyThought = "later reasoning"
+			for range 2 {
+				now = now.Add(2 * time.Hour)
+				send("session-a", "private reasoning", "", true)
+				if !hasSignature() {
+					t.Fatal("signature replayed within TTL of its last hit expired")
+				}
+			}
+			replyThought = "private reasoning"
 			now = now.Add(4 * time.Hour)
 			send("session-a", "private reasoning", "", true)
 			if hasSignature() {
 				t.Fatal("expired signature restored")
 			}
 			rejected = true
-			send("session-a", "private reasoning", "", true)
+			if res := send("session-a", "private reasoning", "", true); res.Code != http.StatusBadRequest || !hasSignature() {
+				t.Fatalf("cached signature rejection status=%d recovered=%v: %s", res.Code, hasSignature(), res.Body.String())
+			}
 			rejected = false
 			send("session-a", "private reasoning", "", true)
 			if hasSignature() {
@@ -17114,12 +24113,172 @@ func TestProxy_AntigravityThinkingSignatureRecovery(t *testing.T) {
 	}
 }
 
+/**
+ * @brief Verifies that out-of-order signature rejections only invalidate cache entries visible to the failed attempt.
+ * @param t Test context.
+ */
+func TestProxy_AntigravitySignatureRejectionPreservesNewerEntries(t *testing.T) {
+	t.Parallel()
+	const modelName = "claude-sonnet-4-6"
+	signature := antigravityProxyClaudeThoughtSignature(modelName)
+
+	type blockedAttempt struct {
+		seen        chan bool
+		release     chan struct{}
+		releaseOnce sync.Once
+		reject      bool
+		thought     string
+	}
+	attempts := map[string]*blockedAttempt{
+		"first rejection":     {reject: true},
+		"duplicate rejection": {reject: true},
+		"newer rejection":     {reject: true},
+		"old write":           {thought: "old pending thought"},
+		"new write":           {thought: "new pending thought"},
+		"affected write":      {thought: "affected pending thought"},
+	}
+	for _, attempt := range attempts {
+		attempt.seen, attempt.release = make(chan bool, 1), make(chan struct{})
+	}
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		var prompt string
+		var restored bool
+		for _, turn := range gjson.GetBytes(body, "request.contents").Array() {
+			for _, part := range turn.Get("parts").Array() {
+				if part.Get("thought").Bool() && part.Get("thoughtSignature").String() != "" {
+					restored = true
+				}
+				if turn.Get("role").String() == "user" {
+					prompt = part.Get("text").String()
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var thought string
+		switch prompt {
+		case "seed":
+			thought = "old thought"
+		case "refresh":
+			thought = "fresh thought"
+		}
+		if attempt := attempts[prompt]; attempt != nil {
+			attempt.seen <- restored
+			select {
+			case <-attempt.release:
+			case <-req.Context().Done():
+				return
+			}
+			if attempt.reject {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"Invalid thought signature"}}`)
+				return
+			}
+			thought = attempt.thought
+		}
+		parts := []any{map[string]any{"text": strconv.FormatBool(restored)}}
+		if thought != "" {
+			parts = append(parts, map[string]any{"thought": true, "text": thought, "thoughtSignature": signature})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"candidates": []any{map[string]any{
+			"content": map[string]any{"role": "model", "parts": parts}, "finishReason": "STOP",
+		}}}})
+	}))
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "replay", upstreamProtocol: "gemini", models: modelName,
+		authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "at-replay"),
+	}}, map[int]string{0: upstream.URL})
+	var pending sync.WaitGroup
+	t.Cleanup(func() {
+		for _, attempt := range attempts {
+			attempt.releaseOnce.Do(func() { close(attempt.release) })
+		}
+		pending.Wait()
+	})
+	send := func(prompt, history string) *httptest.ResponseRecorder {
+		messages := []any{map[string]any{"role": "user", "content": "question"}}
+		if history != "" {
+			messages = append(messages, map[string]any{"role": "assistant", "content": []any{
+				map[string]any{"type": "thinking", "thinking": history},
+				map[string]any{"type": "text", "text": "previous answer"},
+			}})
+		}
+		messages = append(messages, map[string]any{"role": "user", "content": prompt})
+		return doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+			"model": modelName, "max_tokens": 128, "messages": messages,
+		}, map[string]string{"X-Claude-Code-Session-Id": "replay-overlap"})
+	}
+	start := func(prompt, history string) func(int) {
+		t.Helper()
+		attempt := attempts[prompt]
+		result := make(chan *httptest.ResponseRecorder, 1)
+		pending.Go(func() { result <- send(prompt, history) })
+		select {
+		case restored := <-attempt.seen:
+			if restored != (history != "") {
+				t.Fatalf("%s restored signature = %v, history = %q", prompt, restored, history)
+			}
+		case response := <-result:
+			t.Fatalf("%s returned before reaching upstream: %d %s", prompt, response.Code, response.Body)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not reach upstream", prompt)
+		}
+		return func(status int) {
+			t.Helper()
+			attempt.releaseOnce.Do(func() { close(attempt.release) })
+			select {
+			case response := <-result:
+				if response.Code != status {
+					t.Fatalf("%s returned %d, want %d: %s", prompt, response.Code, status, response.Body)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s did not finish", prompt)
+			}
+		}
+	}
+	check := func(history string, want bool) {
+		t.Helper()
+		response := send("probe", history)
+		if got := gjson.GetBytes(response.Body.Bytes(), "content.0.text").String(); response.Code != http.StatusOK || got != strconv.FormatBool(want) {
+			t.Fatalf("probe %q: want restored=%v, got status=%d %s", history, want, response.Code, response.Body)
+		}
+	}
+
+	if response := send("seed", ""); response.Code != http.StatusOK {
+		t.Fatalf("seed returned %d: %s", response.Code, response.Body)
+	}
+	finishFirst := start("first rejection", "old thought")
+	finishDuplicate := start("duplicate rejection", "old thought")
+	finishOldWrite := start("old write", "old thought")
+	if response := send("refresh", ""); response.Code != http.StatusOK {
+		t.Fatalf("refresh returned %d: %s", response.Code, response.Body)
+	}
+	finishNewerRejection := start("newer rejection", "fresh thought")
+	finishFirst(http.StatusBadRequest)
+	check("old thought", false)
+	check("fresh thought", true)
+	finishOldWrite(http.StatusOK)
+	check("old pending thought", false)
+
+	finishNewWrite := start("new write", "")
+	finishDuplicate(http.StatusBadRequest)
+	finishNewWrite(http.StatusOK)
+	check("new pending thought", true)
+
+	finishAffectedWrite := start("affected write", "fresh thought")
+	finishNewerRejection(http.StatusBadRequest)
+	check("fresh thought", false)
+	check("new pending thought", true)
+	finishAffectedWrite(http.StatusOK)
+	check("affected pending thought", false)
+}
+
 func TestProxy_AntigravityResponsesWebSearch(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name                string
-		stream, mixed, none bool
-	}{{name: "json"}, {name: "stream", stream: true}, {name: "mixed", mixed: true}, {name: "none", none: true}} {
+		name                            string
+		stream, mixed, none, nullChoice bool
+	}{{name: "json"}, {name: "stream", stream: true}, {name: "null choice", nullChoice: true}, {name: "mixed", mixed: true}, {name: "none", none: true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			search := !tc.mixed && !tc.none
 			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -17153,6 +24312,9 @@ func TestProxy_AntigravityResponsesWebSearch(t *testing.T) {
 				tools = append(tools, map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}})
 			}
 			body := map[string]any{"model": "gemini-3-flash", "input": "question", "instructions": "keep instructions", "tools": tools, "stream": tc.stream}
+			if tc.nullChoice {
+				body["tool_choice"] = nil
+			}
 			if tc.none {
 				body["tool_choice"] = "none"
 			}
@@ -17162,7 +24324,7 @@ func TestProxy_AntigravityResponsesWebSearch(t *testing.T) {
 			}
 			result := gjson.Parse(response.Body.String())
 			if tc.stream {
-				for _, event := range strings.Split(response.Body.String(), "\n\n") {
+				for event := range strings.SplitSeq(response.Body.String(), "\n\n") {
 					data := gjson.ParseBytes(sseEventData([]byte(event)))
 					if data.Get("type").String() == "response.completed" {
 						result = data.Get("response")
@@ -17214,7 +24376,7 @@ func TestProxy_AntigravityResponsesSignatureRecovery(t *testing.T) {
 			}
 			result := gjson.Parse(response.Body.String())
 			if streaming {
-				for _, event := range strings.Split(response.Body.String(), "\n\n") {
+				for event := range strings.SplitSeq(response.Body.String(), "\n\n") {
 					data := gjson.ParseBytes(sseEventData([]byte(event)))
 					if data.Get("type").String() == "response.completed" {
 						result = data.Get("response")
@@ -17547,36 +24709,38 @@ func TestProxy_AnthropicStreamIdleTimeout(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.WriteHeader(http.StatusOK)
-				tt.upstream(w, r)
-			}))
-			defer upstream.Close()
-			env := setupProxyTestEnv(t, []testChannel{
-				{name: "claude", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "sk-1"},
-			}, map[int]string{0: upstream.URL})
-			env.server.protocolTimeouts[string(protocol.Anthropic)] = protocolTimeoutConfig{StreamIdleTimeout: idle}
+			synctest.Test(t, func(t *testing.T) {
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					tt.upstream(w, r)
+				}))
+				defer upstream.Close()
+				env := setupProxyTestEnv(t, []testChannel{
+					{name: "claude", upstreamProtocol: "anthropic", models: "claude-sonnet-4-6", apiKey: "sk-1"},
+				}, map[int]string{0: upstream.URL})
+				env.server.protocolTimeouts[string(protocol.Anthropic)] = protocolTimeoutConfig{StreamIdleTimeout: idle}
 
-			w := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
-				"model": "claude-sonnet-4-6", "max_tokens": 16, "stream": true,
-				"messages": []map[string]string{{"role": "user", "content": "hi"}},
-			}, nil)
-			events := strings.Split(strings.TrimSpace(w.Body.String()), "\n\n")
-			eventType, _ := parseSSEEventChunk([]byte(events[len(events)-1] + "\n\n"))
-			entry := waitForProxyLog(t, env, "claude-sonnet-4-6")
-			if tt.wantError {
-				if eventType != "error" {
-					t.Fatalf("last event=%q, want error; body=%s", eventType, w.Body.String())
+				w := doProxyRequest(t, env.engine, "/v1/messages", map[string]any{
+					"model": "claude-sonnet-4-6", "max_tokens": 16, "stream": true,
+					"messages": []map[string]string{{"role": "user", "content": "hi"}},
+				}, nil)
+				events := strings.Split(strings.TrimSpace(w.Body.String()), "\n\n")
+				eventType, _ := parseSSEEventChunk([]byte(events[len(events)-1] + "\n\n"))
+				entry := waitForProxyLog(t, env, "claude-sonnet-4-6")
+				if tt.wantError {
+					if eventType != "error" {
+						t.Fatalf("last event=%q, want error; body=%s", eventType, w.Body.String())
+					}
+					if entry.StatusCode != util.StatusStreamIncomplete || !strings.HasPrefix(entry.Message, "gateway: ") || !strings.Contains(entry.Message, "idle timeout") {
+						t.Fatalf("log status=%d message=%q, want 599 idle timeout", entry.StatusCode, entry.Message)
+					}
+					return
 				}
-				if entry.StatusCode != util.StatusStreamIncomplete || !strings.Contains(entry.Message, "idle timeout") {
-					t.Fatalf("log status=%d message=%q, want 599 idle timeout", entry.StatusCode, entry.Message)
+				if eventType != "message_stop" || entry.StatusCode != http.StatusOK {
+					t.Fatalf("last event=%q log status=%d message=%q; body=%s", eventType, entry.StatusCode, entry.Message, w.Body.String())
 				}
-				return
-			}
-			if eventType != "message_stop" || entry.StatusCode != http.StatusOK {
-				t.Fatalf("last event=%q log status=%d message=%q; body=%s", eventType, entry.StatusCode, entry.Message, w.Body.String())
-			}
+			})
 		})
 	}
 }
@@ -18069,6 +25233,102 @@ func TestProxy_CodexGuardianInheritsParentThreadAffinity(t *testing.T) {
 	}
 }
 
+func TestProxy_AnthropicSessionAffinityIsolatesAgents(t *testing.T) {
+	t.Parallel()
+	for _, sessionSource := range []string{"header", "metadata_json", "metadata_legacy"} {
+		t.Run(sessionSource, func(t *testing.T) {
+			t.Parallel()
+			type upstreamHit struct{ channel, key string }
+			hits := make(chan upstreamHit, 16)
+			upstreams := make(map[int]string, 2)
+			for index, name := range []string{"account-a", "account-b"} {
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					key := r.Header.Get("X-Api-Key")
+					if key == "" {
+						key = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+					}
+					hits <- upstreamHit{channel: name, key: key}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+				}))
+				defer upstream.Close()
+				upstreams[index] = upstream.URL
+			}
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "account-a", upstreamProtocol: "anthropic", models: "claude-test,claude-main,claude-agent", apiKey: "sk-ant-main", priority: 100},
+				{name: "account-b", upstreamProtocol: "anthropic", models: "claude-test", apiKey: "sk-ant-agent-b", priority: 100},
+			}, upstreams)
+			ctx := context.Background()
+			channelID := proxyTestChannelID(t, env, "account-a")
+			if err := env.store.UpdateAPIKeyModelScopes(ctx, channelID, map[int]model.APIKeyModelScope{
+				0: {AllowedModels: []string{"claude-test", "claude-main"}},
+			}); err != nil {
+				t.Fatalf("UpdateAPIKeyModelScopes: %v", err)
+			}
+			if err := env.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{
+				ChannelID: channelID, KeyIndex: 1, APIKey: "sk-ant-agent-a", AllowedModels: []string{"claude-test", "claude-agent"},
+			}}); err != nil {
+				t.Fatalf("CreateAPIKeysBatch: %v", err)
+			}
+			env.server.InvalidateAPIKeysCache(channelID)
+
+			sessionID := uuid.NewString()
+			mainHit := upstreamHit{channel: "account-a", key: "sk-ant-main"}
+			agentAHit := upstreamHit{channel: "account-a", key: "sk-ant-agent-a"}
+			agentBHit := upstreamHit{channel: "account-b", key: "sk-ant-agent-b"}
+			for _, step := range []struct {
+				name, agentID, model, channel string
+				want                          upstreamHit
+			}{
+				{name: "bind main", model: "claude-main", want: mainHit},
+				{name: "bind agent a", agentID: "agent-a", model: "claude-agent", want: agentAHit},
+				{name: "bind agent b", agentID: "agent-b", model: "claude-test", channel: "account-b", want: agentBHit},
+				{name: "main retained", model: "claude-test", want: mainHit},
+				{name: "explicit main retained", agentID: "main", model: "claude-test", want: mainHit},
+				{name: "padded main retained", agentID: " main ", model: "claude-test", want: mainHit},
+				{name: "agent a retained", agentID: "agent-a", model: "claude-test", want: agentAHit},
+				{name: "padded agent a retained", agentID: " agent-a ", model: "claude-test", want: agentAHit},
+				{name: "agent b retained", agentID: "agent-b", model: "claude-test", want: agentBHit},
+				{name: "rebind explicit main", agentID: "main", model: "claude-test", channel: "account-b", want: agentBHit},
+				{name: "missing agent follows main", model: "claude-test", want: agentBHit},
+				{name: "main rebind leaves agent a", agentID: "agent-a", model: "claude-test", want: agentAHit},
+			} {
+				body := map[string]any{
+					"model": step.model, "max_tokens": 16,
+					"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				}
+				headers := map[string]string{}
+				if step.agentID != "" {
+					headers["X-Claude-Code-Agent-Id"] = step.agentID
+				}
+				switch sessionSource {
+				case "header":
+					headers["X-Claude-Code-Session-Id"] = sessionID
+				case "metadata_json":
+					body["metadata"] = map[string]any{"user_id": fmt.Sprintf(`{"session_id":%q}`, sessionID)}
+				case "metadata_legacy":
+					body["metadata"] = map[string]any{"user_id": "user_test_account__session_" + sessionID}
+				}
+				if step.channel != "" {
+					headers["X-CCLoad-Channel"] = step.channel
+				}
+				response := doProxyRequest(t, env.engine, "/v1/messages", body, headers)
+				if response.Code != http.StatusOK {
+					t.Fatalf("%s: status=%d body=%s", step.name, response.Code, response.Body.String())
+				}
+				select {
+				case got := <-hits:
+					if got != step.want {
+						t.Fatalf("%s: upstream=%+v, want %+v", step.name, got, step.want)
+					}
+				default:
+					t.Fatalf("%s: request succeeded without reaching an upstream", step.name)
+				}
+			}
+		})
+	}
+}
+
 func TestProxy_AnthropicSessionAffinityPinsKey(t *testing.T) {
 	t.Parallel()
 	servedKeys := make(chan string, 16)
@@ -18166,58 +25426,1156 @@ func TestTokenRPMHTTPUpstreamRetriesAndFailureCountOnce(t *testing.T) {
 	}
 }
 
-// /v1/systemone 只透传到 System One 渠道；聊天入口也永不选中 System One 渠道。
+/**
+ * @brief System One 独立选路并复用原生 URL 拼接，兼容根路径、版本、完整端点和精确 URL
+ * @param t 测试上下文
+ */
 func TestProxySystemOneEndpointRoutesOnlySystemOneChannels(t *testing.T) {
 	t.Parallel()
-	var systemOneCalls, chatCalls atomic.Int32
-	systemOne := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		systemOneCalls.Add(1)
-		body, _ := io.ReadAll(r.Body)
-		if r.URL.Path != "/v1/systemone" || r.Header.Get("Authorization") != "Bearer sk-one" || r.Header.Get("X-Api-Key") != "" {
-			t.Errorf("System One wire: path=%s authorization=%q x-api-key=%q", r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
-		}
-		if gjson.GetBytes(body, "model").String() != "jev-1" || gjson.GetBytes(body, "state").String() != "task data" ||
-			gjson.GetBytes(body, "questions.effort.type").String() != "choice" {
-			t.Errorf("System One body was not passed through: %s", body)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"model":"jev-1.13.0","answers":{"effort":{"type":"choice","choice":"high"}},"usage":{"input_tokens":12,"output_tokens":6}}`)
-	}))
-	t.Cleanup(systemOne.Close)
-	chat := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		chatCalls.Add(1)
-		_, _ = io.Copy(io.Discard, r.Body)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"chat-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
-	}))
-	t.Cleanup(chat.Close)
-	env := setupProxyTestEnv(t, []testChannel{
-		{name: "decision", authType: model.AuthTypeSystemOne, apiKey: "sk-one",
-			modelEntries: []model.ModelEntry{{Model: "jev-latest", RedirectModel: "jev-1"}}},
-		{name: "chat", upstreamProtocol: "openai", models: "jev-latest,gpt-chat", apiKey: "sk-chat", priority: 100},
-	}, map[int]string{0: systemOne.URL, 1: chat.URL})
+	for _, tc := range []struct {
+		name, basePath, path, query string
+		exact                       bool
+	}{
+		{name: "root", path: "/v1/systemone"},
+		{name: "version", basePath: "/v1", path: "/v1/systemone"},
+		{name: "endpoint", basePath: "/v1/systemone", path: "/v1/systemone"},
+		{name: "endpoint query", basePath: "/v1/systemone?tenant=one", path: "/v1/systemone", query: "tenant=one"},
+		{name: "exact", basePath: "/native/decision?tenant=one", path: "/native/decision", query: "tenant=one", exact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var systemOneCalls, chatCalls atomic.Int32
+			systemOne := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				systemOneCalls.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				if r.URL.Path != tc.path || r.URL.RawQuery != tc.query || r.Header.Get("Authorization") != "Bearer sk-one" || r.Header.Get("X-Api-Key") != "" {
+					t.Errorf("System One wire: path=%s query=%s authorization=%q x-api-key=%q", r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
+				}
+				if gjson.GetBytes(body, "model").String() != "jev-1" || gjson.GetBytes(body, "state").String() != "task data" ||
+					gjson.GetBytes(body, "questions.effort.type").String() != "choice" {
+					t.Errorf("System One body was not passed through: %s", body)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"model":"jev-1.13.0","answers":{"effort":{"type":"choice","choice":"high"}},"usage":{"input_tokens":12,"output_tokens":6}}`)
+			}))
+			t.Cleanup(systemOne.Close)
+			chat := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				chatCalls.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"chat-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
+			}))
+			t.Cleanup(chat.Close)
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "decision", authType: model.AuthTypeSystemOne, apiKey: "sk-one",
+					modelEntries: []model.ModelEntry{{Model: "jev-latest", RedirectModel: "jev-1"}}},
+				{name: "chat", upstreamProtocol: "openai", models: "jev-latest,gpt-chat", apiKey: "sk-chat", priority: 100},
+			}, map[int]string{0: systemOne.URL + tc.basePath, 1: chat.URL})
+			if tc.exact {
+				cfg, err := env.store.GetConfig(context.Background(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.URLs[0].Exact = true
+				if _, err = env.store.UpdateConfig(context.Background(), 1, cfg); err != nil {
+					t.Fatal(err)
+				}
+				env.server.InvalidateChannelListCache()
+			}
 
-	decision := map[string]any{"model": "jev-latest", "state": "task data", "stream": true,
-		"questions": map[string]any{"effort": map[string]any{"type": "choice", "criteria": map[string]string{"low": "easy", "high": "hard"}}}}
-	w := doProxyRequest(t, env.engine, "/v1/systemone", decision, nil)
-	if w.Code != http.StatusOK || gjson.Get(w.Body.String(), "answers.effort.choice").String() != "high" {
-		t.Fatalf("System One status=%d body=%s", w.Code, w.Body.String())
-	}
-	entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool { return entry.ClientProtocol == util.ProtocolSystemOne })
-	if entry.UpstreamProtocol != util.ProtocolSystemOne || entry.IsStreaming || entry.InputTokens != 12 || entry.OutputTokens != 6 ||
-		entry.ActualModel != "jev-1" || entry.ResponseModel != "jev-1.13.0" {
-		t.Fatalf("System One log = %+v", entry)
-	}
+			decision := map[string]any{"model": "jev-latest", "state": "task data", "stream": true,
+				"questions": map[string]any{"effort": map[string]any{"type": "choice", "criteria": map[string]string{"low": "easy", "high": "hard"}}}}
+			w := doProxyRequest(t, env.engine, "/v1/systemone?client=ignored", decision, nil)
+			if w.Code != http.StatusOK || gjson.Get(w.Body.String(), "answers.effort.choice").String() != "high" {
+				t.Fatalf("System One status=%d body=%s", w.Code, w.Body.String())
+			}
+			entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool { return entry.ClientProtocol == util.ProtocolSystemOne })
+			if entry.UpstreamProtocol != util.ProtocolSystemOne || entry.IsStreaming || entry.InputTokens != 12 || entry.OutputTokens != 6 ||
+				entry.ActualModel != "jev-1" || entry.ResponseModel != "jev-1.13.0" {
+				t.Fatalf("System One log = %+v", entry)
+			}
 
-	// 只有聊天渠道支持的模型不会被转换后发给聊天渠道。
-	if w = doProxyRequest(t, env.engine, "/v1/systemone", map[string]any{"model": "gpt-chat", "state": "x"}, nil); w.Code == http.StatusOK {
-		t.Fatalf("chat-only model served by /v1/systemone: %s", w.Body.String())
+			// 只有聊天渠道支持的模型不会被转换后发给聊天渠道。
+			if w = doProxyRequest(t, env.engine, "/v1/systemone", map[string]any{"model": "gpt-chat", "state": "x"}, nil); w.Code != http.StatusNotFound {
+				t.Fatalf("chat-only model served by /v1/systemone: %s", w.Body.String())
+			}
+			if w = doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{"model": "jev-latest",
+				"messages": []any{map[string]string{"role": "user", "content": "hi"}}}, nil); w.Code != http.StatusOK {
+				t.Fatalf("chat status=%d body=%s", w.Code, w.Body.String())
+			}
+			if systemOneCalls.Load() != 1 || chatCalls.Load() != 1 {
+				t.Fatalf("upstream calls: system_one=%d chat=%d", systemOneCalls.Load(), chatCalls.Load())
+			}
+		})
 	}
-	if w = doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{"model": "jev-latest",
-		"messages": []any{map[string]string{"role": "user", "content": "hi"}}}, nil); w.Code != http.StatusOK {
-		t.Fatalf("chat status=%d body=%s", w.Code, w.Body.String())
+}
+
+/**
+ * @brief 验证对外 System One 端点按实际模型适配原生决策接口，并能跨提供商回退。
+ * @param t 测试上下文。
+ */
+func TestProxySystemOneEndpointAdaptsDecisionProviders(t *testing.T) {
+	t.Parallel()
+	t.Run("Gemini", func(t *testing.T) {
+		t.Parallel()
+		upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1beta/decisions" || r.Header.Get("X-Goog-Api-Key") != "gemini-key" || r.Header.Get("Authorization") != "" {
+				t.Errorf("Gemini wire: %s %s headers=%v", r.Method, r.URL, r.Header)
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			request := gjson.ParseBytes(body)
+			questions := request.Get("questions").Map()
+			var routeName string
+			for name, question := range questions {
+				if question.Get("instructions").String() == "Select a route" {
+					routeName = name
+				}
+			}
+			route, readiness := questions[routeName], questions["route_1"]
+			criteria := route.Get("criteria")
+			if request.Get("model").String() != "gemini-decision-1" || request.Get("state").Exists() ||
+				request.Get("input").Type != gjson.String || gjson.Get(request.Get("input").String(), "conversation").String() != "task data" ||
+				len(questions) != 2 || routeName == "route_1" || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(routeName) ||
+				route.Get("type").String() != "choice" || criteria.Get("later").Type != gjson.String || criteria.Get("later").String() != "" || criteria.Get("now").String() != "Act now" ||
+				readiness.Get("type").String() != "noul" || !reflect.DeepEqual(readiness.Get("criteria").Value(), gjson.Parse(`{"true_description":"Ready","false_description":"Still waiting"}`).Value()) {
+				t.Errorf("Gemini request=%s", body)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"answers":{%q:{"type":"choice","choice":"now"},"route_1":{"type":"noul","noul":0.75}},"usage":{"total_input_tokens":13,"total_output_tokens":2}}`, routeName)
+		}))
+		env := setupProxyTestEnv(t, []testChannel{{
+			name: "gemini", authType: model.AuthTypeSystemOne, apiKey: "gemini-key",
+			modelEntries: []model.ModelEntry{{Model: "decision-auto", RedirectModel: "gemini-decision-1"}},
+		}}, map[int]string{0: upstream.URL})
+		response := doProxyRequest(t, env.engine, "/v1/systemone", json.RawMessage(`{
+			"model":"decision-auto","state":{"conversation":"task data"},"questions":{
+				"route:1":{"type":"choice","instructions":"Select a route","criteria":{"later":null,"now":"Act now"}},
+				"route_1":{"type":"noul","instructions":"Check readiness","criteria":{"true":"Ready","false":"Still waiting"}}
+			}
+		}`), nil)
+		result := gjson.Parse(response.Body.String())
+		if response.Code != http.StatusOK || result.Get("model").String() != "gemini-decision-1" || len(result.Get("answers").Map()) != 2 ||
+			result.Get("answers.route:1.choice").String() != "now" || result.Get("answers.route_1.noul").Float() != 0.75 ||
+			result.Get("usage.input_tokens").Int() != 13 || result.Get("usage.output_tokens").Int() != 2 {
+			t.Fatalf("Gemini response status=%d body=%s", response.Code, response.Body.String())
+		}
+		entry := waitForProxyLog(t, env, "decision-auto")
+		if entry.ClientProtocol != util.ProtocolSystemOne || entry.UpstreamProtocol != util.ProtocolSystemOne ||
+			entry.ActualModel != "gemini-decision-1" || entry.ResponseModel != "gemini-decision-1" || entry.InputTokens != 13 || entry.OutputTokens != 2 {
+			t.Fatalf("Gemini decision log=%+v", entry)
+		}
+	})
+
+	t.Run("OpenAI", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/decisions" || r.Header.Get("Authorization") != "Bearer openai-key" || r.Header.Get("X-Goog-Api-Key") != "" {
+				t.Errorf("OpenAI wire: %s %s headers=%v", r.Method, r.URL, r.Header)
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			request := gjson.ParseBytes(body)
+			questions := request.Get("questions")
+			choice := questions.Get(`#(name=="route")`)
+			score := questions.Get(`#(name=="rank")`)
+			predicate := questions.Get(`#(name=="ready")`)
+			if request.Get("model").String() != "gpt-6-luna" || request.Get("state").Exists() || request.Get("input").String() != "task data" ||
+				!questions.IsArray() || len(questions.Array()) != 3 ||
+				choice.Get("type").String() != "choice" || choice.Get(`choices.#(value=="now").description`).String() != "Act now" ||
+				score.Get("type").String() != "score" || !reflect.DeepEqual(score.Get("levels.#.label").Value(), []any{"Second alphabetically", "First alphabetically"}) ||
+				!reflect.DeepEqual(predicate.Value(), gjson.Parse(`{"name":"ready","type":"predicate","instructions":"Check readiness"}`).Value()) {
+				t.Errorf("OpenAI request=%s", body)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model":"gpt-6-luna-served","answers":[
+				{"name":"ready","type":"predicate","probability":0.75},
+				{"name":"route","type":"choice","choice":"now","probabilities":[{"value":"later","probability":0.2},{"value":"now","probability":0.8}]},
+				{"name":"rank","type":"score","score":1,"probabilities":[{"value":1,"label":"First alphabetically","probability":0.7},{"value":0,"label":"Second alphabetically","probability":0.3}]}
+			],"usage":{"input_tokens":14,"output_tokens":2,"input_tokens_details":{"cached_tokens":8}}}`)
+		}))
+		env := setupProxyTestEnv(t, []testChannel{{
+			name: "openai", authType: model.AuthTypeSystemOne, apiKey: "openai-key",
+			modelEntries: []model.ModelEntry{{Model: "decision-auto", RedirectModel: "gpt-6-luna"}},
+		}}, map[int]string{0: upstream.URL})
+		response := doProxyRequest(t, env.engine, "/v1/systemone", json.RawMessage(`{
+			"model":"decision-auto","state":"task data","questions":{
+				"route":{"type":"choice","instructions":"Select a route","criteria":{"later":"Wait","now":"Act now"}},
+				"rank":{"type":"score","instructions":"Rank the task","criteria":["Second alphabetically","First alphabetically"]},
+				"ready":{"type":"noul","instructions":"Check readiness"}
+			}
+		}`), nil)
+		result := gjson.Parse(response.Body.String())
+		if response.Code != http.StatusOK || result.Get("model").String() != "gpt-6-luna-served" ||
+			!reflect.DeepEqual(result.Get("answers.route.probabilities").Value(), gjson.Parse(`{"later":0.2,"now":0.8}`).Value()) || result.Get("answers.route.choice").String() != "now" ||
+			!reflect.DeepEqual(result.Get("answers.rank.probabilities").Value(), gjson.Parse(`{"0":0.3,"1":0.7}`).Value()) ||
+			result.Get("answers.ready.type").String() != "noul" || result.Get("answers.ready.noul").Float() != 0.75 {
+			t.Fatalf("OpenAI response status=%d body=%s", response.Code, response.Body.String())
+		}
+		entry := waitForProxyLog(t, env, "decision-auto")
+		if entry.ClientProtocol != util.ProtocolSystemOne || entry.UpstreamProtocol != util.ProtocolSystemOne || entry.ActualModel != "gpt-6-luna" ||
+			entry.ResponseModel != "gpt-6-luna-served" || entry.InputTokens != 6 || entry.OutputTokens != 2 || entry.CacheReadInputTokens != 8 ||
+			math.Abs(entry.Cost-0.00000068) > 1e-12 {
+			t.Fatalf("OpenAI decision log=%+v", entry)
+		}
+
+		response = doProxyRequest(t, env.engine, "/v1/systemone", json.RawMessage(`{
+			"model":"decision-auto","state":"task data","questions":{"region":{"type":"box","instructions":"Find an object"}}
+		}`), nil)
+		if response.Code != http.StatusBadRequest || calls.Load() != 1 {
+			t.Fatalf("unsupported OpenAI question status=%d upstream calls=%d body=%s", response.Code, calls.Load(), response.Body.String())
+		}
+	})
+
+	t.Run("unsupported question falls through but blocked input does not", func(t *testing.T) {
+		t.Parallel()
+		var geminiCalls, jevCalls atomic.Int32
+		gemini := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			geminiCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"answers":{},"prompt_feedback":{"block_reason":"safety"}}`)
+		}))
+		jev := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			jevCalls.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			if gjson.GetBytes(body, "questions.region.type").Str != "box" {
+				t.Errorf("unexpected fallback request: %s", body)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"answers":{"region":{"type":"box","box":[0,0,1,1]}}}`)
+		}))
+		env := setupProxyTestEnv(t, []testChannel{
+			{name: "gemini", authType: model.AuthTypeSystemOne, priority: 100, modelEntries: []model.ModelEntry{{Model: "decision-auto", RedirectModel: "gemini-decision-1"}}},
+			{name: "jev", authType: model.AuthTypeSystemOne, priority: 50, modelEntries: []model.ModelEntry{{Model: "decision-auto", RedirectModel: "jev-latest"}}},
+		}, map[int]string{0: gemini.URL, 1: jev.URL})
+		w := doProxyRequest(t, env.engine, "/v1/systemone", json.RawMessage(`{
+			"model":"decision-auto","state":"test","questions":{"region":{"type":"box","instructions":"Find an object"}}
+		}`), nil)
+		if w.Code != http.StatusOK || geminiCalls.Load() != 0 || jevCalls.Load() != 1 {
+			t.Fatalf("unsupported question status=%d Gemini=%d Jev=%d", w.Code, geminiCalls.Load(), jevCalls.Load())
+		}
+		w = doProxyRequest(t, env.engine, "/v1/systemone", json.RawMessage(`{
+			"model":"decision-auto","state":"test","questions":{"ready":{"type":"noul","instructions":"Ready?"}}
+		}`), nil)
+		if w.Code != http.StatusBadRequest || geminiCalls.Load() != 1 || jevCalls.Load() != 1 {
+			t.Fatalf("blocked input status=%d Gemini=%d Jev=%d body=%s", w.Code, geminiCalls.Load(), jevCalls.Load(), w.Body.String())
+		}
+	})
+
+	t.Run("Aliyun fallback", func(t *testing.T) {
+		t.Parallel()
+		var openAICalls, aliyunCalls atomic.Int32
+		openAI := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			openAICalls.Add(1)
+			if r.URL.Path != "/v1/decisions" || r.Header.Get("Authorization") != "Bearer openai-key" {
+				t.Errorf("OpenAI wire: %s %s headers=%v", r.Method, r.URL, r.Header)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"answers":[{"name":"rank","type":"score"}],"usage":{"input_tokens":10,"output_tokens":2}}`)
+		}))
+		aliyun := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			aliyunCalls.Add(1)
+			if r.URL.Path != "/compatible-mode/v1/systemone" || r.Header.Get("Authorization") != "Bearer aliyun-key" {
+				t.Errorf("Aliyun wire: %s %s headers=%v", r.Method, r.URL, r.Header)
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			request := gjson.ParseBytes(body)
+			state := request.Get("state")
+			if request.Get("model").String() != "decision-model" || request.Get("input").Exists() || state.Type != gjson.String ||
+				gjson.Get(state.String(), "conversation").String() != "task data" ||
+				!reflect.DeepEqual(request.Get("questions.rank").Value(), gjson.Parse(`{"type":"score","instructions":"Rank the task","criteria":["Easy","Hard"]}`).Value()) {
+				t.Errorf("Aliyun request after fallback=%s", body)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model":"decision-model","answers":{"rank":{"type":"score","probabilities":{"0":0.2,"1":0.8}}},"usage":{"input_tokens":12}}`)
+		}))
+		env := setupProxyTestEnv(t, []testChannel{
+			{name: "openai", authType: model.AuthTypeSystemOne, apiKey: "openai-key", priority: 100, modelEntries: []model.ModelEntry{{Model: "decision-auto", RedirectModel: "gpt-6-luna"}}},
+			{name: "aliyun", authType: model.AuthTypeSystemOne, apiKey: "aliyun-key", priority: 50, modelEntries: []model.ModelEntry{{Model: "decision-auto", RedirectModel: "decision-model"}}},
+		}, map[int]string{0: openAI.URL, 1: aliyun.URL})
+		response := doProxyRequest(t, env.engine, "/v1/systemone", json.RawMessage(`{
+			"model":"decision-auto","state":{"conversation":"task data"},
+			"questions":{"rank":{"type":"score","instructions":"Rank the task","criteria":["Easy","Hard"]}}
+		}`), nil)
+		if response.Code != http.StatusOK || gjson.Get(response.Body.String(), "answers.rank.probabilities.1").Float() != 0.8 || openAICalls.Load() != 1 || aliyunCalls.Load() != 1 {
+			t.Fatalf("fallback status=%d calls OpenAI=%d Aliyun=%d body=%s", response.Code, openAICalls.Load(), aliyunCalls.Load(), response.Body.String())
+		}
+	})
+}
+
+/**
+ * @brief 验证 Gemini 与 Antigravity 过滤通知的输出顺序、失败终态和计费
+ * @param t 测试上下文
+ */
+func TestProxy_GeminiTerminalFilterNotice(t *testing.T) {
+	t.Parallel()
+	const (
+		noticeText    = "This request was blocked by Gemini's filters. See https://policies.google.com/terms/generative-ai/use-policy"
+		notice        = `{"candidates":[{"content":{"parts":[{"text":"` + noticeText + `"}]}}]}`
+		partial       = `{"candidates":[{"content":{"role":"model","parts":[{"text":"partial answer"}]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":5,"totalTokenCount":1005},"responseId":"filter-response","modelVersion":"gemini-3-flash"}`
+		complete      = `{"candidates":[{"content":{"role":"model","parts":[{"text":"completed answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":5,"totalTokenCount":1005},"responseId":"filter-response","modelVersion":"gemini-3-flash"}`
+		usageOnly     = `{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":5,"totalTokenCount":1005}}`
+		explicitError = `{"error":{"code":429,"message":"upstream quota exhausted","status":"RESOURCE_EXHAUSTED"}}`
+		blocked       = `{"candidates":[{"finishReason":"BLOCKLIST"}],"usageMetadata":{"promptTokenCount":1000,"totalTokenCount":1000}}`
+		emptyMedia    = `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":""}}]},"finishReason":"BLOCKLIST"}],"usageMetadata":{"promptTokenCount":1000,"totalTokenCount":1000}}`
+		code          = `{"candidates":[{"content":{"role":"model","parts":[{"executableCode":{"language":"PYTHON","code":"print(1)"}}]},"finishReason":"STOP"}]}`
+		heartbeat     = ": ping\n\n"
+	)
+	for _, antigravity := range []bool{false, true} {
+		for _, adapter := range antigravityProviderAdapterCases() {
+			t.Run(fmt.Sprintf("antigravity=%t/%s", antigravity, adapter.name), func(t *testing.T) {
+				t.Parallel()
+				var handler atomic.Pointer[http.HandlerFunc]
+				upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					(*handler.Load())(w, r)
+				}))
+				channels := []testChannel{
+					{name: "filter-a", upstreamProtocol: "gemini", models: "gemini-3-flash", priority: 100},
+					{name: "filter-b", upstreamProtocol: "gemini", models: "gemini-3-flash", priority: 200},
+				}
+				if antigravity {
+					for i := range channels {
+						channels[i].authType = model.AuthTypeAntigravityOAuth
+						channels[i].oauthCredential = antigravityProxyTestCredential(t, fmt.Sprintf("filter-%d", i))
+					}
+				}
+				env := setupProxyTestEnv(t, nil, nil)
+				configs := env.createChannels(t, channels, map[int]string{0: upstream.URL, 1: upstream.URL})
+				var lastLogID int64
+				for _, tt := range []struct {
+					name          string
+					frames        []string
+					blocked       bool
+					committed     bool
+					readError     bool
+					usageTail     bool
+					upstreamError bool
+					antigravity   bool
+					bareNotice    bool
+					trailing      string
+					wantText      []string
+					wantUsage     bool
+					wantCode      bool
+				}{
+					{name: "notice only", frames: []string{notice}, blocked: true},
+					{name: "after output", frames: []string{partial, notice}, blocked: true, committed: true},
+					{name: "quoted before completion", frames: []string{notice, complete}, committed: true, bareNotice: true, wantText: []string{noticeText, "completed answer"}},
+					{name: "after completion", frames: []string{complete, notice}, committed: true, wantText: []string{"completed answer"}},
+					{name: "followed by ordinary output", frames: []string{notice, partial, complete}, committed: true, wantText: []string{noticeText, "partial answer", "completed answer"}},
+					{name: "followed by usage", frames: []string{partial, notice, usageOnly}, committed: true, usageTail: true, blocked: antigravity},
+					{name: "blocked terminal and usage", frames: []string{notice, heartbeat, blocked}, blocked: true, antigravity: true, bareNotice: true, wantUsage: true},
+					{name: "blocked terminal with empty media", frames: []string{notice, emptyMedia}, blocked: true, antigravity: true, bareNotice: true, wantUsage: true},
+					{name: "followed by executable code", frames: []string{notice, heartbeat, code}, committed: true, antigravity: true, bareNotice: true, wantText: []string{noticeText}, wantCode: true},
+					{name: "network interruption", frames: []string{partial, notice}, committed: true, readError: true},
+					{name: "network interruption after partial frame", frames: []string{partial, notice}, committed: true, readError: true, trailing: "data: {", bareNotice: true},
+					{name: "network interruption after invalid terminal", frames: []string{partial, notice}, committed: true, readError: true, trailing: "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]\n\n", bareNotice: true},
+					{name: "explicit error precedes notice", frames: []string{partial, explicitError, notice}, committed: true, upstreamError: true},
+					{name: "explicit error follows notice", frames: []string{partial, notice, explicitError}, committed: true, upstreamError: true, bareNotice: true},
+					{name: "role identifies generated notice", frames: []string{partial, strings.Replace(notice, `"content":{`, `"content":{"role":"model",`, 1)}, committed: true, usageTail: true},
+					{name: "usage identifies generated notice", frames: []string{partial, strings.TrimSuffix(notice, "}") + `,"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":5,"totalTokenCount":1005}}`}, committed: true, usageTail: true},
+				} {
+					if tt.antigravity && !antigravity || tt.wantCode && adapter.name != "Gemini" {
+						continue
+					}
+					t.Run(tt.name, func(t *testing.T) {
+						var calls atomic.Int32
+						serve := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+							calls.Add(1)
+							w.Header().Set("Content-Type", "text/event-stream")
+							for _, frame := range tt.frames {
+								if frame == heartbeat {
+									_, _ = io.WriteString(w, frame)
+								} else {
+									if antigravity && (!tt.bareNotice || frame != notice) && frame != explicitError {
+										frame = `{"response":` + frame + `}`
+									}
+									_, _ = fmt.Fprintf(w, "data: %s\n\n", frame)
+								}
+								w.(http.Flusher).Flush()
+							}
+							if tt.trailing != "" {
+								_, _ = io.WriteString(w, tt.trailing)
+								w.(http.Flusher).Flush()
+							}
+							if tt.readError {
+								panic(http.ErrAbortHandler)
+							}
+						})
+						handler.Store(&serve)
+						body := maps.Clone(adapter.body)
+						path := adapter.path
+						if adapter.streamRequest {
+							body["stream"] = true
+						} else {
+							path = strings.Replace(path, ":generateContent", ":streamGenerateContent", 1) + "?alt=sse"
+						}
+						response := doProxyRequest(t, env.engine, path, body, nil)
+						wantClient := http.StatusOK
+						wantLog := http.StatusOK
+						if tt.blocked {
+							wantLog = http.StatusBadRequest
+							if !tt.committed {
+								wantClient = http.StatusBadRequest
+							}
+						} else if tt.upstreamError {
+							wantLog = http.StatusTooManyRequests
+						} else if tt.readError || tt.usageTail && adapter.name != "Gemini" {
+							wantLog = util.StatusStreamIncomplete
+						}
+						if response.Code != wantClient {
+							t.Fatalf("client status=%d body=%s, want %d", response.Code, response.Body.String(), wantClient)
+						}
+						entry := waitForProxyLogMatching(t, env, func(e *model.LogEntry) bool {
+							return e.ID > lastLogID && e.Model == "gemini-3-flash"
+						})
+						if entry == nil {
+							t.Fatal("missing Gemini stream log")
+						}
+						lastLogID = entry.ID
+						if entry.StatusCode != wantLog || calls.Load() != 1 {
+							t.Fatalf("log status=%d calls=%d, want status=%d with no replay; body=%s", entry.StatusCode, calls.Load(), wantLog, response.Body.String())
+						}
+						if tt.wantUsage && entry.InputTokens != 1000 {
+							t.Fatalf("blocked usage input=%d, want 1000", entry.InputTokens)
+						}
+						if tt.blocked && tt.committed && (entry.InputTokens != 1000 || entry.Cost <= 0) {
+							t.Fatalf("blocked usage input=%d cost=%g", entry.InputTokens, entry.Cost)
+						}
+						if tt.blocked && tt.committed {
+							frames := strings.Split(strings.TrimSpace(response.Body.String()), "\n\n")
+							last := frames[len(frames)-1]
+							if adapter.name == "Gemini" {
+								requireGeminiStreamError(t, last, http.StatusBadRequest, "INVALID_ARGUMENT", util.ErrUpstreamPromptBlocked.Error()+": "+noticeText)
+							} else {
+								event, terminal := parseSSEEventChunk([]byte(last))
+								errorObject := gjson.GetBytes(terminal, "error")
+								if adapter.name == "Codex" {
+									if event != "response.failed" || gjson.GetBytes(terminal, "response.status").String() != "failed" {
+										t.Fatalf("Responses terminal=%s", terminal)
+									}
+									errorObject = gjson.GetBytes(terminal, "response.error")
+								}
+								if !errorObject.IsObject() || !strings.Contains(errorObject.Get("message").String(), noticeText) {
+									t.Fatalf("missing filter error terminal: %s", terminal)
+								}
+							}
+						}
+						if tt.readError || tt.upstreamError {
+							if strings.Contains(response.Body.String(), noticeText) {
+								t.Fatalf("filter notice leaked after upstream failure: %s", response.Body.String())
+							}
+						}
+						if len(tt.wantText) > 0 {
+							var output []string
+							var executable string
+							for frame := range strings.SplitSeq(response.Body.String(), "\n\n") {
+								event, data := parseSSEEventChunk([]byte(frame))
+								payload := gjson.ParseBytes(data)
+								switch adapter.name {
+								case "Claude":
+									if event == "content_block_delta" && payload.Get("delta.type").String() == "text_delta" {
+										output = append(output, payload.Get("delta.text").String())
+									}
+								case "Codex":
+									if event == "response.output_text.delta" {
+										output = append(output, payload.Get("delta").String())
+									}
+								case "Gemini":
+									for _, part := range payload.Get("candidates.0.content.parts").Array() {
+										if value := part.Get("text").String(); value != "" {
+											output = append(output, value)
+										}
+										if value := part.Get("executableCode.code").String(); value != "" {
+											executable = value
+										}
+									}
+								case "OpenAI":
+									if value := payload.Get("choices.0.delta.content").String(); value != "" {
+										output = append(output, value)
+									}
+								}
+							}
+							if !slices.Equal(output, tt.wantText) {
+								t.Fatalf("stream text = %q, want %q", output, tt.wantText)
+							}
+							if tt.wantCode && executable != "print(1)" {
+								t.Fatalf("stream executable code = %q, want print(1)", executable)
+							}
+						}
+						if wantLog == http.StatusBadRequest || wantLog == http.StatusOK {
+							modelCooldowns, err := env.store.GetAllModelCooldowns(context.Background())
+							if err != nil || len(modelCooldowns) != 0 {
+								t.Fatalf("unexpected model cooldowns=%v err=%v", modelCooldowns, err)
+							}
+							channelCooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+							if err != nil || len(channelCooldowns) != 0 {
+								t.Fatalf("unexpected channel cooldowns=%v err=%v", channelCooldowns, err)
+							}
+						} else {
+							for _, cfg := range configs {
+								if err := env.store.ResetAllCooldowns(t.Context(), cfg.ID); err != nil {
+									t.Fatal(err)
+								}
+								env.server.urlSelector.ClearCooldowns(cfg.ID)
+								env.server.invalidateChannelRelatedCache(cfg.ID)
+							}
+						}
+					})
+				}
+			})
+		}
 	}
-	if systemOneCalls.Load() != 1 || chatCalls.Load() != 1 {
-		t.Fatalf("upstream calls: system_one=%d chat=%d", systemOneCalls.Load(), chatCalls.Load())
+}
+
+/**
+ * @brief 验证四种客户端协议的多模态请求按回退模型选择真实上游
+ * @param t 测试上下文
+ */
+func TestProxy_MultimodalFallbackAcrossProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		name, client string
+		toolImage    bool
+	}{
+		{name: "anthropic", client: "anthropic"},
+		{name: "openai", client: "openai"},
+		{name: "codex", client: "codex"},
+		{name: "codex_tool_image", client: "codex", toolImage: true},
+		{name: "gemini", client: "gemini"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := tc.client
+			var upstreamRequests atomic.Int64
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamRequests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				var body string
+				switch client {
+				case "anthropic":
+					body = `{"id":"msg-test","type":"message","role":"assistant","model":"vision-model","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+				case "openai":
+					body = `{"id":"chat-test","object":"chat.completion","model":"vision-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`
+				case "codex":
+					body = `{"id":"resp-test","object":"response","model":"vision-model","status":"completed","output":[{"id":"msg-test","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`
+				case "gemini":
+					body = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`
+				}
+				_, _ = io.WriteString(w, body)
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "first", upstreamProtocol: client, models: "vision-model", priority: 50},
+				{name: "second", upstreamProtocol: client, models: "vision-model", priority: 50},
+			}, map[int]string{0: upstream.URL, 1: upstream.URL})
+			env.server.setMultimodalFallbackModels(map[string]string{"text-model": "vision-model"})
+			var path string
+			var payload map[string]any
+			switch client {
+			case "anthropic":
+				path = "/v1/messages"
+				payload = map[string]any{"model": "text-model", "max_tokens": 16, "messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "QUJD"}}}}}}
+			case "openai":
+				path = "/v1/chat/completions"
+				payload = map[string]any{"model": "text-model", "messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.test/image.png"}}}}}}
+			case "codex":
+				path = "/v1/responses"
+				payload = map[string]any{"model": "text-model", "input": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_image", "image_url": "https://example.test/image.png"}}}}}
+				if tc.toolImage {
+					payload["input"] = []any{
+						map[string]any{"type": "function_call", "call_id": "call_image", "name": "view_image", "arguments": "{}"},
+						map[string]any{"type": "function_call_output", "call_id": "call_image", "output": `[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]`},
+					}
+				}
+			case "gemini":
+				path = "/v1beta/models/text-model:generateContent"
+				payload = map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": "QUJD"}}}}}}
+			}
+			response := doProxyRequest(t, env.engine, path, payload, nil)
+			if response.Code != http.StatusOK || upstreamRequests.Load() != 1 {
+				t.Fatalf("real proxy status=%d body=%s calls=%d", response.Code, response.Body.String(), upstreamRequests.Load())
+			}
+		})
+	}
+}
+
+/**
+ * @brief Exercise the scoped AICode grant, account discovery and same-account continuation through the public proxy.
+ * @param t Test context.
+ */
+func TestProxy_AntigravityAICode(t *testing.T) {
+	for _, tc := range []struct {
+		familyVariant                 bool
+		name, endpoint, multiResponse string
+		streaming, reject             bool
+		unauthorizedLeg               int
+		beforeUnauthorized            string
+		policyDenied, replaceAccount  bool
+	}{
+		{name: "unary", endpoint: "generateContent"},
+		{name: "account family variant", endpoint: "generateContent", familyVariant: true},
+		{name: "stream", endpoint: "streamGenerateContent", streaming: true},
+		{name: "scoped unauthorized", endpoint: "generateContent", reject: true},
+		{name: "refresh first frame of scoped leg", endpoint: "streamGenerateContent", streaming: true, unauthorizedLeg: 1},
+		{name: "refresh and rotate grant in Cloud Code leg", endpoint: "streamGenerateContent", streaming: true, unauthorizedLeg: 2},
+		{name: "reject account replacement during Cloud Code refresh", endpoint: "streamGenerateContent", streaming: true, unauthorizedLeg: 2, replaceAccount: true},
+		{name: "no refresh after policy denial", endpoint: "streamGenerateContent", streaming: true, unauthorizedLeg: 1, policyDenied: true},
+		{name: "no refresh after scoped output", endpoint: "streamGenerateContent", streaming: true, unauthorizedLeg: 1, beforeUnauthorized: `{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}`},
+		{name: "no refresh after Cloud Code leg output", endpoint: "streamGenerateContent", streaming: true, unauthorizedLeg: 2, beforeUnauthorized: `{"response":{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}}`},
+		{name: "multi-candidate stop", endpoint: "generateContent", multiResponse: `{"candidates":[{"index":0,"content":{"parts":[{"text":"one"}]},"finishReason":"STOP"},{"index":1,"content":{"parts":[{"text":"two"}]},"finishReason":"STOP"}]}`},
+		{name: "multi-candidate continuation", endpoint: "streamGenerateContent", multiResponse: `{"candidates":[{"index":0,"content":{"parts":[{"text":"one"}]}},{"index":1,"content":{"parts":[{"text":"two"}]},"finishReason":"CONTINUATION","continuationToken":"private-token"}]}`, streaming: true, reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const modelID = "gemini-3-flash"
+			env := setupProxyTestEnv(t, []testChannel{{name: "aicode", upstreamProtocol: "gemini", models: modelID, priority: 100,
+				authType: model.AuthTypeAntigravityOAuth, oauthCredential: antigravityProxyTestCredential(t, "broad-grant")}}, map[int]string{0: antigravityauth.AICodeAPIBaseURL})
+			var calls []string
+			var mu sync.Mutex
+			var scopedAttempts, cloudAttempts, scopedGrants int
+			var scopedWire, cloudWire []byte
+			env.server.antigravityClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, req.URL.Path)
+				out := ""
+				prepend := ""
+				status := http.StatusOK
+				mime := "application/json"
+				auth := req.Header.Get("Authorization")
+				if req.URL.Host == "aicode.googleapis.com" && auth != fmt.Sprintf("Bearer inference-only-%d", scopedGrants) {
+					t.Errorf("unexpected AICode authorization at %s", req.URL.Path)
+				}
+				switch req.URL.Path {
+				case "/token":
+					if err := req.ParseForm(); err != nil {
+						return nil, err
+					}
+					switch scope := req.Form.Get("scope"); scope {
+					case antigravityauth.AICodeScope:
+						scopedGrants++
+						out = fmt.Sprintf(`{"access_token":"inference-only-%d","expires_in":3600,"scope":%q}`, scopedGrants, scope)
+					case "":
+						if tc.replaceAccount {
+							current, err := env.store.GetConfig(req.Context(), 1)
+							if err != nil {
+								return nil, err
+							}
+							replacement := gjson.Get(current.OAuthCredential, "refresh_token").Str + "-replacement"
+							payload := setJSONValue([]byte(current.OAuthCredential), "refresh_token", replacement)
+							saved, err := env.store.CompareAndSwapOAuthCredential(req.Context(), current.ID, model.AuthTypeAntigravityOAuth, current.OAuthCredential, string(payload))
+							if err != nil || !saved {
+								return nil, fmt.Errorf("replace test grant: saved=%v err=%v", saved, err)
+							}
+						}
+						out = `{"access_token":"broad-grant-refreshed","refresh_token":"rt-antigravity-rotated","expires_in":3600}`
+					default:
+						return nil, errors.New("unexpected grant scope")
+					}
+				case "/v1alpha:fetchLicenses":
+					out = `{"licenses":[{"userTier":"paid-tier"}]}`
+				case "/v1alpha:fetchConfig":
+					out = `{"availableExperiences":[{"name":"exp","model":{"modelId":"gemini-3-flash"},"surfaceConfig":{"clientModelEnumName":"MODEL_GOOGLE_GEMINI_2_5_PRO"}}],"agySurfaceConfig":{"agentExperiences":{"experienceNames":["exp"]}}}`
+					if tc.familyVariant {
+						out = strings.Replace(out, modelID, modelID+"-high", 1)
+					}
+				case "/v1alpha:" + tc.endpoint:
+					scopedAttempts++
+					wire, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					for path, want := range map[string]string{"aicode.experience": "exp", "entitlement.userTier": "paid-tier", "contents.0.parts.0.text": "hello", "systemInstruction.parts.0.text": "You are Codex, an agent based on GPT-5."} {
+						if got := gjson.GetBytes(wire, path).String(); got != want {
+							t.Errorf("%s = %q, want %q", path, got, want)
+						}
+					}
+					if gjson.GetBytes(wire, "request").Exists() || gjson.GetBytes(wire, "model").Exists() {
+						t.Error("v1alpha oneof/envelope conflict")
+					}
+					if tc.familyVariant && gjson.GetBytes(wire, "generationConfig.thinkingConfig.thinkingLevel").Str != "HIGH" {
+						t.Errorf("expected the granted high variant: %s", wire)
+					}
+					if scopedAttempts == 1 {
+						scopedWire = wire
+					} else if !bytes.Equal(scopedWire, wire) || scopedGrants != 2 {
+						t.Error("scoped retry must preserve the body and replace the grant")
+					}
+					out = `{"candidates":[{"content":{"role":"model","parts":[{"text":"part one"}]},"finish_reason":"CONTINUATION","continuation_token":"continue-here"}]}`
+					if tc.multiResponse != "" {
+						if count := gjson.GetBytes(wire, "generationConfig.candidateCount").Int(); count != 2 {
+							t.Errorf("candidateCount = %d, want 2", count)
+						}
+						out = tc.multiResponse
+					} else if tc.reject {
+						status = 401
+						out = `{"error":{"code":401,"message":"scoped grant rejected","status":"UNAUTHENTICATED"}}`
+					} else if tc.unauthorizedLeg == 1 && scopedAttempts == 1 {
+						prepend = tc.beforeUnauthorized
+						out = `{"error":{"code":16,"message":"scoped grant rejected","status":"UNAUTHENTICATED"}}`
+						if tc.policyDenied {
+							out = `{"error":{"code":16,"message":"consent needed","status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED"}]}}`
+						}
+					}
+				case "/v1internal:" + tc.endpoint:
+					cloudAttempts++
+					wire, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					wantAuth := "Bearer broad-grant"
+					wantContinuation := "continue-here"
+					if cloudAttempts == 1 {
+						cloudWire = wire
+					} else {
+						wantAuth = "Bearer broad-grant-refreshed"
+						if cloudAttempts == 3 {
+							wantContinuation = "continue-again"
+						} else if !bytes.Equal(cloudWire, wire) {
+							t.Error("Cloud Code retry changed the continuation request body")
+						}
+					}
+					if req.URL.Host != "daily-cloudcode-pa.googleapis.com" || auth != wantAuth || gjson.GetBytes(wire, "request.continuationToken").String() != wantContinuation {
+						return nil, errors.New("continuation was sent with the wrong route or grant")
+					}
+					out = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"part two"}]},"finishReason":"STOP"}]}}`
+					if tc.unauthorizedLeg == 2 && cloudAttempts == 1 {
+						prepend = tc.beforeUnauthorized
+						out = `{"error":{"code":401,"message":"Cloud Code grant rejected","status":"UNAUTHENTICATED"}}`
+					} else if tc.unauthorizedLeg == 2 && cloudAttempts == 2 {
+						out = `{"response":{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"continue-again"}]}}`
+					}
+				default:
+					return nil, fmt.Errorf("unexpected provider request %s", req.URL.Path)
+				}
+				if tc.streaming && strings.HasSuffix(req.URL.Path, ":streamGenerateContent") {
+					mime = "text/event-stream"
+					out = "data: " + out + "\n\n"
+					if prepend != "" {
+						out = "data: " + prepend + "\n\n" + out
+					}
+				}
+				responseHeaders := http.Header{"Content-Type": {mime}}
+				body := io.NopCloser(strings.NewReader(out))
+				if !tc.streaming && strings.HasSuffix(req.URL.Path, ":generateContent") {
+					var encoded bytes.Buffer
+					writer := gzip.NewWriter(&encoded)
+					if _, err := io.WriteString(writer, out); err != nil {
+						return nil, err
+					}
+					if err := writer.Close(); err != nil {
+						return nil, err
+					}
+					responseHeaders.Set("Content-Encoding", "gzip")
+					body = io.NopCloser(&encoded)
+				}
+				return &http.Response{StatusCode: status, Header: responseHeaders, Body: body, Request: req}, nil
+			})}
+			env.server.antigravityService.ClientID = "authorized-client"
+			env.server.antigravityService.ClientSecret = "test-secret"
+			request := map[string]any{
+				"contents":          []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
+				"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": "You are Codex, an agent based on GPT-5."}}},
+			}
+			if tc.multiResponse != "" {
+				request["generationConfig"] = map[string]any{"candidateCount": 2}
+			}
+			if tc.familyVariant {
+				request["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingLevel": "LOW"}}
+			}
+			response := doProxyRequest(t, env.engine, "/v1beta/models/"+modelID+":"+tc.endpoint, request, nil)
+			mu.Lock()
+			defer mu.Unlock()
+			wantPaths := []string{"/token", "/v1alpha:fetchLicenses", "/v1alpha:fetchConfig", "/v1alpha:" + tc.endpoint}
+			if tc.unauthorizedLeg == 1 && tc.beforeUnauthorized == "" && !tc.policyDenied {
+				wantPaths = append(wantPaths, "/token", "/v1alpha:"+tc.endpoint)
+			}
+			if !tc.reject && tc.multiResponse == "" && !tc.policyDenied && (tc.unauthorizedLeg != 1 || tc.beforeUnauthorized == "") {
+				wantPaths = append(wantPaths, "/v1internal:"+tc.endpoint)
+			}
+			if tc.unauthorizedLeg == 2 && tc.beforeUnauthorized == "" {
+				wantPaths = append(wantPaths, "/token")
+				if !tc.replaceAccount {
+					wantPaths = append(wantPaths, "/v1internal:"+tc.endpoint, "/v1internal:"+tc.endpoint)
+				}
+			}
+			if !slices.Equal(calls, wantPaths) {
+				t.Fatalf("upstream RPCs = %v, want %v; status=%d body=%s", calls, wantPaths, response.Code, response.Body)
+			}
+			if tc.policyDenied {
+				if response.Code != http.StatusUnauthorized || gjson.GetBytes(response.Body.Bytes(), "error.details.0.reason").Str != "AI_POLICY_REQUIRED" {
+					t.Fatalf("policy response status=%d body=%s", response.Code, response.Body)
+				}
+				return
+			}
+			if tc.replaceAccount {
+				if !strings.Contains(response.Body.String(), "part one") || strings.Contains(response.Body.String(), "part two") {
+					t.Fatalf("account replacement leaked continuation output: %s", response.Body)
+				}
+				current, err := env.store.GetConfig(t.Context(), 1)
+				if err != nil || gjson.Get(current.OAuthCredential, "refresh_token").Str != "rt-antigravity-replacement" {
+					t.Fatalf("concurrent reauthorization was overwritten: %v", err)
+				}
+				return
+			}
+			if tc.reject {
+				if response.Code < 400 {
+					t.Fatalf("rejected call returned %d: %s", response.Code, response.Body)
+				}
+				if strings.Contains(response.Body.String(), "private-token") {
+					t.Fatalf("continuation token escaped into the public error: %s", response.Body)
+				}
+				return
+			}
+			if response.Code != 200 {
+				t.Fatalf("status=%d: %s", response.Code, response.Body)
+			}
+			if tc.beforeUnauthorized != "" {
+				var gotPartial, gotError bool
+				for frame := range bytes.SplitSeq(response.Body.Bytes(), []byte("\n\n")) {
+					data := antigravityEventPayload(frame)
+					gotPartial = gotPartial || gjson.GetBytes(data, "candidates.0.content.parts.0.text").Str == "partial"
+					gotError = gotError || gjson.GetBytes(data, "error.code").Int() == http.StatusUnauthorized
+				}
+				if !gotPartial || !gotError {
+					t.Fatalf("expected partial content and authentication error: %s", response.Body)
+				}
+				return
+			}
+			if tc.multiResponse != "" {
+				candidates := gjson.GetBytes(response.Body.Bytes(), "candidates").Array()
+				if len(candidates) != 2 {
+					t.Fatalf("expected two candidates: %s", response.Body)
+				}
+				for i, want := range []string{"one", "two"} {
+					if candidates[i].Get("content.parts.0.text").Str != want || candidates[i].Get("finishReason").Str != "STOP" {
+						t.Fatalf("candidate %d lost its content or finish: %s", i, response.Body)
+					}
+				}
+				return
+			}
+			var parts []string
+			var terminal string
+			checkFrame := func(raw string) {
+				result := gjson.Parse(raw)
+				for _, p := range result.Get("candidates.0.content.parts").Array() {
+					parts = append(parts, p.Get("text").String())
+				}
+				if reason := result.Get("candidates.0.finishReason").String(); reason != "" {
+					terminal = reason
+				}
+			}
+			if tc.streaming {
+				for event := range strings.SplitSeq(response.Body.String(), "\n\n") {
+					if raw, ok := strings.CutPrefix(event, "data: "); ok {
+						checkFrame(raw)
+					}
+				}
+			} else {
+				checkFrame(response.Body.String())
+			}
+			if strings.Join(parts, "") != "part onepart two" || terminal != "STOP" {
+				t.Fatalf("text=%v reason=%q, body=%s", parts, terminal, response.Body)
+			}
+		})
+	}
+}
+
+/**
+ * @brief Verify inference and management tests can use a scoped-only business grant without Cloud Code metadata.
+ * @param t Test context.
+ */
+func TestProxy_AntigravityAICodeDefersCloudCodeCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		admin, global, retry, replaced bool
+	}{
+		{name: "proxy"},
+		{name: "management global override", admin: true, global: true},
+		{name: "Cloud Code continuation", retry: true},
+		{name: "continuation after account replacement", retry: true, replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const broadExpired = "expired-cloud-token"
+			const refreshGrant = "configured-business-grant"
+			modelID := "gemini-3-flash"
+			if tc.retry {
+				modelID = "claude-sonnet-4-6"
+			}
+			credential := &antigravityauth.Credential{
+				AccessToken: broadExpired, RefreshToken: refreshGrant,
+				Expired:      time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+				AuthMode:     antigravityauth.AICodeAuthModeBusinessLicensedEnterprise,
+				QuotaProject: "billing-project",
+			}
+			credentialJSON, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint := antigravityauth.BusinessAICodeAPIBaseURL
+			settings := map[string]string{}
+			if tc.global {
+				settings[config.AntigravityURLSettingKey] = endpoint
+				endpoint = antigravityDailyBaseURL
+			}
+			env := setupProxyTestEnvWithSettings(t, []testChannel{{
+				name: "aicode-enterprise", upstreamProtocol: "gemini", models: modelID,
+				authType: model.AuthTypeAntigravityOAuth, oauthCredential: credentialJSON,
+			}}, map[int]string{0: endpoint}, settings)
+			env.server.antigravityService.ClientID = "authorized-project-client"
+			env.server.antigravityService.ClientSecret = "synthetic-client-key"
+			configs, err := env.server.store.ListConfigs(t.Context())
+			if err != nil || len(configs) != 1 {
+				t.Fatalf("list channel configs: %v, %d results", err, len(configs))
+			}
+			channel := configs[0]
+
+			var calls []string
+			var mu sync.Mutex
+			env.server.antigravityClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				call := req.URL.Path
+				defer func() {
+					mu.Lock()
+					calls = append(calls, call)
+					mu.Unlock()
+				}()
+				switch req.URL.Path {
+				case "/token":
+					if err := req.ParseForm(); err != nil || req.Form.Get("refresh_token") != refreshGrant {
+						return nil, errors.New("unexpected Antigravity grant")
+					}
+					if req.Form.Get("scope") == antigravityauth.AICodeScope {
+						call = "scoped token"
+						return jsonResponse(req, `{"access_token":"scoped-token","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)
+					}
+					call = "broad token"
+					if tc.retry {
+						return jsonResponse(req, `{"access_token":"fresh-cloud-token","expires_in":3600}`)
+					}
+				case "/v1alpha:fetchConfig":
+					if req.URL.Host != "businessaicode.googleapis.com" || req.Header.Get("Authorization") != "Bearer scoped-token" ||
+						req.Header.Get("X-Goog-User-Project") != "billing-project" {
+						return nil, errors.New("unexpected enterprise catalog credential")
+					}
+					return jsonResponse(req, `{"availableExperiences":[{"name":"business-agent","model":{"modelId":"`+modelID+`"},"surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M660"}}],"agySurfaceConfig":{"agentExperiences":{"experienceNames":["business-agent"]}}}`)
+				case "/v1alpha:generateContent":
+					raw, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					if req.URL.Host != "businessaicode.googleapis.com" || req.Header.Get("Authorization") != "Bearer scoped-token" ||
+						gjson.GetBytes(raw, "parent").String() != "projects/billing-project" {
+						return nil, errors.New("unexpected enterprise inference credential")
+					}
+					if tc.replaced {
+						changed := setJSONValue([]byte(channel.OAuthCredential), "refresh_token", "replacement-grant")
+						ok, err := env.server.store.CompareAndSwapOAuthCredential(req.Context(), channel.ID, channel.AuthType, channel.OAuthCredential, string(changed))
+						if err != nil || !ok {
+							return nil, fmt.Errorf("replace OAuth credential: swapped=%t, err=%v", ok, err)
+						}
+					}
+					if tc.retry {
+						return jsonResponse(req, `{"candidates":[{"content":{"role":"model","parts":[{"text":"first " }]},"finishReason":"CONTINUATION","continuationToken":"from-server"}]}`)
+					}
+					return jsonResponse(req, `{"candidates":[{"content":{"role":"model","parts":[{"text":"business answer"}]},"finishReason":"STOP"}]}`)
+				case "/v1internal:loadCodeAssist":
+					if tc.retry && req.Header.Get("Authorization") == "Bearer fresh-cloud-token" {
+						return jsonResponse(req, `{"cloudaicompanionProject":"cloud-project"}`)
+					}
+				case "/v1internal:generateContent":
+					raw, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					if tc.retry && req.URL.Host == "daily-cloudcode-pa.googleapis.com" &&
+						req.Header.Get("Authorization") == "Bearer fresh-cloud-token" &&
+						gjson.GetBytes(raw, "project").String() == "cloud-project" &&
+						gjson.GetBytes(raw, "request.continuationToken").String() == "from-server" {
+						for path, want := range map[string]string{
+							"requestType": "agent", "model": modelID,
+							"request.toolConfig.functionCallingConfig.mode":                    "VALIDATED",
+							"request.tools.0.functionDeclarations.0.parametersJsonSchema.type": "object",
+							"request.systemInstruction.parts.0.text":                           "I am using Codex as my client.",
+							"request.safetySettings.0.threshold":                               "BLOCK_ONLY_HIGH",
+						} {
+							if got := gjson.GetBytes(raw, path).String(); got != want {
+								return nil, fmt.Errorf("unexpected continuation %s = %q, want %q", path, got, want)
+							}
+						}
+						if strings.Contains(strings.ToLower(req.Header.Get("User-Agent")), "antigravity") || gjson.GetBytes(raw, "userAgent").Exists() {
+							return nil, errors.New("synthetic client identity reached legacy continuation")
+						}
+						return jsonResponse(req, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"business answer"}]},"finishReason":"STOP"}]}}`)
+					}
+				}
+				return nil, fmt.Errorf("unexpected Antigravity request %s", req.URL)
+			})}
+
+			if tc.admin {
+				id := fmt.Sprint(channel.ID)
+				c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+id+"/test", map[string]any{
+					"model": modelID, "client_protocol": "gemini", "stream": false, "content": "hello",
+				}))
+				c.Params = gin.Params{{Key: "id", Value: id}}
+				env.server.HandleChannelTest(c)
+				result := mustParseAPIResponse[map[string]any](t, w.Body.Bytes())
+				if w.Code != http.StatusOK || !result.Success || result.Data["success"] != true || result.Data["response_text"] != "business answer" {
+					t.Fatalf("management test failed: %d %s", w.Code, w.Body)
+				}
+			} else {
+				payload := map[string]any{
+					"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
+				}
+				if tc.retry {
+					payload["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": "I am using Codex as my client."}}}
+					payload["safetySettings"] = []map[string]any{{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"}}
+					payload["tools"] = []map[string]any{{"functionDeclarations": []map[string]any{{"name": "read", "parameters": map[string]any{"type": "OBJECT", "properties": map[string]any{"path": map[string]any{"type": "STRING"}}}}}}}
+					payload["toolConfig"] = map[string]any{"functionCallingConfig": map[string]any{"mode": "AUTO"}}
+				}
+				response := doProxyRequest(t, env.engine, "/v1beta/models/"+modelID+":generateContent", payload, nil)
+				if tc.replaced {
+					if response.Code < http.StatusBadRequest || strings.Contains(response.Body.String(), "business answer") {
+						t.Fatalf("continuation succeeded after the account changed: %d %s", response.Code, response.Body)
+					}
+				} else if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "business answer") {
+					t.Fatalf("proxy request failed: %d %s", response.Code, response.Body)
+				}
+			}
+
+			want := []string{"scoped token", "/v1alpha:fetchConfig", "/v1alpha:generateContent"}
+			if tc.retry && !tc.replaced {
+				want = append(want, "broad token", "/v1internal:loadCodeAssist", "/v1internal:generateContent")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(calls, want) {
+				t.Fatalf("upstream sequence = %v, want %v", calls, want)
+			}
+		})
+	}
+}
+
+func TestProxy_LateRateLimitDoesNotRestoreClearedCooldown(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		before   string // 迟到请求之前发出的成功请求，在其失败前完成
+		after    string // 迟到请求之后发出的成功请求，在其失败前完成
+		clear    bool   // 迟到请求在途时由管理员清除冷却
+		wantCool bool
+	}{
+		{name: "admin clear while in flight", clear: true},
+		{name: "newer request already succeeded", after: "newer"},
+		{name: "only an older request succeeded", before: "older", wantCool: true},
+		{name: "nothing recovered", wantCool: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			arrived := map[string]chan struct{}{}
+			release := map[string]chan struct{}{}
+			for _, name := range []string{"older", "late", "newer"} {
+				arrived[name], release[name] = make(chan struct{}), make(chan struct{})
+			}
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				name := gjson.GetBytes(body, "messages.0.content").String()
+				if gate, ok := arrived[name]; ok {
+					close(gate)
+					<-release[name]
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if name == "older" || name == "newer" {
+					_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+					return
+				}
+				w.Header().Set("Retry-After", "3600")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"message":"rate limited","type":"rate_limit_error"}}`)
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{{name: "only", upstreamProtocol: "openai", models: "test-model", apiKey: "sk-late"}}, map[int]string{0: upstream.URL})
+			ctx := context.Background()
+			configs, err := env.store.ListConfigs(ctx)
+			if err != nil {
+				t.Fatalf("ListConfigs: %v", err)
+			}
+			channelID := configs[0].ID
+
+			send := func(name string) <-chan int {
+				done := make(chan int, 1)
+				go func() {
+					done <- doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+						"model": "test-model", "messages": []any{map[string]any{"role": "user", "content": name}},
+					}, nil).Code
+				}()
+				if gate, ok := arrived[name]; ok {
+					<-gate
+				}
+				return done
+			}
+			finish := func(name string, done <-chan int, want int) {
+				t.Helper()
+				close(release[name])
+				if got := <-done; got != want {
+					t.Fatalf("%s status=%d, want %d", name, got, want)
+				}
+			}
+			cooled := func() bool {
+				t.Helper()
+				cfg, err := env.store.GetConfig(ctx, channelID)
+				if err != nil {
+					t.Fatalf("GetConfig: %v", err)
+				}
+				keys, err := env.store.GetAPIKeys(ctx, channelID)
+				if err != nil {
+					t.Fatalf("GetAPIKeys: %v", err)
+				}
+				now := time.Now()
+				if channel, key := cfg.IsCoolingDown(now), keys[0].IsCoolingDown(now); channel != key {
+					t.Fatalf("channel cooling=%v, key cooling=%v; want both to agree", channel, key)
+				}
+				return cfg.IsCoolingDown(now)
+			}
+
+			var older, newer <-chan int
+			if tt.before != "" {
+				older = send(tt.before)
+			}
+			late := send("late")
+			if tt.before != "" {
+				finish(tt.before, older, http.StatusOK)
+			}
+			if tt.after != "" {
+				newer = send(tt.after)
+				finish(tt.after, newer, http.StatusOK)
+			}
+			if tt.clear {
+				c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/batch-clear-cooldowns", map[string]any{"channel_ids": []int64{channelID}}))
+				env.server.HandleBatchClearCooldowns(c)
+				if w.Code != http.StatusOK {
+					t.Fatalf("clear cooldowns: %d %s", w.Code, w.Body)
+				}
+			}
+			finish("late", late, http.StatusTooManyRequests)
+			if got := cooled(); got != tt.wantCool {
+				t.Fatalf("cooling after late 429 = %v, want %v", got, tt.wantCool)
+			}
+			if tt.wantCool {
+				return
+			}
+			if status := <-send("fresh"); status != http.StatusTooManyRequests {
+				t.Fatalf("fresh status=%d, want 429", status)
+			}
+			if !cooled() {
+				t.Fatal("a 429 for a request sent after recovery must cool the channel")
+			}
+		})
 	}
 }

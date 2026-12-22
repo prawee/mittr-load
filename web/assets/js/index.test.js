@@ -36,7 +36,7 @@ test('service health normalizes only the metric buckets returned for the selecte
   assert.equal(model.points.length, 3);
   assert.deepEqual(model.points.map(point => point.state), [
     'healthy',
-    'warning',
+    'rate-limited',
     'critical'
   ]);
   assert.deepEqual(model.points.map(point => point.rate), [0.95, 0.8, 0.2]);
@@ -46,6 +46,30 @@ test('service health normalizes only the metric buckets returned for the selecte
   assert.equal(model.rateLimited, 3);
   assert.equal(model.rate, 0.8);
   assert.equal(model.state, 'warning');
+});
+
+test('service health highlights pure rate limits according to the actual query duration', () => {
+  const start = Date.UTC(2026, 6, 31);
+  const metrics = [
+    { success: 600, error: 1, rate_limited: 1 },
+    { success: 95, error: 5, rate_limited: 5 },
+    { success: 94, error: 6, rate_limited: 6 },
+    { success: 94, error: 6, rate_limited: 5 },
+    { success: 0, error: 1, rate_limited: 1 },
+    { success: 0, error: 1, rate_limited: 0 },
+    { success: 0, error: 0, rate_limited: 0 }
+  ].map((counts, index) => ({ ...counts, ts: start + index * 15 * 60 * 1000 }));
+  const day = 24 * 60 * 60;
+
+  const daily = ServiceHealth.buildModel(metrics, 15, null, day);
+  const longer = ServiceHealth.buildModel(metrics, 15, null, day + 0.001);
+  assert.deepEqual(daily.points.map(point => point.state), [
+    'rate-limited', 'rate-limited', 'rate-limited', 'warning', 'rate-limited', 'critical', 'unknown'
+  ]);
+  assert.deepEqual(longer.points.map(point => point.state), [
+    'healthy', 'healthy', 'rate-limited', 'warning', 'rate-limited', 'critical', 'unknown'
+  ]);
+  assert.equal(longer.points[0].rateLimited, 1);
 });
 
 test('service health pads an in-progress range with unknown buckets up to its last bucket', () => {
@@ -205,21 +229,26 @@ test('usage ranking reads model and channel totals from the summary and ranks th
   // 隐藏渠道的会话没有 by_channel
   assert.deepEqual(buildSummaryUsageRows({ by_model: null }), { model: [], channel: [] });
 
-  assert.deepEqual(rankUsageRows(channels, 'requests').map(row => [row.key, row.share]), [
-    ['2', 20 / 35],
-    ['1', 15 / 35]
+  assert.deepEqual(rankUsageRows(channels, 'requests').map(row => [row.key, row.shares]), [
+    ['2', { requests: 20 / 35, tokens: 30 / 580, cost: 0.5 / 2.5 }],
+    ['1', { requests: 15 / 35, tokens: 550 / 580, cost: 2 / 2.5 }]
   ]);
   assert.deepEqual(rankUsageRows(models, 'tokens').map(row => row.key), ['gpt-6', 'gpt-5.6']);
 
-  // 指标为零的行不上榜；前 N 名的占比仍以全部行之和为分母
+  // 取三项指标各自前 N 名的并集，按排序指标降序；为零的指标占比为 0，全零的行不上榜
   const rows = [
-    { key: 'a', cost: 6 }, { key: 'b', cost: 0 }, { key: 'c', cost: 3 }, { key: 'd', cost: 1 }
+    { key: 'a', requests: 1, tokens: 0, cost: 6 },
+    { key: 'b', requests: 9, tokens: 0, cost: 0 },
+    { key: 'c', requests: 2, tokens: 0, cost: 3 },
+    { key: 'd', requests: 0, tokens: 0, cost: 1 },
+    { key: 'e', requests: 0, tokens: 0, cost: 0 }
   ];
-  assert.deepEqual(rankUsageRows(rows, 'cost', 2).map(row => [row.key, row.share]), [
-    ['a', 0.6],
-    ['c', 0.3]
+  assert.deepEqual(rankUsageRows(rows, 'cost', 2).map(row => [row.key, row.shares]), [
+    ['a', { requests: 1 / 12, tokens: 0, cost: 0.6 }],
+    ['c', { requests: 2 / 12, tokens: 0, cost: 0.3 }],
+    ['b', { requests: 9 / 12, tokens: 0, cost: 0 }]
   ]);
-  assert.deepEqual(rankUsageRows([{ key: 'z', cost: 0 }], 'cost'), []);
+  assert.deepEqual(rankUsageRows([{ key: 'z', requests: 0, tokens: 0, cost: 0 }], 'cost'), []);
 });
 
 test('usage ranking rows link to logs filtered by the same date range', () => {

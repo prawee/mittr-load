@@ -474,10 +474,18 @@
       max-width: 90px;
     }
 
-    .log-source-badge {
+    .log-badges {
       position: absolute;
       top: 2px;
       right: 4px;
+      display: inline-flex;
+      gap: 3px;
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    .log-source-badge,
+    .log-privacy-badge {
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -488,8 +496,17 @@
       font-weight: 700;
       letter-spacing: 0.01em;
       box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.04);
-      pointer-events: none;
-      z-index: 1;
+    }
+
+    .log-privacy-badge {
+      color: #6d28d9;
+      box-shadow: none;
+      pointer-events: auto;
+      cursor: help;
+    }
+
+    html[data-resolved-theme="dark"] .log-privacy-badge {
+      color: #c4b5fd;
     }
 
     .logs-table .logs-col-message {
@@ -598,6 +615,55 @@
       color: var(--neutral-700);
       background: var(--neutral-100);
       border: 1px solid var(--neutral-200);
+    }
+
+    #debugLogContent .upstream-detail-tabs {
+      flex-wrap: wrap;
+      row-gap: 6px;
+    }
+
+    /* 隐私脱敏统计：与代码块中占位符高亮同色，提示两者对应 */
+    .debug-privacy-summary {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 10px;
+      margin-right: 12px;
+      color: var(--neutral-600);
+      font-size: var(--text-sm);
+      line-height: 1.5;
+    }
+
+    .debug-privacy-summary[hidden] {
+      display: none;
+    }
+
+    .debug-privacy-summary__kinds {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .debug-privacy-summary__kind {
+      padding: 1px 6px;
+      border: none;
+      border-radius: 4px;
+      background: var(--primary-100);
+      color: var(--primary-700);
+      font-family: var(--font-family-mono);
+      font-size: var(--text-xs);
+      line-height: inherit;
+      cursor: pointer;
+    }
+
+    .debug-privacy-summary__kind:hover,
+    .debug-privacy-summary__kind:focus-visible {
+      background: var(--primary-200);
+    }
+
+    #debugLogModal mark.privacy-placeholder--active {
+      background: var(--primary-200);
+      outline: 2px solid var(--primary-600);
     }
 
     .debug-log-unavailable {
@@ -955,6 +1021,16 @@
     }
 
     @media (max-width: 560px) {
+      #debugLogContent .upstream-tab {
+        padding-inline: 10px;
+      }
+
+      .debug-privacy-summary {
+        order: 1;
+        flex-basis: 100%;
+        margin: 0 0 6px;
+      }
+
       .logs-filter-group {
         grid-template-columns: minmax(0, 1fr);
         gap: 4px;

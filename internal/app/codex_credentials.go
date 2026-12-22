@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +52,6 @@ var codexHTTPForwardHeaders = []string{
 	"X-OpenAI-Memgen-Request",
 	codexResponsesLiteHeader,
 	"User-Agent",
-	"Session_id",
 	"Session-Id",
 	"Thread-Id",
 	"Originator",
@@ -75,9 +75,14 @@ type codexCredentialManager struct {
 	refreshBackoff map[int64]codexRefreshBackoff
 }
 
+/**
+ * @brief 记录提前刷新退避或已明确拒绝的 grant
+ */
 type codexRefreshBackoff struct {
-	accessToken string
-	until       time.Time
+	accessToken          string    ///< 最近提前刷新失败或寿命不足的 access token
+	until                time.Time ///< 可再次提前刷新的时间
+	rejectedRefreshToken string    ///< 已明确拒绝的 grant，不随 access token 到期重试
+	terminalError        error     ///< 需要重新授权的原因
 }
 
 // codexCredentialRefreshError keeps the exact persisted credential snapshot
@@ -149,16 +154,26 @@ func (m *codexCredentialManager) credentialAfterUnauthorized(ctx context.Context
 	return m.credentialForRejectedAccessToken(ctx, cfg, true, rejectedAccessToken)
 }
 
+/**
+ * @brief 按当前凭据加载或刷新 access token，合并并发刷新和迟到拒绝
+ * @param ctx 等待上下文；取消不撤销共享刷新
+ * @param cfg 已选择的渠道配置
+ * @param forceRefresh 是否由管理操作或真实拒绝强制刷新
+ * @param rejectedAccessToken 实际被拒绝的 access token，无拒绝时为空
+ * @return 可用于实际推理验证的凭据；明确终态且已到期时返回 nil
+ * @return 刷新或存储错误；不确定结果保留旧 access token 供上游验证
+ * @note 刷新由服务器生命周期持有，网络交换前通过权威存储 claim 防止 grant 重放。
+ */
 func (m *codexCredentialManager) credentialForRejectedAccessToken(
 	ctx context.Context,
 	cfg *model.Config,
 	forceRefresh bool,
 	rejectedAccessToken string,
 ) (*codexauth.Credential, error) {
-	if m == nil || m.service == nil || m.store == nil || cfg == nil || !cfg.UsesCodexOAuth() {
+	if !cfg.UsesCodexOAuth() {
 		return nil, errors.New("codex credential manager is unavailable")
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	credential, err := m.cachedOrParse(cfg)
@@ -185,7 +200,7 @@ func (m *codexCredentialManager) credentialForRejectedAccessToken(
 		forcedAccessToken = rejectedAccessToken
 	}
 	resultCh := m.refreshes.DoChan(oauthCredentialRefreshSingleflightKey(cfg.ID, forcedAccessToken, true), func() (any, error) {
-		refreshCtx := context.Background()
+		var refreshCtx context.Context
 		if m.refreshTracker != nil {
 			trackedCtx, done, beginErr := m.refreshTracker.begin()
 			if beginErr != nil {
@@ -193,7 +208,7 @@ func (m *codexCredentialManager) credentialForRejectedAccessToken(
 			}
 			defer done()
 			refreshCtx = trackedCtx
-		} else if ctx != nil {
+		} else {
 			refreshCtx = context.WithoutCancel(ctx)
 		}
 		currentCfg, getErr := m.store.GetConfig(refreshCtx, cfg.ID)
@@ -204,17 +219,23 @@ func (m *codexCredentialManager) credentialForRejectedAccessToken(
 		if parseErr != nil {
 			return nil, fmt.Errorf("parse Codex credential for channel %d: %w", currentCfg.ID, parseErr)
 		}
-		if current.AccessToken != forcedAccessToken {
+		if current.AccessToken != forcedAccessToken || current.RefreshToken != credential.RefreshToken {
 			m.cache(currentCfg.ID, current)
 			return oauthCredentialRefreshRedirect{}, nil
+		}
+		if terminalErr := m.rejectedRefreshError(currentCfg.ID, current.RefreshToken); terminalErr != nil {
+			return nil, newCodexCredentialRefreshError(currentCfg, terminalErr)
 		}
 		service := *m.service
 		if m.clientFor != nil {
 			service.Client = m.clientFor(currentCfg)
 		}
-		refreshed, refreshErr := service.Refresh(refreshCtx, current.RefreshToken)
+		refreshed, refreshErr := service.Refresh(refreshCtx, current.RefreshToken, m.store)
 		if refreshErr != nil {
 			winnerCfg, winnerErr := m.store.GetConfig(refreshCtx, currentCfg.ID)
+			if errors.Is(winnerErr, model.ErrChannelNotFound) {
+				return nil, winnerErr
+			}
 			if winnerErr == nil && winnerCfg.OAuthCredential != currentCfg.OAuthCredential && winnerCfg.UsesCodexOAuth() {
 				winner, parseWinnerErr := codexauth.ParseCredential([]byte(winnerCfg.OAuthCredential))
 				if parseWinnerErr == nil &&
@@ -223,7 +244,21 @@ func (m *codexCredentialManager) credentialForRejectedAccessToken(
 					return cloneCodexCredential(winner), nil
 				}
 			}
-			m.backOffEarlyRefresh(currentCfg.ID, current.AccessToken)
+			if codexauth.IsTerminalRefreshError(refreshErr) {
+				m.mu.Lock()
+				if m.refreshBackoff == nil {
+					m.refreshBackoff = make(map[int64]codexRefreshBackoff)
+				}
+				m.refreshBackoff[currentCfg.ID] = codexRefreshBackoff{
+					rejectedRefreshToken: current.RefreshToken, terminalError: refreshErr,
+				}
+				m.mu.Unlock()
+				if m.invalidateConfig != nil {
+					m.invalidateConfig(currentCfg.ID)
+				}
+			} else if !codexauth.IsRefreshOutcomeUnknown(refreshErr) {
+				m.backOffEarlyRefresh(currentCfg.ID, current.AccessToken)
+			}
 			return nil, newCodexCredentialRefreshError(
 				currentCfg,
 				fmt.Errorf("refresh Codex credential for channel %d: %w", currentCfg.ID, refreshErr),
@@ -240,16 +275,23 @@ func (m *codexCredentialManager) credentialForRejectedAccessToken(
 		return persisted, persistErr
 	})
 	var result singleflight.Result
-	if ctx == nil {
-		result = <-resultCh
-	} else {
-		select {
-		case result = <-resultCh:
-		case <-ctx.Done():
-			return cloneCodexCredential(credential), ctx.Err()
-		}
+	select {
+	case result = <-resultCh:
+	case <-ctx.Done():
+		return cloneCodexCredential(credential), ctx.Err()
 	}
 	if result.Err != nil {
+		// Early refresh and a real 401 may share the same singleflight result.
+		// Only the caller whose access token is still usable can ignore a
+		// terminal renewal error; a forced refresh must retain the failure.
+		if codexauth.IsTerminalRefreshError(result.Err) {
+			if expiresAt, expiryErr := credential.Expiry(); expiryErr != nil || !expiresAt.After(m.now()) {
+				return nil, result.Err
+			}
+			if !forceRefresh {
+				return cloneCodexCredential(credential), nil
+			}
+		}
 		return cloneCodexCredential(credential), result.Err
 	}
 	if _, redirected := result.Val.(oauthCredentialRefreshRedirect); redirected {
@@ -327,6 +369,48 @@ func (m *codexCredentialManager) earlyRefreshBackingOff(channelID int64, credent
 	return ok && backoff.accessToken == credential.AccessToken && now.Before(backoff.until)
 }
 
+/**
+ * @brief 查询当前 grant 的不可重放错误
+ * @param channelID 渠道 ID
+ * @param refreshToken 当前渠道的刷新 token
+ * @return 已明确拒绝的刷新错误；该 grant 未被阻止时返回 nil
+ * @note 并发安全；更换 grant 后旧错误不适用。
+ */
+func (m *codexCredentialManager) rejectedRefreshError(channelID int64, refreshToken string) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	state := m.refreshBackoff[channelID]
+	if state.rejectedRefreshToken != "" && state.rejectedRefreshToken == refreshToken {
+		return state.terminalError
+	}
+	return nil
+}
+
+/**
+ * @brief 仅为当前展示的 grant 提示恢复或重新授权
+ * @param ctx 持久化刷新记录查询上下文
+ * @param cfg 当前渠道配置
+ * @return 当前 grant 被拒绝或结果不确定时返回 true
+ * @return 凭据解析或持久化记录读取失败时返回错误
+ * @note 旧 grant 的迟到错误不会标记重新授权后的凭据。
+ */
+func (m *codexCredentialManager) requiresReauthorization(ctx context.Context, cfg *model.Config) (bool, error) {
+	if !cfg.UsesCodexOAuth() {
+		return false, nil
+	}
+	credential, err := codexauth.ParseCredential([]byte(cfg.OAuthCredential))
+	if err != nil {
+		return false, err
+	}
+	if credential.IsPersonalAccessToken() {
+		return false, nil
+	}
+	if m.rejectedRefreshError(cfg.ID, credential.RefreshToken) != nil {
+		return true, nil
+	}
+	return codexauth.RefreshRecoveryRequired(ctx, m.store, codexauth.DefaultClientID, credential.RefreshToken)
+}
+
 func (m *codexCredentialManager) backOffEarlyRefresh(channelID int64, accessToken string) {
 	m.mu.Lock()
 	if m.refreshBackoff == nil {
@@ -366,9 +450,6 @@ func (m *codexCredentialManager) cachedOrParse(cfg *model.Config) (*codexauth.Cr
 }
 
 func (m *codexCredentialManager) invalidate(channelID int64) {
-	if m == nil {
-		return
-	}
 	m.mu.Lock()
 	delete(m.entries, channelID)
 	delete(m.passiveSamples, channelID)
@@ -377,9 +458,6 @@ func (m *codexCredentialManager) invalidate(channelID int64) {
 }
 
 func (m *codexCredentialManager) invalidateCredentialCache(channelID int64) {
-	if m == nil {
-		return
-	}
 	m.mu.Lock()
 	delete(m.entries, channelID)
 	m.mu.Unlock()
@@ -402,7 +480,7 @@ func (m *codexCredentialManager) updatePassiveUsage(
 	cfg *model.Config,
 	update codexPassiveUsageUpdate,
 ) (bool, error) {
-	if m == nil || m.store == nil || cfg == nil || !cfg.UsesCodexOAuth() {
+	if !cfg.UsesCodexOAuth() {
 		return false, errors.New("codex credential manager is unavailable")
 	}
 	if len(update.Windows) == 0 && len(update.ReplaceScopes) == 0 {
@@ -447,10 +525,8 @@ func (m *codexCredentialManager) updatePassiveUsage(
 		updatedCredential.PassiveUsage, changed = mergeCodexPassiveUsageWithScopes(
 			current.PassiveUsage, update.Windows, updateTime, update.ReplaceScopes,
 		)
-		// Passive updates are partial even when ReplaceScopes marks one quota
-		// group as complete: a Spark reset is not an account-wide reset. The
-		// explicit scope marker is applied below only to retire stale cost keys
-		// from that group, mirroring the PassiveUsage merge.
+		// ReplaceScopes only retires stale cost keys within the reported
+		// groups. Other groups keep their last sample.
 		partialCredential := updatedCredential
 		partialCredential.PassiveUsage = &codexauth.PassiveUsage{
 			Windows: append([]codexauth.PassiveUsageWindow(nil), update.Windows...),
@@ -659,13 +735,50 @@ func codexPassiveResetSamePeriod(a, b codexauth.PassiveUsageWindow) bool {
 	return delta*2 < a.LimitWindowSeconds
 }
 
+/**
+ * @brief 转发 Codex HTTP 请求头。WebSocket 复用已经应用渠道规则的 HTTP 候选头。
+ * @param dst 规则执行前的出站头。
+ * @param src 客户端头，可能含同名不同大小写的键。
+ */
 func copyCodexHTTPHeaders(dst, src http.Header) {
 	if dst == nil {
 		return
 	}
 	for _, name := range codexHTTPForwardHeaders {
-		if value := strings.TrimSpace(src.Get(name)); value != "" {
-			dst.Set(name, value)
+		copyCodexRequestHeader(dst, src, name, false)
+	}
+	for _, name := range [...]string{"X-Codex-Exclude", "X-Codex-Exclude-Stream-Fields"} {
+		copyCodexRequestHeader(dst, src, name, true)
+	}
+}
+
+/**
+ * @brief 规范化 Codex 白名单头的名称，跳过空值并保留首个有效值或每行排除项。
+ * @param dst 可写的出站头。
+ * @param src 客户端头。
+ * @param name 白名单中的头名。
+ * @param repeated 是否保留多行；同名变体按规范键优先，再按原键排序。
+ */
+func copyCodexRequestHeader(dst, src http.Header, name string, repeated bool) {
+	var variants []string
+	canonical := http.CanonicalHeaderKey(name)
+	for key := range src {
+		if key != canonical && strings.EqualFold(key, canonical) {
+			variants = append(variants, key)
+		}
+	}
+	slices.Sort(variants)
+	for _, key := range append([]string{canonical}, variants...) {
+		for _, value := range src[key] {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if !repeated {
+				dst.Set(canonical, value)
+				return
+			}
+			dst.Add(canonical, value)
 		}
 	}
 }
@@ -689,7 +802,7 @@ func applyCodexClientIdentity(h http.Header) {
 	h.Set("Originator", codexOriginator)
 }
 
-func injectCodexHeaders(req *http.Request, cfg *model.Config, apiKey string, streaming bool) {
+func injectCodexHeaders(req *http.Request, cfg *model.Config, apiKey string, body []byte, streaming bool) {
 	if req == nil || cfg == nil {
 		return
 	}
@@ -707,8 +820,14 @@ func injectCodexHeaders(req *http.Request, cfg *model.Config, apiKey string, str
 		req.Header.Set("Accept", "application/json")
 	}
 	applyCodexClientIdentity(req.Header)
-	if cfg.UsesCodexOAuth() && req.Header.Get("Session_id") == "" && req.Header.Get("Session-Id") == "" {
-		req.Header.Set("Session-Id", util.NewUUIDv4())
+	// OAuth 缺会话头时按 CPA 跟随最终 prompt_cache_key：原生 WS 握手头参与连接复用，
+	// 逐次随机会让同一会话每轮重新握手并全量回放。中转渠道不提升，见 upstream/codex.md。
+	if cfg.UsesCodexOAuth() && req.Header.Get("Session-Id") == "" {
+		sessionID := readCodexPromptCacheKey(body)
+		if sessionID == "" {
+			sessionID = util.NewUUIDv4()
+		}
+		req.Header.Set("Session-Id", sessionID)
 	}
 	if cfg.UsesCodexOAuth() && cfg.CodexAccountID != "" {
 		req.Header.Set("ChatGPT-Account-ID", cfg.CodexAccountID)

@@ -49,17 +49,26 @@ func newCostComponent(quantity int, pricePerMillion float64) CostComponent {
 	}
 }
 
-// newCacheWriteCostComponent 计算缓存创建成本。
-// 5 分钟档按显式单价或「生效输入价 × 1.25」；1 小时档恒为「生效输入价 × 2」
-// （OpenAI 不支持 cache_creation，只有 Claude 系会带 1h token）。
-func newCacheWriteCostComponent(cache5mTokens, cache1hTokens int, inputPricePerMillion, explicit5mPricePerMillion float64, hasExplicit5mPrice bool) CostComponent {
-	quantity := cache5mTokens + cache1hTokens
+/**
+ * @brief 合并各提供商独立缓存写入时长的费用与平均单价。
+ * @param cache5mTokens Anthropic 5m 或无明细的通用写入量。
+ * @param cache1hTokens Anthropic 1h 写入量。
+ * @param cache30mTokens OpenAI 30m 写入量。
+ * @param cache12hTokens OpenAI 12h 写入量。
+ * @param inputPricePerMillion 生效上下文档的输入单价。
+ * @param explicit5mPricePerMillion 通用短时写入单价。
+ * @param hasExplicit5mPrice 是否采用显式通用写入价，包括 0。
+ * @param cache12hPrice 生效 OpenAI 12h 单价。
+ * @return 全部写入时长的合计费用；无写入时平均单价为 0。
+ */
+func newCacheWriteCostComponent(cache5mTokens, cache1hTokens, cache30mTokens, cache12hTokens int, inputPricePerMillion, explicit5mPricePerMillion float64, hasExplicit5mPrice bool, cache12hPrice float64) CostComponent {
+	quantity := cache5mTokens + cache1hTokens + cache30mTokens + cache12hTokens
 	cache5mPrice := inputPricePerMillion * cacheWrite5mMultiplier
 	if hasExplicit5mPrice {
 		cache5mPrice = explicit5mPricePerMillion
 	}
 	cache1hPrice := inputPricePerMillion * cacheWrite1hMultiplier
-	cost := (float64(cache5mTokens)*cache5mPrice + float64(cache1hTokens)*cache1hPrice) / 1_000_000
+	cost := (float64(cache5mTokens+cache30mTokens)*cache5mPrice + float64(cache1hTokens)*cache1hPrice + float64(cache12hTokens)*cache12hPrice) / 1_000_000
 	pricePerMillion := 0.0
 	if quantity > 0 {
 		pricePerMillion = cost * 1_000_000 / float64(quantity)
@@ -92,6 +101,9 @@ func scaleCostBreakdown(breakdown StandardCostBreakdown, multiplier float64) Sta
 type imageGenerationToolPricing = ImageGenerationPricing
 type imageGenerationFallbackPricing = ImageGenerationFallbackPricing
 
+/**
+ * @brief 已核实的图像生成文字与图片分项费率，单位为美元每百万 token
+ */
 var imageGenerationToolPricingByModel = map[string]imageGenerationToolPricing{
 	// 来源: https://openai.com/api/pricing/ (GPT Image 2, per 1M tokens)
 	"gpt-image-2": {
@@ -105,6 +117,16 @@ var imageGenerationToolPricingByModel = map[string]imageGenerationToolPricing{
 	},
 	// https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst
 	"gpt-image-2.5-sunburst": {
+		TextInputPrice: 5.00, TextCachedPrice: 1.25,
+		ImageInputPrice: 8.00, ImageCachedPrice: 2.00, ImageOutputPrice: 30.00,
+	},
+	// https://developers.openai.com/api/docs/models/gpt-image-2.6-flare
+	"gpt-image-2.6-flare": {
+		TextInputPrice: 5.00, TextCachedPrice: 1.25,
+		ImageInputPrice: 8.00, ImageCachedPrice: 2.00, ImageOutputPrice: 30.00,
+	},
+	// https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst
+	"gpt-image-2.6-sunburst": {
 		TextInputPrice: 5.00, TextCachedPrice: 1.25,
 		ImageInputPrice: 8.00, ImageCachedPrice: 2.00, ImageOutputPrice: 30.00,
 	},
@@ -153,9 +175,11 @@ const (
 
 	// cacheWrite1hMultiplier 1小时缓存写入价格倍数（相对于基础input价格）
 	// 1h Cache Write = Input Price × 2.0 (100%溢价)
-	// 仅适用于Claude模型（OpenAI不支持cache_creation）
+	// 仅适用于 Anthropic 1h 写入；OpenAI 12h 使用独立倍率。
 	// 参考：https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 	cacheWrite1hMultiplier = 2.0
+
+	cacheWrite12hMultiplier = 2.5 ///< OpenAI 12h 写入，官方 prompt-caching 计费规则。
 
 	// geminiLongContextThreshold Gemini长上下文阈值（tokens）
 	// 超过此阈值的请求将使用InputPriceHigh/OutputPriceHigh定价
@@ -235,21 +259,32 @@ func CalculateCostDetailed(model string, inputTokens, outputTokens, cacheReadTok
 func CalculateCostDetailedWithPrice(model string, price *CustomModelPrice, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens int) float64 {
 	return calculateCostBreakdownDetailed(
 		model, resolveModelPriceOverride(model, price),
-		inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens,
+		inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens, 0, 0,
 	).Total
 }
 
-// CalculateStandardCostBreakdownWithPrice 返回日志页展示所需的标准成本计算过程。
-// serviceTier 与实际请求计费语义一致，包含 OpenAI priority/flex 和 Anthropic fast 定价；
-// rateCard 选择 OpenAI service_tier 倍率依据的价目（API 或 Codex 订阅额度/积分）。
-// price 非空时用它整份替换目录与全局自定义价格
-// （渠道模型价格）。model 仍决定长上下文阈值、缓存倍率回退与 service_tier 倍率；
-// Anthropic fast 模式按该价格的全部 token 费用翻倍，包括缓存读写。
+/**
+ * @brief 按上下文分档与统一服务倍率计算真实 token 费用明细。
+ * @param model 计费模型名称。
+ * @param serviceTier 上游实际 service_tier 或 speed。
+ * @param rateCard API 或 Codex OAuth 的倍率价目。
+ * @param billedAt 计费时刻，决定限时 service_tier 倍率；看板重算传日志时间。
+ * @param price 渠道价格覆盖，nil 时沿用全局或系统目录。
+ * @param inputTokens 已归一化的普通输入量。
+ * @param outputTokens 输出量。
+ * @param cacheReadTokens 缓存读取量。
+ * @param cache5mTokens Anthropic 5m 或无明细的通用写入量。
+ * @param cache1hTokens Anthropic 1h 写入量。
+ * @param cache30mTokens OpenAI 30m 写入量。
+ * @param cache12hTokens OpenAI 12h 写入量。
+ * @return 各费用分项与合计；模型无价格时返回零费用。
+ */
 func CalculateStandardCostBreakdownWithPrice(
 	model, serviceTier string,
 	rateCard OpenAIRateCard,
+	billedAt time.Time,
 	price *CustomModelPrice,
-	inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens int,
+	inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens, cache30mTokens, cache12hTokens int,
 ) StandardCostBreakdown {
 	override := resolveModelPriceOverride(model, price)
 	if serviceTier == "fast" && IsFastModeModel(model) {
@@ -257,7 +292,7 @@ func CalculateStandardCostBreakdownWithPrice(
 			return calculateFastModeCostBreakdown(model, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens)
 		}
 		breakdown := calculateCostBreakdownDetailed(
-			model, override, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens,
+			model, override, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens, cache30mTokens, cache12hTokens,
 		)
 		return scaleFastModeCostBreakdown(breakdown)
 	}
@@ -268,13 +303,122 @@ func CalculateStandardCostBreakdownWithPrice(
 		outputTokens,
 		cacheReadTokens,
 		cache5mTokens,
-		cache1hTokens,
+		cache1hTokens, cache30mTokens, cache12hTokens,
 	)
-	multiplier := OpenAIServiceTierMultiplier(model, serviceTier, rateCard)
+	return scaleOpenAICostBreakdown(breakdown, model, serviceTier, rateCard, billedAt)
+}
+
+/**
+ * @brief 已归一化的单轮计费用量；缓存写入未细分时采用通用短写费率。
+ */
+type TokenCostUsage struct {
+	InputTokens      int ///< 不含缓存的输入量。
+	OutputTokens     int ///< 输出量，包含思考 Token。
+	CacheReadTokens  int ///< 读取缓存的输入量。
+	CacheWriteTokens int ///< 未细分时长的缓存写入量。
+}
+
+/**
+ * @brief 对同一请求内的已知上游用量轮次分别选档并汇总费用。
+ * @param model 计费模型名称。
+ * @param serviceTier 请求使用的统一服务档位。
+ * @param rateCard API 或 Codex OAuth 的倍率价目。
+ * @param billedAt 计费时刻，用于限时倍率。
+ * @param price 渠道价格覆盖，nil 时沿用全局或系统目录。
+ * @param increments 互不重叠的真实计费用量，缺少轮次边界的终态余量保持为一个分项。
+ * @return 合计费用和各项加权单价；未知模型返回零费用，固定费用最多收取一次。
+ */
+func CalculateIncrementalCostBreakdownWithPrice(
+	model, serviceTier string, rateCard OpenAIRateCard, billedAt time.Time,
+	price *CustomModelPrice, increments []TokenCostUsage,
+) StandardCostBreakdown {
+	override := resolveModelPriceOverride(model, price)
+	fast := serviceTier == "fast" && IsFastModeModel(model)
+	var pricing ModelPricing
+	var ok bool
+	if fast && override == nil {
+		pricing, ok = LookupSystemModelPricing(model)
+	} else {
+		pricing, ok = resolveCostPricing(model, override)
+	}
+	if !ok {
+		return StandardCostBreakdown{}
+	}
+	sum := calculateIncrementalCostBreakdown(model, pricing, increments)
+	if fast {
+		return scaleFastModeCostBreakdown(sum)
+	}
+	return scaleOpenAICostBreakdown(sum, model, serviceTier, rateCard, billedAt)
+}
+
+/**
+ * @brief 按同一价目分别计算各上游轮次并累加分项。
+ * @param model 决定隐式费率和默认分档阈值的计费模型。
+ * @param pricing 已选中的价目。
+ * @param increments 本次请求收到的互不重叠真实用量。
+ * @return 合计费用和各分项加权单价；固定费用每次请求最多收取一次。
+ */
+func calculateIncrementalCostBreakdown(model string, pricing ModelPricing, increments []TokenCostUsage) StandardCostBreakdown {
+	fixedCost := pricing.FixedCostPerRequest
+	pricing.FixedCostPerRequest = 0
+	var sum StandardCostBreakdown
+	add := func(dst *CostComponent, src CostComponent) {
+		dst.Quantity += src.Quantity
+		dst.Cost += src.Cost
+	}
+	for _, usage := range increments {
+		breakdown := calculateCostBreakdownDetailed(model, &pricing,
+			usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, 0, 0, 0)
+		add(&sum.Input, breakdown.Input)
+		add(&sum.Output, breakdown.Output)
+		add(&sum.CacheRead, breakdown.CacheRead)
+		add(&sum.CacheWrite, breakdown.CacheWrite)
+	}
+	components := []*CostComponent{&sum.Input, &sum.Output, &sum.CacheRead, &sum.CacheWrite}
+	for _, component := range components {
+		if component.Quantity > 0 {
+			component.PricePerMillion = component.Cost * 1_000_000 / float64(component.Quantity)
+		}
+		sum.Total += component.Cost
+	}
+	if sum.Total == 0 && fixedCost > 0 {
+		sum.Total = fixedCost
+	}
+	return sum
+}
+
+/**
+ * @brief 按 OpenAI 价目卡对整个请求应用统一服务倍率。
+ * @param breakdown 已选上下文档位的分项费用。
+ * @param model 计费模型名称。
+ * @param serviceTier 请求使用的服务档位。
+ * @param rateCard API 或 Codex OAuth 的倍率价目。
+ * @param billedAt 计费时刻，用于限时倍率。
+ * @return 含实际服务倍率的成本明细。
+ */
+func scaleOpenAICostBreakdown(breakdown StandardCostBreakdown, model, serviceTier string, rateCard OpenAIRateCard, billedAt time.Time) StandardCostBreakdown {
+	multiplier := OpenAIServiceTierMultiplier(model, serviceTier, rateCard, billedAt)
 	if multiplier != 1 {
 		breakdown.ServiceTierMultiplier = multiplier
 	}
 	return scaleCostBreakdown(breakdown, multiplier)
+}
+
+/**
+ * @brief 取得用于计算的原始价格，按覆盖、目录和模糊匹配的顺序查找。
+ * @param model 计费模型名称。
+ * @param override 已解析的渠道模型价格；nil 时查目录。
+ * @return 模型价目。
+ * @return 是否找到可用价格。
+ */
+func resolveCostPricing(model string, override *ModelPricing) (ModelPricing, bool) {
+	if override != nil {
+		return *override, true
+	}
+	if pricing, ok := getPricing(model); ok {
+		return pricing, true
+	}
+	return fuzzyMatchModel(model)
 }
 
 // resolveModelPriceOverride 把渠道模型价格转换为计费价目。自定义只替换价目，
@@ -299,27 +443,29 @@ func resolveModelPriceOverride(model string, price *CustomModelPrice) *ModelPric
 	return &pricing
 }
 
-func calculateCostBreakdownDetailed(model string, override *ModelPricing, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens int) StandardCostBreakdown {
-	// 防御性检查:拒绝负数token
-	if inputTokens < 0 || outputTokens < 0 || cacheReadTokens < 0 || cache5mTokens < 0 || cache1hTokens < 0 {
+/**
+ * @brief 按普通输入、缓存及上下文分档生成标准费用。
+ * @param model 计费模型名称。
+ * @param override 显式价目，nil 时查找目录。
+ * @param inputTokens 已归一化的普通输入量。
+ * @param outputTokens 输出量。
+ * @param cacheReadTokens 缓存读取量。
+ * @param cache5mTokens Anthropic 5m 或无明细的通用写入量。
+ * @param cache1hTokens Anthropic 1h 写入量。
+ * @param cache30mTokens OpenAI 30m 写入量。
+ * @param cache12hTokens OpenAI 12h 写入量。
+ * @return 费用明细；未知模型或负 token 数返回零费用。
+ */
+func calculateCostBreakdownDetailed(model string, override *ModelPricing, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens, cache30mTokens, cache12hTokens int) StandardCostBreakdown {
+	if inputTokens < 0 || outputTokens < 0 || cacheReadTokens < 0 || cache5mTokens < 0 || cache1hTokens < 0 || cache30mTokens < 0 || cache12hTokens < 0 {
 		log.Printf("[ERROR] 检测到负数 token（model=%s）: input=%d output=%d cache_read=%d cache_5m=%d cache_1h=%d",
 			model, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens)
 		return StandardCostBreakdown{}
 	}
 
-	var pricing ModelPricing
-	if override != nil {
-		pricing = *override
-	} else {
-		var ok bool
-		pricing, ok = getPricing(model)
-		if !ok {
-			// 尝试模糊匹配(例如:claude-3-opus-xxx → claude-3-opus)
-			pricing, ok = fuzzyMatchModel(model)
-			if !ok {
-				return StandardCostBreakdown{} // 未知模型
-			}
-		}
+	pricing, ok := resolveCostPricing(model, override)
+	if !ok {
+		return StandardCostBreakdown{}
 	}
 
 	breakdown := StandardCostBreakdown{}
@@ -328,10 +474,13 @@ func calculateCostBreakdownDetailed(model string, override *ModelPricing, inputT
 	// 默认仅按非缓存输入判断；按完整 prompt 分档的模型（CacheReadCountsTowardTier=true，
 	// 如 Claude 长上下文、OpenAI context tier、MiMo）把缓存读与缓存写一并计入。
 	// Gemini 长上下文只看非缓存 prompt size，缓存读不得推高分档（否则 256K 缓存读会误触高档 input 价）。
-	tierThreshold := getTierThresholdForModel(model)
+	tierThreshold := pricing.tierThreshold
+	if tierThreshold == 0 {
+		tierThreshold = getTierThresholdForModel(model)
+	}
 	tierInputTokens := inputTokens
 	if pricing.CacheReadCountsTowardTier {
-		tierInputTokens += cacheReadTokens + cache5mTokens + cache1hTokens
+		tierInputTokens += cacheReadTokens + cache5mTokens + cache1hTokens + cache30mTokens + cache12hTokens
 	}
 
 	// 选择适用的价格
@@ -383,8 +532,15 @@ func calculateCostBreakdownDetailed(model string, override *ModelPricing, inputT
 		cacheWritePrice = pricing.CacheWritePriceHigh
 		hasCacheWritePrice = true
 	}
+	cache12hPrice := inputPricePerM * cacheWrite12hMultiplier
+	if pricing.HasCacheWrite12hPrice {
+		cache12hPrice = pricing.CacheWrite12hPrice
+	}
+	if useHighPricing && pricing.HasCacheWrite12hPriceHigh {
+		cache12hPrice = pricing.CacheWrite12hPriceHigh
+	}
 	breakdown.CacheWrite = newCacheWriteCostComponent(
-		cache5mTokens, cache1hTokens, inputPricePerM, cacheWritePrice, hasCacheWritePrice,
+		cache5mTokens, cache1hTokens, cache30mTokens, cache12hTokens, inputPricePerM, cacheWritePrice, hasCacheWritePrice, cache12hPrice,
 	)
 
 	breakdown.Total = breakdown.Input.Cost + breakdown.Output.Cost +
@@ -501,6 +657,9 @@ func isOpenAIModel(model string) bool {
 // 来源：OpenAI 官方 Pricing 页 Priority 表；GPT-6 模型页另明确支持 Fast/Flex。
 // 注意：gpt-5.4-pro 虽在表中出现但价格列为空，不算支持。
 var serviceTierModels = map[string]bool{
+	"gpt-6.3-astra":     true,
+	"gpt-6.2-astra":     true,
+	"gpt-6.2-sol":       true,
 	"gpt-6-astra":       true,
 	"gpt-6.1-sol":       true,
 	"gpt-6.1-terra":     true,
@@ -565,18 +724,26 @@ type OpenAIRateCard uint8
 const (
 	// OpenAIRateCardAPI 是 API token 价目（含 API Key 渠道与中转）。
 	OpenAIRateCardAPI OpenAIRateCard = iota
-	// OpenAIRateCardCodexAllowance 是 Codex 订阅额度：Fast 2.5x、Ultrafast 8x。
+	// OpenAIRateCardCodexAllowance 是 Codex 订阅内额度，Fast 和 Ultrafast 的倍率随模型变化。
 	OpenAIRateCardCodexAllowance
 	// OpenAIRateCardCodexCredits 是 Codex 购买积分/Enterprise PAYG：Fast 2x、Ultrafast 6x。
 	OpenAIRateCardCodexCredits
 )
 
-// OpenAIServiceTierMultiplier 返回 OpenAI service_tier 的费用倍率。
-// Codex 的 auto 按 Fast 计费；priority 与 fast 使用相同官方倍率。
-// API 价目的 Ultrafast 按项目计费规则统一为 6x；flex=0.5x。
-// default/standard/""=1x（标准）。
-// https://developers.openai.com/codex/speed （2026-10-12）
-func OpenAIServiceTierMultiplier(model, serviceTier string, rateCard OpenAIRateCard) float64 {
+/**
+ * @brief 返回 OpenAI service_tier 的费用倍率
+ * @param model 计费模型名，可带日期快照后缀
+ * @param serviceTier 上游响应的 service_tier；default/standard/空为标准价
+ * @param rateCard API 或 Codex OAuth 的倍率价目
+ * @param billedAt 计费时刻，仅用于判定 API Ultrafast 优惠期
+ * @return 倍率；白名单外模型或标准档返回 1
+ * @details Codex 的 auto 按 Fast 计费；priority 与 fast 使用相同官方倍率；flex=0.5x。
+ * API 价目的 Ultrafast 默认 6x，GPT-6.2 优惠期内为 3x；项目约定 GPT-6.3 Astra 沿用 GPT-6.2 Astra 的全部倍率。
+ * GPT-6.2 Astra/Sol 的订阅内 Fast 和 Ultrafast 分别为 2x、6x（https://learn.chatgpt.com/docs/pricing#speed-multipliers）。
+ * https://developers.openai.com/codex/speed （2026-10-12）、
+ * https://developers.openai.com/api/docs/pricing （2026-11-18）
+ */
+func OpenAIServiceTierMultiplier(model, serviceTier string, rateCard OpenAIRateCard, billedAt time.Time) float64 {
 	serviceTier = strings.ToLower(strings.TrimSpace(serviceTier))
 	if serviceTier == "" || serviceTier == "default" {
 		return 1.0
@@ -584,15 +751,23 @@ func OpenAIServiceTierMultiplier(model, serviceTier string, rateCard OpenAIRateC
 	if !modelSupportsTier(model) {
 		return 1.0
 	}
+	lowerModel := strings.ToLower(model)
+	usesGPT62Rates := strings.HasPrefix(lowerModel, "gpt-6.2-") || strings.HasPrefix(lowerModel, "gpt-6.3-astra")
 	switch serviceTier {
 	case "ultrafast":
-		if rateCard == OpenAIRateCardCodexAllowance {
+		switch {
+		case rateCard == OpenAIRateCardCodexAllowance && !usesGPT62Rates:
 			return 8.0
+		case rateCard == OpenAIRateCardAPI && usesGPT62Rates && billedAt.Before(gpt62UltrafastPromoEnd):
+			return 3.0
 		}
 		return 6.0
 	case "auto", "priority", "fast":
 		switch rateCard {
 		case OpenAIRateCardCodexAllowance:
+			if usesGPT62Rates {
+				return 2.0
+			}
 			return 2.5
 		case OpenAIRateCardCodexCredits:
 			return 2.0
@@ -605,17 +780,27 @@ func OpenAIServiceTierMultiplier(model, serviceTier string, rateCard OpenAIRateC
 	}
 }
 
-// IsOpenAIAstraModel identifies Astra and its dated snapshots, excluding other variants.
-func IsOpenAIAstraModel(model string) bool {
+/**
+ * @brief GPT-6.2 API Ultrafast 优惠截止时刻（不含），官方 "through February 28, 2027"，按 UTC 日界
+ */
+var gpt62UltrafastPromoEnd = time.Date(2027, time.March, 1, 0, 0, 0, 0, time.UTC)
+
+/**
+ * @brief 限定服务档位只匹配指定模型及其日期快照。
+ * @param model 实际上游模型名。
+ * @param base 小写基础模型名。
+ * @return 其他衍生型号或无效日期返回 false。
+ */
+func IsOpenAIModelOrSnapshot(model, base string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
-	const astra = "gpt-6-astra"
-	if model == astra {
+	if model == base {
 		return true
 	}
-	if !strings.HasPrefix(model, astra+"-") {
+	date, ok := strings.CutPrefix(model, base+"-")
+	if !ok {
 		return false
 	}
-	_, err := time.Parse("2006-01-02", strings.TrimPrefix(model, astra+"-"))
+	_, err := time.Parse("2006-01-02", date)
 	return err == nil
 }
 
@@ -651,12 +836,17 @@ func isOpusModel(model string) bool {
 	return strings.Contains(lowerModel, "opus")
 }
 
-// IsFastModeModel 判断模型是否支持 Anthropic fast mode。
-// 当前支持 Claude Opus 5.x 和 Claude Opus 4.8；Opus 4.6 已降级为标准速度。
+/**
+ * @brief 判断模型是否支持 Anthropic fast 模式计费。
+ * @param model 模型名称，可带版本或思考等级后缀。
+ * @return 已支持的 Opus 系列、Fable 5.2 或 Mythos 5.2 返回 true，其他模型返回 false。
+ */
 func IsFastModeModel(model string) bool {
 	lowerModel := strings.ToLower(model)
 	return strings.HasPrefix(lowerModel, "claude-opus-5") ||
-		strings.HasPrefix(lowerModel, "claude-opus-4-8")
+		strings.HasPrefix(lowerModel, "claude-opus-4-8") ||
+		strings.HasPrefix(lowerModel, "claude-fable-5-2") ||
+		strings.HasPrefix(lowerModel, "claude-mythos-5-2")
 }
 
 // anthropicFastModeMultiplier 是 fast 模式全部 token 费用相对标准价的倍率。
@@ -682,7 +872,7 @@ func calculateFastModeCostBreakdown(model string, inputTokens, outputTokens, cac
 		return StandardCostBreakdown{}
 	}
 	breakdown := calculateCostBreakdownDetailed(
-		model, &pricing, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens,
+		model, &pricing, inputTokens, outputTokens, cacheReadTokens, cache5mTokens, cache1hTokens, 0, 0,
 	)
 	return scaleFastModeCostBreakdown(breakdown)
 }

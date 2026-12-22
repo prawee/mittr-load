@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ccLoad/internal/config"
@@ -58,19 +59,13 @@ func NewStore() (Store, error) {
 	}
 
 	enableHybrid := os.Getenv("CCLOAD_ENABLE_SQLITE_REPLICA") == "1"
-	primaryName := "PostgreSQL"
+	primaryName, primaryDSN, createPrimary := "PostgreSQL", pgDSN, createPostgresStore
 	if mysqlDSN != "" {
-		primaryName = "MySQL"
+		primaryName, primaryDSN, createPrimary = "MySQL", mysqlDSN, createMySQLStore
 	}
 
 	if !enableHybrid {
-		var primary *sqlstore.SQLStore
-		var err error
-		if mysqlDSN != "" {
-			primary, err = createMySQLStore(mysqlDSN)
-		} else {
-			primary, err = createPostgresStore(pgDSN)
-		}
+		primary, err := createPrimary(primaryDSN)
 		if err != nil {
 			return nil, fmt.Errorf("%s 初始化失败: %w", primaryName, err)
 		}
@@ -101,12 +96,7 @@ func NewStore() (Store, error) {
 	}
 
 	logDays := getLogSyncDays()
-	var primary *sqlstore.SQLStore
-	if mysqlDSN != "" {
-		primary, err = createMySQLStore(mysqlDSN)
-	} else {
-		primary, err = createPostgresStore(pgDSN)
-	}
+	primary, err := createPrimary(primaryDSN)
 	if err != nil {
 		_ = sqlite.Close()
 		return nil, fmt.Errorf("%s 初始化失败: %w", primaryName, err)
@@ -128,6 +118,11 @@ func NewStore() (Store, error) {
 		}
 		log.Printf("[INFO] SQLite 首次初始化已从 %s 导入", primaryName)
 	} else {
+		if err := adoptPrimaryPrivacyKey(restoreCtx, primary, sqlite); err != nil {
+			_ = sqlite.Close()
+			_ = primary.Close()
+			return nil, fmt.Errorf("同步脱敏占位符密钥失败: %w", err)
+		}
 		log.Printf("[INFO] 保留现有 SQLite 配置；从 %s 增量导入日志", primaryName)
 		if err := syncMgr.RestoreLogsOnStartup(restoreCtx, logDays); err != nil {
 			log.Printf("[WARN] 日志导入失败: %v（历史日志可能不完整）", err)
@@ -203,6 +198,22 @@ func prepareHybridBootstrap(ctx context.Context, sqlite *sqlstore.SQLStore, file
 	return needsImport, err
 }
 
+/**
+ * @brief 让保留下来的本地库沿用主库的脱敏占位符密钥
+ * @param ctx 数据库操作上下文
+ * @param primary 已迁移的主库
+ * @param sqlite 已迁移的本地权威库，其密钥会被覆盖
+ * @return 读取主库或写入本地库失败时返回错误
+ * @details 两库迁移时各自生成密钥；不统一的话，本地文件丢失后从主库重新导入会换掉全部占位符。
+ */
+func adoptPrimaryPrivacyKey(ctx context.Context, primary, sqlite *sqlstore.SQLStore) error {
+	setting, err := primary.GetSetting(ctx, config.PrivacyPlaceholderKeySettingKey)
+	if err != nil {
+		return err
+	}
+	return sqlite.UpdateSetting(ctx, setting.Key, setting.Value)
+}
+
 func completeHybridBootstrap(ctx context.Context, sqlite *sqlstore.SQLStore) error {
 	_, err := sqlite.ExecContext(ctx, `
 		UPDATE hybrid_bootstrap_state SET status = ?, updated_at = ? WHERE id = 1
@@ -218,100 +229,65 @@ func sqliteFileHasData(path string) bool {
 	return err == nil && info.Size() > 0
 }
 
-type primaryStoreInitializer func(context.Context) error
-
-// openMySQLStore 创建连接池，并将 Ping 与迁移作为独立初始化步骤返回。
-func openMySQLStore(dsn string) (*sqlstore.SQLStore, primaryStoreInitializer, error) {
-	if dsn == "" {
-		return nil, nil, fmt.Errorf("MySQL DSN不能为空")
-	}
-
-	db, err := sql.Open("mysql", dsn)
-	if err != nil {
-		return nil, nil, fmt.Errorf("打开MySQL连接失败: %w", err)
-	}
-
-	// 连接池配置
-	db.SetMaxOpenConns(config.SQLiteMaxOpenConnsFile * 2) // MySQL可以更高并发
-	db.SetMaxIdleConns(config.SQLiteMaxIdleConnsFile * 2)
-	db.SetConnMaxLifetime(config.SQLiteConnMaxLifetime)
-
-	store := sqlstore.NewSQLStore(db, "mysql")
-	initialize := func(ctx context.Context) error {
-		pingCtx, pingCancel := context.WithTimeout(ctx, config.StartupDBPingTimeout)
-		err := db.PingContext(pingCtx)
-		pingCancel()
-		if err != nil {
-			return fmt.Errorf("MySQL连接测试失败（超时%v）: %w", config.StartupDBPingTimeout, err)
-		}
-		migrateCtx, migrateCancel := context.WithTimeout(ctx, config.StartupMigrationTimeout)
-		err = migrateMySQL(migrateCtx, db)
-		migrateCancel()
-		if err != nil {
-			return fmt.Errorf("MySQL迁移失败（超时%v）: %w", config.StartupMigrationTimeout, err)
-		}
-		return nil
-	}
-	return store, initialize, nil
-}
-
-// createMySQLStore creates and fully initializes a primary-only or bootstrap store.
+/**
+ * @brief 按 MySQL 方言创建并迁移主库。
+ * @param dsn MySQL 连接串
+ * @return 初始化完成的主库，失败时为 nil，使用后须 Close
+ * @return 连接串为空、连接失败或迁移失败时返回错误
+ */
 func createMySQLStore(dsn string) (*sqlstore.SQLStore, error) {
-	store, initialize, err := openMySQLStore(dsn)
-	if err != nil {
-		return nil, err
-	}
-	if err := initialize(context.Background()); err != nil {
-		_ = store.Close()
-		return nil, err
-	}
-	return store, nil
+	return createPrimaryStore(dsn, "MySQL", "mysql", "mysql", migrateMySQL)
 }
 
-func openPostgresStore(dsn string) (*sqlstore.SQLStore, primaryStoreInitializer, error) {
+/**
+ * @brief 通过 pgx 连接并按 PostgreSQL 方言迁移主库。
+ * @param dsn PostgreSQL 连接串
+ * @return 初始化完成的主库，失败时为 nil，使用后须 Close
+ * @return 连接串为空、连接失败或迁移失败时返回错误
+ */
+func createPostgresStore(dsn string) (*sqlstore.SQLStore, error) {
+	return createPrimaryStore(dsn, "PostgreSQL", "pgx", "postgres", migratePostgres)
+}
+
+/**
+ * @brief 创建主库连接池，连接检查与迁移分别计时，任一步失败时关闭连接池。
+ * @param dsn 数据库连接串
+ * @param name 错误信息中的数据库名称
+ * @param driver database/sql 注册的驱动名
+ * @param dialect 存储层识别的 SQL 方言名
+ * @param migrateSchema 对应方言的迁移入口
+ * @return 初始化完成的主库，失败时为 nil，使用后须 Close
+ * @return 连接串为空时返回错误，连接或迁移失败时包装底层错误
+ */
+func createPrimaryStore(dsn, name, driver, dialect string, migrateSchema func(context.Context, *sql.DB) error) (*sqlstore.SQLStore, error) {
 	if dsn == "" {
-		return nil, nil, fmt.Errorf("PostgreSQL DSN不能为空")
+		return nil, fmt.Errorf("%s DSN不能为空", name)
 	}
 
-	db, err := sql.Open("pgx", dsn)
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
-		return nil, nil, fmt.Errorf("打开PostgreSQL连接失败: %w", err)
+		return nil, fmt.Errorf("打开%s连接失败: %w", name, err)
 	}
-
 	db.SetMaxOpenConns(config.SQLiteMaxOpenConnsFile * 2)
 	db.SetMaxIdleConns(config.SQLiteMaxIdleConnsFile * 2)
 	db.SetConnMaxLifetime(config.SQLiteConnMaxLifetime)
 
-	store := sqlstore.NewSQLStore(db, "postgres")
-	initialize := func(ctx context.Context) error {
-		pingCtx, pingCancel := context.WithTimeout(ctx, config.StartupDBPingTimeout)
-		err := db.PingContext(pingCtx)
-		pingCancel()
-		if err != nil {
-			return fmt.Errorf("PostgreSQL连接测试失败（超时%v）: %w", config.StartupDBPingTimeout, err)
-		}
-		migrateCtx, migrateCancel := context.WithTimeout(ctx, config.StartupMigrationTimeout)
-		err = migratePostgres(migrateCtx, db)
-		migrateCancel()
-		if err != nil {
-			return fmt.Errorf("PostgreSQL迁移失败（超时%v）: %w", config.StartupMigrationTimeout, err)
-		}
-		return nil
-	}
-	return store, initialize, nil
-}
-
-// createPostgresStore 创建并完成 PostgreSQL 初始化。
-func createPostgresStore(dsn string) (*sqlstore.SQLStore, error) {
-	store, initialize, err := openPostgresStore(dsn)
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), config.StartupDBPingTimeout)
+	err = db.PingContext(pingCtx)
+	pingCancel()
 	if err != nil {
-		return nil, err
+		_ = db.Close()
+		return nil, fmt.Errorf("%s连接测试失败（超时%v）: %w", name, config.StartupDBPingTimeout, err)
 	}
-	if err := initialize(context.Background()); err != nil {
-		_ = store.Close()
-		return nil, err
+
+	migrateCtx, migrateCancel := context.WithTimeout(context.Background(), config.StartupMigrationTimeout)
+	err = migrateSchema(migrateCtx, db)
+	migrateCancel()
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s迁移失败（超时%v）: %w", name, config.StartupMigrationTimeout, err)
 	}
-	return store, nil
+	return sqlstore.NewSQLStore(db, dialect), nil
 }
 
 // CreatePostgresStoreForTest 直接创建 PostgreSQL 存储实例（测试辅助）
@@ -323,15 +299,64 @@ func CreatePostgresStoreForTest(dsn string) (Store, error) {
 	return s, nil
 }
 
-// CreateSQLiteStore 直接创建 SQLite 存储实例（测试辅助函数）
-// 生产代码应使用 NewStore() 工厂函数
-// 测试代码可用此函数创建独立的测试数据库
+/**
+ * @brief 创建独立的 SQLite 测试库，内存库复用池中已恢复成迁移后模板状态的连接。
+ * @param path 数据库路径，仅 :memory: 使用连接池。
+ * @return 调用方负责关闭的测试存储；内存库关闭时连接复位后回池。
+ * @return 打开、迁移或恢复数据库失败时返回错误。
+ */
 func CreateSQLiteStore(path string) (Store, error) {
+	if path == ":memory:" {
+		base, err := sqliteMemoryBaseConnector()
+		if err != nil {
+			return nil, err
+		}
+		db := sql.OpenDB(sqliteMemoryConnector{base: base})
+		configureSQLitePool(db)
+		if err := db.Ping(); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		return sqlstore.NewSQLStore(db, "sqlite"), nil
+	}
 	s, err := createSQLiteStore(path)
 	if err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+/**
+ * @brief 仅缓存空库的序列化内容，驱动在 Deserialize 时为每个连接分配独立副本。
+ */
+var sqliteTestTemplate = sync.OnceValues(func() ([]byte, error) {
+	db, err := migratedSQLiteDB(":memory:")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	var data []byte
+	err = withSQLiteConn(db, func(raw any) error {
+		var err error
+		data, err = raw.(interface{ Serialize() ([]byte, error) }).Serialize()
+		return err
+	})
+	return data, err
+})
+
+/**
+ * @brief 在独占的 SQLite 连接上导出或恢复测试库。
+ * @param db 单连接数据库。
+ * @param fn 仅在回调期间使用驱动连接的操作。
+ * @return 获取连接或执行操作失败时返回错误。
+ */
+func withSQLiteConn(db *sql.DB, fn func(any) error) error {
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return conn.Raw(fn)
 }
 
 // CreateMySQLStoreForTest 直接创建 MySQL 存储实例（测试/Benchmark 辅助函数）
@@ -345,8 +370,46 @@ func CreateMySQLStoreForTest(dsn string) (Store, error) {
 	return s, nil
 }
 
-// createSQLiteStore 内部函数，返回具体类型以支持生命周期方法调用
+/**
+ * @brief 打开并迁移 SQLite 存储；WAL 库的日志分析读改走独立只读连接池。
+ * @param path 数据库文件路径或 :memory:。
+ * @return 调用方负责关闭的存储。
+ * @return 打开、迁移或读取日志模式失败时返回错误。
+ * @details 非 WAL 模式下读者会阻塞写者提交，内存库无法跨连接共享，二者都保持单连接。
+ */
 func createSQLiteStore(path string) (*sqlstore.SQLStore, error) {
+	db, err := migratedSQLiteDB(path)
+	if err != nil {
+		return nil, err
+	}
+	store := sqlstore.NewSQLStore(db, "sqlite")
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("读取SQLite日志模式失败: %w", err)
+	}
+	if journalMode != "wal" {
+		return store, nil
+	}
+	readDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(1)&_loc=Local", path))
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("打开SQLite只读连接池失败: %w", err)
+	}
+	readDB.SetMaxOpenConns(config.SQLiteAnalyticsReadConns)
+	readDB.SetMaxIdleConns(config.SQLiteAnalyticsReadConns)
+	readDB.SetConnMaxLifetime(config.SQLiteConnMaxLifetime)
+	store.UseAnalyticsReadDB(readDB)
+	return store, nil
+}
+
+/**
+ * @brief 按统一的 SQLite 连接参数打开数据库。
+ * @param path 数据库文件路径或 :memory:。
+ * @return 调用方负责关闭的单连接数据库。
+ * @return 创建目录或打开数据库失败时返回错误。
+ */
+func openSQLiteDB(path string) (*sql.DB, error) {
 	// 创建数据目录
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil { //nolint:gosec // G301: 数据目录需要服务进程可写
 		return nil, err
@@ -358,18 +421,33 @@ func createSQLiteStore(path string) (*sqlstore.SQLStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开SQLite失败: %w", err)
 	}
+	configureSQLitePool(db)
+	return db, nil
+}
 
-	// 连接池配置
-	// SQLite 单进程多连接高并发写会触发 BUSY/DEADLOCK，导致冷却等事务更新不可靠。
-	// 强制单连接，由 database/sql 串行化所有事务（单写者模式）。
-	// 读性能：热读已被缓存层吸收（Channel/APIKey/Cooldown），影响有限。
-	// 扩展路径：真有性能问题应切换 MySQL，而非在 SQLite 上堆锁。
+/**
+ * @brief 把 SQLite 连接池限制为单连接单写者。
+ * @param db 待配置的 SQLite 数据库句柄。
+ * @details SQLite 单进程多连接高并发写会触发 BUSY/DEADLOCK，导致冷却等事务更新不可靠；
+ *          由 database/sql 串行化所有事务。热读已被缓存层吸收，日志分析读走只读连接池。
+ */
+func configureSQLitePool(db *sql.DB) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(config.SQLiteConnMaxLifetime)
+}
 
-	// 创建统一的 SQLStore
-	store := sqlstore.NewSQLStore(db, "sqlite")
+/**
+ * @brief 打开 SQLite 数据库并执行完整迁移。
+ * @param path 数据库文件路径或 :memory:。
+ * @return 已迁移的数据库，调用方负责关闭。
+ * @return 打开或迁移失败时返回错误。
+ */
+func migratedSQLiteDB(path string) (*sql.DB, error) {
+	db, err := openSQLiteDB(path)
+	if err != nil {
+		return nil, err
+	}
 
 	// 执行SQLite迁移（带超时）
 	migrateCtx, migrateCancel := context.WithTimeout(context.Background(), config.StartupMigrationTimeout)
@@ -383,7 +461,7 @@ func createSQLiteStore(path string) (*sqlstore.SQLStore, error) {
 		log.Printf("[WARN] SQLite PRAGMA optimize 失败: %v", err)
 	}
 
-	return store, nil
+	return db, nil
 }
 
 // resolveSQLitePath 解析SQLite数据库路径（未设置SQLITE_PATH时调用）

@@ -37,7 +37,7 @@ func newSessionAffinityStore() *sessionAffinityStore {
 }
 
 func (s *sessionAffinityStore) lookup(key string, now time.Time) (sessionAffinityTarget, bool) {
-	if s == nil || key == "" {
+	if key == "" {
 		return sessionAffinityTarget{}, false
 	}
 	s.mu.Lock()
@@ -51,7 +51,7 @@ func (s *sessionAffinityStore) lookup(key string, now time.Time) (sessionAffinit
 
 // bind 覆盖写入并续期：绑定渠道冷却或失败后，会话随下一次成功迁移到新渠道。
 func (s *sessionAffinityStore) bind(key string, target sessionAffinityTarget, now time.Time) {
-	if s == nil || key == "" || target.channelID <= 0 {
+	if key == "" || target.channelID <= 0 {
 		return
 	}
 	s.mu.Lock()
@@ -60,9 +60,6 @@ func (s *sessionAffinityStore) bind(key string, target sessionAffinityTarget, no
 }
 
 func (s *sessionAffinityStore) cleanupExpired(now time.Time) {
-	if s == nil {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, entry := range s.entries {
@@ -72,8 +69,8 @@ func (s *sessionAffinityStore) cleanupExpired(now time.Time) {
 	}
 }
 
-// anthropicSessionAffinityKey 按令牌隔离 Claude Code 会话；没有会话标识时不绑定，
-// 不用消息内容哈希去猜会话。
+// anthropicSessionAffinityKey 按令牌隔离 Claude Code 会话，显式子代理各自维护绑定。
+// 没有会话标识时不绑定，不用消息内容哈希去猜会话。
 func anthropicSessionAffinityKey(tokenHash string, headers http.Header, body []byte) string {
 	if tokenHash == "" {
 		return ""
@@ -85,7 +82,11 @@ func anthropicSessionAffinityKey(tokenHash string, headers http.Header, body []b
 	if sessionID == "" {
 		return ""
 	}
-	return tokenHash + "\x00" + sessionID
+	key := tokenHash + "\x00" + sessionID
+	if agentID := strings.TrimSpace(anthropicHeaderValue(headers, "X-Claude-Code-Agent-Id")); agentID != "" && agentID != "main" {
+		key += "\x00agent\x00" + agentID
+	}
+	return key
 }
 
 // codexSessionAffinityKey 按令牌隔离 Codex 线程：要求有 Session-Id，键取 Thread-Id
@@ -146,13 +147,10 @@ func (s *Server) preferSessionAffinityChannel(cands []*model.Config, channelID i
 	if bound == nil {
 		return cands
 	}
-	healthCfg := model.HealthScoreConfig{}
+	healthCfg := s.healthCache.Config()
 	var snapshot *channelHealthSnapshot
-	if s.healthCache != nil {
-		healthCfg = s.healthCache.Config()
-		if healthCfg.Enabled {
-			snapshot = s.healthCache.snapshot.Load()
-		}
+	if healthCfg.Enabled {
+		snapshot = s.healthCache.snapshot.Load()
 	}
 	priorityGroup := func(cfg *model.Config) int64 {
 		if healthCfg.Enabled {

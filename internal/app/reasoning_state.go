@@ -2,15 +2,18 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
+	modelregistry "ccLoad/internal/protocol/cliproxy/registry"
 	"ccLoad/internal/protocol/cliproxy/thinking"
 	"ccLoad/internal/util"
 
@@ -20,10 +23,12 @@ import (
 const (
 	reasoningStateLimit         = 1024
 	reasoningStateSweepInterval = time.Minute
+	claudeEffortHistoryLimit    = 256 ///< 单个会话身份记录的对话数上限；主线程与各子代理共用一个身份
 	// Replays of real traffic put reliable answers at 0.39 and above, while
 	// answers at 0.25 and below flipped between distant levels on identical
 	// input; such an answer is recorded but treated as no decision.
-	reasoningMinConfidence = 0.3
+	reasoningMinConfidence      = 0.3
+	reasoningConfidentDowngrade = 0.5 ///< 报置信度的判断模型降级免确认的下限：离线 D3 低档建议在它以上判低 12%、以下 44%
 )
 
 type reasoningState struct {
@@ -35,6 +40,39 @@ type reasoningState struct {
 	toolTurns    int
 	force        bool
 	lastAccess   time.Time
+	claude       map[[sha256.Size]byte]*claudeEffortHistory ///< 各对话最近发往 Claude 上游的等级，键为首条消息摘要
+}
+
+/**
+ * @brief 一段 Claude 对话已发送的顶层等级与消息级切档指令
+ * @details 顶层等级变化会使消息缓存失效，指令移位或缺失会使其后的 thinking 失效；
+ *          因此首次发送后顶层等级不再改变，每条指令固定在原位重放。
+ * @note 提交后只读，各次尝试基于它构造新值
+ */
+type claudeEffortHistory struct {
+	model    string ///< 实际上游模型；缓存与 thinking 签名不跨模型
+	base     string ///< 顶层 output_config.effort
+	switches []claudeEffortSwitch
+}
+
+/**
+ * @brief 紧跟在一条用户消息之后的切档指令
+ */
+type claudeEffortSwitch struct {
+	index  int               ///< 锚点消息下标，按清除客户端指令后、插入网关指令前的 messages 计
+	digest [sha256.Size]byte ///< 锚点消息正文摘要，用于识别被压缩或改写的历史
+	effort string
+}
+
+/**
+ * @brief 当前对 Claude 上游生效的等级
+ * @return 最后一条指令的等级，没有指令时为顶层等级
+ */
+func (h *claudeEffortHistory) effective() string {
+	if len(h.switches) > 0 {
+		return h.switches[len(h.switches)-1].effort
+	}
+	return h.base
 }
 
 type reasoningStateStore struct {
@@ -87,6 +125,9 @@ type reasoningTurn struct {
 	pendingCount int
 	toolTurns    int
 	force        bool
+	levels       []string             ///< 本轮候选可判断等级；实际模型未收录时也按它裁剪
+	conversation [sha256.Size]byte    ///< Claude 对话标识，即首条消息摘要
+	claude       *claudeEffortHistory ///< 本轮开始时该对话的发送记录；上次未按消息级方式发送时为 nil
 }
 
 func reasoningRank(effort string) int {
@@ -105,7 +146,15 @@ func reasoningRank(effort string) int {
 	return 0
 }
 
-func (t *reasoningTurn) acceptSuggestion(effort string) {
+/**
+ * @brief 按会话当前等级接受一次有效建议
+ * @param effort 判断模型建议的等级
+ * @param confidence 判断模型对 effort 的置信度；不报置信度的模型为 nil
+ * @note 升级立即生效；降级在不报置信度或置信度达到 reasoningConfidentDowngrade 时立即生效，
+ *       否则需连续两次低于当前等级的建议，取两次中较高的一档
+ * @details 2026-11-19 生产盲标：被确认压住的降级 21 条中 8 条因此偏高、仅 2 条被救回
+ */
+func (t *reasoningTurn) acceptSuggestion(effort string, confidence *float64) {
 	t.metadata.SuggestedEffort = effort
 	t.metadata.Status = "decided"
 	t.force = false
@@ -115,6 +164,8 @@ func (t *reasoningTurn) acceptSuggestion(effort string) {
 		t.effort, t.pending, t.pendingCount = effort, "", 0
 	case effort == t.effort:
 		t.pending, t.pendingCount = "", 0
+	case confidence == nil || *confidence >= reasoningConfidentDowngrade:
+		t.effort, t.pending, t.pendingCount = effort, "", 0
 	default:
 		if t.pending == "" || reasoningRank(effort) > reasoningRank(t.pending) {
 			t.pending = effort
@@ -125,6 +176,20 @@ func (t *reasoningTurn) acceptSuggestion(effort string) {
 		} else {
 			t.metadata.Reason = "downgrade_confirmation"
 		}
+	}
+}
+
+/**
+ * @brief 载入同一对话最近发往 Claude 上游的等级记录，并以其生效等级作为本轮起点
+ * @param state 会话判断状态
+ * @param body 客户端 Claude 请求正文
+ * @note 调用方须持有 state.mu
+ * @details 主线程与子代理共用会话身份，会话级等级可能由另一段对话写入
+ */
+func (t *reasoningTurn) resumeClaudeEffort(state *reasoningState, body []byte) {
+	t.conversation = anthropicMessageDigest(gjson.GetBytes(body, "messages.0"))
+	if t.claude = state.claude[t.conversation]; t.claude != nil {
+		t.effort = t.claude.effective()
 	}
 }
 
@@ -145,11 +210,7 @@ func (s *Server) reasoningStateFor(r *proxyRequestContext) *reasoningState {
 		return &reasoningState{}
 	}
 	key := responsesExecutionSessionKey(r.tokenHash, string(r.clientProtocol)+"\x00"+identity+"\x00"+r.originalModel)
-	ttl := 15 * time.Minute
-	if s.responsesExecutionSessions != nil {
-		ttl = s.responsesExecutionSessions.sessionTTL()
-	}
-	return s.reasoningStates.get(key, time.Now(), ttl)
+	return s.reasoningStates.get(key, time.Now(), s.responsesExecutionSessions.sessionTTL())
 }
 
 type reasoningRequestContextKey struct{}
@@ -163,27 +224,64 @@ func withReasoningRequest(ctx context.Context, r *proxyRequestContext) context.C
 	return context.WithValue(ctx, reasoningRequestContextKey{}, r)
 }
 
+/**
+ * @brief 在 HTTP 或 WebSocket 业务请求发送时按实际正文提交思考等级。
+ * @param ctx 携带本次代理请求的上下文，已取消时跳过。
+ * @param body 上游请求正文；无需比对自动等级时可为空。
+ */
 func reasoningBusinessSending(ctx context.Context, body []byte) {
 	r, _ := ctx.Value(reasoningRequestContextKey{}).(*proxyRequestContext)
 	if r == nil || r.reasoning == nil || ctx.Err() != nil {
 		return
 	}
+	actual := ""
+	if r.reasoningExpected != "" {
+		if r.clientProtocol == protocol.Codex {
+			if update := lastCodexConfigurationUpdateEffort(parseJSONBytesNoCopy(body)); update != "" {
+				r.commitSentReasoning(strings.Clone(update), "configuration_update")
+				return
+			}
+		}
+		actual = extractThinkingEffortFromJSON(body)
+	}
+	r.commitSentReasoning(actual, "channel_rules_override")
+}
+
+/**
+ * @brief 依据本次业务请求实际发送的等级更新日志和后续轮次的判断状态。
+ * @param actual 实际发送的等级；空字符串表示未发送显式等级。
+ * @param mismatchReason 实际等级与预期不一致时记录的原因。
+ * @note 仅在已有判断且业务请求已发送时调用。
+ */
+func (r *proxyRequestContext) commitSentReasoning(actual, mismatchReason string) {
 	t := r.reasoning
 	applied := false
 	r.reasoningApplied = ""
 	if r.reasoningExpected != "" {
-		actual := extractThinkingEffortFromJSON(body)
 		r.thinkingEffort, r.reasoningApplied = actual, actual
 		applied = actual == r.reasoningExpected
 		if r.observer != nil && r.observer.OnThinkingEffort != nil {
 			r.observer.OnThinkingEffort(actual, t.metadata.ClientEffort)
 		}
 		if !applied {
-			r.reasoningApplyReason = "channel_rules_override"
+			r.reasoningApplyReason = mismatchReason
 		}
 	}
 	t.state.mu.Lock()
 	defer t.state.mu.Unlock()
+	// The record follows the wire, not the decision: the last attempt sent for
+	// this conversation wins even after an earlier attempt committed the level.
+	if applied && r.claudeEffort != nil {
+		if len(t.state.claude) >= claudeEffortHistoryLimit {
+			clear(t.state.claude)
+		}
+		if t.state.claude == nil {
+			t.state.claude = make(map[[sha256.Size]byte]*claudeEffortHistory)
+		}
+		t.state.claude[t.conversation] = r.claudeEffort
+	} else {
+		delete(t.state.claude, t.conversation)
+	}
 	if t.state.version != t.version {
 		return
 	}
@@ -254,12 +352,68 @@ func reasoningTurnEndpoint(path string) bool {
 		strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")
 }
 
+// reasoningTarget reads the live policy: saving the setting takes effect on the
+// next request. A Server built without one (zero value) has the feature off.
 func (s *Server) reasoningTarget(r *proxyRequestContext) bool {
-	return s.reasoningAuto.Enabled && containsExact(s.reasoningAuto.BusinessModels, r.originalModel)
+	cfg := s.reasoningAuto.Load()
+	return cfg != nil && cfg.Enabled && containsExact(cfg.BusinessModels, r.originalModel)
 }
 
-func (s *Server) prepareReasoningTurn(ctx context.Context, r *proxyRequestContext, transcript, original []byte, explicit bool) {
+/**
+ * @brief 判断 Responses 的有效推理配置是否使用 Codex Persistent 模式。
+ * @param channels 本次请求可尝试的渠道。
+ * @param logical 请求的逻辑模型名。
+ * @param transcript 应用模型后缀后的完整会话正文，含继承或重放的更新项。
+ * @return 明确携带 persistent 对象，或有效档位为 disabled 且存在支持该模式的 Codex 上游时为 true。
+ * @details 最后一个非空字符串更新覆盖基线；按可尝试目标判断，避免在选定实际渠道前改写 Persistent 请求。
+ */
+func (s *Server) codexPersistentReasoning(channels []*model.Config, logical string, transcript []byte) bool {
+	request := parseJSONBytesNoCopy(transcript)
+	if request.Get("reasoning.experimental.persistent").IsObject() {
+		return true
+	}
+	effort := lastCodexConfigurationUpdateEffort(request)
+	if effort == "" {
+		effort = normalizeThinkingEffort(request.Get("reasoning.effort").Str)
+	}
+	if effort != "disabled" {
+		return false
+	}
+	for _, channel := range channels {
+		channel = s.withOAuthBaseURLOverride(channel)
+		if channel.UsesCursorOAuth() || !slices.ContainsFunc(s.codexResponsesRoutes(channel), func(route codexResponsesRoute) bool {
+			return route.upstream == protocol.Codex
+		}) {
+			continue
+		}
+		for _, row := range s.enumerateModelRows(channel, logical) {
+			actual := s.resolveFinalUpstreamModel(channel, row, string(protocol.Codex))
+			if slices.Contains(modelregistry.LookupCodexModes(actual), "persistent") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+/**
+ * @brief 为一轮业务请求复用上次等级或执行新的动态判断。
+ * @param ctx 请求上下文，取消时停止等待判断。
+ * @param r 当前请求及思考状态。
+ * @param channels 已完成请求协议、权限与客户端指定渠道过滤的候选。
+ * @param transcript 用于判断的完整会话正文。
+ * @param original 仅含本轮输入的原请求正文。
+ * @param explicit 客户端是否通过明确的思考后缀选择等级或预算。
+ */
+func (s *Server) prepareReasoningTurn(ctx context.Context, r *proxyRequestContext, channels []*model.Config, transcript, original []byte, explicit bool) {
 	if !s.reasoningTarget(r) {
+		return
+	}
+	// A model without two known levels has nothing to choose between; the
+	// result could not be written, so the judge is not called at all.
+	levels := s.reasoningDecisionLevels(r.originalModel, channels, r.clientProtocol)
+	if levels == nil {
+		r.reasoning = &reasoningTurn{state: &reasoningState{}, metadata: model.ReasoningDecision{Status: "skipped", Reason: "unknown_model_capability"}}
 		return
 	}
 	if r.clientProtocol == protocol.Codex && responsesCompactionRequested(r.requestPath, original) {
@@ -278,11 +432,42 @@ func (s *Server) prepareReasoningTurn(ctx context.Context, r *proxyRequestContex
 		r.reasoning = &reasoningTurn{state: &reasoningState{}, metadata: model.ReasoningDecision{Status: "skipped", Reason: "guardian"}}
 		return
 	}
+	if r.clientProtocol == protocol.Codex && s.codexPersistentReasoning(channels, r.originalModel, transcript) {
+		r.reasoning = &reasoningTurn{state: &reasoningState{}, metadata: model.ReasoningDecision{
+			Status: "skipped", Reason: "persistent_mode", ClientEffort: r.thinkingEffort,
+		}}
+		return
+	}
+	// Claude Code's background forks replay the session with its parameters to
+	// share the prompt cache. They read the session's level without judging and
+	// neither move it nor count toward its downgrade.
+	if r.clientProtocol == protocol.Anthropic && claudeCodeAuxiliaryRequest(original) {
+		t := &reasoningTurn{state: &reasoningState{}, levels: levels, metadata: model.ReasoningDecision{
+			Status: "skipped", Trigger: "auxiliary", ClientEffort: r.thinkingEffort}}
+		if explicit {
+			t.metadata.Reason = "client_explicit"
+		} else {
+			state := s.reasoningStateFor(r)
+			state.mu.Lock()
+			t.effort = state.effort
+			t.resumeClaudeEffort(state, r.body)
+			state.mu.Unlock()
+			t.metadata.PreviousEffort = t.effort
+			if t.effort != "" {
+				t.metadata.Status = "reused"
+			}
+		}
+		r.reasoning = t
+		return
+	}
 	state := s.reasoningStateFor(r)
 	state.mu.Lock()
 	state.version++
 	t := &reasoningTurn{state: state, version: state.version, effort: state.effort,
-		pending: state.pending, pendingCount: state.pendingCount, toolTurns: state.toolTurns, force: state.force}
+		pending: state.pending, pendingCount: state.pendingCount, toolTurns: state.toolTurns, force: state.force, levels: levels}
+	if r.clientProtocol == protocol.Anthropic {
+		t.resumeClaudeEffort(state, r.body)
+	}
 	state.lastAccess = time.Now()
 	state.mu.Unlock()
 	t.metadata = model.ReasoningDecision{Status: "skipped", ClientEffort: r.thinkingEffort, PreviousEffort: t.effort}
@@ -295,7 +480,11 @@ func (s *Server) prepareReasoningTurn(ctx context.Context, r *proxyRequestContex
 	user, failed := reasoningTurnInput(original, r.clientProtocol)
 	trigger := "first_turn"
 	reuse := false
-	if t.effort != "" && !t.force {
+	if t.claude != nil && !user {
+		// Claude applies a per-turn effort only from the next user input, and a
+		// top-level change mid-loop would rewrite the cached messages.
+		trigger, reuse = "tool_continuation", true
+	} else if t.effort != "" && !t.force {
 		switch {
 		case user:
 			trigger = "user_input"
@@ -322,7 +511,7 @@ func (s *Server) prepareReasoningTurn(ctx context.Context, r *proxyRequestContex
 		t.metadata.Status = "reused"
 		return
 	}
-	result, err := s.executeReasoningDecision(ctx, projection.text, reasoningDecisionLevels(r.originalModel))
+	result, err := s.executeReasoningDecision(ctx, projection.text, levels)
 	// Decision cost belongs to the System One log row, not the business turn.
 	t.metadata.DurationMS = result.duration.Milliseconds()
 	if err != nil {
@@ -330,23 +519,30 @@ func (s *Server) prepareReasoningTurn(ctx context.Context, r *proxyRequestContex
 		return
 	}
 	t.metadata.Confidence = result.confidence
-	if result.confidence != nil && *result.confidence < reasoningMinConfidence {
+	if result.lowConfidence() {
 		t.metadata.SuggestedEffort = result.effort
 		t.fallback("low_confidence")
 		return
 	}
 	// Truncation keeps the original task, latest request and recent tail, so it
 	// remains a usable decision and may count toward a downgrade.
-	t.acceptSuggestion(result.effort)
+	t.acceptSuggestion(result.effort, result.confidence)
+}
+
+/**
+ * @brief 按实际判断模型检查置信度，保留上游原值供日志和降级确认使用
+ * @return 置信度低于模型门槛时为 true，未报告置信度时为 false
+ */
+func (r reasoningCallResult) lowConfidence() bool {
+	if r.confidence == nil || *r.confidence >= reasoningMinConfidence {
+		return false
+	}
+	thresholds, _ := reasoningChoiceCalibration(r.actualModel)
+	return thresholds.minConfidence == 0 || *r.confidence < thresholds.minConfidence
 }
 
 func containsExact(values []string, value string) bool {
-	for _, item := range values {
-		if item == value {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(values, value)
 }
 
 func reasoningDecisionContext(ctx context.Context) context.Context {
@@ -356,35 +552,72 @@ func reasoningDecisionContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, reasoningRequestContextKey{}, (*proxyRequestContext)(nil))
 }
 
-// Usage and cost use the same result keys as other channel tests, so the
-// manual-test log records them instead of a free call.
-func (s *Server) testSystemOneChannel(ctx context.Context, cfg *model.Config, apiKey, modelName, state string) map[string]any {
+/**
+ * @brief 管理测试调用 System One 并返回与普通渠道测试一致的用量和费用字段
+ * @param ctx 管理测试上下文
+ * @param cfg 固定了待测模型行的渠道配置
+ * @param apiKey 待测凭据
+ * @param modelName 待测逻辑模型名
+ * @param state 判断文本
+ * @return 测试结果；失败原因包含在结果字段中
+ */
+func (s *Server) testSystemOneChannel(ctx context.Context, cfg *model.Config, apiKey, modelName, state string) (out map[string]any) {
 	start := time.Now()
-	result, err := s.callSystemOne(ctx, cfg, apiKey, modelName, state, reasoningDefaultLevels)
+	urls := orderChannelAttemptURLs(s.urlSelector, cfg, cfg.GetURLs())
+	if len(urls) == 0 {
+		return map[string]any{"success": false, "error": "reasoning decision URLs unavailable"}
+	}
+	row, _ := s.firstModelRow(cfg, modelName)
+	decision := s.reasoningAuto.Load()
+	result, err := s.callSystemOne(ctx, cfg, apiKey, urls[0].url, row, state, reasoningDefaultLevels, decision.PromptTemplate, decision.CustomPrompt)
+	defer func() {
+		if result.upstreamStatus != 0 && result.upstreamStatus != out["status_code"] {
+			out["upstream_status_code"] = result.upstreamStatus
+		}
+		if result.responseBody != nil {
+			out["raw_response"] = string(result.responseBody)
+		}
+		if result.responseHeader != nil {
+			out["response_headers"] = flattenHeader(result.responseHeader)
+		}
+		if result.debug != nil {
+			out["debug_data"] = result.debug
+		}
+	}()
 	if errors.Is(err, ErrChannelRPMExceeded) {
 		return channelRPMExceededTestResult(start, channelRPMRetryAfter(err))
 	}
 	if errors.Is(err, ErrChannelConcurrencyExceeded) {
 		return channelConcurrencyExceededTestResult(start, err)
 	}
-	result.costUnknown = s.reasoningCostUnknown(cfg, modelName, result)
-	out := map[string]any{"success": err == nil, "status_code": result.status, "duration_ms": result.duration.Milliseconds(),
+	if result.networkFailure {
+		result.status, _, _ = util.ClassifyError(err)
+	}
+	result.costUnknown = s.reasoningCostUnknown(row, result)
+	out = map[string]any{"success": err == nil, "status_code": result.status, "duration_ms": result.duration.Milliseconds(),
 		"effort": result.effort, "cost_unknown": result.costUnknown, "client_protocol": util.ProtocolSystemOne, "upstream_protocol": util.ProtocolSystemOne,
 		"base_url": result.baseURL, "actual_model": result.actualModel}
-	if result.responseBody != nil {
-		out["raw_response"] = string(result.responseBody)
+	if result.configuredDetection != nil {
+		out["api_error"] = map[string]any{"message": result.configuredDetection.Message}
 	}
-	if result.responseHeader != nil {
-		out["response_headers"] = flattenHeader(result.responseHeader)
-	}
-	if result.debug != nil {
-		out["debug_data"] = result.debug
+	if result.reason == "invalid_response" {
+		out["cooldown_action"] = "invalid_response_no_cooldown"
+	} else if result.networkFailure {
+		out["cooldown_action"] = "network_error_no_cooldown"
 	}
 	if result.usage != nil {
-		out["usage"] = map[string]any{"input_tokens": result.usage.InputTokens, "output_tokens": result.usage.OutputTokens}
+		out["usage"] = map[string]any{
+			"input_tokens": result.usage.InputTokens, "output_tokens": result.usage.OutputTokens,
+			"cache_read_input_tokens":     result.usage.CacheReadInputTokens,
+			"cache_creation_input_tokens": result.usage.CacheCreationInputTokens,
+			"cache_5m_input_tokens":       result.usage.Cache5mInputTokens,
+			"cache_1h_input_tokens":       result.usage.Cache1hInputTokens,
+			"cache_30m_input_tokens":      result.usage.Cache30mInputTokens,
+			"cache_12h_input_tokens":      result.usage.Cache12hInputTokens,
+		}
 		if !result.costUnknown {
-			row, _ := s.firstModelRow(cfg, modelName)
-			out["cost_usd"] = computeRequestCostWithPrice(util.ResolveBillingModel(result.actualModel, modelName), "", row.entry.Pricing, result.usage)
+			billingModel := util.ResolveBillingModel(result.actualModel, modelName)
+			out["cost_usd"] = computeRequestCostWithPrice(billingModel, "", util.DecisionModelPrice(billingModel, row.entry.Pricing), result.usage)
 		}
 	}
 	if err != nil {

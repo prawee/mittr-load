@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"ccLoad/internal/config"
 	"ccLoad/internal/model"
 	sqlstore "ccLoad/internal/storage/sql"
 
@@ -134,7 +135,11 @@ func startDockerMySQL(t *testing.T) *mysqlTestEnv {
 	return nil
 }
 
-// cleanupMySQLTables 清理所有表（用于测试前重置）
+/**
+ * @brief 清理隔离测试数据库中的所有业务表与迁移记录
+ * @param t 测试上下文
+ * @param db 仅用于测试的 MySQL 数据库连接
+ */
 func cleanupMySQLTables(t *testing.T, db *sql.DB) {
 	t.Helper()
 
@@ -142,7 +147,7 @@ func cleanupMySQLTables(t *testing.T, db *sql.DB) {
 	_, _ = db.Exec("SET FOREIGN_KEY_CHECKS = 0")
 	defer func() { _, _ = db.Exec("SET FOREIGN_KEY_CHECKS = 1") }()
 
-	tables := []string{"debug_logs", "logs", "web_sessions", "admin_sessions", "system_settings", "auth_tokens", "channel_model_cooldowns", "channel_url_states", "oauth_quota_cost_ledger", "channel_models", "channel_protocol_transforms", "api_keys", "channels", "schema_migrations"}
+	tables := []string{"debug_logs", "logs", "web_sessions", "admin_sessions", "system_settings", "auth_tokens", "channel_model_cooldowns", "channel_url_states", "oauth_quota_cost_ledger", "codex_refresh_journal", "channel_models", "channel_protocol_transforms", "api_keys", "channels", "schema_migrations"}
 	for _, table := range tables {
 		_, _ = db.Exec("DROP TABLE IF EXISTS " + table)
 	}
@@ -153,8 +158,32 @@ func cleanupMySQLTables(t *testing.T, db *sql.DB) {
 // 使用顶层测试函数包裹子测试，确保容器生命周期正确管理
 // ============================================================================
 
+/**
+ * @brief 在条件可用的隔离 MySQL 实例验证迁移与存储契约
+ * @param t 测试上下文
+ */
 func TestMySQL(t *testing.T) {
 	env := setupMySQLEnv(t)
+
+	t.Run("ExtendModelCooldowns", func(t *testing.T) {
+		cleanupMySQLTables(t, env.db)
+		store, err := createMySQLStore(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		assertExtendModelCooldowns(t, store)
+	})
+
+	t.Run("CodexRefreshJournal", func(t *testing.T) {
+		cleanupMySQLTables(t, env.db)
+		store, err := CreateMySQLStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		assertCodexRefreshJournal(t, store)
+	})
 
 	// 子测试共享同一个容器
 	t.Run("SequentialKeyPriorities", func(t *testing.T) {
@@ -170,6 +199,56 @@ func TestMySQL(t *testing.T) {
 		}
 		defer func() { _ = store.Close() }()
 		verifyReasoningDecisionMigrationAndRoundTrip(t, env.db, store, DialectMySQL)
+	})
+
+	t.Run("PrivacyMaskedMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupMySQLTables(t, env.db)
+		store, err := CreateMySQLStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyPrivacyMaskedMigrationAndRoundTrip(t, env.db, store, DialectMySQL)
+	})
+
+	t.Run("AuthTokenPrivacyModeMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupMySQLTables(t, env.db)
+		store, err := createMySQLStore(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyAuthTokenPrivacyModeMigrationAndRoundTrip(t, env.db, store, DialectMySQL)
+	})
+
+	t.Run("UsageEstimateMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupMySQLTables(t, env.db)
+		store, err := CreateMySQLStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyUsageEstimateMigrationAndRoundTrip(t, env.db, store, DialectMySQL)
+	})
+
+	t.Run("CostBreakdownMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupMySQLTables(t, env.db)
+		store, err := CreateMySQLStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyCostBreakdownMigrationAndRoundTrip(t, env.db, store, DialectMySQL)
+	})
+
+	t.Run("OpenAICacheWriteTTLMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupMySQLTables(t, env.db)
+		store, err := CreateMySQLStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyOpenAICacheWriteTTLMigrationAndRoundTrip(t, env.db, store, DialectMySQL)
 	})
 
 	t.Run("FullMigration", func(t *testing.T) {
@@ -410,12 +489,23 @@ func TestMySQL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("第一次迁移失败: %v", err)
 		}
+		key1, err := store1.GetSetting(t.Context(), config.PrivacyPlaceholderKeySettingKey)
+		if err != nil {
+			t.Fatalf("读取占位符密钥失败: %v", err)
+		}
 		_ = store1.Close()
 
 		// 第二次迁移（应该幂等）
 		store2, err := CreateMySQLStoreForTest(env.dsn)
 		if err != nil {
 			t.Fatalf("第二次迁移失败（应幂等）: %v", err)
+		}
+		key2, err := store2.GetSetting(t.Context(), config.PrivacyPlaceholderKeySettingKey)
+		if err != nil {
+			t.Fatalf("读取占位符密钥失败: %v", err)
+		}
+		if key1.Value != key2.Value {
+			t.Fatal("二次迁移更换了占位符密钥")
 		}
 		_ = store2.Close()
 
@@ -432,7 +522,7 @@ func TestMySQL(t *testing.T) {
 		defer func() { _ = store.Close() }()
 
 		// 验证 logs 表的新列存在
-		expectedColumns := []string{"auth_token_id", "client_protocol", "client_ip", "minute_bucket", "cache_read_input_tokens", "actual_model", "response_model", "reasoning_decision", "log_source"}
+		expectedColumns := []string{"auth_token_id", "client_protocol", "client_ip", "minute_bucket", "cache_read_input_tokens", "actual_model", "response_model", "reasoning_decision", "privacy_masked", "log_source"}
 		for _, col := range expectedColumns {
 			var columnName string
 			err := env.db.QueryRow(

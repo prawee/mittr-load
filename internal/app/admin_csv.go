@@ -15,18 +15,20 @@ import (
 	"strings"
 	"time"
 
+	"ccLoad/internal/accioauth"
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/cursorauth"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
+	"ccLoad/internal/qoderauth"
 	"ccLoad/internal/util"
 	"ccLoad/internal/vertexauth"
 	"ccLoad/internal/xaiauth"
 	"ccLoad/internal/zaiauth"
-	"ccLoad/internal/zedauth"
 
 	"github.com/bytedance/sonic"
 	"github.com/gin-gonic/gin"
@@ -43,7 +45,7 @@ func parseChannelIDsQuery(raw string) (map[int64]struct{}, error) {
 		return nil, nil
 	}
 	ids := make(map[int64]struct{})
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -60,9 +62,11 @@ func parseChannelIDsQuery(raw string) (map[int64]struct{}, error) {
 	return ids, nil
 }
 
-// HandleExportChannelsCSV 导出渠道为CSV
-// GET /admin/channels/export
-// ids=1,2,3 只导出指定渠道；省略时按列表筛选条件导出。
+/**
+ * @brief 导出管理员可导入的渠道配置和完整凭据。
+ * @param c 管理请求与响应上下文，ids 可限制范围，省略时按列表条件筛选。
+ * @note 处理 GET /admin/channels/export，响应含私有凭据。
+ */
 func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 	selectedIDs, err := parseChannelIDsQuery(c.Query("ids"))
 	if err != nil {
@@ -75,12 +79,9 @@ func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 		RespondError(c, http.StatusInternalServerError, err)
 		return
 	}
-	cfgs = applyChannelListFilters(
-		cfgs,
-		c,
-		s.loadChannelCooldownSnapshot(c.Request.Context()),
-		time.Now(),
-	)
+	now := time.Now()
+	cooldowns := s.loadChannelCooldownSnapshot(c.Request.Context(), cfgs, now)
+	cfgs = applyChannelListFilters(cfgs, c, cooldowns, now)
 	if selectedIDs != nil {
 		cfgs = filterConfigs(cfgs, func(cfg *model.Config) bool {
 			_, selected := selectedIDs[cfg.ID]
@@ -102,7 +103,7 @@ func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 	writer := csv.NewWriter(buf)
 	defer writer.Flush()
 
-	header := []string{"id", "name", "api_key", "api_key_allowed_models", "api_key_detected_models", "api_key_cost_multipliers", "api_key_priorities", "api_key_model_scope_empty", "api_key_model_scope_auto", "urls", "priority", "rpm_limit", "max_concurrency", "model_entries_json", "protocol_transform_mode", "key_strategy", "enabled", "scheduled_check_enabled", "scheduled_check_model", "cooldown_detection_rules", "retry_other_keys_on_failure", "auth_type", "oauth_credential", "management_daily_checkin_enabled", "management_daily_checkin_time", "websockets", "oauth_quota_passthrough", "scheduled_check_interval_minutes", "scheduled_check_start_time", "same_channel_retries"}
+	header := []string{"id", "name", "api_key", "api_key_allowed_models", "api_key_detected_models", "api_key_cost_multipliers", "api_key_priorities", "api_key_weights", "api_key_model_scope_empty", "api_key_model_scope_auto", "urls", "priority", "rpm_limit", "max_concurrency", "model_entries_json", "protocol_transform_mode", "key_strategy", "enabled", "scheduled_check_enabled", "scheduled_check_model", "cooldown_detection_rules", "retry_other_keys_on_failure", "auth_type", "oauth_credential", "management_daily_checkin_enabled", "management_daily_checkin_time", "websockets", "oauth_quota_passthrough", "scheduled_check_interval_minutes", "scheduled_check_start_time", "same_channel_retries", "weight", "reachability_enabled", "reachability_interval_minutes"}
 	if err := writer.Write(header); err != nil {
 		RespondError(c, http.StatusInternalServerError, err)
 		return
@@ -149,10 +150,17 @@ func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 			return
 		}
 		apiKeyPriorities := make([]int, len(apiKeys))
+		apiKeyWeights := make([]int, len(apiKeys))
 		for i, key := range apiKeys {
 			apiKeyPriorities[i] = key.Priority
+			apiKeyWeights[i] = key.Weight
 		}
 		apiKeyPrioritiesJSON, err := sonic.Marshal(apiKeyPriorities)
+		if err != nil {
+			RespondError(c, http.StatusInternalServerError, err)
+			return
+		}
+		apiKeyWeightsJSON, err := sonic.Marshal(apiKeyWeights)
 		if err != nil {
 			RespondError(c, http.StatusInternalServerError, err)
 			return
@@ -173,7 +181,12 @@ func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 			keyStrategy = apiKeys[0].KeyStrategy
 		}
 
-		modelEntriesJSON, err := json.Marshal(cfg.ModelEntries)
+		modelEntries := cfg.ModelEntries
+		// ZAI 可暂时没有套餐模型，空目录导出为 []；其他渠道沿用原表示。
+		if cfg.UsesZAIOAuth() && modelEntries == nil {
+			modelEntries = []model.ModelEntry{}
+		}
+		modelEntriesJSON, err := json.Marshal(modelEntries)
 		if err != nil {
 			RespondError(c, http.StatusInternalServerError, fmt.Errorf("serialize model entries for channel %d: %w", cfg.ID, err))
 			return
@@ -212,6 +225,7 @@ func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 			string(apiKeyDetectedModelsJSON),
 			string(apiKeyCostMultipliersJSON),
 			string(apiKeyPrioritiesJSON),
+			string(apiKeyWeightsJSON),
 			string(apiKeyModelScopeEmptyJSON),
 			string(apiKeyModelScopeAutoJSON),
 			string(urlsJSON),
@@ -235,6 +249,9 @@ func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 			strconv.Itoa(cfg.ScheduledCheckIntervalMinutes),
 			cfg.ScheduledCheckStartTime,
 			strconv.Itoa(cfg.SameChannelRetries),
+			strconv.Itoa(cfg.Weight),
+			strconv.FormatBool(cfg.ReachabilityEnabled),
+			strconv.Itoa(cfg.ReachabilityIntervalMinutes),
 		}
 		if err := writer.Write(record); err != nil {
 			RespondError(c, http.StatusInternalServerError, err)
@@ -255,8 +272,11 @@ func (s *Server) HandleExportChannelsCSV(c *gin.Context) {
 	c.String(http.StatusOK, buf.String())
 }
 
-// HandleImportChannelsCSV 导入渠道CSV
-// POST /admin/channels/import
+/**
+ * @brief 通过 POST /admin/channels/import 校验并批量导入渠道 CSV。
+ * @param c 包含 file 表单文件的 HTTP 上下文；返回导入统计或验证、存储错误。
+ * @note 成功后失效渠道相关缓存；ZAI JWT 的落库与授权恢复串行发布。
+ */
 func (s *Server) HandleImportChannelsCSV(c *gin.Context) {
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
@@ -318,19 +338,23 @@ func (s *Server) HandleImportChannelsCSV(c *gin.Context) {
 	_, hasAPIKeyModelScopeEmptyColumn := columnIndex["api_key_model_scope_empty"]
 	_, hasAPIKeyModelScopeAutoColumn := columnIndex["api_key_model_scope_auto"]
 	_, hasModelPricingColumn := columnIndex["model_pricing"]
+	_, hasReachabilityEnabled := columnIndex["reachability_enabled"]
+	_, hasReachabilityInterval := columnIndex["reachability_interval_minutes"]
 	existingScheduledCheckByName := make(map[string]bool)
 	existingScheduledCheckModelByName := make(map[string]string)
 	existingSchedulesByName := make(map[string]*model.Config)
 	_, hasInterval := columnIndex["scheduled_check_interval_minutes"]
 	_, hasStart := columnIndex["scheduled_check_start_time"]
 	_, hasSameChannelRetries := columnIndex["same_channel_retries"]
+	_, hasWeightColumn := columnIndex["weight"]
+	_, hasAPIKeyWeightsColumn := columnIndex["api_key_weights"]
 	existingCooldownDetectionRulesByName := make(map[string]*model.CooldownDetectionRules)
 	existingRetryOtherKeysOnFailureByName := make(map[string]bool)
 	existingWebsocketsByName := make(map[string]bool)
 	existingOAuthQuotaPassthroughByName := make(map[string]bool)
 	existingAPIKeysByName := make(map[string][]*model.APIKey)
 	existingModelEntriesByName := make(map[string][]model.ModelEntry)
-	if !hasInterval || !hasStart || !hasSameChannelRetries || !hasScheduledCheckColumn || !hasScheduledCheckModelColumn || !hasCooldownDetectionRulesColumn || !hasRetryOtherKeysOnFailureColumn || !hasWebsocketsColumn || !hasOAuthQuotaPassthroughColumn || !hasAPIKeyAllowedModelsColumn || !hasAPIKeyDetectedModelsColumn || !hasAPIKeyCostMultipliersColumn || !hasAPIKeyPrioritiesColumn || !hasAPIKeyModelScopeEmptyColumn || !hasAPIKeyModelScopeAutoColumn || !hasModelPricingColumn {
+	if !hasInterval || !hasStart || !hasSameChannelRetries || !hasWeightColumn || !hasAPIKeyWeightsColumn || !hasScheduledCheckColumn || !hasScheduledCheckModelColumn || !hasCooldownDetectionRulesColumn || !hasRetryOtherKeysOnFailureColumn || !hasWebsocketsColumn || !hasOAuthQuotaPassthroughColumn || !hasAPIKeyAllowedModelsColumn || !hasAPIKeyDetectedModelsColumn || !hasAPIKeyCostMultipliersColumn || !hasAPIKeyPrioritiesColumn || !hasAPIKeyModelScopeEmptyColumn || !hasAPIKeyModelScopeAutoColumn || !hasModelPricingColumn || !hasReachabilityEnabled || !hasReachabilityInterval {
 		existingConfigs, err := s.store.ListConfigs(c.Request.Context())
 		if err != nil {
 			RespondError(c, http.StatusInternalServerError, err)
@@ -346,7 +370,7 @@ func (s *Server) HandleImportChannelsCSV(c *gin.Context) {
 			existingOAuthQuotaPassthroughByName[cfg.Name] = cfg.OAuthQuotaPassthrough
 			existingModelEntriesByName[cfg.Name] = cfg.ModelEntries
 		}
-		if !hasAPIKeyAllowedModelsColumn || !hasAPIKeyDetectedModelsColumn || !hasAPIKeyCostMultipliersColumn || !hasAPIKeyPrioritiesColumn || !hasAPIKeyModelScopeEmptyColumn || !hasAPIKeyModelScopeAutoColumn {
+		if !hasAPIKeyAllowedModelsColumn || !hasAPIKeyDetectedModelsColumn || !hasAPIKeyCostMultipliersColumn || !hasAPIKeyPrioritiesColumn || !hasAPIKeyWeightsColumn || !hasAPIKeyModelScopeEmptyColumn || !hasAPIKeyModelScopeAutoColumn {
 			allAPIKeys, err := s.store.GetAllAPIKeys(c.Request.Context())
 			if err != nil {
 				RespondError(c, http.StatusInternalServerError, err)
@@ -421,7 +445,7 @@ func (s *Server) HandleImportChannelsCSV(c *gin.Context) {
 			RespondErrorWithData(c, http.StatusBadRequest, err.Error(), summary)
 			return
 		}
-		created, updated, err := s.store.ImportChannelBatch(c.Request.Context(), validChannels)
+		created, updated, err := s.persistCSVImport(c.Request.Context(), validChannels)
 		if err != nil {
 			summary.Errors = append(summary.Errors, fmt.Sprintf("批量导入失败: %v", err))
 			RespondErrorWithData(c, http.StatusInternalServerError, err.Error(), summary)
@@ -439,23 +463,21 @@ func (s *Server) HandleImportChannelsCSV(c *gin.Context) {
 		}
 
 		// 导入会更新渠道URL，立即清理 URLSelector 中失效URL状态，避免旧状态长期残留。
-		if s.urlSelector != nil {
-			seenIDs := make(map[int64]struct{}, len(validChannels))
-			for _, channel := range validChannels {
-				if channel == nil || channel.Config == nil || channel.Config.ID <= 0 {
-					continue
-				}
-				seenIDs[channel.Config.ID] = struct{}{}
+		seenIDs := make(map[int64]struct{}, len(validChannels))
+		for _, channel := range validChannels {
+			if channel == nil || channel.Config == nil || channel.Config.ID <= 0 {
+				continue
 			}
-			for channelID := range seenIDs {
-				cfg, getErr := s.store.GetConfig(c.Request.Context(), channelID)
-				if getErr != nil || cfg == nil {
-					continue
-				}
-				s.urlSelector.PruneChannel(channelID, cfg.GetURLs())
-				// 同步清理数据库中已移除URL的禁用状态记录
-				s.cleanupOrphanedURLStates(c.Request.Context(), channelID, cfg.GetURLs())
+			seenIDs[channel.Config.ID] = struct{}{}
+		}
+		for channelID := range seenIDs {
+			cfg, getErr := s.store.GetConfig(c.Request.Context(), channelID)
+			if getErr != nil || cfg == nil {
+				continue
 			}
+			s.urlSelector.PruneChannel(channelID, cfg.GetURLs())
+			// 同步清理数据库中已移除URL的禁用状态记录
+			s.cleanupOrphanedURLStates(c.Request.Context(), channelID, cfg.GetURLs())
 		}
 		importedIDs := make([]int64, 0, len(validChannels))
 		for _, channel := range validChannels {
@@ -480,6 +502,52 @@ func (s *Server) HandleImportChannelsCSV(c *gin.Context) {
 	}
 
 	RespondJSON(c, http.StatusOK, summary)
+}
+
+/**
+ * @brief 批量落库已验证的 CSV 渠道，ZAI 授权发布与普通登录使用同一写入顺序。
+ * @param ctx 导入上下文。
+ * @param channels 已验证的渠道及凭证，成功时存储会回填渠道 ID。
+ * @return 新建渠道数；失败为零。
+ * @return 更新渠道数；失败为零。
+ * @return ZAI 凭证解析或批量存储失败时返回错误。
+ * @note 仅含 ZAI JWT 的批次占用授权锁；事务失败不发布授权、不清理冷却。
+ */
+func (s *Server) persistCSVImport(ctx context.Context, channels []*model.ChannelWithKeys) (int, int, error) {
+	credentials := make(map[int]*zaiauth.Credential)
+	for i, channel := range channels {
+		if channel == nil || channel.Config == nil || !channel.Config.UsesZAIOAuth() {
+			continue
+		}
+		credential, err := zaiauth.ParseCredential([]byte(channel.Config.OAuthCredential))
+		if err != nil {
+			return 0, 0, err
+		}
+		if credential.JWTToken != "" {
+			credentials[i] = credential
+		}
+	}
+	if len(credentials) > 0 {
+		zaiChannelCreateMu.Lock()
+		defer zaiChannelCreateMu.Unlock()
+	}
+	created, updated, err := s.store.ImportChannelBatch(ctx, channels)
+	if err != nil {
+		return 0, 0, err
+	}
+	// 同名/同 ID 的后续行可覆盖前行，只发布事务最终保留的 JWT，按最终行顺序处理重复账号。
+	lastRows := make(map[int64]int)
+	for i, channel := range channels {
+		if channel != nil && channel.Config != nil {
+			lastRows[channel.Config.ID] = i
+		}
+	}
+	for i, channel := range channels {
+		if credential := credentials[i]; credential != nil && lastRows[channel.Config.ID] == i {
+			s.zaiStart.reauthorize(credential)
+		}
+	}
+	return created, updated, nil
 }
 
 func (s *Server) applyImportedChannelManagementCheckin(ctx context.Context, channel *model.ChannelWithKeys) error {
@@ -526,11 +594,35 @@ func (s *Server) applyImportedChannelManagementCheckin(ctx context.Context, chan
 	}
 }
 
-// parseChannelImportRow 解析单行 CSV 记录为渠道配置。
-// 返回三态：
-//   - skip=true,  errMsg=="": 空行,调用方仅累加 Skipped
-//   - skip=true,  errMsg!="": 解析错误,调用方追加 errors 并 Skipped++
-//   - skip=false, channel!=nil: 解析成功,调用方追加 validChannels
+/**
+ * @brief 解析 CSV 数据行，缺少可选列时保留同名渠道的既有设置。
+ * @param record 当前行的单元格。
+ * @param columnIndex 列名到单元格下标的映射。
+ * @param lineNo 含表头的原始行号。
+ * @param hasScheduledCheckColumn 是否提供定时检测开关。
+ * @param hasScheduledCheckModelColumn 是否提供定时检测模型。
+ * @param hasCooldownDetectionRulesColumn 是否提供冷却分类规则。
+ * @param hasRetryOtherKeysOnFailureColumn 是否提供渠道换 Key 开关。
+ * @param hasWebsocketsColumn 是否提供 WebSocket 开关。
+ * @param hasOAuthQuotaPassthroughColumn 是否提供 OAuth 额度透传开关。
+ * @param hasAPIKeyAllowedModelsColumn 是否提供 Key 模型白名单。
+ * @param hasAPIKeyCostMultipliersColumn 是否提供 Key 成本倍率。
+ * @param hasAPIKeyPrioritiesColumn 是否提供 Key 优先级。
+ * @param hasAPIKeyModelScopeEmptyColumn 是否提供 Key 空模型范围。
+ * @param hasModelPricingColumn 是否提供旧格式模型价格。
+ * @param existingScheduledCheckByName 同名渠道定时检测开关。
+ * @param existingScheduledCheckModelByName 同名渠道定时检测模型。
+ * @param existingCooldownDetectionRulesByName 同名渠道冷却分类规则。
+ * @param existingRetryOtherKeysOnFailureByName 同名渠道换 Key 开关。
+ * @param existingWebsocketsByName 同名渠道 WebSocket 开关。
+ * @param existingOAuthQuotaPassthroughByName 同名渠道 OAuth 额度透传开关。
+ * @param existingAPIKeysByName 同名渠道 Key 配置。
+ * @param existingSchedulesByName 同名渠道的配置快照，用于保留调度与其他缺失设置。
+ * @param existingModelEntriesByName 同名渠道模型条目。
+ * @return 待保存的渠道和 Key，跳过时返回 nil。
+ * @return 解析失败时返回原因，空行或成功时为空。
+ * @return 空行或非法行返回 true。
+ */
 func (s *Server) parseChannelImportRow(
 	record []string,
 	columnIndex map[string]int,
@@ -574,6 +666,7 @@ func (s *Server) parseChannelImportRow(
 	apiKeyDetectedModelsRaw := fetch("api_key_detected_models")
 	apiKeyCostMultipliersRaw := fetch("api_key_cost_multipliers")
 	apiKeyPrioritiesRaw := fetch("api_key_priorities")
+	apiKeyWeightsRaw := fetch("api_key_weights")
 	apiKeyModelScopeEmptyRaw := fetch("api_key_model_scope_empty")
 	apiKeyModelScopeAutoRaw := fetch("api_key_model_scope_auto")
 	rawAuthType := fetch("auth_type")
@@ -612,7 +705,7 @@ func (s *Server) parseChannelImportRow(
 	_, hasModelEntriesJSON := columnIndex["model_entries_json"]
 	if hasModelEntriesJSON && modelEntriesJSONRaw == "" {
 		missing = append(missing, "model_entries_json")
-	} else if !hasModelEntriesJSON && modelsRaw == "" {
+	} else if !hasModelEntriesJSON && modelsRaw == "" && authType != model.AuthTypeZAIOAuth {
 		missing = append(missing, "models")
 	}
 	if len(missing) > 0 {
@@ -685,7 +778,7 @@ func (s *Server) parseChannelImportRow(
 	var models []string
 	if !hasModelEntriesJSON {
 		models = parseImportModels(modelsRaw)
-		if len(models) == 0 {
+		if len(models) == 0 && authType != model.AuthTypeZAIOAuth {
 			return nil, fmt.Sprintf("第%d行模型格式无效", lineNo), true
 		}
 	}
@@ -774,7 +867,45 @@ func (s *Server) parseChannelImportRow(
 			sameChannelRetries = parsed
 		}
 	}
+	weight := 0
+	if existing := existingSchedulesByName[name]; existing != nil {
+		weight = existing.Weight
+	}
+	if _, present := columnIndex["weight"]; present {
+		weight = 0
+		if raw := fetch("weight"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < 0 || parsed > model.MaxRoutingWeight {
+				return nil, fmt.Sprintf("第%d行 weight 必须为 0–%d 的整数: %s", lineNo, model.MaxRoutingWeight, raw), true
+			}
+			weight = parsed
+		}
+	}
 	if err := model.ValidateScheduledCheckSchedule(interval, start); err != nil {
+		return nil, fmt.Sprintf("第%d行: %v", lineNo, err), true
+	}
+	reachabilityEnabled, reachabilityMinutes := false, model.DefaultReachabilityIntervalMinutes
+	if existing := existingSchedulesByName[name]; existing != nil {
+		reachabilityEnabled, reachabilityMinutes = existing.ReachabilityEnabled, existing.ReachabilityIntervalMinutes
+	}
+	if _, present := columnIndex["reachability_enabled"]; present {
+		reachabilityEnabled = false
+		if raw := fetch("reachability_enabled"); raw != "" {
+			var ok bool
+			reachabilityEnabled, ok = parseImportEnabled(raw)
+			if !ok {
+				return nil, fmt.Sprintf("第%d行 reachability_enabled 格式错误: %s", lineNo, raw), true
+			}
+		}
+	}
+	if _, present := columnIndex["reachability_interval_minutes"]; present {
+		var err error
+		reachabilityMinutes, err = strconv.Atoi(fetch("reachability_interval_minutes"))
+		if err != nil {
+			return nil, fmt.Sprintf("第%d行 reachability_interval_minutes 必须为 1–1440 的整数分钟", lineNo), true
+		}
+	}
+	if err := model.ValidateReachabilitySettings(authType, reachabilityEnabled, reachabilityMinutes); err != nil {
 		return nil, fmt.Sprintf("第%d行: %v", lineNo, err), true
 	}
 
@@ -837,15 +968,16 @@ func (s *Server) parseChannelImportRow(
 	} else if hasWebsocketsColumn {
 		websockets = false
 	}
-	if authType == model.AuthTypeZedOAuth {
-		websockets = false
-	}
 
 	// 构建模型条目（合并models和modelRedirects）
 	modelEntries := make([]model.ModelEntry, 0, len(models))
 	if hasModelEntriesJSON {
-		if err := json.Unmarshal([]byte(modelEntriesJSONRaw), &modelEntries); err != nil || len(modelEntries) == 0 {
+		if err := json.Unmarshal([]byte(modelEntriesJSONRaw), &modelEntries); err != nil {
 			return nil, fmt.Sprintf("第%d行 model_entries_json 无效: %v", lineNo, err), true
+		}
+		// null 解码成功但不是模型数组；空数组只允许尚未发放套餐的 ZAI 账号。
+		if modelEntries == nil || (len(modelEntries) == 0 && authType != model.AuthTypeZAIOAuth) {
+			return nil, fmt.Sprintf("第%d行 model_entries_json 必须是非空模型数组", lineNo), true
 		}
 	} else {
 		for _, m := range models {
@@ -904,9 +1036,12 @@ func (s *Server) parseChannelImportRow(
 		ScheduledCheckModel:           scheduledCheckModel,
 		ScheduledCheckIntervalMinutes: interval,
 		ScheduledCheckStartTime:       start,
+		ReachabilityEnabled:           reachabilityEnabled,
+		ReachabilityIntervalMinutes:   reachabilityMinutes,
 		CooldownDetectionRules:        cooldownDetectionRules,
 		RetryOtherKeysOnFailure:       retryOtherKeysOnFailure,
 		SameChannelRetries:            sameChannelRetries,
+		Weight:                        weight,
 	}
 
 	// 解析并构建API Keys
@@ -1022,6 +1157,29 @@ func (s *Server) parseChannelImportRow(
 			apiKeyPriorities[i] = *priority
 		}
 	}
+	apiKeyWeights := make([]int, len(apiKeyList))
+	if _, present := columnIndex["api_key_weights"]; !present {
+		existing := existingAPIKeysByName[name]
+		for i := range apiKeyWeights {
+			if i < len(existing) && existing[i] != nil && existing[i].APIKey == apiKeyList[i] {
+				apiKeyWeights[i] = existing[i].Weight
+			}
+		}
+	} else if apiKeyWeightsRaw != "" {
+		var submittedWeights []*int
+		if err := sonic.Unmarshal([]byte(apiKeyWeightsRaw), &submittedWeights); err != nil {
+			return nil, fmt.Sprintf("第%d行 api_key_weights 无效: %v", lineNo, err), true
+		}
+		if len(submittedWeights) != len(apiKeyList) {
+			return nil, fmt.Sprintf("第%d行 api_key_weights 数量必须与 api_key 一致", lineNo), true
+		}
+		for i, w := range submittedWeights {
+			if w == nil || *w < 0 || *w > model.MaxRoutingWeight {
+				return nil, fmt.Sprintf("第%d行 api_key_weights[%d] 必须为 0–%d 的整数", lineNo, i, model.MaxRoutingWeight), true
+			}
+			apiKeyWeights[i] = *w
+		}
+	}
 	canonicalModels := make(map[string]string, len(modelEntries))
 	for _, entry := range modelEntries {
 		canonicalModels[strings.ToLower(model.RoutingModelName(entry.Model))] = model.RoutingModelName(entry.Model)
@@ -1067,6 +1225,7 @@ func (s *Server) parseChannelImportRow(
 			KeyStrategy:     keyStrategy,
 			CostMultiplier:  apiKeyCostMultipliers[i],
 			Priority:        apiKeyPriorities[i],
+			Weight:          apiKeyWeights[i],
 		}
 	}
 
@@ -1095,8 +1254,34 @@ func exportChannelManagementCheckin(cfg *model.Config) (enabled, checkinTime str
 	return strconv.FormatBool(envelope.Settings.DailyCheckinEnabled), envelope.Settings.DailyCheckinTime, nil
 }
 
+/**
+ * @brief 校验并归一 CSV 导入的提供商私有凭证。
+ * @param authType 渠道认证类型。
+ * @param raw 待解析的私有凭证 JSON 文本。
+ * @return 规范 JSON；校验失败时为空字符串。
+ * @return 不支持的类型、无效凭证或序列化失败时返回错误；成功返回 nil。
+ * @note 仅校验格式并保留凭证内的业务状态；覆盖已有渠道前由公共导入流程验证凭证可用性。
+ */
 func normalizeCSVImportOAuthCredential(authType, raw string) (string, error) {
 	switch authType {
+	case model.AuthTypeLoomySession:
+		credential, err := loomyauth.ParseCredential([]byte(raw))
+		if err != nil {
+			return "", err
+		}
+		return credential.JSON()
+	case model.AuthTypeAccioOAuth:
+		credential, err := accioauth.ParseCredential([]byte(raw))
+		if err != nil {
+			return "", err
+		}
+		return credential.JSON()
+	case model.AuthTypeQoderOAuth:
+		credential, err := qoderauth.ParseCredential([]byte(raw))
+		if err != nil {
+			return "", err
+		}
+		return credential.JSON()
 	case model.AuthTypeCodeBuddyOAuth:
 		credential, err := codebuddyauth.ParseCredential([]byte(raw))
 		if err != nil {
@@ -1135,12 +1320,6 @@ func normalizeCSVImportOAuthCredential(authType, raw string) (string, error) {
 		return credential.JSON()
 	case model.AuthTypeCursorOAuth:
 		credential, err := cursorauth.ParseCredential([]byte(raw))
-		if err != nil {
-			return "", err
-		}
-		return credential.JSON()
-	case model.AuthTypeZedOAuth:
-		credential, err := zedauth.ParseCredential([]byte(raw))
 		if err != nil {
 			return "", err
 		}
@@ -1209,6 +1388,15 @@ func (s *Server) prepareCSVImportOAuthCredentials(
 	return nil
 }
 
+/**
+ * @brief 在 CSV 覆盖渠道前验证导入凭证可用性，避免失效凭证替换现有配置。
+ * @param ctx 导入请求上下文，取消时停止上游校验。
+ * @param existing 已有渠道，提供校验所需的代理策略与原凭证；首次验证 Vertex 时为导入配置。
+ * @param imported 待导入的渠道及已通过格式校验的凭证。
+ * @return 验证或刷新后的凭证 JSON；失败时为空字符串。
+ * @return 凭证无效、上游校验失败、提供商不支持或序列化失败时返回错误；成功返回 nil。
+ * @note 可能请求上游或刷新令牌，但不写本地渠道；调用方须在批量写入事务前完成校验。
+ */
 func (s *Server) validateCSVImportOAuthCredential(
 	ctx context.Context,
 	existing *model.Config,
@@ -1216,6 +1404,54 @@ func (s *Server) validateCSVImportOAuthCredential(
 ) (string, error) {
 	client := s.getClientForChannel(existing)
 	switch imported.GetAuthType() {
+	case model.AuthTypeLoomySession:
+		credential, err := loomyauth.ParseCredential([]byte(imported.OAuthCredential))
+		if err != nil {
+			return "", err
+		}
+		service := s.loomyClient(existing)
+		if _, err := service.FetchModels(ctx, credential.Session); err != nil {
+			return "", err
+		}
+		return credential.JSON()
+	case model.AuthTypeAccioOAuth:
+		credential, err := accioauth.ParseCredential([]byte(imported.OAuthCredential))
+		if err != nil {
+			return "", err
+		}
+		current, err := accioauth.ParseCredential([]byte(existing.OAuthCredential))
+		if err != nil {
+			return "", err
+		}
+		if !accioIdentityMatches(current, credential) {
+			return "", errors.New("accio imported account does not match existing channel")
+		}
+		service := *s.accioService
+		service.Client = client
+		credential, err = validateAccioImport(ctx, &service, credential)
+		if err != nil {
+			return "", err
+		}
+		return credential.JSON()
+	case model.AuthTypeQoderOAuth:
+		credential, err := qoderauth.ParseCredential([]byte(imported.OAuthCredential))
+		if err != nil {
+			return "", err
+		}
+		current, err := qoderauth.ParseCredential([]byte(existing.OAuthCredential))
+		if err != nil {
+			return "", err
+		}
+		if !qoderIdentityMatches(current, credential) {
+			return "", errors.New("qoder imported account does not match existing channel")
+		}
+		service := *s.qoderService
+		service.Client = client
+		credential, err = service.CompleteIdentity(ctx, credential)
+		if err != nil {
+			return "", err
+		}
+		return credential.JSON()
 	case model.AuthTypeCodeBuddyOAuth:
 		credential, err := codebuddyauth.ParseCredential([]byte(imported.OAuthCredential))
 		if err != nil {
@@ -1252,7 +1488,7 @@ func (s *Server) validateCSVImportOAuthCredential(
 			clone.Client = client
 			service = &clone
 		}
-		completed, err := completeImportedCodexCredential(ctx, service, credential)
+		completed, err := completeImportedCodexCredential(ctx, service, credential, s.store)
 		if err != nil {
 			return "", err
 		}
@@ -1335,14 +1571,7 @@ func (s *Server) validateCSVImportOAuthCredential(
 		return credential.JSON()
 
 	case model.AuthTypeZAIOAuth:
-		credential, err := zaiauth.ParseCredential([]byte(imported.OAuthCredential))
-		if err != nil {
-			return "", err
-		}
-		if _, err := requestZAIUsage(ctx, s.zaiUsageService(existing), credential.APIKey); err != nil {
-			return "", err
-		}
-		return credential.JSON()
+		return s.validateImportedZAICredential(ctx, existing, imported.OAuthCredential)
 
 	case model.AuthTypeCursorOAuth:
 		credential, err := cursorauth.ParseCredential([]byte(imported.OAuthCredential))
@@ -1368,22 +1597,6 @@ func (s *Server) validateCSVImportOAuthCredential(
 			if _, probeErr := requestCursorUsage(ctx, service, credential.AccessToken); probeErr != nil {
 				return "", probeErr
 			}
-		}
-		return credential.JSON()
-
-	case model.AuthTypeZedOAuth:
-		credential, err := zedauth.ParseCredential([]byte(imported.OAuthCredential))
-		if err != nil {
-			return "", err
-		}
-		service := zedauth.NewService(s.getClientForChannel(existing))
-		if s.zedService != nil {
-			service.CurrentUserURL = s.zedService.CurrentUserURL
-			service.LLMTokensURL = s.zedService.LLMTokensURL
-			service.ModelsURL = s.zedService.ModelsURL
-		}
-		if _, err := service.FetchUsage(ctx, credential); err != nil {
-			return "", err
 		}
 		return credential.JSON()
 

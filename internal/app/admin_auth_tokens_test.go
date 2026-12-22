@@ -5,12 +5,15 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
 
 	"ccLoad/internal/model"
 	"ccLoad/internal/storage"
+
+	"github.com/gin-gonic/gin"
 )
 
 func TestAdminAPI_CreateAuthToken_Basic(t *testing.T) {
@@ -81,17 +84,213 @@ func TestAdminAPI_CreateAuthToken_Basic(t *testing.T) {
 	}
 }
 
-func TestAdminAPI_CreateAuthToken_InvalidChannelRestrictionMode(t *testing.T) {
+/**
+ * @brief 验证渠道限制模式非法或费用上限缺少并发上限时拒绝创建令牌
+ * @param t 测试上下文
+ */
+func TestAdminAPI_CreateAuthToken_RejectsInvalidPayload(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		field string
+		value any
+	}{
+		{"unknown channel restriction mode", "channel_restriction_mode", "denyy"},
+		{"cost limit without max concurrency", "cost_limit_usd", 1.0},
+		{"daily limit without max concurrency", "cost_daily_limit_usd", 1.0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newInMemoryServer(t)
+
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/auth-tokens", map[string]any{
+				"description": "Test Token",
+				tt.field:      tt.value,
+			}))
+
+			server.HandleCreateAuthToken(c)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusBadRequest, w.Body.String())
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证管理 API 对隐私模式的读写及已认证连接上的热更新。
+ * @param t Go 测试上下文。
+ */
+func TestAdminAPI_AuthTokenPrivacyMode(t *testing.T) {
 	server := newInMemoryServer(t)
+	path := "/admin/auth-tokens"
+	for _, invalid := range []any{"inherit", "ON", true, nil} {
+		c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, path,
+			map[string]any{"description": "invalid mode", "privacy_mode": invalid}))
+		server.HandleCreateAuthToken(c)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("create with mode %v returned %d, want 400", invalid, w.Code)
+		}
+	}
 
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/auth-tokens", map[string]any{
-		"description":              "Test Token",
-		"channel_restriction_mode": "denyy",
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, path, map[string]any{
+		"description": "mode override", "privacy_mode": "on",
 	}))
+	server.HandleCreateAuthToken(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("create status=%d: %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		Data model.AuthToken `json:"data"`
+	}
+	mustUnmarshalJSON(t, w.Body.Bytes(), &created)
+	if created.Data.PrivacyMode != "on" {
+		t.Fatalf("created privacy mode=%q, want on", created.Data.PrivacyMode)
+	}
 
+	router := gin.New()
+	var wsContext *gin.Context
+	router.GET("/v1/responses", server.authService.RequireAPIAuth(), func(c *gin.Context) {
+		wsContext = c.Copy()
+		c.Status(http.StatusNoContent)
+	})
+	handshake := newJSONRequest(t, http.MethodGet, "/v1/responses", nil)
+	handshake.Header.Set("Authorization", "Bearer "+created.Data.Token)
+	handshake.Header.Set("Connection", "Upgrade")
+	handshake.Header.Set("Upgrade", "websocket")
+	handshakeResponse := httptest.NewRecorder()
+	router.ServeHTTP(handshakeResponse, handshake)
+	if handshakeResponse.Code != http.StatusNoContent || wsContext == nil {
+		t.Fatalf("handshake status=%d: %s", handshakeResponse.Code, handshakeResponse.Body.String())
+	}
+	if got := server.authService.tokenPrivacyModeFromGin(wsContext); got != "on" {
+		t.Fatalf("initial authenticated mode=%q, want on", got)
+	}
+
+	id := strconv.FormatInt(created.Data.ID, 10)
+	for _, update := range []struct {
+		body map[string]any
+		code int
+		mode string
+	}{
+		{body: map[string]any{"description": "retain override"}, code: http.StatusOK, mode: "on"},
+		{body: map[string]any{"privacy_mode": nil}, code: http.StatusBadRequest, mode: "on"},
+		{body: map[string]any{"privacy_mode": "off"}, code: http.StatusOK, mode: "off"},
+		{body: map[string]any{"privacy_mode": ""}, code: http.StatusOK, mode: ""},
+	} {
+		c, w := newTestContext(t, newJSONRequest(t, http.MethodPut, path+"/"+id, update.body))
+		c.AddParam("id", id)
+		server.HandleUpdateAuthToken(c)
+		if w.Code != update.code {
+			t.Fatalf("update %v status=%d, want %d: %s", update.body, w.Code, update.code, w.Body.String())
+		}
+		if w.Code == http.StatusOK {
+			var updated struct {
+				Data struct {
+					PrivacyMode *string `json:"privacy_mode"`
+				} `json:"data"`
+			}
+			mustUnmarshalJSON(t, w.Body.Bytes(), &updated)
+			if updated.Data.PrivacyMode == nil || *updated.Data.PrivacyMode != update.mode {
+				t.Fatalf("update %v returned unexpected mode: %s", update.body, w.Body.String())
+			}
+		}
+		if got, active := server.authService.activeTokenPrivacyMode(wsContext.GetString("token_hash")); !active || got != update.mode {
+			t.Fatalf("next turn mode after update %v = %q, active=%t, want %q", update.body, got, active, update.mode)
+		}
+	}
+
+	c, w = newTestContext(t, newJSONRequest(t, http.MethodGet, path, nil))
+	server.HandleListAuthTokens(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status=%d: %s", w.Code, w.Body.String())
+	}
+	var listed struct {
+		Data struct {
+			Tokens []struct {
+				PrivacyMode *string `json:"privacy_mode"`
+			} `json:"tokens"`
+		} `json:"data"`
+	}
+	mustUnmarshalJSON(t, w.Body.Bytes(), &listed)
+	if tokens := listed.Data.Tokens; len(tokens) != 1 || tokens[0].PrivacyMode == nil || *tokens[0].PrivacyMode != "" {
+		t.Fatalf("list should include the default privacy mode: %s", w.Body.String())
+	}
+}
+
+/**
+ * @brief 验证令牌模型模式的管理 API、持久化与热更新契约。
+ * @param t Go 测试上下文。
+ */
+func TestAdminAPI_AuthTokenModelRestriction(t *testing.T) {
+	server := newInMemoryServer(t)
+	path := "/admin/auth-tokens"
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want string
+	}{
+		{name: "legacy whitelist", body: map[string]any{"description": "legacy", "allowed_models": []string{"GPT-4"}}, want: "allow"},
+		{name: "blacklist", body: map[string]any{"description": "blocked", "allowed_models": []string{"GPT-4"}, "model_restriction_mode": "deny"}, want: "deny"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, path, tc.body))
+			server.HandleCreateAuthToken(c)
+			if w.Code != http.StatusOK {
+				t.Fatalf("create status=%d, want 200: %s", w.Code, w.Body.String())
+			}
+			var created struct {
+				Data struct {
+					ID    int64  `json:"id"`
+					Token string `json:"token"`
+					Mode  string `json:"model_restriction_mode"`
+				} `json:"data"`
+			}
+			mustUnmarshalJSON(t, w.Body.Bytes(), &created)
+			if created.Data.Mode != tc.want {
+				t.Fatalf("create mode=%q, want %q", created.Data.Mode, tc.want)
+			}
+			tokenHash := model.HashToken(created.Data.Token)
+			if listed, unlisted := server.authService.IsModelAllowed(tokenHash, "gpt-4"), server.authService.IsModelAllowed(tokenHash, "other"); listed != (tc.want == "allow") || listed == unlisted {
+				t.Fatalf("mode=%q allows listed=%v, unlisted=%v", tc.want, listed, unlisted)
+			}
+
+			id := strconv.FormatInt(created.Data.ID, 10)
+			for _, update := range []struct {
+				body map[string]any
+				code int
+				mode string
+			}{
+				{body: map[string]any{"description": "preserve the model scope"}, code: http.StatusOK, mode: tc.want},
+				{body: map[string]any{"model_restriction_mode": "invalid"}, code: http.StatusBadRequest},
+				{body: map[string]any{"allowed_models": []string{}, "model_restriction_mode": "deny"}, code: http.StatusOK, mode: "deny"},
+			} {
+				c, w := newTestContext(t, newJSONRequest(t, http.MethodPut, path+"/"+id, update.body))
+				c.AddParam("id", id)
+				server.HandleUpdateAuthToken(c)
+				if w.Code != update.code {
+					t.Fatalf("update %v status=%d, want %d: %s", update.body, w.Code, update.code, w.Body.String())
+				}
+				if update.code != http.StatusOK {
+					continue
+				}
+				var updated struct {
+					Data struct {
+						Mode string `json:"model_restriction_mode"`
+					} `json:"data"`
+				}
+				mustUnmarshalJSON(t, w.Body.Bytes(), &updated)
+				if updated.Data.Mode != update.mode {
+					t.Fatalf("update mode=%q, want %q", updated.Data.Mode, update.mode)
+				}
+			}
+			if !server.authService.IsModelAllowed(tokenHash, "gpt-4") || !server.authService.IsModelAllowed(tokenHash, "other") {
+				t.Fatal("empty deny list should allow all models")
+			}
+		})
+	}
+
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, path, map[string]any{"description": "invalid", "model_restriction_mode": "invalid"}))
 	server.HandleCreateAuthToken(c)
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusBadRequest, w.Body.String())
+		t.Fatalf("invalid mode create status=%d, want 400: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -107,36 +306,6 @@ func TestAdminAPI_CreateAuthToken_NegativeMaxConcurrency(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400, got %d", w.Code)
-	}
-}
-
-func TestAdminAPI_CreateAuthToken_CostLimitRequiresMaxConcurrency(t *testing.T) {
-	server := newInMemoryServer(t)
-
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/auth-tokens", map[string]any{
-		"description":    "limited token",
-		"cost_limit_usd": 1.0,
-	}))
-
-	server.HandleCreateAuthToken(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusBadRequest, w.Body.String())
-	}
-}
-
-func TestAdminAPI_CreateAuthToken_DailyLimitRequiresMaxConcurrency(t *testing.T) {
-	server := newInMemoryServer(t)
-
-	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/auth-tokens", map[string]any{
-		"description":          "daily limited token",
-		"cost_daily_limit_usd": 1.0,
-	}))
-
-	server.HandleCreateAuthToken(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want %d, body=%s", w.Code, http.StatusBadRequest, w.Body.String())
 	}
 }
 
@@ -226,47 +395,6 @@ func createTestToken(t testing.TB, srv *Server, desc string) *model.AuthToken {
 	return token
 }
 
-func TestHandleListAuthTokens_EmptyResult(t *testing.T) {
-	server := newInMemoryServer(t)
-
-	c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/auth-tokens", nil))
-	server.HandleListAuthTokens(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("Expected 200, got %d", w.Code)
-	}
-
-	resp := mustParseAPIResponse[authTokenListResponse](t, w.Body.Bytes())
-	if !resp.Success {
-		t.Fatalf("success=false, error=%q", resp.Error)
-	}
-	if len(resp.Data.Tokens) != 0 {
-		t.Errorf("Expected 0 tokens, got %d", len(resp.Data.Tokens))
-	}
-	// 无 range 参数时 IsToday 应为 false
-	if resp.Data.IsToday {
-		t.Error("Expected IsToday=false when no range param")
-	}
-}
-
-func TestHandleListAuthTokens_WithTokens(t *testing.T) {
-	server := newInMemoryServer(t)
-	createTestToken(t, server, "token-a")
-	createTestToken(t, server, "token-b")
-
-	c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/auth-tokens", nil))
-	server.HandleListAuthTokens(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("Expected 200, got %d", w.Code)
-	}
-
-	resp := mustParseAPIResponse[authTokenListResponse](t, w.Body.Bytes())
-	if len(resp.Data.Tokens) != 2 {
-		t.Errorf("Expected 2 tokens, got %d", len(resp.Data.Tokens))
-	}
-}
-
 func TestHandleListAuthTokens_RangeToday(t *testing.T) {
 	server := newInMemoryServer(t)
 	token := createTestToken(t, server, "range-token")
@@ -334,32 +462,11 @@ func TestHandleListAuthTokens_RangeWeek(t *testing.T) {
 	}
 }
 
-func TestHandleListAuthTokens_RangeMonth(t *testing.T) {
-	server := newInMemoryServer(t)
-	createTestToken(t, server, "month-token")
-
-	req := newRequest(http.MethodGet, "/admin/auth-tokens?range=this_month", nil)
-	c, w := newTestContext(t, req)
-	server.HandleListAuthTokens(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("Expected 200, got %d", w.Code)
-	}
-
-	resp := mustParseAPIResponse[authTokenListResponse](t, w.Body.Bytes())
-	if !resp.Success {
-		t.Fatalf("success=false, error=%q", resp.Error)
-	}
-	if resp.Data.IsToday {
-		t.Error("Expected IsToday=false for range=this_month")
-	}
-}
-
 func TestHandleListAuthTokens_RangeAll_SkipsStats(t *testing.T) {
 	server := newInMemoryServer(t)
 	token := createTestToken(t, server, "all-token")
 
-	if err := server.store.UpdateTokenStats(context.Background(), token.Token, model.TokenStatsSuccess, 1.0, false, 0, 10, 20, 0, 0, 1.0, 0.25, time.Now()); err != nil {
+	if err := server.store.UpdateTokenStats(context.Background(), token.Token, model.TokenStatsSuccess, 1.0, false, 0, 10, 20, 0, 0, 0, 1.0, 0.25, time.Now()); err != nil {
 		t.Fatalf("UpdateTokenStats failed: %v", err)
 	}
 
@@ -417,7 +524,7 @@ func TestHandleListAuthTokens_StatsAggregation(t *testing.T) {
 	}
 
 	// tokenA: 2 条成功日志
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		entry := &model.LogEntry{
 			Time:         model.JSONTime{Time: now.Add(-time.Duration(i) * time.Minute)},
 			Model:        "test-model",

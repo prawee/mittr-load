@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"ccLoad/internal/codexauth"
 	"ccLoad/internal/config"
 	"ccLoad/internal/httpwire"
 
@@ -71,6 +72,12 @@ func withChromeUTLS(req *http.Request) *http.Request {
 	return req.WithContext(context.WithValue(req.Context(), chromeUTLSContextKey{}, struct{}{}))
 }
 
+/**
+ * @brief 按上游请求选择 TLS 指纹或标准传输。
+ * @param req 包含传输选择与 OAuth 刷新信息的请求。
+ * @return 上游响应，请求失败时为 nil。
+ * @return 所选传输的错误。
+ */
 func (t *codexUTLSRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if isChromeUTLSRequest(req) {
 		return t.roundTripProtected(req)
@@ -78,7 +85,7 @@ func (t *codexUTLSRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	if isAnthropicNodeUTLSRequest(req) {
 		return t.anthropic.RoundTrip(req)
 	}
-	return t.fallback.RoundTrip(req)
+	return codexauth.RoundTripWithRefreshIsolation(t.fallback, req)
 }
 
 func isChromeUTLSRequest(req *http.Request) bool {
@@ -301,7 +308,7 @@ func dialCodexUTLS(
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("build Codex uTLS ClientHello: %w", err)
 	}
-	return dialCustomUTLS(ctx, rawConn, addr, base, alpn, spec, "codex")
+	return dialCustomUTLSWithSessionCache(ctx, rawConn, addr, base, alpn, spec, "codex", nil)
 }
 
 func dialAnthropicClaudeCodeUTLS(
@@ -325,20 +332,21 @@ func dialAnthropicClaudeCodeUTLS(
 // 只能在这里还原），小写名取自 2.1.283 二进制里的字面量；原生透传的头必须逐个列出，
 // 否则会以 Go 规范写法落到 Content-Length 之后。
 var (
-	anthropicClaudeCodeHeaderOrderTail = []string{
+	anthropicClaudeCodeLowercaseHeaderOrder = []string{
 		"anthropic-beta",
 		"anthropic-dangerous-direct-browser-access",
 		"anthropic-version",
 		"x-anthropic-additional-protection",
 		"x-app",
+		"x-claude-1p-request-class",
 		"x-claude-code-agent-id",
 		"x-claude-code-agent-type",
 		"x-claude-code-compaction",
 		"x-claude-code-context-compacted",
 		"x-claude-code-parent-agent-id",
 		"x-claude-code-prev-tool-durations",
-		"x-claude-code-prompt-id",
-		"x-claude-code-request-class",
+	}
+	anthropicClaudeCodeHeaderOrderTail = []string{
 		"x-claude-remote-container-id",
 		"x-claude-remote-session-id",
 		"x-client-app",
@@ -363,6 +371,10 @@ var (
 		"X-Stainless-Runtime",
 		"X-Stainless-Runtime-Version",
 		"X-Stainless-Timeout",
+	}, anthropicClaudeCodeLowercaseHeaderOrder, []string{
+		"x-claude-code-prompt-id",
+		"x-claude-code-request-class",
+		"x-claude-code-sandy-plover",
 	}, anthropicClaudeCodeHeaderOrderTail)
 	anthropicClaudeCodeCountTokensHeaderOrder = slices.Concat([]string{
 		"Accept",
@@ -377,6 +389,9 @@ var (
 		"X-Stainless-Retry-Count",
 		"X-Stainless-Runtime",
 		"X-Stainless-Runtime-Version",
+	}, anthropicClaudeCodeLowercaseHeaderOrder, []string{
+		"x-claude-code-prompt-id",
+		"x-claude-code-request-class",
 	}, anthropicClaudeCodeHeaderOrderTail)
 )
 
@@ -393,18 +408,6 @@ func anthropicClaudeCodeHeaderOrder(_, requestTarget string) []string {
 		return anthropicClaudeCodeMessagesHeaderOrder
 	}
 	return nil
-}
-
-func dialCustomUTLS(
-	ctx context.Context,
-	rawConn net.Conn,
-	addr string,
-	base *http.Transport,
-	alpn []string,
-	spec utls.ClientHelloSpec,
-	provider string,
-) (net.Conn, error) {
-	return dialCustomUTLSWithSessionCache(ctx, rawConn, addr, base, alpn, spec, provider, nil)
 }
 
 func dialCustomUTLSWithSessionCache(
@@ -465,10 +468,22 @@ func dialCustomUTLSWithSessionCache(
 	return tlsConn, nil
 }
 
-// anthropicClaudeCodeClientHelloSpec mirrors CLIProxyAPI's captured Claude Code
-// 2.1.220 Node/OpenSSL profile. The final PSK extension is paired with the
-// transport's session cache so the first and resumed handshakes have the same
-// extension order as the native client.
+/**
+ * @brief 原生 Claude Code 2.1.351（Bun 1.5.0、BoringSSL）提供的 ML-DSA TLS 1.3 签名算法码点
+ * @details uTLS v1.8.2 未定义具名常量；值取自 IANA TLS SignatureScheme 注册表。
+ */
+const (
+	tlsSignatureSchemeMLDSA44 utls.SignatureScheme = 0x0904 ///< ML-DSA-44
+	tlsSignatureSchemeMLDSA65 utls.SignatureScheme = 0x0905 ///< ML-DSA-65
+	tlsSignatureSchemeMLDSA87 utls.SignatureScheme = 0x0906 ///< ML-DSA-87
+)
+
+/**
+ * @brief 生成 CLIProxyAPI 04727dfc4 记录的 Claude Code 2.1.351 BoringSSL 握手配置。
+ * @return 使用混合 X25519MLKEM768 与经典 X25519 密钥份额的 HTTP/1.1 配置。
+ * @details signature_algorithms 按原生抓包顺序前置 ML-DSA-65/87/44。恢复会话使用末尾的
+ * PSK 扩展，混合份额已超过 BoringSSL 需要填充的长度。
+ */
 func anthropicClaudeCodeClientHelloSpec() utls.ClientHelloSpec {
 	return utls.ClientHelloSpec{
 		CipherSuites: []uint16{
@@ -495,12 +510,15 @@ func anthropicClaudeCodeClientHelloSpec() utls.ClientHelloSpec {
 			&utls.SNIExtension{},
 			&utls.ExtendedMasterSecretExtension{},
 			&utls.RenegotiationInfoExtension{Renegotiation: utls.RenegotiateOnceAsClient},
-			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519, utls.CurveP256, utls.CurveP384}},
+			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519MLKEM768, utls.X25519, utls.CurveP256, utls.CurveP384}},
 			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},
 			&utls.SessionTicketExtension{},
 			&utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
 			&utls.StatusRequestExtension{},
 			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
+				tlsSignatureSchemeMLDSA65,
+				tlsSignatureSchemeMLDSA87,
+				tlsSignatureSchemeMLDSA44,
 				utls.ECDSAWithP256AndSHA256,
 				utls.PSSWithSHA256,
 				utls.PKCS1WithSHA256,
@@ -509,10 +527,12 @@ func anthropicClaudeCodeClientHelloSpec() utls.ClientHelloSpec {
 				utls.PKCS1WithSHA384,
 				utls.PSSWithSHA512,
 				utls.PKCS1WithSHA512,
+				utls.Ed25519,
+				utls.ECDSAWithP521AndSHA512,
 				utls.PKCS1WithSHA1,
 			}},
 			&utls.SCTExtension{},
-			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{{Group: utls.X25519}}},
+			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{{Group: utls.X25519MLKEM768}, {Group: utls.X25519}}},
 			&utls.PSKKeyExchangeModesExtension{Modes: []uint8{uint8(utls.PskModeDHE)}},
 			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13, utls.VersionTLS12}},
 			&utls.UtlsPaddingExtension{GetPaddingLen: utls.BoringPaddingStyle},

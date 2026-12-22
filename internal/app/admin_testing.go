@@ -9,6 +9,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"maps"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -18,20 +19,23 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ccLoad/internal/accioauth"
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/cursorauth"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
 	cliproxysignature "ccLoad/internal/protocol/cliproxy/signature"
+	"ccLoad/internal/protocol/cliproxy/thinking"
+	"ccLoad/internal/qoderauth"
 	"ccLoad/internal/testutil"
 	"ccLoad/internal/util"
 	"ccLoad/internal/xaiauth"
 	"ccLoad/internal/zaiauth"
-	"ccLoad/internal/zedauth"
 
 	"github.com/bytedance/sonic"
 	"github.com/gin-gonic/gin"
@@ -132,7 +136,7 @@ func (s *Server) HandleChannelWebsocketProbe(c *gin.Context) {
 	copyCodexHTTPHeaders(upstreamHeaders, headers)
 	applyHeaderRules(upstreamHeaders, cfg.HeaderRules())
 	probeRequest := &http.Request{Header: upstreamHeaders}
-	injectCodexHeaders(probeRequest, cfg, probe.APIKey, true)
+	injectCodexHeaders(probeRequest, cfg, probe.APIKey, nil, true)
 	prepareCodexWebsocketInputHeaders(upstreamHeaders, headers, cfg.HeaderRules())
 	websocketURL, err := codexWebsocketURL(fullURL)
 	if err != nil {
@@ -172,19 +176,23 @@ func (s *Server) HandleChannelWebsocketProbe(c *gin.Context) {
 	})
 }
 
+/**
+ * @brief 保存单次渠道测试中选定的客户端和上游请求参数，供 HTTP 与流式入口共用。
+ */
 type channelTestRequestPlan struct {
-	clientProtocol    string
-	upstreamProtocol  string
-	upstreamStreaming bool
-	codeBuddyOAuth    bool
-	openCodeFree      bool
-	apiKey            string
-	xaiOAuth          bool
-	xaiConversationID string
-	clientTester      testutil.ChannelTester
-	clientURL         string
-	clientHeaders     http.Header
-	fullURL           string
+	anthropicTranslation anthropicTranslationPolicy ///< 响应回译沿用请求的 Claude 工具与系统项策略。
+	clientProtocol       string
+	upstreamProtocol     string
+	upstreamStreaming    bool
+	codeBuddyOAuth       bool
+	openCodeFree         bool
+	apiKey               string
+	xaiOAuth             bool
+	xaiConversationID    string
+	clientTester         testutil.ChannelTester
+	clientURL            string
+	clientHeaders        http.Header
+	fullURL              string
 	// endpointPath 是下游端点路径，协议族判定一律用它，不能用 fullURL 的完整
 	// 路径——渠道基础 URL 带子路径时两者不等，见 downstreamEndpointPath。
 	endpointPath              string
@@ -195,12 +203,73 @@ type channelTestRequestPlan struct {
 	anthropicOAuthFingerprint *anthropicOAuthFingerprint
 	anthropicMappedSessionID  string
 	anthropicTestBody         []byte
-	zedWire                   *zedWirePlan
+	anthropicThinkingLevel    thinking.ThinkingLevel ///< 合成手动预算的显式等级。
 	openCodeResponses         *openCodeResponsesPlan
 	xaiTools                  *xaiResponsesToolsPlan
 	timeout                   *channelTestTimeout
 	debugCapture              *debugCapture
+	wireRequest               *channelTestWireRequest
 	antigravityOAuth          bool
+}
+
+type channelTestWireRequest struct {
+	url     string
+	headers map[string]string
+	body    []byte
+}
+
+/**
+ * @brief Carries the channel test plan to providers that finalize requests during transport.
+ */
+type channelTestWireContextKey struct{}
+
+// captureAccioWireRequest records the native request after provider identity and
+// body rules have been applied, without changing the logical request used by retries.
+func captureAccioWireRequest(req *http.Request) {
+	plan, _ := req.Context().Value(channelTestWireContextKey{}).(*channelTestRequestPlan)
+	if plan == nil || req.GetBody == nil {
+		return
+	}
+	source, err := req.GetBody()
+	if err != nil {
+		return
+	}
+	defer func() { _ = source.Close() }()
+	body, err := io.ReadAll(source)
+	if err != nil {
+		return
+	}
+	// Accio authenticates in its native JSON body instead of Authorization.
+	body, err = sjson.SetBytes(body, "token", "******")
+	if err != nil {
+		return
+	}
+	headers := req.Header.Clone()
+	if headers.Get("utdid") != "" {
+		headers.Set("utdid", "******")
+	}
+	plan.captureWireRequest(req, headers, body)
+}
+
+/**
+ * @brief Record the finalized provider request in the channel test view and optional debug capture.
+ * @param req Outbound request supplying the actual HTTP method and URL.
+ * @param headers Final outbound headers. The capture masks credentials.
+ * @param body Final outbound body. The caller masks any credentials embedded in JSON.
+ * @note Stores the body in the test view and clones it for debug capture.
+ */
+func (plan *channelTestRequestPlan) captureWireRequest(req *http.Request, headers http.Header, body []byte) {
+	plan.wireRequest = &channelTestWireRequest{
+		url: req.URL.String(), headers: maskSensitiveHeaderMap(flattenHeader(headers)), body: body,
+	}
+	if dc := plan.debugCapture; dc != nil {
+		dc.mu.Lock()
+		dc.reqMethod = req.Method
+		dc.reqURL = req.URL.String()
+		dc.reqHeaders = encodeDebugHeaders(headers)
+		dc.reqBody = cloneDebugBody(body)
+		dc.mu.Unlock()
+	}
 }
 
 // requestedServiceTier 读取本次测试上游请求体声明的计费档位，与代理 requestedServiceTier 同源。
@@ -267,8 +336,12 @@ func newChannelTester(protocolName string) testutil.ChannelTester {
 	}
 }
 
-// validateTestClientProtocol 校验测试请求的客户端协议：决策渠道固定发原生 POST /v1/systemone，
-// 不模拟客户端协议；其余渠道必须声明。
+/**
+ * @brief 决策渠道按实际模型测试原生接口，其他渠道必须指定模拟的客户端协议。
+ * @param cfg 被测渠道。
+ * @param testReq 包含客户端协议的测试请求。
+ * @return 协议不符合渠道要求时返回错误，成功返回 nil。
+ */
 func validateTestClientProtocol(cfg *model.Config, testReq *testutil.TestChannelRequest) error {
 	if cfg.IsSystemOne() {
 		if testReq.ClientProtocol != "" {
@@ -483,8 +556,17 @@ func patchUpstreamTestFields(translatedBody, upstreamBody []byte, upstreamProtoc
 	return result
 }
 
-// requestedModel 是用户在测试表单里写的模型名，可能带思考后缀；testReq.Model 已经被
-// 解析成实际上游模型。后缀改写要落在客户端 body 上，和代理链路保持同一套上游契约。
+/**
+ * @brief 构造管理检测和聊天请求，保留用户思考选项供提供商默认值判断。
+ * @param cfgForBuild 目标渠道配置。
+ * @param apiKey 选定的上游凭据。
+ * @param testReq 已解析实际上游模型的检测参数。
+ * @param requestedModel 用户原始模型名，可能携带显式思考后缀。
+ * @param clientProtocol 客户端协议。
+ * @param upstreamProtocol 上游协议。
+ * @return 包含原始意图和转换正文的请求计划；失败时为空。
+ * @return 模板构建或协议转换失败时返回错误。
+ */
 func (s *Server) buildChannelTestRequestPlan(
 	cfgForBuild *model.Config,
 	apiKey string,
@@ -498,6 +580,28 @@ func (s *Server) buildChannelTestRequestPlan(
 	if err != nil {
 		return nil, err
 	}
+	zaiMessages := cfgForBuild.UsesZAIOAuth() && upstreamProtocol == util.ProtocolAnthropic
+	if zaiMessages {
+		effort := normalizeThinkingEffort(testReq.ThinkingEffort)
+		// 检测模板的 medium 不是用户选择，缺省值应由 ZAI 决定。
+		if effort == "" {
+			switch clientProtocol {
+			case util.ProtocolAnthropic:
+				body = deleteAnthropicOutputEffort(body)
+			case util.ProtocolCodex:
+				body = deleteJSONPath(body, "reasoning.effort")
+			}
+		}
+		// 通用测试器把 none 编码为缺失字段；为跨协议转换保留显式关闭。
+		if effort == "none" {
+			switch clientProtocol {
+			case util.ProtocolOpenAI:
+				body = setJSONRaw(body, "reasoning_effort", `"none"`)
+			case util.ProtocolCodex:
+				body = setJSONRaw(body, "reasoning.effort", `"none"`)
+			}
+		}
+	}
 	// 测试器只保留显式参数；模型默认值复用正式 Anthropic 构造层的目录。
 	if clientProtocol == util.ProtocolAnthropic && !gjson.GetBytes(body, "max_tokens").Exists() {
 		body = setJSONRaw(body, "max_tokens", anthropicClaudeCodeDefaultMaxTokens(testReq.Model))
@@ -506,20 +610,49 @@ func (s *Server) buildChannelTestRequestPlan(
 		!anthropicModelSupportsEffort(testReq.Model) {
 		body = deleteAnthropicOutputEffort(body)
 	}
-	body = applyThinkingSuffixForModel(body, protocol.Protocol(clientProtocol), requestedModel, testReq.Model)
+	body = applyThinkingSuffixForModel(body, protocol.Protocol(clientProtocol), protocol.Protocol(upstreamProtocol), requestedModel, testReq.Model)
+	var anthropicThinkingLevel thinking.ThinkingLevel
+	nativeClaudeTest := clientProtocol == util.ProtocolAnthropic && upstreamProtocol == util.ProtocolAnthropic
+	translatedGeminiTest := clientProtocol == util.ProtocolGemini && upstreamProtocol != util.ProtocolGemini
+	if nativeClaudeTest || translatedGeminiTest {
+		_, suffix, hasSuffix := model.ParseThinkingSuffix(requestedModel)
+		level := suffix.Level
+		if !hasSuffix {
+			level, _ = thinking.ParseLevelSuffix(strings.TrimSpace(testReq.ThinkingEffort))
+			if level == thinking.LevelMax {
+				level = thinking.LevelXHigh // The test option uses max as an alias for xhigh.
+			}
+			if level != "" {
+				choice := thinking.ThinkingConfig{Mode: thinking.ModeLevel, Level: level}
+				if nativeClaudeTest {
+					body = applyAnthropicThinking(body, choice, testReq.Model, protocol.Anthropic)
+				} else {
+					body = applyGeminiThinking(body, choice, testReq.Model, protocol.Protocol(upstreamProtocol))
+				}
+			}
+		}
+		if nativeClaudeTest {
+			anthropicThinkingLevel = level
+		}
+	}
 
 	plan := &channelTestRequestPlan{
-		clientProtocol:   clientProtocol,
-		upstreamProtocol: upstreamProtocol,
-		apiKey:           apiKey,
-		clientTester:     clientTester,
-		clientURL:        fullURL,
-		clientHeaders:    cloneHeaders(headers),
-		fullURL:          fullURL,
-		headers:          headers,
-		requestBody:      body,
-		clientBody:       body,
-		antigravityOAuth: cfgForBuild.UsesAntigravityOAuth(),
+		clientProtocol:         clientProtocol,
+		upstreamProtocol:       upstreamProtocol,
+		apiKey:                 apiKey,
+		clientTester:           clientTester,
+		clientURL:              fullURL,
+		clientHeaders:          cloneHeaders(headers),
+		fullURL:                fullURL,
+		headers:                headers,
+		requestBody:            body,
+		clientBody:             body,
+		antigravityOAuth:       cfgForBuild.UsesAntigravityOAuth(),
+		anthropicThinkingLevel: anthropicThinkingLevel,
+	}
+	if zaiMessages {
+		// 实际出站仍用基名；来源保留后缀，防止 (none)/(0) 被当作缺省重启。
+		plan.clientBody = replaceJSONRequestModel(body, requestedModel)
 	}
 
 	if clientProtocol == upstreamProtocol {
@@ -538,6 +671,7 @@ func (s *Server) buildChannelTestRequestPlan(
 	// 请求选项，必须先写进上游 tester body，否则 Codex 模板默认 medium 会盖掉它。
 	upstreamBody = applyThinkingSuffixForModel(
 		upstreamBody,
+		protocol.Protocol(upstreamProtocol),
 		protocol.Protocol(upstreamProtocol),
 		requestedModel,
 		testReq.Model,
@@ -567,7 +701,9 @@ func (s *Server) buildChannelTestRequestPlan(
 			transformPlan.Streaming,
 		)
 	} else {
-		translatedBody, err = s.protocolRegistry.TranslateRequest(
+		plan.anthropicTranslation = anthropicTranslationFor(cfgForBuild, upstreamURL, transformPlan)
+		translatedBody, err = s.protocolRegistry.TranslateRequestWithContext(
+			plan.anthropicTranslation.apply(context.Background()),
 			transformPlan.ClientProtocol,
 			transformPlan.UpstreamProtocol,
 			transformPlan.RequestModel(),
@@ -579,13 +715,14 @@ func (s *Server) buildChannelTestRequestPlan(
 		return nil, err
 	}
 
+	if transformPlan.UpstreamProtocol == protocol.Anthropic {
+		translatedBody = preserveAnthropicConvertedEffort(translatedBody, transformPlan.TranslatedBody, transformPlan.RequestModel())
+	}
+
 	// 协议转换负责消息和工具的格式变换；上游测试器负责系统提示、请求选项和协议默认值。
-	// Zed 的上游协议名义上是 Codex，实际发出的是 provider_request，Codex 测试模板对任何
-	// Zed provider 都不成立，所以对全部 Zed 渠道跳过——不只 Anthropic。具体到 Anthropic：
-	// 模板的 instructions/reasoning.medium 会变成 Anthropic system + thinking.budget_tokens，
-	// 再和保守的 max_tokens 默认值撞成上游 400。Zed 测试只保留客户端转换结果。
-	if !cfgForBuild.UsesZedOAuth() {
-		translatedBody = patchUpstreamTestFields(translatedBody, upstreamBody, upstreamProtocol)
+	translatedBody = patchUpstreamTestFields(translatedBody, upstreamBody, upstreamProtocol)
+	if transformPlan.UpstreamProtocol == protocol.Anthropic {
+		translatedBody = prepareAnthropicConvertedRequest(translatedBody, transformPlan.RequestModel())
 	}
 
 	plan.fullURL = upstreamURL
@@ -658,6 +795,12 @@ func parseTestStreamResponseBytes(
 	return result
 }
 
+/**
+ * @brief 执行管理检测；体验认证拒绝不触发付费 Key 刷新。
+ * @param c 管理请求及 JSON 响应上下文。
+ * @param requireBaseURL 是否必须指定检测地址；false 时禁止指定地址。
+ * @note 可能发送检测请求、刷新认证、记录日志并应用冷却。
+ */
 func (s *Server) handleChannelTestRequest(c *gin.Context, requireBaseURL bool) {
 	id, err := ParseInt64Param(c, "id")
 	if err != nil {
@@ -700,7 +843,7 @@ func (s *Server) handleChannelTestRequest(c *gin.Context, requireBaseURL bool) {
 		}
 		testReq.BaseURL = normalizedBaseURL
 	}
-	testCfg, selectErr := s.selectChannelTestModel(cfg, &testReq, false)
+	testCfg, selectErr := s.selectChannelTestModel(cfg, &testReq)
 	if selectErr != nil {
 		if strings.TrimSpace(testReq.TargetModel) != "" {
 			RespondErrorMsg(c, http.StatusBadRequest, selectErr.Error())
@@ -741,7 +884,9 @@ func (s *Server) handleChannelTestRequest(c *gin.Context, requireBaseURL bool) {
 		keySelection.keyIndex, keySelection.updatePersistedCooldown,
 	)
 	statusCode, _ := getResultInt(testResult["status_code"])
-	if cfg.UsesOAuth() && statusCode == http.StatusUnauthorized && canRemintOAuthChannelTest(cfg) {
+	trial := cfg.UsesZAIOAuth() && (testReq.ZAI.Trial || isZAITrialModel(testReq.Model))
+	scopedAICode := cfg.UsesAntigravityOAuth() && antigravityauth.IsAICodeURL(getResultString(testResult, "base_url"))
+	if cfg.UsesOAuth() && statusCode == http.StatusUnauthorized && !scopedAICode && canRemintOAuthChannelTest(cfg) && !trial && testResult["response_committed"] != true {
 		refreshedCfg, refreshedSelection, handled, refreshErr := s.prepareRejectedOAuthChannelTestAuth(
 			c.Request.Context(), cfg, oauthCredentialTestAccessToken(cfg, runtimeCfg, keySelection),
 		)
@@ -749,6 +894,9 @@ func (s *Server) handleChannelTestRequest(c *gin.Context, requireBaseURL bool) {
 			refreshErr = errors.New("OAuth credential refresh is unavailable")
 		}
 		if refreshErr != nil {
+			if errors.Is(refreshErr, errZAICredentialSiteChanged) {
+				testResult["cooldown_action"] = "credential_changed_no_cooldown"
+			}
 			message := "刷新 OAuth 凭证失败: " + refreshErr.Error()
 			if original := strings.TrimSpace(getResultString(testResult, "error")); original != "" {
 				message = original + "; " + message
@@ -774,10 +922,16 @@ func (s *Server) handleChannelTestRequest(c *gin.Context, requireBaseURL bool) {
 	RespondJSON(c, http.StatusOK, testResult)
 }
 
-// selectChannelTestModel binds one configured row on a request-private config.
-// Manual tests ignore model cooldown; scheduled checks call this only for enabled groups.
-func (s *Server) selectChannelTestModel(cfg *model.Config, req *testutil.TestChannelRequest, requireEnabled bool) (*model.Config, error) {
-	return s.selectChannelTestModelWithAvailability(cfg, req, requireEnabled, nil)
+/**
+ * @brief 为手动测试选定一行模型配置，并绑定到仅供本次请求使用的渠道配置副本。
+ * @details 手动测试不受模型冷却限制，也允许选中已停用的模型行。
+ * @param cfg 当前渠道配置。
+ * @param req 测试请求，提供待测模型与目标模型。
+ * @return 已绑定所选模型行的渠道配置。
+ * @return 参数为空或没有匹配的模型行时返回错误。
+ */
+func (s *Server) selectChannelTestModel(cfg *model.Config, req *testutil.TestChannelRequest) (*model.Config, error) {
+	return s.selectChannelTestModelWithAvailability(cfg, req, false, nil)
 }
 
 func (s *Server) selectChannelTestModelWithAvailability(cfg *model.Config, req *testutil.TestChannelRequest, requireEnabled bool, rowAvailable func(modelRoutingSelection) bool) (*model.Config, error) {
@@ -879,7 +1033,15 @@ func channelTestActualModel(result map[string]any, fallback string) string {
 	return model.RoutingModelName(fallback)
 }
 
+/**
+ * @brief 判断认证拒绝后是否具备重新签发测试凭证的能力。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @return Loomy 返回 false；Cursor 仅有效 API Key 存在时返回 true；其他配置沿用公共续期流程。
+ */
 func canRemintOAuthChannelTest(cfg *model.Config) bool {
+	if cfg.UsesLoomySession() {
+		return false
+	}
 	if cfg == nil || !cfg.UsesCursorOAuth() {
 		return true
 	}
@@ -904,6 +1066,20 @@ const (
 	oauthCredentialForceRefresh
 )
 
+/**
+ * @brief 为管理端测试加载凭据；点名测试可使用禁用的 Key，持久化 Key 仍须满足模型范围。
+ * @param ctx 凭据加载使用的请求上下文。
+ * @param cfg 本次测试的渠道配置。
+ * @param apiKeys 渠道保存的全部 Key。
+ * @param requestedModel 本次测试请求的模型。
+ * @param requestProtocol 客户端请求协议，用于核对实际上游模型的范围。
+ * @param requestedKeyIndex 点名测试的 Key 索引，nil 表示未指定。
+ * @param requestAPIKey 请求携带的测试凭据，空串表示使用渠道凭据。
+ * @param oauthMode OAuth 渠道加载或刷新凭据的策略。
+ * @return 本次测试使用的运行时渠道配置。
+ * @return 选定的凭据及其冷却、计费归属。
+ * @return 凭据加载失败、找不到指定或可用的 Key，或指定 Key 不允许该模型时返回错误。
+ */
 func (s *Server) prepareChannelTestAuth(
 	ctx context.Context,
 	cfg *model.Config,
@@ -914,7 +1090,6 @@ func (s *Server) prepareChannelTestAuth(
 	requestAPIKey string,
 	oauthMode oauthCredentialLoadMode,
 ) (*model.Config, channelTestKeySelection, error) {
-	cfg = withAntigravityDefaultFallbackURLs(cfg)
 	cfg = s.withOAuthBaseURLOverride(cfg)
 	if runtimeCfg, selection, handled, err := s.prepareOAuthChannelTestAuth(ctx, cfg, oauthMode); handled {
 		return runtimeCfg, selection, err
@@ -923,15 +1098,13 @@ func (s *Server) prepareChannelTestAuth(
 		return nil, channelTestKeySelection{}, errors.New("渠道未配置有效的 API Key")
 	}
 	selected, _ := s.firstModelRow(cfg, requestedModel)
-	if requestAPIKey != "" {
-		if requestedKeyIndex != nil {
-			if persisted, ok := findAPIKeyByIndex(apiKeys, *requestedKeyIndex); ok &&
-				persisted.APIKey == requestAPIKey && !s.keyModelScopeAllowsRow(cfg, persisted, selected,
-				possibleUpstreamProtocols(cfg, protocol.Protocol(util.NormalizeProtocol(requestProtocol)))) {
-				return nil, channelTestKeySelection{}, fmt.Errorf("key #%d 不允许模型 %s", *requestedKeyIndex, requestedModel)
-			}
+	if requestedKeyIndex != nil {
+		if persisted, ok := findAPIKeyByIndex(apiKeys, *requestedKeyIndex); ok &&
+			(requestAPIKey == "" || persisted.APIKey == requestAPIKey) && !s.keyModelScopeAllowsRow(cfg, persisted, selected,
+			possibleUpstreamProtocols(cfg, protocol.Protocol(util.NormalizeProtocol(requestProtocol)))) {
+			return nil, channelTestKeySelection{}, fmt.Errorf("key #%d 不允许模型 %s", *requestedKeyIndex, requestedModel)
 		}
-	} else {
+	} else if requestAPIKey == "" {
 		apiKeys, _ = s.filterAPIKeysForModelRow(cfg, apiKeys, selected, requestProtocol)
 		if len(apiKeys) == 0 {
 			return nil, channelTestKeySelection{}, fmt.Errorf("模型 %s 没有可用的 API Key", requestedModel)
@@ -960,6 +1133,15 @@ func (s *Server) prepareRejectedOAuthChannelTestAuth(
 	)
 }
 
+/**
+ * @brief 为渠道测试装载指定刷新策略下的认证材料。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param mode 凭证装载或强制刷新策略。
+ * @param rejectedAccessToken 上次被拒绝的访问令牌，用于避免覆盖并发刷新结果。
+ * @return 依次返回运行时配置、Key 选择、是否属于 OAuth 处理范围和错误；非 OAuth 返回 nil、默认选择、false、nil。
+ * @note 可读取或刷新凭证；Loomy 仅装载已有 session，禁止以原会话伪造刷新。
+ */
 func (s *Server) prepareOAuthChannelTestAuthForRejectedToken(
 	ctx context.Context,
 	cfg *model.Config,
@@ -975,7 +1157,6 @@ func (s *Server) prepareOAuthChannelTestAuthForRejectedToken(
 	}
 	selection.costMultiplier = cfg.CostMultiplier
 
-	cfg = withAntigravityDefaultFallbackURLs(cfg)
 	cfg = s.withOAuthBaseURLOverride(cfg)
 	switch {
 	case cfg.UsesCodexOAuth():
@@ -1004,6 +1185,43 @@ func (s *Server) prepareOAuthChannelTestAuthForRejectedToken(
 			return runtimeCfg, selection, true, fmt.Errorf("加载 Codex OAuth 凭证失败: %w", err)
 		}
 		return runtimeCfg, selection, true, nil
+	case cfg.UsesLoomySession():
+		credential, err := loomyauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return nil, selection, true, err
+		}
+		selection.requestCredential = credential.Session
+		return cfg.Clone(), selection, true, nil
+	case cfg.UsesAccioOAuth():
+		var credential *accioauth.Credential
+		var err error
+		if mode == oauthCredentialUseCurrent {
+			credential, err = accioauth.ParseCredential([]byte(cfg.OAuthCredential))
+		} else {
+			credential, err = s.accioCredentials.credential(ctx, cfg, mode == oauthCredentialForceRefresh, rejectedAccessToken)
+		}
+		if err != nil {
+			return nil, selection, true, err
+		}
+		runtime := cfg.Clone()
+		runtime.OAuthCredential, _ = credential.JSON()
+		selection.requestCredential = credential.AccessToken
+		return runtime, selection, true, nil
+	case cfg.UsesQoderOAuth():
+		var credential *qoderauth.Credential
+		var err error
+		if mode == oauthCredentialUseCurrent {
+			credential, err = qoderauth.ParseCredential([]byte(cfg.OAuthCredential))
+		} else {
+			credential, err = s.qoderCredentials.credential(ctx, cfg, mode == oauthCredentialForceRefresh, rejectedAccessToken)
+		}
+		if err != nil {
+			return nil, selection, true, err
+		}
+		runtime := cfg.Clone()
+		runtime.OAuthCredential, _ = credential.JSON()
+		selection.requestCredential = credential.AccessToken
+		return runtime, selection, true, nil
 	case cfg.UsesCodeBuddyOAuth():
 		var credential *codebuddyauth.Credential
 		var err error
@@ -1020,6 +1238,9 @@ func (s *Server) prepareOAuthChannelTestAuthForRejectedToken(
 		selection.requestCredential = credential.AccessToken
 		return runtime, selection, true, nil
 	case cfg.UsesAntigravityOAuth():
+		if usesOnlyAICodeURLs(cfg.URLs) {
+			return cfg, selection, true, nil
+		}
 		var credential *antigravityauth.Credential
 		var err error
 		switch mode {
@@ -1039,6 +1260,7 @@ func (s *Server) prepareOAuthChannelTestAuthForRejectedToken(
 		runtimeCfg := cfg.Clone()
 		runtimeCfg.AntigravityAccessToken = credential.AccessToken
 		runtimeCfg.AntigravityProjectID = credential.ProjectID
+		runtimeCfg.OAuthCredential, _ = credential.JSON()
 		if err != nil {
 			return runtimeCfg, selection, true, fmt.Errorf("加载 Antigravity OAuth 凭证失败: %w", err)
 		}
@@ -1104,9 +1326,11 @@ func (s *Server) prepareOAuthChannelTestAuthForRejectedToken(
 			}
 			return nil, selection, true, fmt.Errorf("加载 Z.ai Coding Plan 凭证失败: %w", err)
 		}
-		selection.requestCredential = credential.APIKey
-		runtimeCfg := cfg.Clone()
-		runtimeCfg.ZAIDeviceID = credential.DeviceID
+		runtimeCfg, key, encodeErr := zaiRuntimeConfig(cfg, credential)
+		if encodeErr != nil {
+			return nil, selection, true, fmt.Errorf("加载 Z.ai Coding Plan 凭证失败: %w", encodeErr)
+		}
+		selection.requestCredential = key
 		if err != nil {
 			return runtimeCfg, selection, true, fmt.Errorf("加载 Z.ai Coding Plan 凭证失败: %w", err)
 		}
@@ -1131,28 +1355,6 @@ func (s *Server) prepareOAuthChannelTestAuthForRejectedToken(
 		selection.requestCredential = credential.AccessToken
 		if err != nil {
 			return cfg.Clone(), selection, true, fmt.Errorf("加载 Cursor 凭证失败: %w", err)
-		}
-		return cfg.Clone(), selection, true, nil
-	case cfg.UsesZedOAuth():
-		var credential *zedauth.Credential
-		var err error
-		switch mode {
-		case oauthCredentialUseCurrent:
-			credential, err = zedauth.ParseCredential([]byte(cfg.OAuthCredential))
-		case oauthCredentialForceRefresh:
-			credential, err = s.zedCredentials.credential(ctx, cfg, true)
-		default:
-			credential, err = s.zedCredentials.credential(ctx, cfg, false)
-		}
-		if credential == nil {
-			if err == nil {
-				err = errors.New("zed credential is unavailable")
-			}
-			return nil, selection, true, fmt.Errorf("加载 Zed 凭证失败: %w", err)
-		}
-		selection.requestCredential = credential.AccessToken
-		if err != nil {
-			return cfg.Clone(), selection, true, fmt.Errorf("加载 Zed 凭证失败: %w", err)
 		}
 		return cfg.Clone(), selection, true, nil
 	case cfg.UsesVertexOAuth():
@@ -1254,20 +1456,35 @@ func (s *Server) executeChannelTestWithCooldown(ctx context.Context, cfg *model.
 	return s.applyChannelTestResultCooldown(ctx, cfg, keyIndex, testReq, updatePersistedCooldown, result)
 }
 
+/**
+ * @brief 根据测试结果更新冷却状态并反馈实际执行的处理动作。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param keyIndex 测试使用的 Key 索引；无独立 Key 时使用 NoKeyIndex。
+ * @param testReq 包含测试模型与请求选项的输入。
+ * @param updatePersistedCooldown 是否允许本次测试修改持久化冷却状态。
+ * @param result 测试结果映射，将被原地修改。
+ * @return 返回原地补充 cooldown_action 等字段的结果映射。
+ * @note 允许持久化时写入冷却或认证失效状态；Loomy 仅按本次 CAS 结果报告禁用，重读只用于识别凭证变化。
+ */
 func (s *Server) applyChannelTestResultCooldown(ctx context.Context, cfg *model.Config, keyIndex int, testReq *testutil.TestChannelRequest, updatePersistedCooldown bool, result map[string]any) map[string]any {
 	actualModel := channelTestActualModel(result, testReq.Model)
+	if cfg.UsesZAIOAuth() && (testReq.ZAI.Trial || isZAITrialModel(actualModel) || testReq.ZAI.LocalPlanError) {
+		return s.applyZAIChannelTestCooldown(ctx, cfg, keyIndex, testReq, updatePersistedCooldown, result, actualModel)
+	}
 	if success, ok := result["success"].(bool); ok && success {
 		if updatePersistedCooldown {
+			recoveredAt := time.Now()
 			if keyIndex != cooldown.NoKeyIndex {
-				if err := s.store.ResetKeyCooldown(ctx, cfg.ID, keyIndex); err != nil {
+				if err := s.cooldownManager.ClearKeyCooldown(ctx, cfg.ID, keyIndex, recoveredAt); err != nil {
 					log.Printf("[WARN] 清除Key #%d冷却状态失败: %v", keyIndex, err)
 				}
 			}
-			if err := s.store.ResetChannelCooldown(ctx, cfg.ID); err != nil {
+			if err := s.cooldownManager.ClearChannelCooldown(ctx, cfg.ID, recoveredAt); err != nil {
 				log.Printf("[WARN] 清除渠道冷却状态失败: %v", err)
 			}
 			if actualModel != "" {
-				if err := s.store.ResetModelCooldown(ctx, cfg.ID, actualModel); err != nil {
+				if err := s.cooldownManager.ClearModelCooldown(ctx, cfg.ID, actualModel, recoveredAt); err != nil {
 					log.Printf("[WARN] 清除模型 %s 冷却状态失败: %v", actualModel, err)
 				}
 			}
@@ -1299,10 +1516,42 @@ func (s *Server) applyChannelTestResultCooldown(ctx context.Context, cfg *model.
 	}
 
 	statusCode, errorBody, headers := buildTestFailureClassificationInput(result)
+	statusCode = channelTestCooldownStatus(cfg, statusCode, errorBody)
+	if cfg.UsesLoomySession() && statusCode == http.StatusUnauthorized {
+		result["cooldown_action"] = "unknown_action"
+		// 最终禁用状态可能来自管理员或并发请求，只有本次 CAS 成功才能认领动作。
+		if s.handleLoomyRejection(ctx, cfg, loomyauth.ErrSessionExpired) {
+			result["cooldown_action"] = "channel_disabled"
+		} else if current, err := s.store.GetConfig(ctx, cfg.ID); err == nil && current != nil {
+			if current.GetAuthType() != cfg.GetAuthType() ||
+				!sameOAuthCredentialMaterial(cfg.GetAuthType(), current.OAuthCredential, cfg.OAuthCredential) {
+				result["cooldown_action"] = "credential_changed_no_cooldown"
+			}
+		}
+		return result
+	}
 	input := httpErrorInputFromParts(cfg.ID, keyIndex, statusCode, errorBody, headers)
 	if upstreamStatusCode, ok := getResultInt(result["status_code"]); ok {
 		input.UpstreamStatusCode = upstreamStatusCode
 		input.ModelScoped = isAntigravityModelNotFound(cfg, upstreamStatusCode)
+		if cfg.UsesCursorOAuth() && upstreamStatusCode == http.StatusTooManyRequests {
+			input.ModelScoped = true
+			input.ModelCooldownUntil, _ = util.ParseRetryAfter(headers, time.Now())
+		}
+	}
+	if upstreamStatusCode, ok := getResultInt(result["upstream_status_code"]); ok {
+		input.UpstreamStatusCode = upstreamStatusCode
+	}
+	input.SSEError = input.UpstreamStatusCode >= 200 && input.UpstreamStatusCode < 300
+	if cfg.UsesAntigravityOAuth() && isAntigravityPermissionReason(statusCode, errorBody, "VALIDATION_REQUIRED") {
+		result["cooldown_action"] = "unknown_action"
+		if s.applyAntigravityValidationCooldown(ctx, cfg, input) {
+			result["cooldown_action"] = "channel_cooldown_applied"
+		} else if current, err := s.store.GetConfig(ctx, cfg.ID); errors.Is(err, model.ErrChannelNotFound) ||
+			err == nil && (!current.UsesAntigravityOAuth() || !sameAntigravityRefreshToken(current.OAuthCredential, cfg.OAuthCredential)) {
+			result["cooldown_action"] = "credential_changed_no_cooldown"
+		}
+		return result
 	}
 	action := s.applyCooldownDecision(
 		ctx,
@@ -1317,7 +1566,7 @@ func (s *Server) applyChannelTestResultCooldown(ctx context.Context, cfg *model.
 		result["cooldown_action"] = "model_cooldown_applied"
 	case cooldown.ActionRetryChannel:
 		result["cooldown_action"] = "channel_cooldown_applied"
-	case cooldown.ActionReturnClient:
+	case cooldown.ActionReturnClient, cooldown.ActionSkipChannel:
 		result["cooldown_action"] = "client_error_no_cooldown"
 	default:
 		result["cooldown_action"] = "unknown_action"
@@ -1389,6 +1638,17 @@ func (s *Server) testChannelAPI(reqCtx context.Context, cfg *model.Config, apiKe
 	return s.testChannelAPIWithCooldownTarget(reqCtx, cfg, apiKey, testReq, cooldown.NoKeyIndex, false)
 }
 
+/**
+ * @brief 在候选协议和 URL 上执行检测，固定体验端点的失败不重试付费 URL。
+ * @param reqCtx 检测上下文，取消时中止请求。
+ * @param cfg 待检测的渠道配置。
+ * @param apiKey 本次请求使用的认证材料。
+ * @param testReq 检测参数，会更新实际套餐标记。
+ * @param keyIndex 持久化 Key 序号；cooldown.NoKeyIndex 表示没有目标。
+ * @param updatePersistedCooldown 是否允许写入持久化冷却。
+ * @return 结构化的成功或失败检测结果。
+ * @note 按候选协议和 URL 发送请求；允许持久化时可更新冷却。
+ */
 func (s *Server) testChannelAPIWithCooldownTarget(
 	reqCtx context.Context,
 	cfg *model.Config,
@@ -1467,10 +1727,12 @@ func (s *Server) testChannelAPIWithCooldownTarget(
 			upstreamProtocols = resolveConfiguredURLUpstreamProtocols(cfg, configuredURL, clientProtocol)
 		}
 		if len(upstreamProtocols) == 0 {
-			lastResult = map[string]any{
-				"success":  false,
-				"error":    fmt.Sprintf("URL 不支持当前协议 %s", clientProtocol),
-				"base_url": entry.url,
+			if lastResult == nil {
+				lastResult = map[string]any{
+					"success":  false,
+					"error":    fmt.Sprintf("URL 不支持当前协议 %s", clientProtocol),
+					"base_url": entry.url,
+				}
 			}
 			continue
 		}
@@ -1493,7 +1755,7 @@ func (s *Server) testChannelAPIWithCooldownTarget(
 				}
 				return lastResult
 			}
-			if !isChannelTestProtocolEndpointMissing(cfg, lastResult) {
+			if (cfg.UsesZAIOAuth() && testReq.ZAI.Trial) || !isChannelTestProtocolEndpointMissing(cfg, lastResult) {
 				break
 			}
 			capabilityExhausted = protocolIdx == len(upstreamProtocols)-1
@@ -1517,11 +1779,14 @@ func (s *Server) testChannelAPIWithCooldownTarget(
 		if !hasNextURL {
 			break
 		}
+		if cfg.UsesZAIOAuth() && testReq.ZAI.Trial {
+			// 体验使用固定端点，换配置 URL 或协议仍会重复相同请求。
+			return lastResult
+		}
 		if capabilityExhausted && (testReq.UseURLProtocol || cfg.GetProtocolTransformMode() != model.ProtocolTransformModeUpstream) {
 			continue
 		}
-
-		continueFallback, shouldCooldown := shouldFallbackToNextURL(lastResult)
+		continueFallback, shouldCooldown := shouldFallbackToNextURL(cfg, lastResult)
 		if shouldCooldown && selector != nil {
 			selector.CooldownURL(cfg.ID, entry.url)
 		}
@@ -1536,6 +1801,14 @@ func (s *Server) testChannelAPIWithCooldownTarget(
 	return map[string]any{"success": false, "error": "渠道测试失败: 未找到可用URL"}
 }
 
+/**
+ * @brief 通过 SDK 执行 Cursor 渠道测试，展示客户端响应并按真实用量计费。
+ * @param reqCtx 当前测试请求上下文。
+ * @param cfg 测试渠道及凭证快照。
+ * @param apiKey 构造客户端请求所需的凭证。
+ * @param testReq 已绑定渠道模型价格的测试请求。
+ * @return 测试结果，usage 保存真实用量，usage_estimate 仅用于展示。
+ */
 func (s *Server) testCursorOAuthChannel(
 	reqCtx context.Context,
 	cfg *model.Config,
@@ -1594,7 +1867,7 @@ func (s *Server) testCursorOAuthChannel(
 	if err != nil {
 		return fail(0, "构造测试请求失败: "+err.Error(), true)
 	}
-	body = applyThinkingSuffixForModel(body, protocol.Protocol(clientProtocol), requestedModel, attemptReq.Model)
+	body = applyThinkingSuffixForModel(body, protocol.Protocol(clientProtocol), protocol.OpenAI, requestedModel, attemptReq.Model)
 	result["upstream_request_body"] = string(body)
 
 	credential, err := cursorauth.ParseCredential([]byte(cfg.OAuthCredential))
@@ -1611,12 +1884,13 @@ func (s *Server) testCursorOAuthChannel(
 
 	rec := httptest.NewRecorder()
 	proxyReq := &proxyRequestContext{
-		originalModel:  attemptReq.Model,
-		clientProtocol: protocol.Protocol(clientProtocol),
-		requestPath:    requestPath,
-		body:           body,
-		isStreaming:    testReq.Stream,
-		skipProxyLog:   true,
+		originalModel:       attemptReq.Model,
+		clientProtocol:      protocol.Protocol(clientProtocol),
+		requestPath:         requestPath,
+		body:                body,
+		isStreaming:         testReq.Stream,
+		skipProxyLog:        true,
+		deferCursorCooldown: true,
 	}
 	proxyRes, err := s.forwardCursorAgent(reqCtx, cfg, credential, proxyReq, rec)
 	if proxyReq.debugData != nil {
@@ -1628,41 +1902,37 @@ func (s *Server) testCursorOAuthChannel(
 	if proxyRes == nil {
 		return fail(http.StatusBadGateway, "Cursor SDK Bridge 未返回结果", false)
 	}
+	defer populateCursorTestUsageAndCost(
+		result, &attemptReq, requestBodyServiceTier(protocol.Protocol(clientProtocol), body), proxyRes.forwarded,
+	)
 	status := proxyRes.status
 	bodyBytes := proxyRes.body
 	if rec.Body.Len() > 0 {
 		bodyBytes = rec.Body.Bytes()
-		if rec.Code > 0 {
-			status = rec.Code
-		}
 	}
 	result["status_code"] = status
 	result["duration_ms"] = time.Since(start).Milliseconds()
-	if proxyRes.nextAction == cooldown.ActionReturnClient && !proxyRes.succeeded {
+	if proxyRes.protocolCapabilityMissing {
+		result["cooldown_action"] = "protocol_capability_missing_no_cooldown"
+	} else if status != http.StatusTooManyRequests && (proxyRes.nextAction == cooldown.ActionSkipChannel ||
+		(proxyRes.nextAction == cooldown.ActionReturnClient && (!proxyRes.succeeded || status == http.StatusBadRequest))) {
 		result["cooldown_action"] = "client_error_no_cooldown"
+	}
+	if hint := proxyRes.header.Get("Retry-After"); hint != "" {
+		result["response_headers"] = flattenHeader(proxyRes.header)
 	}
 
 	if proxyRes.succeeded && status >= 200 && status < 300 {
 		result["success"] = true
 		result["message"] = "API测试成功"
 		if testReq.Stream {
-			usageParser := newSSEUsageParser(clientProtocol)
-			_ = usageParser.Feed(bodyBytes)
-			populateTestNormalizedUsageAndCost(
-				result,
-				&attemptReq,
-				requestBodyServiceTier(protocol.Protocol(clientProtocol), body),
-				usageParser,
-			)
 			result["response_text"] = string(proxyRes.body)
 			result["raw_response"] = rec.Body.String()
 			result["upstream_response_body"] = rec.Body.String()
 			return result
 		}
 		parsed := clientTester.Parse(status, bodyBytes)
-		for k, v := range parsed {
-			result[k] = v
-		}
+		maps.Copy(result, parsed)
 		if _, ok := result["api_response"]; !ok {
 			result["success"] = false
 			result["error"] = summarizeUnexpectedTestResponse("application/json", bodyBytes)
@@ -1673,14 +1943,6 @@ func (s *Server) testCursorOAuthChannel(
 			result["upstream_response_body"] = string(bodyBytes)
 			return result
 		}
-		usageParser := newJSONUsageParser(clientProtocol)
-		_ = usageParser.Feed(bodyBytes)
-		populateTestNormalizedUsageAndCost(
-			result,
-			&attemptReq,
-			requestBodyServiceTier(protocol.Protocol(clientProtocol), body),
-			usageParser,
-		)
 		result["success"] = true
 		result["message"] = "API测试成功"
 		result["upstream_response_body"] = string(bodyBytes)
@@ -1689,8 +1951,12 @@ func (s *Server) testCursorOAuthChannel(
 
 	result["success"] = false
 	result["upstream_response_body"] = string(bodyBytes)
+	if rec.Body.Len() > 0 && testReq.Stream {
+		result["response_committed"] = true
+		result["raw_response"] = rec.Body.String()
+	}
 	var apiError map[string]any
-	if unmarshalErr := sonic.Unmarshal(bodyBytes, &apiError); unmarshalErr == nil {
+	if unmarshalErr := sonic.Unmarshal(proxyRes.body, &apiError); unmarshalErr == nil {
 		if errorMsg := extractTestAPIErrorMessage(apiError); errorMsg != "" {
 			result["error"] = errorMsg
 			result["api_error"] = apiError
@@ -1706,6 +1972,18 @@ func (s *Server) testCursorOAuthChannel(
 	return result
 }
 
+/**
+ * @brief 发送一次指定协议的检测，并将实际套餐身份回传外层重试与冷却流程。
+ * @param reqCtx 检测上下文，取消时中止请求。
+ * @param cfg 待检测的渠道配置。
+ * @param apiKey 本次请求使用的认证材料。
+ * @param testReq 检测参数，会回传实际套餐、wire 模型及本地拒绝标记。
+ * @param clientProtocol 检测输入协议。
+ * @param upstreamProtocol 本次上游协议。
+ * @param selectedURL 已选定的上游地址。
+ * @return 含状态、协议与实际模型的成功或失败检测结果。
+ * @note 负责清理超时、响应体及请求容量。
+ */
 func (s *Server) testChannelAPIWithURLForProtocol(
 	reqCtx context.Context,
 	cfg *model.Config,
@@ -1715,6 +1993,8 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 ) (result map[string]any) {
 	requestedModel := testReq.Model
 	attemptReq := *testReq
+	callerReq := testReq
+	attemptReq.ZAI = testutil.ZAITestOutcome{}
 	selected, _ := s.firstModelRow(cfg, requestedModel)
 	attemptReq.Model = s.resolveFinalUpstreamModel(cfg, selected, upstreamProtocol)
 	if attemptReq.Model != requestedModel {
@@ -1722,13 +2002,14 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 	}
 	testReq = &attemptReq
 	defer func() {
+		callerReq.ZAI = attemptReq.ZAI
 		if result == nil {
 			return
 		}
 		result["client_protocol"] = clientProtocol
 		result["upstream_protocol"] = upstreamProtocol
 		result["actual_model"] = attemptReq.Model
-		markOpenCodeProtocolCapabilityMissing(cfg, selectedURL, result)
+		markChannelTestProtocolCapabilityMissing(cfg, selectedURL, result)
 	}()
 
 	start := time.Now()
@@ -1745,11 +2026,17 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 		cfgForBuild, requestPlan, err = s.buildTestUpstreamRequestPlan(
 			reqCtx, cfg, apiKey, testReq, requestedModel, clientProtocol, upstreamProtocol, selectedURL,
 		)
-		if err == nil {
+		// ZAI 先检查套餐资格，再在实际发送边界等待容量。
+		if err == nil && !cfg.UsesZAIOAuth() {
 			capacityRelease, err = s.waitForUpstreamRequest(reqCtx, cfg)
 		}
 		if err == nil {
-			req, cancel, err = s.newTestUpstreamRequest(reqCtx, cfgForBuild, testReq, requestPlan)
+			if cfg.UsesZAIOAuth() {
+				req, err = s.buildTestUpstreamHTTPRequest(reqCtx, cfgForBuild, testReq, requestPlan)
+				cancel = func() {}
+			} else {
+				req, cancel, err = s.newTestUpstreamRequest(reqCtx, cfgForBuild, testReq, requestPlan)
+			}
 		}
 		if err != nil && capacityRelease != nil {
 			capacityRelease()
@@ -1770,9 +2057,9 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 		}
 		return result
 	}
-	defer cancel()
+	defer func() { cancel() }()
 	ctx := req.Context()
-	useNativeCodexWebsocket := cfg.Websockets && !requestPlan.xaiOAuth && !cfg.UsesZedOAuth() && testReq.Stream &&
+	useNativeCodexWebsocket := cfg.Websockets && !requestPlan.xaiOAuth && testReq.Stream &&
 		clientProtocol == string(protocol.Codex) && requestPlan.upstreamProtocol == string(protocol.Codex)
 	if useNativeCodexWebsocket {
 		prepareCodexWebsocketInputHeaders(req.Header, requestPlan.upstreamHeaders, cfg.HeaderRules())
@@ -1828,9 +2115,12 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 		resp, err = s.doChannelTestCodexWebsocket(ctx, cfg, websocketSession, req, requestPlan.requestBody, capacityRelease)
 	} else if capacityRelease != nil {
 		resp, err = s.doReservedUpstreamRequest(cfg, req, capacityRelease, nil)
+	} else if testReq.WaitForCapacity {
+		resp, cancel, err = s.sendZAIChannelTest(reqCtx, cfg, testReq, requestPlan, req, cancel)
 	} else {
 		resp, err = s.doUpstreamRequest(cfg, req)
 	}
+	s.syncZAIChannelTestRequest(cfg, requestPlan, req, resp, testReq, err)
 	if err != nil {
 		if errors.Is(err, ErrChannelRPMExceeded) {
 			result := channelRPMExceededTestResult(start, channelRPMRetryAfter(err))
@@ -1857,20 +2147,12 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 			result["status_code"] = statusCode
 		}
 		result["is_streaming"] = testReq.Stream
+		annotateZAITrialTestError(result, testReq, err)
 		return attachTestDebugData(requestPlan, nil, result)
 	}
 	s.persistDetectionCodexPassiveUsage(ctx, cfg, resp, gjson.GetBytes(requestPlan.requestBody, "model").String())
 	s.persistDetectionAnthropicPassiveUsage(ctx, cfg, resp)
 	defer func() { _ = resp.Body.Close() }()
-	if cfg.UsesZedOAuth() {
-		if zedErr := prepareZedResponsesResponse(resp, requestPlan.zedWire, s.protocolRegistry); zedErr != nil {
-			return attachTestDebugData(requestPlan, resp, map[string]any{
-				"success": false, "error": "解包 Zed 测试响应失败: " + zedErr.Error(),
-				"duration_ms": time.Since(start).Milliseconds(), "status_code": resp.StatusCode,
-				"is_streaming": testReq.Stream,
-			})
-		}
-	}
 	if isAnthropicClaudeCodeMessagesRequest(cfg, protocol.Protocol(requestPlan.upstreamProtocol), requestPlan.endpointPath) {
 		if decodeErr := decodeAnthropicResponse(resp); decodeErr != nil {
 			return attachTestDebugData(requestPlan, resp, map[string]any{
@@ -1969,6 +2251,36 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 	}
 
 	if isEventStream {
+		if cfg.UsesAccioOAuth() && !testReq.Stream {
+			var rawUpstream bytes.Buffer
+			body, parser, collectErr := collectChatCompletion(ctx, io.TeeReader(resp.Body, &rawUpstream), func(parser *sseUsageParser) {
+				if testStreamParserHasFirstContent(parser) {
+					markTestFirstStreamContent(requestPlan, result, start)
+				}
+			}, nil, "Accio")
+			if collectErr != nil {
+				result["duration_ms"] = time.Since(start).Milliseconds()
+				result["upstream_response_body"] = rawUpstream.String()
+				if len(parser.GetLastError()) > 0 {
+					return attachTestDebugData(requestPlan, resp, parseTestStreamResponseBytes(rawUpstream.Bytes(), requestPlan.upstreamProtocol, resp.StatusCode, result, testReq, requestPlan.requestedServiceTier()))
+				}
+				result["success"], result["error"] = false, collectErr.Error()
+				return attachTestDebugData(requestPlan, resp, result)
+			}
+			return attachTestDebugData(requestPlan, resp, s.parseTestNonStreamResponse(ctx, requestPlan, testReq, resp, "application/json", start, body, result))
+		}
+		if cfg.UsesQoderOAuth() && !testReq.Stream {
+			body, _, collectErr := collectChatCompletion(ctx, resp.Body, func(parser *sseUsageParser) {
+				if testStreamParserHasFirstContent(parser) {
+					markTestFirstStreamContent(requestPlan, result, start)
+				}
+			}, nil, "Qoder")
+			if collectErr != nil {
+				result["success"], result["error"] = false, collectErr.Error()
+				return attachTestDebugData(requestPlan, resp, result)
+			}
+			return attachTestDebugData(requestPlan, resp, s.parseTestNonStreamResponse(ctx, requestPlan, testReq, resp, "application/json", start, body, result))
+		}
 		if cfg.UsesCodeBuddyOAuth() && !testReq.Stream {
 			body, _, collectErr := collectCodeBuddyCompletion(ctx, resp.Body, func(parser *sseUsageParser) {
 				if testStreamParserHasFirstContent(parser) {
@@ -2014,11 +2326,24 @@ func (s *Server) testChannelAPIWithURLForProtocol(
 		if testReq.ImageGeneration != nil {
 			captureImageGenerationFailureDebug(requestPlan, failureResult, respBody, nil)
 		}
+		annotateZAITrialTestError(failureResult, testReq, err)
 		return attachTestDebugData(requestPlan, resp, failureResult)
 	}
 	return attachTestDebugData(requestPlan, resp, s.parseTestNonStreamResponse(ctx, requestPlan, testReq, resp, contentType, start, respBody, result))
 }
 
+/**
+ * @brief 通过原生 WebSocket 发送渠道测试并交付响应。
+ * @param ctx 渠道测试上下文。
+ * @param cfg 待测渠道。
+ * @param session 本次测试使用的连接会话。
+ * @param req 待发送的 Responses 请求。
+ * @param body 待发送的请求正文。
+ * @param capacityRelease 已获取并发配额的归还函数；为空时在发送时获取配额。
+ * @return 上游响应，发送失败时可能为空。
+ * @return 获取配额、握手或发送失败时返回错误。
+ * @note 响应正文由调用方关闭以归还并发配额。
+ */
 func (s *Server) doChannelTestCodexWebsocket(
 	ctx context.Context,
 	cfg *model.Config,
@@ -2027,9 +2352,10 @@ func (s *Server) doChannelTestCodexWebsocket(
 	body []byte,
 	capacityRelease func(),
 ) (*http.Response, error) {
+	usage := new(codexWebsocketUsageEffort)
 	if capacityRelease == nil {
 		resp, _, _, err := s.doCodexWebsocketRequest(
-			ctx, cfg, session, req, body, nil, nil, req.URL.String(),
+			ctx, cfg, session, req, body, nil, nil, req.URL.String(), usage,
 		)
 		return resp, err
 	}
@@ -2045,6 +2371,7 @@ func (s *Server) doChannelTestCodexWebsocket(
 		s.skipTLSVerify,
 		s.codexWebsocketTimeouts(),
 		req.URL.String(),
+		usage,
 		func(headers http.Header) {
 			if len(headers) == 0 {
 				return
@@ -2063,8 +2390,18 @@ func (s *Server) doChannelTestCodexWebsocket(
 	return resp, nil
 }
 
-// parseTestNonStreamResponse 解析非流式响应（成功/失败两路），写入 result 并返回。
-// 提取自 testChannelAPIWithURL 内嵌闭包，行为保持不变。
+/**
+ * @brief 解析管理测试非流式响应，识别 Antigravity 业务错误和 Gemini 零输出异常。
+ * @param ctx 测试请求上下文。
+ * @param requestPlan 已确定客户端、上游协议和提供商的请求计划。
+ * @param testReq 测试模型、计费和图片选项。
+ * @param resp 上游 HTTP 响应。
+ * @param contentType 上游响应内容类型。
+ * @param start 本次测试开始时间。
+ * @param bodyBytes 完整上游响应体。
+ * @param result 待写入的测试结果。
+ * @return 含成功状态、响应或错误诊断的原结果映射。
+ */
 func (s *Server) parseTestNonStreamResponse(
 	ctx context.Context,
 	requestPlan *channelTestRequestPlan,
@@ -2083,7 +2420,16 @@ func (s *Server) parseTestNonStreamResponse(
 	}
 	result["duration_ms"] = time.Since(start).Milliseconds()
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	statusCode := resp.StatusCode
+	if requestPlan.antigravityOAuth && statusCode >= 200 && statusCode < 300 {
+		if status := antigravityInBandHTTPStatus(bodyBytes); status != 0 {
+			statusCode = status
+			result["success"] = false
+			result["status_code"] = status
+			result["upstream_status_code"] = resp.StatusCode
+		}
+	}
+	if statusCode >= 200 && statusCode < 300 {
 		parseBody := bodyBytes
 		upstreamBody := bodyBytes
 		translatedRequestBody := requestPlan.requestBody
@@ -2096,15 +2442,6 @@ func (s *Server) parseTestNonStreamResponse(
 				result["raw_response"] = string(bodyBytes)
 				return result
 			}
-			if errorBody := antigravityNonStreamResponseErrorBody(upstreamBody); len(errorBody) > 0 {
-				result["success"] = false
-				result["upstream_status_code"] = resp.StatusCode
-				result["status_code"] = http.StatusBadGateway
-				result["error"] = gjson.GetBytes(errorBody, "error.message").String()
-				result["raw_response"] = string(errorBody)
-				result["upstream_response_body"] = string(bodyBytes)
-				return result
-			}
 			translatedRequestBody, unwrapErr = unwrapAntigravityRequest(requestPlan.requestBody)
 			if unwrapErr != nil {
 				result["success"] = false
@@ -2113,9 +2450,20 @@ func (s *Server) parseTestNonStreamResponse(
 			}
 			parseBody = upstreamBody
 		}
+		if requestPlan.upstreamProtocol == util.ProtocolGemini {
+			if errorBody := geminiNonStreamResponseErrorBody(upstreamBody, requestPlan.antigravityOAuth); len(errorBody) > 0 {
+				result["success"] = false
+				result["upstream_status_code"] = resp.StatusCode
+				result["status_code"] = http.StatusBadGateway
+				result["error"] = gjson.GetBytes(errorBody, "error.message").String()
+				result["raw_response"] = string(errorBody)
+				result["upstream_response_body"] = string(bodyBytes)
+				return result
+			}
+		}
 		if (requestPlan.clientProtocol != requestPlan.upstreamProtocol || requestPlan.antigravityOAuth) && len(bodyBytes) > 0 {
 			translatedBody, translateErr := s.protocolRegistry.TranslateResponseNonStream(
-				ctx,
+				requestPlan.anthropicTranslation.apply(ctx),
 				protocol.Protocol(requestPlan.upstreamProtocol),
 				protocol.Protocol(requestPlan.clientProtocol),
 				testReq.Model,
@@ -2141,9 +2489,7 @@ func (s *Server) parseTestNonStreamResponse(
 		}
 
 		parsed := requestPlan.clientTester.Parse(resp.StatusCode, parseBody)
-		for k, v := range parsed {
-			result[k] = v
-		}
+		maps.Copy(result, parsed)
 
 		if success, ok := result["success"].(bool); !ok || success {
 			if _, ok := result["api_response"]; !ok {
@@ -2178,7 +2524,11 @@ func (s *Server) parseTestNonStreamResponse(
 		result["raw_response"] = string(bodyBytes)
 	}
 	if errorMsg == "" {
-		errorMsg = "API返回错误状态: " + resp.Status
+		if statusCode != resp.StatusCode {
+			errorMsg = fmt.Sprintf("API返回错误状态: %d %s", statusCode, http.StatusText(statusCode))
+		} else {
+			errorMsg = "API返回错误状态: " + resp.Status
+		}
 	}
 	result["error"] = errorMsg
 	result["upstream_response_body"] = string(bodyBytes)
@@ -2204,6 +2554,20 @@ func captureImageGenerationFailureDebug(
 	}
 }
 
+/**
+ * @brief 按指定渠道和目标地址构造与代理共享身份规则的测试请求。
+ * @param ctx 测试上下文。
+ * @param cfg 待测渠道配置。
+ * @param apiKey 测试所用凭证。
+ * @param testReq 测试输入。
+ * @param requestedModel 原始模型名。
+ * @param clientProtocol 客户端协议。
+ * @param upstreamProtocol 目标上游协议。
+ * @param selectedURL 已选择的上游地址。
+ * @return 仅含选定地址的渠道副本，失败时为 nil。
+ * @return 准备发送的测试请求，失败时为 nil。
+ * @return 构造、转换或签名失败时返回错误，成功时为 nil。
+ */
 func (s *Server) buildTestUpstreamRequestPlan(
 	ctx context.Context,
 	cfg *model.Config,
@@ -2224,6 +2588,10 @@ func (s *Server) buildTestUpstreamRequestPlan(
 	}
 	requestPath := downstreamEndpointPath(requestPlan.fullURL, selectedURL)
 	upstreamProtocolValue := protocol.Protocol(requestPlan.upstreamProtocol)
+	if cfgForBuild.UsesZAIOAuth() && upstreamProtocolValue == protocol.Anthropic {
+		// 管理测试已选定 Messages 协议，自定义完整 URL 只决定传输地址。
+		requestPath = buildAnthropicMessagesPath()
+	}
 	if isAnthropicClaudeCodeMessagesRequest(cfgForBuild, upstreamProtocolValue, requestPath) && !isOpenCodeAPIKeyEndpoint(cfgForBuild, selectedURL) {
 		// name.txt 的轻量请求结构用于正常问答；不注入主循环 billing/system/cache，
 		// 指纹与账号身份仍由共享 wire 层生成，避免模板硬编码版本与身份。
@@ -2235,7 +2603,7 @@ func (s *Server) buildTestUpstreamRequestPlan(
 		}
 		applyAnthropicClaudeCodeHeaders(&http.Request{Header: requestPlan.headers},
 			anthropicClaudeCodeMimicBetas(requestPlan.requestBody, cfgForBuild.UsesAnthropicOAuth()),
-			anthropicSessionIDFromBody(requestPlan.requestBody), anthropicEffectiveCLIVersion(), false)
+			anthropicSessionIDFromBody(requestPlan.requestBody), anthropicCLIVersion)
 		requestPlan.anthropicTestBody = requestPlan.requestBody
 	}
 	for key, value := range testReq.Headers {
@@ -2280,26 +2648,39 @@ func (s *Server) buildTestUpstreamRequestPlan(
 	if len(callerBody) == 0 {
 		callerBody = requestPlan.requestBody
 	}
-	callerBodyIsAnthropic := requestPlan.clientProtocol == string(protocol.Anthropic) || len(requestPlan.anthropicTestBody) > 0
+	callerProtocol := protocol.Protocol(requestPlan.clientProtocol)
+	if len(requestPlan.anthropicTestBody) > 0 {
+		callerProtocol = protocol.Anthropic
+	}
 	callerWire := classifyAnthropicRequestCallerWire(
-		callerBody, requestPlan.headers, upstreamProtocolValue, requestPath, callerBodyIsAnthropic)
+		callerBody, requestPlan.headers, upstreamProtocolValue, requestPath, callerProtocol == protocol.Anthropic)
 	if cfgForBuild.UsesAnthropicOAuth() {
 		fingerprintSource := http.Header(nil)
-		if callerWire.nativeClaudeCode {
+		if callerWire.nativeClaudeCode && len(requestPlan.anthropicTestBody) == 0 {
 			fingerprintSource = requestPlan.headers
 		}
 		requestPlan.anthropicOAuthFingerprint = s.getAnthropicOAuthFingerprint(ctx, cfgForBuild, fingerprintSource)
 	}
+	var generatedThinkingBudget int64
+	if requestPlan.anthropicThinkingLevel != "" {
+		generatedThinkingBudget = gjson.GetBytes(requestPlan.requestBody, "thinking.budget_tokens").Int()
+	}
 	requestPlan.requestBody, _, err = s.prepareTranslatedUpstreamBody(
 		cfgForBuild, upstreamProtocolValue, requestPath, testReq.Model, requestPlan.requestBody, callerBody,
 		requestPlan.apiKey, requestPlan.headers, false, parsedTestURL,
-		false, callerBodyIsAnthropic,
+		false, callerProtocol,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("finalize test request body: %w", err)
 	}
+	if isAnthropicMessagesRequest(upstreamProtocolValue, requestPath) {
+		requestPlan.requestBody, err = finalizeAnthropicManualThinkingLevel(requestPlan.requestBody, generatedThinkingBudget, requestPlan.anthropicThinkingLevel, testReq.Model)
+		if err != nil {
+			return nil, nil, fmt.Errorf("finalize test request body: %w", err)
+		}
+	}
 	if vertexWire {
-		requestPlan.requestBody = prepareVertexRequestBody(requestPlan.requestBody, requestPlan.clientProtocol == string(protocol.Codex))
+		requestPlan.requestBody = prepareVertexRequestBody(requestPlan.requestBody, callerProtocol)
 	} else if upstreamProtocolValue == protocol.Gemini && !cfgForBuild.UsesAntigravityOAuth() && isGeminiAPIURL(parsedTestURL) {
 		requestPlan.requestBody = cliproxysignature.SanitizeVertexSignaturesForNonVertex(requestPlan.requestBody, "contents")
 	}
@@ -2315,17 +2696,20 @@ func (s *Server) buildTestUpstreamRequestPlan(
 		if err != nil {
 			return nil, nil, fmt.Errorf("rebase test request identity: %w", err)
 		}
-		if callerWire.nativeClaudeCode && requestPlan.anthropicOAuthFingerprint != nil {
-			requestPlan.requestBody = syncAnthropicOAuthBillingVersion(
-				requestPlan.requestBody, requestPlan.anthropicOAuthFingerprint.UserAgent)
+		if requestPlan.anthropicOAuthFingerprint != nil {
+			requestPlan.requestBody = syncAnthropicOAuthBillingIdentity(
+				requestPlan.requestBody, requestPlan.anthropicOAuthFingerprint.UserAgent, requestPlan.headers, callerWire.nativeClaudeCode, parsedTestURL)
 		}
 	}
 	requestPlan.requestBody, requestPlan.openCodeResponses = prepareOpenCodeResponsesRequest(
 		parsedTestURL, upstreamProtocolValue, requestPath, requestPlan.requestBody, nil,
 	)
-	requestPlan.requestBody, err = refreshAnthropicCallerCCH(requestPlan.requestBody, callerBody, callerWire)
-	if err != nil {
-		return nil, nil, fmt.Errorf("refresh test request CCH: %w", err)
+	// ZAI 选择套餐后才签名最终付费正文。
+	if !isZAICodingPlanRequest(cfgForBuild, upstreamProtocolValue, requestPath) {
+		requestPlan.requestBody, err = refreshAnthropicCallerCCH(requestPlan.requestBody, callerBody, callerWire)
+		if err != nil {
+			return nil, nil, fmt.Errorf("refresh test request CCH: %w", err)
+		}
 	}
 	if xaiResponsesRequest {
 		requestPlan.xaiConversationID = testReq.ResolveSessionID()
@@ -2355,17 +2739,6 @@ func (s *Server) buildTestUpstreamRequestPlan(
 	if upstreamProtocolValue == protocol.Codex && !requestPlan.xaiOAuth {
 		sessionID := testReq.ResolveSessionID()
 		requestPlan.requestBody = injectCodexPromptCacheKey(requestPlan.requestBody, sessionID)
-		ensureCodexSessionHeader(requestPlan.headers, sessionID)
-	}
-	if cfgForBuild.UsesZedOAuth() {
-		requestPlan.requestBody, requestPlan.zedWire, err = finalizeZedResponsesBodyWithOptions(
-			s.protocolRegistry, requestPlan.requestBody, requestPlan.clientBody,
-			zedBodyRulesPreserveThinking(cfgForBuild.BodyRules()),
-		)
-		if err != nil {
-			return nil, nil, fmt.Errorf("finalize Zed test request body: %w", err)
-		}
-		requestPlan.upstreamStreaming = true
 	}
 	requestPlan.endpointPath = requestPath
 	requestPlan.codeBuddyOAuth = cfgForBuild.UsesCodeBuddyOAuth()
@@ -2374,20 +2747,52 @@ func (s *Server) buildTestUpstreamRequestPlan(
 	return cfgForBuild, requestPlan, nil
 }
 
+/**
+ * @brief 按测试计划构造含提供商认证与超时控制的出站请求。
+ * @param reqCtx 测试请求的父取消上下文。
+ * @param cfgForBuild 用于认证和代理请求构造的运行时配置。
+ * @param testReq 测试协议、流式模式及业务参数。
+ * @param requestPlan 已生成 URL 和请求体的测试计划，将记录超时与调试状态。
+ * @return 返回请求、必须调用的取消函数和错误；构造失败时已取消内部超时。
+ * @note 更新测试计划的超时和调试记录；Loomy 复用正式请求的认证头规则。
+ */
 func (s *Server) newTestUpstreamRequest(
 	reqCtx context.Context,
 	cfgForBuild *model.Config,
 	testReq *testutil.TestChannelRequest,
 	requestPlan *channelTestRequestPlan,
 ) (*http.Request, context.CancelFunc, error) {
-	ctx, timeout := s.newChannelTestTimeoutContextWithTimeouts(reqCtx, testReq.Stream || cfgForBuild.UsesCodeBuddyOAuth() || requestPlan.openCodeFree, s.resolveProtocolTimeouts(protocol.TransformPlan{
+	started := time.Now()
+	ctx, timeout := s.newChannelTestTimeoutContextWithTimeouts(reqCtx, testReq.Stream || cfgForBuild.UsesCodeBuddyOAuth() || cfgForBuild.UsesQoderOAuth() || cfgForBuild.UsesAccioOAuth() || requestPlan.openCodeFree, s.resolveProtocolTimeouts(protocol.TransformPlan{
 		UpstreamProtocol: protocol.Protocol(requestPlan.upstreamProtocol),
 	}))
 	requestPlan.timeout = timeout
-	req, err := http.NewRequestWithContext(ctx, "POST", requestPlan.fullURL, bytes.NewReader(requestPlan.requestBody))
+	req, err := s.buildTestUpstreamHTTPRequest(ctx, cfgForBuild, testReq, requestPlan)
 	if err != nil {
 		timeout.cancelAll()
-		return nil, nil, fmt.Errorf("创建HTTP请求失败: %w", err)
+		return nil, nil, err
+	}
+	if state := zaiState(req); state != nil && testReq.Stream {
+		// 手动与定时流式检测共用原 timer，重试不得越过首内容或总超时。
+		state.retryDeadline = zaiRetryDeadline(ctx, started, timeout.firstByteTimeout, timeout.streamTimeout)
+	}
+	return req, timeout.cancelAll, nil
+}
+
+/**
+ * @brief 按测试计划构造完整出站请求，容量等待调用者可在发送前另行启动协议超时。
+ * @param ctx 请求上下文，不在此处增加超时。
+ * @param cfgForBuild 用于认证及请求头规则的运行时配置。
+ * @param testReq 测试协议、流式模式及业务参数。
+ * @param requestPlan 已生成的测试计划，将记录最终请求体及调试状态。
+ * @return 可直接发送或交给套餐选择的请求。
+ * @return URL、认证头或请求体最终化失败时返回错误。
+ * @note 修改 requestPlan 的请求体、请求头及调试记录。
+ */
+func (s *Server) buildTestUpstreamHTTPRequest(ctx context.Context, cfgForBuild *model.Config, testReq *testutil.TestChannelRequest, requestPlan *channelTestRequestPlan) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", requestPlan.fullURL, bytes.NewReader(requestPlan.requestBody))
+	if err != nil {
+		return nil, fmt.Errorf("创建HTTP请求失败: %w", err)
 	}
 
 	sourceHeaders := cloneHeaders(requestPlan.headers)
@@ -2415,40 +2820,50 @@ func (s *Server) newTestUpstreamRequest(
 	applyHeaderRules(req.Header, cfgForBuild.HeaderRules())
 	wireRebuilt := false
 	oauthFingerprint := requestPlan.anthropicOAuthFingerprint
-	if cfgForBuild.UsesCodeBuddyOAuth() {
+	if cfgForBuild.UsesLoomySession() {
+		injectLoomyHeaders(req, cfgForBuild, requestPlan.apiKey)
+		wireRebuilt = true
+	} else if cfgForBuild.UsesCodeBuddyOAuth() {
 		if err := injectCodeBuddyHeaders(req, cfgForBuild, requestPlan.apiKey); err != nil {
-			timeout.cancelAll()
-			return nil, nil, err
+			return nil, err
 		}
 		requestPlan.fullURL = req.URL.String()
-		wireRebuilt = true
-	} else if cfgForBuild.UsesZedOAuth() {
-		injectZedResponsesHeaders(req, requestPlan.apiKey)
 		wireRebuilt = true
 	} else if cfgForBuild.UsesVertexOAuth() {
 		injectVertexAuthHeaders(req, requestPlan.apiKey)
 	} else if requestPlan.xaiOAuth {
 		injectXAIResponsesHeaders(req, requestPlan.apiKey, requestPlan.xaiConversationID)
 	} else if requestProtocol == protocol.Codex {
-		injectCodexHeaders(req, cfgForBuild, requestPlan.apiKey, requestPlan.upstreamStreaming)
+		if cfgForBuild.UsesCodexOAuth() {
+			req.Header.Set("User-Agent", codexUserAgent)
+			req.Header.Set("Version", codexVersion)
+		}
+		injectCodexHeaders(req, cfgForBuild, requestPlan.apiKey, requestPlan.requestBody, requestPlan.upstreamStreaming)
 	} else if cfgForBuild.UsesAntigravityOAuth() {
 		// injectAntigravityOAuthHeaders 整体替换 req.Header，同样属于重建路径。
-		injectAntigravityOAuthHeaders(req, cfgForBuild, s.antigravityUserAgent())
+		injectAntigravityOAuthHeaders(req, cfgForBuild)
 		wireRebuilt = true
 	} else if isAnthropicCountTokensRequest(requestProtocol, requestPlan.endpointPath) {
 		injectAnthropicCountTokensHeadersWithFingerprint(req, cfgForBuild, requestPlan.apiKey,
 			requestPlan.requestBody, callerOwnsAnthropicWire, oauthFingerprint, sourceHeaders)
 		wireRebuilt = true
 	} else if isAnthropicOAuthMessagesRequest(cfgForBuild, requestProtocol, requestPlan.endpointPath) {
-		injectAnthropicOAuthHeadersWithFingerprint(req, cfgForBuild, requestPlan.apiKey, requestPlan.requestBody,
+		injectAnthropicOAuthHeadersWithFingerprint(req, requestPlan.apiKey, requestPlan.requestBody,
 			callerOwnsAnthropicWire, oauthFingerprint, sourceHeaders)
+		if len(requestPlan.anthropicTestBody) == 0 {
+			applyAnthropicFirstPartyMessagesProfile(req, requestPlan.requestBody, sourceHeaders, callerWire)
+		}
 		wireRebuilt = true
 	} else if isZAICodingPlanRequest(cfgForBuild, requestProtocol, requestPlan.endpointPath) {
-		injectZAICodingPlanHeaders(req, cfgForBuild, requestPlan.apiKey, requestPlan.requestBody, sourceHeaders)
-		wireRebuilt = true
+		captureZAISources(req, requestPlan.apiKey, sourceHeaders, callerBody, callerWire)
+		// 最终头在套餐选择后重建，管理压缩约定也必须随之延后恢复。
+		zaiState(req).adminTest = true
 	} else if isAnthropicClaudeCodeMessagesRequest(cfgForBuild, requestProtocol, requestPlan.endpointPath) && !isOpenCodeAPIKeyEndpoint(cfgForBuild, req.URL.String()) {
 		injectAnthropicAPIKeyHeaders(req, cfgForBuild, requestPlan.apiKey, requestPlan.requestBody,
 			callerOwnsAnthropicWire, sourceHeaders)
+		if len(requestPlan.anthropicTestBody) == 0 {
+			applyAnthropicFirstPartyMessagesProfile(req, requestPlan.requestBody, sourceHeaders, callerWire)
+		}
 		wireRebuilt = true
 	}
 	if requestPlan.anthropicMappedSessionID != "" &&
@@ -2459,15 +2874,13 @@ func (s *Server) newTestUpstreamRequest(
 	if isAnthropicCountTokensRequest(requestProtocol, requestPlan.endpointPath) && isOfficialAnthropicURL(req.URL) {
 		req.Header.Del("X-Claude-Code-Session-Id")
 	}
-	// 指纹路径重建请求头；原生 OAuth 使用账号指纹，模拟请求保留 billing 同源的头。
+	// 指纹路径重建请求头后，恢复本次软件组合与账号固定平台。
 	if wireRebuilt {
 		applyHeaderRules(req.Header, cfgForBuild.HeaderRules())
 		if cfgForBuild.UsesAnthropicOAuth() {
-			if callerOwnsAnthropicWire {
-				applyAnthropicOAuthFingerprint(req, oauthFingerprint)
-			} else {
-				applyAnthropicOAuthMimicFingerprint(req, requestPlan.requestBody)
-			}
+			applyAnthropicOAuthFingerprint(req, oauthFingerprint)
+		} else if cfgForBuild.UsesAntigravityOAuth() {
+			stripAntigravityLocalProjectHeader(req.Header)
 		}
 	}
 	// anyrouter 渠道：确保 anthropic-beta 包含 context-1m，与代理链路步骤 6.2 对齐。
@@ -2485,8 +2898,7 @@ func (s *Server) newTestUpstreamRequest(
 		isAnthropicCountTokensRequest(requestProtocol, requestPlan.endpointPath) {
 		requestPlan.requestBody, err = applyFinalAnthropicBetaBodyPolicy(req, requestPlan.requestBody)
 		if err != nil {
-			timeout.cancelAll()
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	// Anthropic 与代理链路共用显式响应解压，保留 provider 的压缩协商头。
@@ -2494,15 +2906,21 @@ func (s *Server) newTestUpstreamRequest(
 		setAdminTestAcceptEncoding(cfgForBuild, req)
 	}
 	requestPlan.debugCapture = s.captureDebugRequest(req, requestPlan.requestBody)
-	if requestPlan.clientProtocol != requestPlan.upstreamProtocol || cfgForBuild.UsesZedOAuth() {
+	if requestPlan.clientProtocol != requestPlan.upstreamProtocol || cfgForBuild.UsesAccioOAuth() {
 		originalHeaders := cloneHeaders(requestPlan.clientHeaders)
 		for key, value := range testReq.Headers {
 			originalHeaders.Set(key, value)
 		}
+		if cfgForBuild.UsesAccioOAuth() && originalHeaders.Get("utdid") != "" {
+			originalHeaders.Set("utdid", "******")
+		}
 		requestPlan.debugCapture.markProtocolTransform(extractRequestPath(requestPlan.clientURL), originalHeaders, requestPlan.clientBody)
 	}
+	if cfgForBuild.UsesAccioOAuth() || cfgForBuild.UsesAntigravityOAuth() && antigravityauth.IsAICodeURL(req.URL.String()) {
+		req = req.WithContext(context.WithValue(req.Context(), channelTestWireContextKey{}, requestPlan))
+	}
 
-	return req, timeout.cancelAll, nil
+	return req, nil
 }
 
 // setAdminTestAcceptEncoding 让管理测试拿到上游原始响应体：部分兼容网关解压响应后
@@ -2535,14 +2953,30 @@ func (s *Server) buildTestUpstreamRequestForProtocol(
 }
 
 func attachTestDebugData(requestPlan *channelTestRequestPlan, resp *http.Response, result map[string]any) map[string]any {
-	if result == nil || requestPlan == nil || requestPlan.debugCapture == nil {
+	if result == nil || requestPlan == nil {
 		return result
 	}
-	result["debug_data"] = requestPlan.debugCapture.buildEntry(resp)
+	if wire := requestPlan.wireRequest; wire != nil {
+		result["upstream_request_url"] = wire.url
+		result["upstream_request_headers"] = wire.headers
+		result["upstream_request_body"] = string(wire.body)
+	}
+	if requestPlan.debugCapture != nil {
+		result["debug_data"] = requestPlan.debugCapture.buildEntry(resp)
+	}
 	return result
 }
 
-// parseTestTranslatedSSEResponse 处理需要跨协议翻译的 SSE 响应分支。
+/**
+ * @brief 翻译管理检测的生成流，保留源协议业务错误和已消耗用量。
+ * @param ctx 管理检测上下文。
+ * @param requestPlan 实际发送计划。
+ * @param testReq 管理检测请求。
+ * @param resp 源协议响应。
+ * @param start 请求开始时间。
+ * @param result 待补充的检测结果。
+ * @return 补充了翻译结果或上游错误的检测结果。
+ */
 func (s *Server) parseTestTranslatedSSEResponse(
 	ctx context.Context,
 	requestPlan *channelTestRequestPlan,
@@ -2552,6 +2986,7 @@ func (s *Server) parseTestTranslatedSSEResponse(
 	result map[string]any,
 ) map[string]any {
 	recorder := httptest.NewRecorder()
+	ctx = requestPlan.anthropicTranslation.apply(ctx)
 	translatedWriter := http.ResponseWriter(recorder)
 	if requestPlan.debugCapture != nil {
 		translatedWriter = requestPlan.debugCapture.wrapTranslatedResponseWriter(recorder)
@@ -2561,7 +2996,7 @@ func (s *Server) parseTestTranslatedSSEResponse(
 	var rawUpstreamBuf bytes.Buffer
 	upstreamTee := io.TeeReader(resp.Body, &rawUpstreamBuf)
 	var streamReader io.ReadCloser = readerWithCloser{Reader: upstreamTee, Closer: resp.Body}
-	if requestPlan.antigravityOAuth {
+	if requestPlan.antigravityOAuth || requestPlan.upstreamProtocol == util.ProtocolGemini {
 		streamReader = terminateAntigravitySSE(streamReader)
 	}
 	firstContentCaptured := false
@@ -2600,6 +3035,9 @@ func (s *Server) parseTestTranslatedSSEResponse(
 			return nil
 		},
 		func(rawEvent []byte) ([][]byte, error) {
+			if upstreamParser.geminiErrorStatus != 0 {
+				return nil, nil
+			}
 			translatedRequestBody := requestPlan.requestBody
 			if requestPlan.codeBuddyOAuth {
 				rawEvent = normalizeCodeBuddySSEEvent(rawEvent)
@@ -2638,6 +3076,9 @@ func (s *Server) parseTestTranslatedSSEResponse(
 			return chunks, nil
 		},
 		func() bool {
+			if upstreamParser.geminiErrorStatus != 0 {
+				return true
+			}
 			if requestPlan.codeBuddyOAuth {
 				return codeBuddyDone
 			}
@@ -2661,6 +3102,23 @@ func (s *Server) parseTestTranslatedSSEResponse(
 
 	result["duration_ms"] = time.Since(start).Milliseconds()
 	result["upstream_response_body"] = rawUpstreamBuf.String()
+	if applyGeminiTestSSEError(result, upstreamParser, resp.StatusCode) {
+		populateTestNormalizedUsageAndCost(result, testReq, requestPlan.requestedServiceTier(), upstreamParser)
+		return result
+	}
+	if payload := upstreamParser.GetLastError(); requestPlan.antigravityOAuth && len(payload) != 0 {
+		status := classifySSEErrorStatus(payload)
+		if status == http.StatusTooManyRequests || isAntigravityPermissionReason(status, payload, "VALIDATION_REQUIRED") {
+			var apiError map[string]any
+			_ = sonic.Unmarshal(payload, &apiError)
+			result["success"] = false
+			result["status_code"] = status
+			result["upstream_status_code"] = resp.StatusCode
+			result["api_error"] = apiError
+			result["error"] = extractTestAPIErrorMessage(apiError)
+			return result
+		}
+	}
 	return parseTestStreamResponseBytes(recorder.Body.Bytes(), requestPlan.clientProtocol, resp.StatusCode, result, testReq, requestPlan.requestedServiceTier())
 }
 
@@ -2851,6 +3309,7 @@ func populateTestSSEUsageAndCost(
 func normalizedTestUsage(parser usageParser) (map[string]any, bool) {
 	input, output, cacheRead, cacheCreation := parser.GetUsage()
 	cache5m, cache1h, _ := parser.GetCacheBreakdown()
+	cache30m, cache12h := parser.GetOpenAICacheBreakdown()
 	reasoningTokens := parser.GetReasoningTokens()
 	if input+output+cacheRead+cacheCreation+cache5m+cache1h+reasoningTokens == 0 {
 		return nil, false
@@ -2863,6 +3322,8 @@ func normalizedTestUsage(parser usageParser) (map[string]any, bool) {
 		"cache_creation_input_tokens": cacheCreation,
 		"cache_5m_input_tokens":       cache5m,
 		"cache_1h_input_tokens":       cache1h,
+		"cache_30m_input_tokens":      cache30m,
+		"cache_12h_input_tokens":      cache12h,
 	}, true
 }
 
@@ -2894,33 +3355,96 @@ func (s *Server) bindChannelTestBilling(cfg *model.Config, testReq *testutil.Tes
 	}
 }
 
-// channelTestCostUSD 与代理 computeRequestCostWithPrice 同一口径计算测试成本：计费模型由
-// ResolveBillingModel 在实际上游模型与请求模型间选择，service_tier 合并请求声明与上游回显，
-// 渠道模型价格整份替换标准价格。没有 token 用量时只计工具费用；ok=false 表示无可计费用量。
+/**
+ * @brief 使用 SDK 的真实用量填充管理测试与聊天日志，估算独立保留。
+ * @param result 待补充真实用量与成本的测试结果。
+ * @param testReq 已绑定价格的实际上游测试请求。
+ * @param requestedServiceTier 请求声明的计费档位。
+ * @param forwarded SDK 转发结果；nil 表示发送前已失败，不产生用量。
+ */
+func populateCursorTestUsageAndCost(result map[string]any, testReq *testutil.TestChannelRequest, requestedServiceTier string, forwarded *fwResult) {
+	if forwarded == nil {
+		return
+	}
+	result["usage"] = map[string]any{
+		"input_tokens":                forwarded.InputTokens,
+		"output_tokens":               forwarded.OutputTokens,
+		"reasoning_tokens":            forwarded.ReasoningTokens,
+		"cache_read_input_tokens":     forwarded.CacheReadInputTokens,
+		"cache_creation_input_tokens": forwarded.CacheCreationInputTokens,
+		"cache_5m_input_tokens":       forwarded.Cache5mInputTokens,
+		"cache_1h_input_tokens":       forwarded.Cache1hInputTokens,
+		"cache_30m_input_tokens":      forwarded.Cache30mInputTokens,
+		"cache_12h_input_tokens":      forwarded.Cache12hInputTokens,
+	}
+	if forwarded.UsageEstimate != nil {
+		result["usage_estimate"] = forwarded.UsageEstimate
+	}
+	if cost, breakdown, ok := channelTestCostFromUsage(testReq, testReq.Model, requestedServiceTier, forwarded); ok {
+		result["cost_usd"] = cost
+		if breakdown != nil {
+			result["cost_breakdown"] = breakdown
+		}
+	}
+}
+
+/**
+ * @brief 从响应解析器提取真实用量，按代理统一口径计算管理测试成本。
+ * @param testReq 已绑定渠道模型价格的测试请求。
+ * @param actualModel 实际请求的上游模型。
+ * @param requestedServiceTier 请求声明的计费档位。
+ * @param parser 上游响应的用量解析器。
+ * @return 标准 Token 成本与工具成本之和。
+ * @return 存在可计费用量时为 true，否则为 false。
+ */
 func channelTestCostUSD(testReq *testutil.TestChannelRequest, actualModel, requestedServiceTier string, parser usageParser) (float64, bool) {
 	input, output, cacheRead, cacheCreation := parser.GetUsage()
 	cache5m, cache1h, observedServiceTier := parser.GetCacheBreakdown()
-	toolCost := parser.GetToolCostUSD()
-	if input+output+cacheRead+cacheCreation <= 0 {
-		return toolCost, toolCost > 0
-	}
-	requestModel := testReq.RequestModel
-	if requestModel == "" {
-		requestModel = testReq.Model
-	}
-	billingModel := util.ResolveBillingModel(model.RoutingModelName(actualModel), model.RoutingModelName(requestModel))
-	serviceTier := resolveBillingServiceTier(requestedServiceTier, observedServiceTier)
-	return computeRequestCostWithPrice(billingModel, serviceTier, testReq.ChannelModelPrice, &fwResult{
+	cache30m, cache12h := parser.GetOpenAICacheBreakdown()
+	cost, _, ok := channelTestCostFromUsage(testReq, actualModel, requestedServiceTier, &fwResult{
 		InputTokens:              input,
 		OutputTokens:             output,
 		CacheReadInputTokens:     cacheRead,
 		CacheCreationInputTokens: cacheCreation,
 		Cache5mInputTokens:       cache5m,
 		Cache1hInputTokens:       cache1h,
-		ServiceTier:              serviceTier,
+		Cache30mInputTokens:      cache30m,
+		Cache12hInputTokens:      cache12h,
+		ServiceTier:              observedServiceTier,
 		RateCard:                 openAIRateCard(testReq.CodexOAuth, parser.GetCodexHasCredits()),
-		ToolCostUSD:              toolCost,
-	}), true
+		ToolCostUSD:              parser.GetToolCostUSD(),
+	})
+	return cost, ok
+}
+
+/**
+ * @brief 按真实转发用量和渠道价格计算管理测试成本。
+ * @param testReq 已绑定渠道模型价格的测试请求。
+ * @param actualModel 实际请求的上游模型。
+ * @param requestedServiceTier 请求声明的计费档位。
+ * @param usage 真实 Token 与工具用量；nil 表示未发送请求。
+ * @return 标准 Token 成本与工具成本之和。
+ * @return 多份 Cursor 用量的分项费用快照；其它用量返回 nil。
+ * @return 存在可计费用量时为 true，否则为 false。
+ */
+func channelTestCostFromUsage(testReq *testutil.TestChannelRequest, actualModel, requestedServiceTier string, usage *fwResult) (float64, *util.StandardCostBreakdown, bool) {
+	if usage == nil {
+		return 0, nil, false
+	}
+	if usage.InputTokens+usage.OutputTokens+usage.CacheReadInputTokens+usage.CacheCreationInputTokens <= 0 {
+		return usage.ToolCostUSD, nil, usage.ToolCostUSD > 0
+	}
+	requestModel := testReq.RequestModel
+	if requestModel == "" {
+		requestModel = testReq.Model
+	}
+	if testReq.ZAI.WireModel != "" {
+		actualModel = testReq.ZAI.WireModel
+	}
+	billingModel := util.ResolveBillingModel(model.RoutingModelName(actualModel), model.RoutingModelName(requestModel))
+	serviceTier := resolveBillingServiceTier(requestedServiceTier, usage.ServiceTier)
+	cost, breakdown := calculateRequestCost(billingModel, serviceTier, testReq.ChannelModelPrice, usage)
+	return cost, breakdown, true
 }
 
 func testRequestThinkingEffort(testReq *testutil.TestChannelRequest, requestPlan *channelTestRequestPlan) string {
@@ -2946,7 +3470,18 @@ func channelTestLogIdentity(requestedModel, fallbackThinking string) (logModel, 
 	return logModel, thinkingEffort
 }
 
-// parseTestNativeSSEResponse 处理客户端协议与上游协议一致时的原生 SSE 解析。
+/**
+ * @brief 解析原生协议 SSE 检测结果，保留上游错误和真实读取故障的分类。
+ * @param ctx 当前检测上下文。
+ * @param requestPlan 实际发送计划及协议超时状态。
+ * @param testReq 检测请求及套餐身份。
+ * @param resp 尚未读取完成的上游响应。
+ * @param contentType 上游声明的媒体类型。
+ * @param start 检测开始时间。
+ * @param result 待补充的检测结果映射。
+ * @return 原地补充内容、用量或失败详情的检测结果。
+ * @note 消费响应体；调用方负责关闭。Trial 取消错误不会触发冷却或账号退役。
+ */
 func (s *Server) parseTestNativeSSEResponse(
 	ctx context.Context,
 	requestPlan *channelTestRequestPlan,
@@ -2973,7 +3508,7 @@ func (s *Server) parseTestNativeSSEResponse(
 			firstContentCaptured = true
 			markTestFirstStreamContent(requestPlan, result, start)
 		}
-		if usageParser.IsStreamComplete() {
+		if usageParser.IsStreamComplete() || usageParser.geminiErrorStatus != 0 {
 			break
 		}
 	}
@@ -2990,6 +3525,7 @@ func (s *Server) parseTestNativeSSEResponse(
 		result["duration_ms"] = time.Since(start).Milliseconds()
 		result["error"] = errorMsg
 		result["raw_response"] = collector.rawResponse()
+		annotateZAITrialTestError(result, testReq, err)
 		return result
 	}
 	if timeoutStatus, timeoutMsg, ok := s.describeChannelTestTimeoutError(start, testReq, requestPlan.timeout, ctx.Err()); ok {
@@ -3000,9 +3536,12 @@ func (s *Server) parseTestNativeSSEResponse(
 		result["raw_response"] = collector.rawResponse()
 		return result
 	}
+	if requestPlan.upstreamProtocol == util.ProtocolGemini && !usageParser.IsStreamComplete() {
+		_ = usageParser.Feed([]byte("\n"))
+	}
 	// 容错：部分上游错误地返回 text/event-stream 但实际是完整 JSON。
 	// 若未发现任何 SSE data 行，按非流式响应解析。
-	if collector.dataLineCount == 0 {
+	if collector.dataLineCount == 0 && usageParser.geminiErrorStatus == 0 {
 		return s.parseTestNonStreamResponse(ctx, requestPlan, testReq, resp, contentType, start, []byte(collector.rawResponse()), result)
 	}
 
@@ -3011,6 +3550,9 @@ func (s *Server) parseTestNativeSSEResponse(
 	result["raw_response"] = collector.rawResponse()
 	result["upstream_response_body"] = collector.rawResponse()
 	populateTestSSEUsageAndCost(result, testReq, requestPlan.requestedServiceTier(), usageParser, collector.lastUsage)
+	if applyGeminiTestSSEError(result, usageParser, resp.StatusCode) {
+		return result
+	}
 
 	if timeoutStatus, timeoutMsg, ok := s.describeChannelTestTimeoutError(start, testReq, requestPlan.timeout, ctx.Err()); ok {
 		result["success"] = false
@@ -3029,6 +3571,30 @@ func (s *Server) parseTestNativeSSEResponse(
 		result["error"] = "API返回错误状态: " + resp.Status
 	}
 	return result
+}
+
+/**
+ * @brief 将已验证的 Gemini 内嵌错误状态保留于管理检测和聊天结果。
+ * @param result 管理请求结果；检测到错误时原地更新。
+ * @param parser 源协议 SSE 解析器。
+ * @param upstreamStatus 外层 HTTP 响应状态。
+ * @return 当前成功响应携带 Gemini 业务错误时为 true。
+ */
+func applyGeminiTestSSEError(result map[string]any, parser *sseUsageParser, upstreamStatus int) bool {
+	if parser.geminiErrorStatus == 0 || upstreamStatus < http.StatusOK || upstreamStatus >= http.StatusMultipleChoices {
+		return false
+	}
+	body := parser.GetLastError()
+	result["success"] = false
+	result["upstream_status_code"] = upstreamStatus
+	result["status_code"] = classifySSEErrorStatusWithEmbeddedStatus(body, parser.geminiErrorStatus)
+	result["error"] = committedStreamFailureMessage(body)
+	result["api_error"], _ = sseJSONObjectMap(body)
+	if headers, ok := result["response_headers"].(map[string]string); ok {
+		delete(headers, "Retry-After")
+		delete(headers, "Retry-After-Ms")
+	}
+	return true
 }
 
 func buildTestFailureClassificationInput(result map[string]any) (statusCode int, errorBody []byte, headers map[string][]string) {
@@ -3072,7 +3638,31 @@ func buildTestFailureClassificationInput(result map[string]any) (statusCode int,
 	return statusCode, errorBody, headers
 }
 
-func shouldFallbackToNextURL(result map[string]any) (continueFallback bool, shouldCooldown bool) {
+/**
+ * @brief 让渠道检测的冷却和 URL 重试使用相同的有效错误状态。
+ * @param cfg 被测渠道。
+ * @param status HTTP 状态或结构化错误的内部状态。
+ * @param body 上游错误正文。
+ * @return 用于冷却分类的有效状态。
+ */
+func channelTestCooldownStatus(cfg *model.Config, status int, body []byte) int {
+	if status == util.StatusSSEError {
+		effective := classifySSEErrorStatus(body)
+		if cfg.UsesAccioOAuth() || cfg.UsesAntigravityOAuth() || (!cfg.UsesOAuth() && effective == http.StatusTooManyRequests) {
+			return effective
+		}
+	}
+	return status
+}
+
+/**
+ * @brief 判断渠道检测失败后是否应换 URL 并登记 URL 冷却。
+ * @param cfg 被测渠道，决定 429 能否归属于独立 Key。
+ * @param result 被测上游返回的结果。
+ * @return 应尝试备用 URL 时为 true。
+ * @return 应登记当前 URL 冷却时为 true。
+ */
+func shouldFallbackToNextURL(cfg *model.Config, result map[string]any) (continueFallback bool, shouldCooldown bool) {
 	if _, hasStatus := getResultInt(result["status_code"]); !hasStatus {
 		errMsg, _ := result["error"].(string)
 		if strings.HasPrefix(errMsg, "网络请求失败:") || strings.HasPrefix(errMsg, "读取响应失败:") {
@@ -3082,6 +3672,10 @@ func shouldFallbackToNextURL(result map[string]any) (continueFallback bool, shou
 	}
 
 	statusCode, errorBody, headers := buildTestFailureClassificationInput(result)
+	statusCode = channelTestCooldownStatus(cfg, statusCode, errorBody)
+	if statusCode == http.StatusTooManyRequests && !cfg.UsesOAuth() {
+		return false, false
+	}
 	if util.IsModelScopedHTTPStatus(statusCode) || util.IsModelScopedStreamFailure(statusCode) {
 		return false, false
 	}
@@ -3126,8 +3720,10 @@ func markChannelTestCapacityExhausted(result map[string]any, retries int) {
 	if result == nil {
 		return
 	}
-	if statusCode, ok := getResultInt(result["status_code"]); ok {
-		result["upstream_status_code"] = statusCode
+	if _, exists := result["upstream_status_code"]; !exists {
+		if statusCode, ok := getResultInt(result["status_code"]); ok {
+			result["upstream_status_code"] = statusCode
+		}
 	}
 	result["status_code"] = http.StatusTooManyRequests
 	result["antigravity_model_capacity"] = true
@@ -3149,30 +3745,33 @@ func (s *Server) applyChannelTestCapacityCooldown(
 	}
 	upstreamStatus, ok := getResultInt(result["upstream_status_code"])
 	if !ok {
-		upstreamStatus, ok = getResultInt(result["status_code"])
-	}
-	if !ok {
-		upstreamStatus = http.StatusServiceUnavailable
+		upstreamStatus, _ = getResultInt(result["status_code"])
 	}
 	_, errorBody, headers := buildTestFailureClassificationInput(result)
 	actualModel := ""
 	if testReq != nil {
 		actualModel = channelTestActualModel(result, testReq.Model)
 	}
-	s.applyAntigravityModelCapacityCooldown(ctx, cfg, keyIndex, actualModel, &fwResult{
-		Status: upstreamStatus,
-		Body:   errorBody,
-		Header: headers,
+	s.applyAntigravityModelCapacityCooldown(ctx, cfg, keyIndex, actualModel, time.Time{}, &fwResult{
+		Status:         http.StatusServiceUnavailable,
+		UpstreamStatus: upstreamStatus,
+		Body:           errorBody,
+		Header:         headers,
 	})
 	result["antigravity_capacity_cooldown_applied"] = true
 }
 
-// markOpenCodeProtocolCapabilityMissing turns a per-model OpenCode protocol
-// rejection into capability evidence, so /test and /chat both move on to the
-// next protocol without cooling the channel, like the proxy.
-func markOpenCodeProtocolCapabilityMissing(cfg *model.Config, target string, result map[string]any) {
+/**
+ * @brief 标记渠道测试的 OpenCode 协议拒绝或 Sub2API 分组 Messages 拒绝，以便按配置回退且不记录冷却。
+ * @param cfg 待测试的渠道配置。
+ * @param target 当次请求使用的上游地址。
+ * @param result 当次测试结果，命中后写入协议能力和冷却动作字段。
+ */
+func markChannelTestProtocolCapabilityMissing(cfg *model.Config, target string, result map[string]any) {
 	status, body, _ := buildTestFailureClassificationInput(result)
-	if isOpenCodeModelProtocolUnsupported(cfg, target, status, body) {
+	messagesDispatchForbidden := cfg.GetProtocolTransformMode() != model.ProtocolTransformModeUpstream &&
+		result["upstream_protocol"] == util.ProtocolAnthropic && util.IsMessagesDispatchForbidden(status, body)
+	if messagesDispatchForbidden || isOpenCodeModelProtocolUnsupported(cfg, target, status, body) {
 		result["protocol_capability_missing"] = true
 		result["cooldown_action"] = "protocol_capability_missing_no_cooldown"
 	}

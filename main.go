@@ -107,16 +107,7 @@ func main() {
 
 	srv := app.NewServer(store)
 	srv.StartCursorSDKBridge()
-	antigravityVersionCtx, cancelAntigravityVersion := context.WithTimeout(context.Background(), 10*time.Second)
-	antigravityUserAgent, antigravityVersionErr := srv.RefreshAntigravityUserAgent(antigravityVersionCtx)
-	cancelAntigravityVersion()
-	if antigravityVersionErr != nil {
-		log.Printf("[WARN] 获取 Antigravity Hub 版本失败，使用回退 User-Agent %q: %v", antigravityUserAgent, antigravityVersionErr)
-	} else {
-		log.Printf("[INFO] Antigravity User-Agent: %s", antigravityUserAgent)
-	}
 	srv.StartModelCatalogSync()
-	srv.StartAnthropicCLIVersionSync()
 
 	// 注入重启函数（避免循环依赖）
 	// 语义：标记“需要重启”，并发送 SIGTERM 触发优雅关闭；main 在退出前检测标记并 execSelf。

@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -48,7 +50,7 @@ func runHandleSuccessResponse(t *testing.T, body string, headers http.Header, is
 	}
 
 	rec := newRecorder()
-	s := &Server{}
+	s := newTestServer(&Server{})
 
 	cfg := &model.Config{ID: 1}
 	res, _, err := s.handleResponse(reqCtx, resp, rec, upstreamProtocol, cfg, "sk-test", nil)
@@ -178,7 +180,7 @@ func parseCodexResponseEventTypes(t *testing.T, body string) []string {
 	got := make([]string, 0, len(frames))
 	for _, frame := range frames {
 		var eventName, dataLine string
-		for _, line := range strings.Split(frame, "\n") {
+		for line := range strings.SplitSeq(frame, "\n") {
 			switch {
 			case strings.HasPrefix(line, ":"):
 				continue
@@ -235,7 +237,7 @@ func TestHandleSuccessResponse_CodexMalformedFixtureEmitsIndependentEvents(t *te
 		Body:       io.NopCloser(bytes.NewReader(input)),
 	}
 	recorder := newRecorder()
-	result, _, err := (&Server{}).handleSuccessResponse(
+	result, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 		reqCtx, resp, resp.Header.Clone(), recorder, string(protocol.Codex),
 		&streamReadStats{}, nil,
 	)
@@ -262,7 +264,7 @@ func TestHandleSuccessResponse_CodexMalformedFixtureEmitsIndependentEvents(t *te
 func TestHandleSuccessResponse_DynamicCodexMalformedSSEUsesFraming(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
-	s := &Server{protocolRegistry: reg}
+	s := newTestServer(&Server{protocolRegistry: reg})
 	reqCtx := &requestContext{
 		ctx:         context.Background(),
 		startTime:   time.Now(),
@@ -298,10 +300,39 @@ func TestHandleSuccessResponse_DynamicCodexMalformedSSEUsesFraming(t *testing.T)
 	}
 }
 
+/**
+ * @brief 验证动态识别为原生 Responses 的流缺少终态时仍保留补发失败帧的位置。
+ * @param t 测试上下文。
+ */
+func TestHandleSuccessResponse_DynamicCodexTruncatedStream(t *testing.T) {
+	req := &requestContext{
+		ctx: t.Context(), startTime: time.Now(), isStreaming: true,
+		transformPlan: protocol.TransformPlan{
+			ClientProtocol: protocol.Codex, UpstreamProtocol: protocol.OpenAI,
+			RequestFamily: protocol.RequestFamilyResponses, NeedsTransform: true,
+		},
+	}
+	const input = `data: {"type":"response.created","response":{"id":"resp_1"}}` + "\n\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":3,"delta":"partial"}` + "\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(input)),
+		Header: http.Header{"Content-Type": {"text/event-stream"}},
+	}
+	stats := &streamReadStats{}
+	attachFirstByteDetector(req, resp, stats, nil)
+	res, _, err := (&Server{}).handleSuccessResponse(req, resp, resp.Header.Clone(), newRecorder(), util.ProtocolOpenAI, stats, nil)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !res.ResponseCommitted || res.UnterminatedStream == nil {
+		t.Fatalf("expected committed stream with unexpected EOF, result=%+v err=%v", res, err)
+	}
+	if cursor := res.UnterminatedStream; cursor.responseID != "resp_1" || cursor.nextSequence != 4 {
+		t.Fatalf("unexpected failure event position: %+v", cursor)
+	}
+}
+
 func TestHandleSuccessResponse_DynamicCodexGluedSSEWithoutBlankLines(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
-	s := &Server{protocolRegistry: reg}
+	s := newTestServer(&Server{protocolRegistry: reg})
 	input := "event: response.created\ndata: {\"type\":\"response.created\"}\nevent: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"
 	reqCtx := &requestContext{
 		ctx:         context.Background(),
@@ -347,7 +378,7 @@ func TestHandleSuccessResponse_NonCodexSSEPassesThroughUnchanged(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(input)),
 	}
 	recorder := newRecorder()
-	result, _, err := (&Server{}).handleSuccessResponse(
+	result, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 		reqCtx, resp, resp.Header.Clone(), recorder, string(protocol.Anthropic),
 		&streamReadStats{}, nil,
 	)
@@ -365,7 +396,7 @@ func TestHandleSuccessResponse_NonCodexSSEPassesThroughUnchanged(t *testing.T) {
 func TestHandleSuccessResponse_AnthropicStreamingSSEPassesThroughUnchanged(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
-	s := &Server{protocolRegistry: reg}
+	s := newTestServer(&Server{protocolRegistry: reg})
 	input := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	reqCtx := &requestContext{
 		ctx:         context.Background(),
@@ -399,7 +430,7 @@ func TestHandleSuccessResponse_AnthropicStreamingSSEPassesThroughUnchanged(t *te
 func TestHandleTranslatedStreamSuccessResponse_CodexMalformedSSEFramesEachEvent(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
-	s := &Server{protocolRegistry: reg}
+	s := newTestServer(&Server{protocolRegistry: reg})
 	reqCtx := &requestContext{
 		ctx:         context.Background(),
 		startTime:   time.Now(),
@@ -430,7 +461,7 @@ func TestHandleTranslatedStreamSuccessResponse_CodexMalformedSSEFramesEachEvent(
 		t.Fatalf("translated response missing terminal [DONE]: %q", body)
 	}
 	dataFrames := 0
-	for _, frame := range strings.Split(strings.TrimSuffix(body, "\n\n"), "\n\n") {
+	for frame := range strings.SplitSeq(strings.TrimSuffix(body, "\n\n"), "\n\n") {
 		if !strings.HasPrefix(frame, "data: ") {
 			t.Fatalf("translated output contains unframed chunk: %q", frame)
 		}
@@ -483,7 +514,7 @@ func TestTranslatedApplyPatchStreamRetainsFailureEventsAndErrors(t *testing.T) {
 			if tt.ordinaryFunction {
 				toolType = "function"
 			}
-			original := []byte(fmt.Sprintf(`{"model":"test","input":"edit","tools":[{"type":%q,"name":"apply_patch"}]}`, toolType))
+			original := fmt.Appendf(nil, `{"model":"test","input":"edit","tools":[{"type":%q,"name":"apply_patch"}]}`, toolType)
 			translated, err := reg.TranslateRequest(protocol.Codex, tt.upstream, "test", original, true)
 			if err != nil {
 				t.Fatal(err)
@@ -503,7 +534,7 @@ func TestTranslatedApplyPatchStreamRetainsFailureEventsAndErrors(t *testing.T) {
 			stats := &streamReadStats{}
 			attachFirstByteDetector(reqCtx, resp, stats, nil)
 			rec := newRecorder()
-			result, _, err := (&Server{protocolRegistry: reg}).handleTranslatedStreamSuccessResponse(reqCtx, resp, resp.Header.Clone(), rec, string(tt.upstream), stats, nil)
+			result, _, err := (newTestServer(&Server{protocolRegistry: reg})).handleTranslatedStreamSuccessResponse(reqCtx, resp, resp.Header.Clone(), rec, string(tt.upstream), stats, nil)
 			if (err != nil) != tt.wantError || result == nil || result.ResponseCommitted != tt.committed {
 				t.Fatalf("error=%v result=%#v, want error=%v committed=%v", err, result, tt.wantError, tt.committed)
 			}
@@ -563,7 +594,7 @@ func TestTranslatedApplyPatchNonStreamFailureRetainsUsage(t *testing.T) {
 				transformPlan: protocol.TransformPlan{ClientProtocol: protocol.Codex, UpstreamProtocol: upstream, OriginalModel: "test", ActualModel: "test", OriginalBody: original, TranslatedBody: translated, NeedsTransform: true}}
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
 			rec := newRecorder()
-			result, _, err := (&Server{protocolRegistry: reg}).handleTranslatedNonStreamSuccessResponse(reqCtx, resp, resp.Header.Clone(), rec, string(upstream), &streamReadStats{})
+			result, _, err := (newTestServer(&Server{protocolRegistry: reg})).handleTranslatedNonStreamSuccessResponse(reqCtx, resp, resp.Header.Clone(), rec, string(upstream), &streamReadStats{})
 			if err == nil || result == nil || result.InputTokens != 7 || result.OutputTokens != 3 || result.ResponseCommitted || rec.Body.Len() != 0 {
 				t.Fatalf("invalid upstream arguments lost usage or committed success: error=%v result=%#v body=%s", err, result, rec.Body.String())
 			}
@@ -589,14 +620,21 @@ func TestTranslatedApplyPatchStreamPreservesUpstreamError(t *testing.T) {
 	stats := &streamReadStats{}
 	attachFirstByteDetector(reqCtx, resp, stats, nil)
 	rec := newRecorder()
-	result, _, err := (&Server{protocolRegistry: reg}).handleTranslatedStreamSuccessResponse(reqCtx, resp, resp.Header.Clone(), rec, string(protocol.Anthropic), stats, nil)
+	result, _, err := (newTestServer(&Server{protocolRegistry: reg})).handleTranslatedStreamSuccessResponse(reqCtx, resp, resp.Header.Clone(), rec, string(protocol.Anthropic), stats, nil)
 	if err != nil || result == nil || !result.ResponseCommitted || gjson.GetBytes(result.SSEErrorEvent, "error.type").String() != "rate_limit_error" || result.InputTokens != 7 {
 		t.Fatalf("provider error or usage was replaced: error=%v result=%#v response=%s", err, result, rec.Body.String())
 	}
+	failed := 0
 	for _, event := range parseCodexResponseEventTypes(t, rec.Body.String()) {
-		if event == "response.failed" || event == "response.completed" {
-			t.Fatalf("provider failure gained a synthetic terminal: %s", rec.Body.String())
+		switch event {
+		case "response.completed":
+			t.Fatalf("provider failure completed the response: %s", rec.Body.String())
+		case "response.failed":
+			failed++
 		}
+	}
+	if failed != 1 || !strings.Contains(rec.Body.String(), `"code":"rate_limit_error"`) {
+		t.Fatalf("provider failure must end with one response.failed carrying the upstream error: %s", rec.Body.String())
 	}
 }
 
@@ -631,8 +669,12 @@ func headerValueFold(headers http.Header, name string) string {
 	return ""
 }
 
+/**
+ * @brief 验证 Codex OAuth 使用渠道凭证、公共 wire 约束及最后执行的渠道规则。
+ * @param t 当前测试上下文。
+ */
 func TestCodexOAuthRequestUsesRuntimeCredentialAndCodexWireContract(t *testing.T) {
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 	cfg := &model.Config{
 		ID: 1, Name: "codex", AuthType: model.AuthTypeCodexOAuth,
 		URLs:             model.ChannelURLs{{URL: "https://chatgpt.example.test/backend-api/codex/responses", Exact: true, Protocols: []string{"codex"}}},
@@ -642,6 +684,7 @@ func TestCodexOAuthRequestUsesRuntimeCredentialAndCodexWireContract(t *testing.T
 			{Action: model.RuleActionOverride, Name: "User-Agent", Value: "attacker"},
 			{Action: model.RuleActionOverride, Name: "X-Stainless-OS", Value: "attacker"},
 			{Action: model.RuleActionOverride, Name: "X-Configured", Value: "kept"},
+			{Action: model.RuleActionAppend, Name: "X-Codex-Exclude", Value: "configured"},
 		}, Body: []model.CustomBodyRule{
 			{Action: model.RuleActionOverride, Path: "service_tier", Value: json.RawMessage(`"ultrafast"`)},
 		}},
@@ -656,7 +699,10 @@ func TestCodexOAuthRequestUsesRuntimeCredentialAndCodexWireContract(t *testing.T
 		http.Header{
 			"Content-Type":                          []string{"application/json"},
 			"OpenAI-Beta":                           []string{"http-must-drop"},
-			"X-Codex-Beta-Features":                 []string{"feature-1"},
+			"x-CODEX-beta-features":                 []string{"feature-1"},
+			"X-Codex-Exclude":                       []string{" ", "first"},
+			"x-CODEX-exclude":                       []string{" second ", ""},
+			"X-Codex-Exclude-Stream-Fields":         []string{"", "response.output", "  response.usage  "},
 			"Version":                               []string{"1.2.3"},
 			"X-Codex-Turn-State":                    []string{"turn-state-1"},
 			"X-Codex-Turn-Metadata":                 []string{`{"turn_id":"turn-1"}`},
@@ -677,6 +723,12 @@ func TestCodexOAuthRequestUsesRuntimeCredentialAndCodexWireContract(t *testing.T
 	// WebSocket 客户端的 responses-lite 信号在 client_metadata 里，HTTP 上游只认请求头。
 	if got := req.Header.Get("X-OpenAI-Internal-Codex-Responses-Lite"); got != "true" {
 		t.Fatalf("X-OpenAI-Internal-Codex-Responses-Lite = %q, want converted from client_metadata", got)
+	}
+	if got := req.Header.Values("X-Codex-Exclude"); !slices.Equal(got, []string{"first", "second", "configured"}) {
+		t.Fatalf("X-Codex-Exclude = %q, want repeated input and configured values", got)
+	}
+	if got := req.Header.Values("X-Codex-Exclude-Stream-Fields"); !slices.Equal(got, []string{"response.output", "response.usage"}) {
+		t.Fatalf("X-Codex-Exclude-Stream-Fields = %q, want both non-blank values", got)
 	}
 	if got := req.Header.Get("Authorization"); got != "Bearer at-secret" {
 		t.Fatalf("Authorization = %q", got)
@@ -720,7 +772,10 @@ func TestCodexOAuthRequestUsesRuntimeCredentialAndCodexWireContract(t *testing.T
 		}
 	}
 	wireBody := reqCtx.translatedBody
-	for _, field := range []string{"max_output_tokens", "temperature", "truncation", "context_management", "user"} {
+	if got := gjson.GetBytes(wireBody, "max_output_tokens"); got.Type != gjson.Number || got.Int() != 16 {
+		t.Fatalf("output token limit was not raised to the Responses minimum: %s", wireBody)
+	}
+	for _, field := range []string{"temperature", "truncation", "context_management", "user"} {
 		if gjson.GetBytes(wireBody, field).Exists() {
 			t.Fatalf("unsupported field %s leaked: %s", field, wireBody)
 		}
@@ -734,8 +789,8 @@ func TestCodexOAuthRequestUsesRuntimeCredentialAndCodexWireContract(t *testing.T
 	if got := gjson.GetBytes(wireBody, "tools.0.type").String(); got != "web_search" {
 		t.Fatalf("tool type = %q, body=%s", got, wireBody)
 	}
-	if got := gjson.GetBytes(wireBody, "reasoning.effort").String(); got != "low" {
-		t.Fatalf("reasoning.effort = %q, want minimal normalized to low; body=%s", got, wireBody)
+	if got := gjson.GetBytes(wireBody, "reasoning.effort").String(); got != "minimal" {
+		t.Fatalf("reasoning.effort = %q, want unknown model effort preserved; body=%s", got, wireBody)
 	}
 	if got := gjson.GetBytes(wireBody, "service_tier").String(); got != "ultrafast" {
 		t.Fatalf("service_tier = %q, want custom rule to survive Codex normalization; body=%s", got, wireBody)
@@ -765,8 +820,177 @@ func TestCodexOAuthRequestUsesRuntimeCredentialAndCodexWireContract(t *testing.T
 	}
 }
 
+/**
+ * @brief 验证 Codex OAuth 出站请求分别收敛基线与更新等级，并保持原生 Responses 时间线。
+ * @param t 当前测试上下文。
+ */
+func TestCodexOAuthRequestNormalizesReasoningEffort(t *testing.T) {
+	srv := newTestServer(&Server{})
+	nativeModels := []string{"gpt-6-sol", "gpt-6.1-sol", "gpt-6.3-astra"}
+	tests := []struct {
+		name   string   ///< 请求场景。
+		models []string ///< 实际上游模型。
+		body   string   ///< 除模型名外的输入字段。
+		want   string   ///< 预期的思考字段及输入时间线；空值表示保持输入。
+		apiKey bool     ///< 使用 API Key 验证普通 Responses 透传。
+	}{
+		{
+			name: "none baseline", models: nativeModels,
+			body: `"reasoning":{"effort":"none","summary":"auto","other":7},"input":[]`,
+			want: `"reasoning":{"effort":"low","summary":"auto","other":7},"input":[]`,
+		},
+		{
+			name: "Persistent baseline and update", models: []string{"gpt-6.3-astra"},
+			body: `"reasoning":{"effort":"disabled","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled","other":7}}]`,
+		},
+		{
+			name: "every update preserves timeline", models: nativeModels,
+			body: `"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"none","other":7}},{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"assistant","content":"reply"},{"type":"configuration_update","reasoning":{"effort":"minimal"}}]`,
+			want: `"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low","other":7}},{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"assistant","content":"reply"},{"type":"configuration_update","reasoning":{"effort":"low"}}]`,
+		},
+		{
+			name: "update without baseline", models: nativeModels,
+			body: `"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"role":"user","content":"hi"}]`,
+			want: `"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"hi"}]`,
+		},
+		{
+			name: "native auto uses upstream compatibility mapping", models: nativeModels,
+			body: `"reasoning":{"effort":"auto","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"auto","other":7}}]`,
+			want: `"reasoning":{"effort":"medium","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"medium","other":7}}]`,
+		},
+		{
+			name: "auto update replaces previous effort", models: nativeModels,
+			body: `"reasoning":{"effort":"xhigh"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"auto","summary":"auto"}}]`,
+			want: `"reasoning":{"effort":"xhigh"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"medium","summary":"auto"}}]`,
+		},
+		{
+			name: "supported levels", models: nativeModels,
+			body: `"reasoning":{"effort":"max","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"type":"configuration_update","reasoning":{"effort":"medium"}},{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","reasoning":{"effort":"max"}}]`,
+		},
+		{
+			name: "missing and invalid values", models: nativeModels,
+			body: `"reasoning":{"summary":"auto"},"input":[{"type":"configuration_update","tools":[]},{"type":"configuration_update","reasoning":{"effort":""}},{"type":"configuration_update","reasoning":{"effort":null}},{"type":"configuration_update","reasoning":{"effort":7}},{"type":"configuration_update","reasoning":{"effort":"invalid"}},{"role":"user","reasoning":{"effort":"none"},"content":"hi"}]`,
+		},
+		{
+			name: "nearest supported levels", models: []string{"gpt-5.5"},
+			body: `"reasoning":{"effort":"minimal"},"input":[{"type":"configuration_update","reasoning":{"effort":"max"}}]`,
+			want: `"reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}}]`,
+		},
+		{
+			name: "unknown model remains opaque", models: []string{"opaque-codex-route"},
+			body: `"reasoning":{"effort":"minimal"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"type":"configuration_update","reasoning":{"effort":"auto"}}]`,
+		},
+		{
+			name: "API Key remains opaque", models: nativeModels, apiKey: true,
+			body: `"reasoning":{"effort":"none"},"input":[{"type":"configuration_update","reasoning":{"effort":"minimal"}},{"type":"configuration_update","reasoning":{"effort":"auto"}}]`,
+		},
+	}
+	for _, tt := range tests {
+		for _, modelName := range tt.models {
+			t.Run(tt.name+"/"+modelName, func(t *testing.T) {
+				cfg := &model.Config{AuthType: model.AuthTypeCodexOAuth, CodexAccessToken: "at-test"}
+				if tt.apiKey {
+					cfg.AuthType = model.AuthTypeAPIKey
+				}
+				reqCtx := &requestContext{
+					ctx: context.Background(), startTime: time.Now(),
+					clientProtocol: protocol.Codex, upstreamProtocol: protocol.Codex,
+				}
+				req, err := srv.buildProxyRequest(reqCtx, cfg, "sk-test", http.MethodPost,
+					fmt.Appendf(nil, `{"model":%q,%s}`, modelName, tt.body),
+					http.Header{"Content-Type": []string{"application/json"}}, "", "/v1/responses", "https://codex.example.test")
+				if err != nil {
+					t.Fatalf("buildProxyRequest: %v", err)
+				}
+				wireBody, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Fatalf("read request: %v", err)
+				}
+				want := tt.want
+				if want == "" {
+					want = tt.body
+				}
+				for _, path := range []string{"reasoning", "input"} {
+					gotField, wantField := gjson.GetBytes(wireBody, path), gjson.Get("{"+want+"}", path)
+					if gotField.Exists() != wantField.Exists() || !reflect.DeepEqual(gotField.Value(), wantField.Value()) {
+						t.Fatalf("%s = %s, want %s; body=%s", path, gotField.Raw, wantField.Raw, wireBody)
+					}
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 验证模型后缀覆盖基线后仍逐项收敛更新，渠道规则最后覆盖 OAuth 规范化。
+ * @param t 当前测试上下文。
+ */
+func TestCodexOAuthReasoningEffortRespectsSuffixAndBodyRules(t *testing.T) {
+	tests := []struct {
+		name       string                 ///< 代理场景。
+		suffix     string                 ///< 客户端请求的模型后缀。
+		rules      []model.CustomBodyRule ///< 渠道最后执行的请求体规则。
+		wantEffort string                 ///< 预期基线等级；空值表示不存在。
+		wantUpdate string                 ///< 预期会话更新等级。
+	}{
+		{name: "suffix", suffix: "(high)", wantEffort: "high", wantUpdate: "low"},
+		{name: "auto suffix", suffix: "(auto)", wantUpdate: "low"},
+		{
+			name: "body rules", suffix: "(high)", wantEffort: "none", wantUpdate: "none",
+			rules: []model.CustomBodyRule{
+				{Action: model.RuleActionOverride, Path: "reasoning.effort", Value: json.RawMessage(`"none"`)},
+				{Action: model.RuleActionOverride, Path: "input.0.reasoning.effort", Value: json.RawMessage(`"none"`)},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requestBodies := make(chan []byte, 1)
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read upstream request: %v", err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				requestBodies <- body
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-effort\",\"status\":\"completed\",\"output\":[]}}\n\n")
+			}))
+			defer upstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{{
+				name: "codex-effort", upstreamProtocol: "codex", models: "gpt-6.1-sol",
+				authType: model.AuthTypeCodexOAuth, oauthCredential: codexProxyTestCredential(t, "at-effort", "rt-effort", "account-effort"),
+				customRequestRules: &model.CustomRequestRules{Body: tt.rules},
+			}}, map[int]string{0: upstream.URL})
+			response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+				"model":     "gpt-6.1-sol" + tt.suffix,
+				"reasoning": map[string]any{"effort": "invalid", "summary": "auto"},
+				"input": []any{
+					map[string]any{"type": "configuration_update", "reasoning": map[string]any{"effort": "none"}},
+					map[string]any{"role": "user", "content": "hi"},
+				},
+			}, nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d; body=%s", response.Code, response.Body.String())
+			}
+			body := <-requestBodies
+			effort := gjson.GetBytes(body, "reasoning.effort")
+			if effort.Exists() != (tt.wantEffort != "") || effort.String() != tt.wantEffort {
+				t.Fatalf("baseline effort = %s, want %q; body=%s", effort.Raw, tt.wantEffort, body)
+			}
+			if got := gjson.GetBytes(body, "input.0.reasoning.effort").String(); got != tt.wantUpdate {
+				t.Fatalf("update effort = %q, want %q; body=%s", got, tt.wantUpdate, body)
+			}
+			if got := gjson.GetBytes(body, "reasoning.summary").String(); got != "auto" {
+				t.Fatalf("reasoning summary = %q, want auto; body=%s", got, body)
+			}
+		})
+	}
+}
+
 func TestCodexOAuthRequestScopesClientIdentityPerAccount(t *testing.T) {
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 	const (
 		rawSession      = "019a3c5e-7f21-7c3a-9b4d-2f6e8a1c0d11" // UUIDv7，同官方 session/thread ID
 		rawInstallation = "4f1c2b7a-3d5e-4a6b-8c9d-0e1f2a3b4c5d" // UUIDv4
@@ -879,6 +1103,12 @@ func TestCodexOAuthRequestScopesClientIdentityPerAccount(t *testing.T) {
 	if gjson.GetBytes(replay.body, "prompt_cache_key").String() != session || replay.header.Get("Session-Id") != session ||
 		gjson.GetBytes(replay.body, "client_metadata.x-codex-installation-id").String() != installation {
 		t.Fatalf("replay re-scoped identities: first=%s replay=%s header=%v", first.body, replay.body, replay.header)
+	}
+
+	// 客户端只带 prompt_cache_key 时，执行会话跟随映射后的缓存键，逐轮稳定以复用原生 WS 连接。
+	hinted := build(t, "account-a", body, http.Header{}, false, nil)
+	if got := hinted.header.Get("Session-Id"); got != session || gjson.GetBytes(hinted.body, "prompt_cache_key").String() != session {
+		t.Fatalf("Session-Id = %q, want scoped prompt_cache_key %q; body=%s", got, session, hinted.body)
 	}
 
 	// 内部会话（guardian 等）的 prompt_cache_key / Session-Id 为 "<source>:<parent_thread_id>"：
@@ -998,7 +1228,7 @@ func TestCodexOAuthNonStreamReassemblesMalformedSSETerminalResponse(t *testing.T
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 	recorder := newRecorder()
-	result, _, err := (&Server{}).handleSuccessResponse(
+	result, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 		reqCtx, resp, resp.Header.Clone(), recorder, string(protocol.Codex), &streamReadStats{}, nil,
 	)
 	if err != nil {
@@ -1018,6 +1248,69 @@ func TestCodexOAuthNonStreamReassemblesMalformedSSETerminalResponse(t *testing.T
 	}
 }
 
+/**
+ * @brief 验证 Responses SSE 的输出项与终态可收集为非流式 Gemini 响应。
+ * @param t 测试上下文。
+ */
+func TestResponsesSSENonStreamReassemblesTerminalVariants(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, header, typed, status, details, finish string
+	}{
+		{name: "completed header", header: "response.completed", status: "completed", finish: "STOP"},
+		{name: "incomplete header", header: "response.incomplete", status: "incomplete", details: `,"incomplete_details":{"reason":"max_output_tokens"}`, finish: "MAX_TOKENS"},
+		{name: "typed completed wins", header: "response.failed", typed: `"response.completed"`, status: "completed", finish: "STOP"},
+		{name: "non-string type falls back to header", header: "response.incomplete", typed: "123", status: "incomplete", details: `,"incomplete_details":{"reason":"max_output_tokens"}`, finish: "MAX_TOKENS"},
+		{name: "done completed", header: "response.done", status: "completed", finish: "STOP"},
+		{name: "done incomplete", header: "response.done", typed: `"response.done"`, status: "incomplete", details: `,"incomplete_details":{"reason":"max_output_tokens"}`, finish: "MAX_TOKENS"},
+		{name: "done cancelled", header: "response.done", status: "cancelled", finish: "OTHER"},
+		{name: "detail-free failure followed by detailed error", header: "response.failed", status: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const items = "event: response.output_item.done\n" +
+				`data: {"output_index":1,"item":{"id":"m2","type":"message","role":"assistant","content":[{"type":"output_text","text":"second"}]}}` + "\n\n" +
+				"event: response.output_item.done\n" +
+				`data: {"output_index":0,"item":{"id":"m1","type":"message","role":"assistant","content":[{"type":"output_text","text":"first"}]}}` + "\n\n"
+			response := fmt.Sprintf(`"response":{"id":"r","status":%q%s,"output":[],"usage":{"input_tokens":3,"output_tokens":2}}`, tc.status, tc.details)
+			if tc.typed != "" {
+				response = `"type":` + tc.typed + "," + response
+			}
+			body := items + "event: " + tc.header + "\ndata: {" + response + "}\n\n"
+			if tc.status == "failed" {
+				body += `data: {"type":"error","error":{"code":"rate_limit_exceeded","message":"specific upstream reason"}}` + "\n\n"
+			}
+			reg := protocol.NewRegistry()
+			builtin.Register(reg)
+			reqCtx := &requestContext{
+				ctx: t.Context(), startTime: time.Now(),
+				transformPlan: protocol.TransformPlan{ClientProtocol: protocol.Gemini, UpstreamProtocol: protocol.Codex, ActualModel: "gpt-test", NeedsTransform: true},
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+			recorder := newRecorder()
+			server := newTestServer(&Server{protocolRegistry: reg})
+			result, _, err := server.handleSuccessResponse(reqCtx, resp, resp.Header.Clone(), recorder, string(protocol.Codex), &streamReadStats{}, nil)
+			if tc.status == "failed" {
+				if err != nil || result.ResponseCommitted || gjson.GetBytes(result.SSEErrorEvent, "error.message").String() != "specific upstream reason" {
+					t.Fatalf("failure = %+v, err = %v", result, err)
+				}
+				return
+			}
+			if err != nil || !result.ResponseCommitted || result.StreamDiagMsg != "" || result.InputTokens != 3 || result.OutputTokens != 2 {
+				t.Fatalf("result = %+v, err = %v", result, err)
+			}
+			got := gjson.ParseBytes(recorder.Body.Bytes())
+			if got.Get("responseId").String() != "r" || got.Get("candidates.0.finishReason").String() != tc.finish ||
+				got.Get("candidates.0.content.parts.0.text").String() != "first" || got.Get("candidates.0.content.parts.1.text").String() != "second" {
+				t.Fatalf("unexpected collected response: %s", got.Raw)
+			}
+		})
+	}
+}
+
 // StreamDiagMsg 非空会让 forwardAttempt 把结果判为 599 并触发模型级冷却，
 // 所以只有真实上游故障才允许写入：客户端取消必须留空，交给 499 路径。
 func TestCodexOAuthNonStreamDiagnosticsOnlyForUpstreamFailure(t *testing.T) {
@@ -1033,7 +1326,7 @@ func TestCodexOAuthNonStreamDiagnosticsOnlyForUpstreamFailure(t *testing.T) {
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(strings.NewReader(partial)),
 		}
-		result, _, err := (&Server{}).handleSuccessResponse(
+		result, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 			reqCtx, resp, resp.Header.Clone(), newRecorder(), string(protocol.Codex), &streamReadStats{}, nil,
 		)
 		if err == nil {
@@ -1054,7 +1347,7 @@ func TestCodexOAuthNonStreamDiagnosticsOnlyForUpstreamFailure(t *testing.T) {
 				iotest.ErrReader(errors.New("websocket: close 1006 (abnormal closure): unexpected EOF")),
 			)),
 		}
-		result, _, err := (&Server{}).handleSuccessResponse(
+		result, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 			reqCtx, resp, resp.Header.Clone(), newRecorder(), string(protocol.Codex), &streamReadStats{}, nil,
 		)
 		if err == nil {
@@ -1097,7 +1390,7 @@ func TestOpenAIStreamCompleteWithoutDoneMarkerSurvivesClientCancel(t *testing.T)
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       newBody(complete),
 		}
-		result, _, err := (&Server{}).handleSuccessResponse(
+		result, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 			reqCtx, resp, resp.Header.Clone(), newRecorder(), string(protocol.OpenAI), &streamReadStats{}, nil,
 		)
 		if err != nil {
@@ -1122,7 +1415,7 @@ func TestOpenAIStreamCompleteWithoutDoneMarkerSurvivesClientCancel(t *testing.T)
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       newBody(partial),
 		}
-		_, _, err := (&Server{}).handleSuccessResponse(
+		_, _, err := (newTestServer(&Server{})).handleSuccessResponse(
 			reqCtx, resp, resp.Header.Clone(), newRecorder(), string(protocol.OpenAI), &streamReadStats{}, nil,
 		)
 		if err == nil {
@@ -1156,7 +1449,7 @@ func TestAntigravityStreamCompleteSurvivesClientCancel(t *testing.T) {
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(io.MultiReader(strings.NewReader(sse), iotest.ErrReader(context.Canceled))),
 		}
-		result, _, err := (&Server{protocolRegistry: reg}).handleSuccessResponse(
+		result, _, err := (newTestServer(&Server{protocolRegistry: reg})).handleSuccessResponse(
 			reqCtx, resp, resp.Header.Clone(), newRecorder(), string(protocol.Gemini), &streamReadStats{}, nil,
 		)
 		return result, err
@@ -1244,7 +1537,8 @@ func TestHandleSuccessResponse_ExtractsUsageFromLargeCodexJSON(t *testing.T) {
 }
 
 func TestHandleSuccessResponse_ExtractsUsageFromTextPlainSSE(t *testing.T) {
-	body := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":4,\"cache_read_input_tokens\":1,\"cache_creation_input_tokens\":2}}}\n\n"
+	body := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":0,\"cache_read_input_tokens\":1,\"cache_creation_input_tokens\":2}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n"
 	res, forwardedBody := runHandleSuccessResponse(
 		t,
 		body,
@@ -1262,12 +1556,82 @@ func TestHandleSuccessResponse_ExtractsUsageFromTextPlainSSE(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证最后一把 Key 限流后直接换渠道，显式渠道规则仍允许换 URL。
+ * @param t 测试上下文。
+ */
+func TestProxy_MultiURL429KeyCooldownSkipsOtherURL(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		scope string
+		calls int32
+	}{
+		{name: "key cooldown", calls: 1},
+		{name: "explicit channel cooldown", scope: model.CooldownScopeChannel, calls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var primaryCalls atomic.Int32
+			limited := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				primaryCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"message":"Too many requests"}}`)
+			})
+			first := newTestHTTPServer(t, limited)
+			second := newTestHTTPServer(t, limited)
+			backup := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"backup","choices":[{"message":{"content":"ok"}}]}`)
+			}))
+			t.Cleanup(first.Close)
+			t.Cleanup(second.Close)
+			t.Cleanup(backup.Close)
+
+			primary := testChannel{name: "primary", models: "gpt-test"}
+			if tc.scope != "" {
+				primary.cooldownDetectionRules = &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "Shared endpoint rate limit", StatusCodes: []int{http.StatusTooManyRequests},
+					Scope: tc.scope, Mode: model.CooldownModeFixed, CooldownSeconds: 90,
+				}}}
+			}
+			env := setupProxyTestEnv(t, []testChannel{primary, {name: "backup", models: "gpt-test"}}, map[int]string{
+				0: first.URL + "\n" + second.URL,
+				1: backup.URL,
+			})
+
+			response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+				"model": "gpt-test", "messages": []map[string]string{{"role": "user", "content": "hello"}},
+			}, nil)
+			if response.Code != http.StatusOK || gjson.GetBytes(response.Body.Bytes(), "id").String() != "backup" {
+				t.Fatalf("status=%d response=%s, want backup response", response.Code, response.Body.String())
+			}
+			if calls := primaryCalls.Load(); calls != tc.calls {
+				t.Fatalf("primary URL calls=%d, want %d", calls, tc.calls)
+			}
+			keys, err := env.store.GetAPIKeys(t.Context(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantKeyCooldown := tc.scope == ""
+			if len(keys) != 1 || keys[0].IsCoolingDown(time.Now()) != wantKeyCooldown {
+				t.Fatalf("primary Key cooldown should be %v", wantKeyCooldown)
+			}
+			for _, endpoint := range []string{first.URL, second.URL} {
+				if cooled := env.server.urlSelector.IsCooledDown(1, endpoint); cooled == wantKeyCooldown {
+					t.Fatalf("URL %s cooling=%v, want %v", endpoint, cooled, !wantKeyCooldown)
+				}
+			}
+		})
+	}
+}
+
 func TestClassifySSEErrorStatus_RateLimits(t *testing.T) {
 	tests := []struct {
 		name string
 		body []byte
 	}{
 		{name: "turn_capacity_code_only", body: []byte(`{"type":"error","error":{"code":"turn_rate_limit_exceeded"}}`)},
+		{name: "websocket_connection_limit", body: []byte(`{"type":"error","error":{"code":"websocket_connection_limit_reached"}}`)},
 		{name: "model_capacity_nested", body: []byte(`{"type":"response.failed","response":{"error":{"code":"model_at_capacity"}}}`)},
 		{name: "capacity_message", body: []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Service is at capacity"}}`)},
 		{
@@ -1333,20 +1697,214 @@ func TestClassifySSEErrorStatus_ContextLengthExceeded(t *testing.T) {
 	}
 }
 
-// TestHandleSuccessResponse_StreamDiagMsg_AnthropicMissingMessageStop
-// Anthropic 上游干净 EOF 但没有 message_stop：视为断流，必须产生诊断。
-func TestHandleSuccessResponse_StreamDiagMsg_AnthropicMissingMessageStop(t *testing.T) {
-	body := "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello\"}}\n\n"
-	res, _ := runHandleSuccessResponse(
-		t,
-		body,
-		http.Header{"Content-Type": []string{"text/event-stream"}},
-		true,
-		"anthropic",
-	)
+/**
+ * @brief 验证内容策略拦截与托管生图参数错误的 SSE 事件按 400 返回客户端。
+ * @param t 测试上下文。
+ */
+func TestClassifySSEErrorStatus_RequestContentRejection(t *testing.T) {
+	for name, body := range map[string]string{
+		"bio_policy_error":            `{"type":"error","error":{"code":"bio_policy","type":"invalid_request","message":"blocked"},"sequence_number":3}`,
+		"cyber_policy_failed":         `{"type":"response.failed","response":{"status":"failed","error":{"code":"cyber_policy","message":"blocked"}}}`,
+		"typeless_top_level":          `{"code":"bio_policy","message":"blocked","sequence_number":7}`,
+		"image_generation_user_error": `{"type":"error","error":{"type":"image_generation_user_error","param":"complexity","message":"Complexity 'medium' is not supported for this image model."}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := classifySSEErrorStatus([]byte(body)); got != http.StatusBadRequest {
+				t.Fatalf("classifySSEErrorStatus()=%d, want %d", got, http.StatusBadRequest)
+			}
+		})
+	}
+}
 
-	if res.StreamDiagMsg == "" {
-		t.Fatal("expected StreamDiagMsg for Anthropic stream without message_stop")
+/**
+ * @brief 验证 Anthropic 拒绝文案只在 SSE 错误没有明确 HTTP 状态时用于推断 400。
+ * @param t 测试上下文。
+ */
+func TestClassifySSEErrorStatus_AnthropicContentRejectionPreservesExplicitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		field string ///< 错误帧使用的顶层状态字段。
+		want  int    ///< 优先于拒绝文案的上游状态。
+	}{
+		{field: "status", want: http.StatusTooManyRequests},
+		{field: "status_code", want: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			body := fmt.Appendf(nil, `{"type":"error",%q:%d,"error":{"type":"invalid_request_error","message":"claude refusal (cyber): blocked"}}`, tc.field, tc.want)
+			if got := classifySSEErrorStatus(body); got != tc.want {
+				t.Fatalf("classifySSEErrorStatus()=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证错误帧嵌套层级的响应头按外层优先提取，且仍只转发白名单头。
+ * @param t 测试上下文。
+ */
+func TestWebsocketErrorStatusAndHeaders_NestedHeaders(t *testing.T) {
+	t.Run("issue_7600_error_headers", func(t *testing.T) {
+		body := []byte(`{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"326","retry-after-ms":"326000"}},"sequence_number":3}`)
+		status, headers := websocketErrorStatusAndHeaders(body)
+		if status != 0 {
+			t.Fatalf("status=%d, want 0 without top-level status", status)
+		}
+		if got := headers.Get("Retry-After"); got != "326" {
+			t.Fatalf("Retry-After=%q, want 326", got)
+		}
+		if got := headers.Get("Retry-After-Ms"); got != "326000" {
+			t.Fatalf("Retry-After-Ms=%q, want 326000", got)
+		}
+	})
+	t.Run("outer_level_wins", func(t *testing.T) {
+		body := []byte(`{
+			"type":"error",
+			"status":429,
+			"headers":{"Retry-After":"","x-request-id":"req-outer"},
+			"body":{"headers":{"x-ratelimit-remaining-requests":0},"error":{"headers":{"X-Request-Id":"req-body-error","Set-Cookie":"unsafe=1"}}},
+			"error":{"headers":{"retry-after":"30","openai-request-id":"req-error"}},
+			"response":{"error":{"headers":{"x-ratelimit-reset-requests":"1s","openai-request-id":"req-response"}}}
+		}`)
+		status, headers := websocketErrorStatusAndHeaders(body)
+		if status != http.StatusTooManyRequests {
+			t.Fatalf("status=%d, want 429", status)
+		}
+		want := http.Header{
+			"X-Request-Id":                   {"req-outer"},
+			"X-Ratelimit-Remaining-Requests": {"0"},
+			"Openai-Request-Id":              {"req-error"},
+			"X-Ratelimit-Reset-Requests":     {"1s"},
+		}
+		if !reflect.DeepEqual(headers, want) {
+			t.Fatalf("headers=%v, want %v (blank outer Retry-After shadows nested value)", headers, want)
+		}
+	})
+}
+
+/**
+ * @brief 验证内容拒绝的 HTTP 和未提交 SSE 错误以 400 返回客户端，不换渠道、不写冷却。
+ * @param t 测试上下文。
+ */
+func TestProxy_RequestContentRejectionReturns400WithoutRetryOrCooldown(t *testing.T) {
+	t.Parallel()
+	/**
+	 * @brief 模拟 Responses 错误前已收到创建事件但未提交下游响应。
+	 */
+	const responseCreated = "data: " + `{"type":"response.created","response":{"id":"resp-blocked","status":"in_progress"}}` + "\n\n"
+	for name, tc := range map[string]struct {
+		upstreamProtocol string            ///< 客户端与上游使用同一协议。
+		upstreamStatus   int               ///< SSE 传输层仍为 HTTP 200。
+		upstreamBody     string            ///< 原始上游正文，SSE 包含事件边界。
+		wantFields       map[string]string ///< 客户端 HTTP 400 正文中应保留的错误字段。
+	}{
+		"bio_policy_error": {
+			upstreamProtocol: "codex",
+			upstreamStatus:   http.StatusOK,
+			upstreamBody:     responseCreated + "data: " + `{"type":"error","error":{"code":"bio_policy","type":"invalid_request","message":"This content was flagged for possible biological risk."},"sequence_number":2}` + "\n\n",
+			wantFields:       map[string]string{"error.code": "bio_policy"},
+		},
+		"image_generation_failed": {
+			upstreamProtocol: "codex",
+			upstreamStatus:   http.StatusOK,
+			upstreamBody:     responseCreated + "data: " + `{"type":"response.failed","response":{"id":"resp-image","status":"failed","error":{"type":"image_generation_user_error","param":"complexity","message":"Complexity 'medium' is not supported for this image model."}},"sequence_number":4}` + "\n\n",
+			wantFields:       map[string]string{"response.error.type": "image_generation_user_error"},
+		},
+		"typeless_policy": {
+			upstreamProtocol: "codex",
+			upstreamStatus:   http.StatusOK,
+			upstreamBody:     responseCreated + "data: " + `{"error":{"code":"cyber_policy","message":"blocked"},"sequence_number":7}` + "\n\n",
+			wantFields:       map[string]string{"error.code": "cyber_policy"},
+		},
+		"anthropic_http_output_filter": {
+			upstreamProtocol: "anthropic",
+			upstreamStatus:   http.StatusBadRequest,
+			upstreamBody:     `{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}`,
+			wantFields:       map[string]string{"error.type": "invalid_request_error", "error.message": "Output blocked by content filtering policy"},
+		},
+		"anthropic_sse_claude_refusal": {
+			upstreamProtocol: "anthropic",
+			upstreamStatus:   http.StatusOK,
+			upstreamBody:     "event: error\ndata: " + `{"type":"error","error":{"type":"invalid_request_error","message":"claude refusal (cyber): blocked"}}` + "\n\n",
+			wantFields:       map[string]string{"error.type": "invalid_request_error", "error.message": "claude refusal (cyber): blocked"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stream := tc.upstreamStatus == http.StatusOK
+			contentType := "application/json"
+			if stream {
+				contentType = "text/event-stream"
+			}
+			var firstCalls, secondCalls atomic.Int32
+			upstream1 := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				firstCalls.Add(1)
+				w.Header().Set("Content-Type", contentType)
+				w.WriteHeader(tc.upstreamStatus)
+				_, _ = io.WriteString(w, tc.upstreamBody)
+			}))
+			defer upstream1.Close()
+			upstream2 := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				secondCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: "+`{"type":"response.completed","response":{"id":"resp-unexpected","status":"completed","output":[]}}`+"\n\n")
+			}))
+			defer upstream2.Close()
+
+			path, modelName := "/v1/responses", "gpt-test"
+			requestBody := map[string]any{"model": modelName, "stream": stream, "input": "blocked prompt"}
+			if tc.upstreamProtocol == "anthropic" {
+				path, modelName = "/v1/messages", "claude-test"
+				requestBody = map[string]any{
+					"model": modelName, "stream": stream, "max_tokens": 16,
+					"messages": []map[string]string{{"role": "user", "content": "blocked prompt"}},
+				}
+			}
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "policy-blocked", upstreamProtocol: tc.upstreamProtocol, models: modelName, apiKey: "sk-first", priority: 100},
+				{name: "must-not-run", upstreamProtocol: tc.upstreamProtocol, models: modelName, apiKey: "sk-second", priority: 50},
+			}, map[int]string{0: upstream1.URL, 1: upstream2.URL})
+
+			w := doProxyRequest(t, env.engine, path, requestBody, nil)
+
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d, want 400; body=%s", w.Code, w.Body.String())
+			}
+			for path, want := range tc.wantFields {
+				if got := gjson.GetBytes(w.Body.Bytes(), path).String(); got != want {
+					t.Fatalf("%s=%q, want %q; body=%s", path, got, want, w.Body.String())
+				}
+			}
+			if firstCalls.Load() != 1 || secondCalls.Load() != 0 {
+				t.Fatalf("upstream calls first=%d second=%d, want 1/0", firstCalls.Load(), secondCalls.Load())
+			}
+			ctx := context.Background()
+			keyCooldowns, err := env.store.GetAllKeyCooldowns(ctx)
+			if err != nil || len(keyCooldowns) != 0 {
+				t.Fatalf("key cooldowns=%v err=%v, want none", keyCooldowns, err)
+			}
+			modelCooldowns, err := env.store.GetAllModelCooldowns(ctx)
+			if err != nil || len(modelCooldowns) != 0 {
+				t.Fatalf("model cooldowns=%v err=%v, want none", modelCooldowns, err)
+			}
+			channelCooldowns, err := env.store.GetAllChannelCooldowns(ctx)
+			if err != nil || len(channelCooldowns) != 0 {
+				t.Fatalf("channel cooldowns=%v err=%v, want none", channelCooldowns, err)
+			}
+		})
+	}
+}
+
+// 加密内容失效是请求语义错误：真实 SSE 事件不带 status，也必须按 400 分类，
+// 才能触发同渠道修复并只冷却当前模型。
+func TestClassifySSEErrorStatus_InvalidEncryptedContent(t *testing.T) {
+	for name, body := range map[string]string{
+		"error_event":     `{"type":"error","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded.","param":null},"sequence_number":1}`,
+		"response_failed": `{"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded."}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := classifySSEErrorStatus([]byte(body)); got != http.StatusBadRequest {
+				t.Fatalf("classifySSEErrorStatus()=%d, want %d", got, http.StatusBadRequest)
+			}
+		})
 	}
 }
 
@@ -1523,6 +2081,16 @@ func TestIsInvalidEncryptedContentErrorRecognizesPackyMessage(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "response.failed nests the code",
+			body: `{"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded."}}}`,
+			want: true,
+		},
+		{
+			name: "response.failed nests the message",
+			body: `{"type":"response.failed","response":{"status":"failed","error":{"message":"The encrypted content for item fc_1 could not be verified. Reason: Encrypted content could not be decrypted or parsed."}}}`,
+			want: true,
+		},
+		{
 			name: "generic decryption failure",
 			body: `{"error":{"message":"Could not decrypt the provided request token."}}`,
 			want: false,
@@ -1593,6 +2161,44 @@ func TestCodexBodyWithoutEncryptedInputItemsOnlyRemovesEncryptedReasoning(t *tes
 	}
 }
 
+func TestCodexBodyWithoutEncryptedInputItemsDecodesRelayAgentMessages(t *testing.T) {
+	t.Parallel()
+
+	const payload = "收到任务\n继续"
+	body := []byte(`{"model":"gpt-5.5","input":[
+		{"type":"agent_message","id":"amsg_relay","author":"/root/worker","recipient":"/root","content":[
+			{"type":"input_text","text":"Message Type: MESSAGE\nPayload:\n"},
+			{"type":"encrypted_content","encrypted_content":"c2a-msg-v1:` + base64.StdEncoding.EncodeToString([]byte(payload)) + `"}
+		]},
+		{"type":"agent_message","id":"amsg_genuine","content":[{"type":"encrypted_content","encrypted_content":"gAAAAABgenuine"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+	]}`)
+
+	got, ok := codexBodyWithoutEncryptedInputItems(body)
+	if !ok {
+		t.Fatal("relay-forged agent_message content should produce a retry body")
+	}
+	if n := len(gjson.GetBytes(got, "input").Array()); n != 3 {
+		t.Fatalf("retry input items=%d, want 3: %s", n, got)
+	}
+	decoded := gjson.GetBytes(got, "input.0.content.1")
+	if decoded.Get("type").String() != "input_text" || decoded.Get("text").String() != payload || decoded.Get("encrypted_content").Exists() {
+		t.Fatalf("relay carrier should become plaintext input_text, got %s", decoded.Raw)
+	}
+	if header := gjson.GetBytes(got, "input.0.content.0.text").String(); header != "Message Type: MESSAGE\nPayload:\n" {
+		t.Fatalf("agent_message header changed: %q", header)
+	}
+	if genuine := gjson.GetBytes(got, "input.1.content.0"); genuine.Get("type").String() != "encrypted_content" ||
+		genuine.Get("encrypted_content").String() != "gAAAAABgenuine" {
+		t.Fatalf("genuine encrypted agent_message content must stay intact, got %s", genuine.Raw)
+	}
+
+	undecodable := []byte(`{"input":[{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"c2a-msg-v1:%%%"}]}]}`)
+	if got, ok := codexBodyWithoutEncryptedInputItems(undecodable); ok || got != nil {
+		t.Fatalf("undecodable carrier must not produce a retry body: ok=%v body=%s", ok, got)
+	}
+}
+
 func TestCodexBodyWithoutEncryptedContentPreservesCompaction(t *testing.T) {
 	t.Parallel()
 
@@ -1635,33 +2241,6 @@ func TestCodexBodyWithoutEncryptedContentPreservesLargeValuesAndDottedKeys(t *te
 	}
 	if bytes.Contains(got, []byte(`"encrypted_content":"drop"`)) {
 		t.Fatalf("non-compaction encrypted content was retained: %s", got)
-	}
-}
-
-func TestCodexRetryBodyFor400_RecognizesPackyEncryptedContentError(t *testing.T) {
-	t.Parallel()
-
-	body := []byte(`{"model":"gpt-5.5","input":[
-		{"type":"reasoning","summary":[],"encrypted_content":"opaque-reasoning"},
-		{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
-	]}`)
-	res := &fwResult{
-		Status: http.StatusBadRequest,
-		Body:   []byte(`{"error":{"message":"Could not decrypt the provided encrypted_content. Ensure the value is the unmodified encrypted_content from a previous response.","type":"packy_invalid-argument","code":"invalid-argument"}}`),
-	}
-	plan := protocol.TransformPlan{TranslatedBody: body}
-
-	got, strategy, ok := codexRetryBodyFor400(protocol.Codex, nil, plan, res)
-	if !ok {
-		t.Fatal("codexRetryBodyFor400 returned ok=false for Packy error")
-	}
-	if strategy != "strip_codex_encrypted_input" {
-		t.Fatalf("strategy=%q, want strip_codex_encrypted_input", strategy)
-	}
-	if gjson.GetBytes(got, "input.#").Int() != 1 ||
-		gjson.GetBytes(got, "input.0.type").String() != "message" ||
-		gjson.GetBytes(got, "input.0.content.0.text").String() != "continue" {
-		t.Fatalf("retry body did not retain usable message history: %s", got)
 	}
 }
 
@@ -1787,6 +2366,206 @@ func TestAnthropicRetryBodyFor400PreservesOrderWhileDowngradingThinking(t *testi
 		t.Fatalf("thinking block type = %q, body=%s", blockType, got)
 	}
 	assertFieldOrder(t, string(got), `"model"`, `"messages"`, `"output_config"`, `"metadata"`)
+}
+
+/**
+ * @brief 验证 API Key/OAuth 的 Messages 与计数出站保留各 advisor 基模型及渠道规则优先级。
+ * @param t 测试上下文。
+ */
+func TestAnthropicBuildProxyRequestFallsBackRejectedToolPropertyNames(t *testing.T) {
+	const (
+		bracketSchema = `{"type":"object","properties":{"a[b]":{"type":"string"}}}`
+		nestedSchema  = `{"type":"object","$defs":{"x":{"properties":{"bad key":{}}}}}`
+		validSchema   = `{"type":"object","properties":{"path":{"type":"string","enum":["a[b]"]}}}`
+		inlineSchema  = `{"type":"object","properties":{"q?":{}}}`
+	)
+	tools := `[
+		{"name":"bracket","description":"Pick","strict":true,"input_schema":` + bracketSchema + `},
+		{"name":"nested","input_schema":` + nestedSchema + `},
+		{"name":"valid","strict":true,"input_schema":` + validSchema + `},
+		{"type":"web_search_20250305","name":"web_search","input_schema":` + bracketSchema + `}
+	]`
+	messages := `[{"role":"user","content":[{"type":"text","text":"hi"},
+		{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"inline","input_schema":` + inlineSchema + `}}}]}]`
+	for _, mode := range []string{"messages", "count_tokens"} {
+		for _, override := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/override=%t", mode, override), func(t *testing.T) {
+				cfg := &model.Config{ID: 94, Name: "tool-schema", URLs: channelURLsForTest("https://api.anthropic.com")}
+				if override {
+					cfg.CustomRequestRules = &model.CustomRequestRules{Body: []model.CustomBodyRule{{
+						Action: model.RuleActionOverride, Path: "tools.0.description", Value: json.RawMessage(`"custom"`),
+					}}}
+				}
+				body := []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":` + messages + `,"tools":` + tools + `}`)
+				requestPath := "/v1/messages"
+				if mode == "count_tokens" {
+					requestPath += "/count_tokens"
+				}
+				requestContext := &requestContext{
+					ctx: context.Background(), startTime: time.Now(),
+					clientProtocol: protocol.Anthropic, upstreamProtocol: protocol.Anthropic,
+				}
+				request, err := (newTestServer(&Server{})).buildProxyRequest(requestContext, cfg, "tool-schema-key", http.MethodPost,
+					body, http.Header{"Content-Type": {"application/json"}}, "", requestPath, cfg.GetURLs()[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = request.Body.Close() }()
+				out, err := io.ReadAll(request.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantFallback := map[string]string{
+					"tools.0":                              "Pick\n\n" + anthropicToolSchemaFallbackPrefix + bracketSchema,
+					"tools.1":                              anthropicToolSchemaFallbackPrefix + nestedSchema,
+					"messages.0.content.1.tool.definition": anthropicToolSchemaFallbackPrefix + inlineSchema,
+				}
+				if override {
+					wantFallback["tools.0"] = "custom"
+				}
+				for path, wantDescription := range wantFallback {
+					tool := gjson.GetBytes(out, path)
+					if got := tool.Get("description").String(); got != wantDescription {
+						t.Fatalf("%s description=%q, want %q; body=%s", path, got, wantDescription, out)
+					}
+					if got := tool.Get("input_schema").Raw; got != `{"type":"object"}` {
+						t.Fatalf("%s input_schema=%s; body=%s", path, got, out)
+					}
+					if tool.Get("strict").Exists() {
+						t.Fatalf("%s kept strict: %s", path, out)
+					}
+				}
+				for path, wantSchema := range map[string]string{"tools.2": validSchema, "tools.3": bracketSchema} {
+					tool := gjson.GetBytes(out, path)
+					if got := tool.Get("input_schema").Raw; got != wantSchema || tool.Get("description").Exists() {
+						t.Fatalf("%s was rewritten: %s", path, out)
+					}
+				}
+				if !gjson.GetBytes(out, "tools.2.strict").Bool() {
+					t.Fatalf("valid tool lost strict: %s", out)
+				}
+			})
+		}
+	}
+}
+
+func TestAnthropicBuildProxyRequestNormalizesAdvisorToolModels(t *testing.T) {
+	credentialJSON := anthropicProxyTestCredential(t, "advisor-access")
+	const tools = `[
+		{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5(high)"},
+		{"type":" ADVISOR_20260301 ","name":"budget","model":" claude-haiku-4-5-20251001(8192) "},
+		{"type":"advisor_20260301","name":"disabled","model":"claude-sonnet-4-6(none)"},
+		{"type":"advisor_20260301","name":"auto","model":"claude-opus-4-6(auto)"},
+		{"type":"advisor_20260301","name":"custom","model":"claude-opus-5-5(custom)"},
+		{"type":"advisor_20260301","name":"plain","model":"claude-haiku-4-5-20251001"},
+		{"type":"custom_tool","name":"helper","model":"keep-me(high)"},
+		{"name":"Read","model":"keep-me(8192)","input_schema":{"type":"object"}},
+		{"type":"advisor_20260301","name":"numeric","model":42},
+		{"type":"advisor_20260301","name":"null","model":null},
+		{"type":"advisor_20260301","name":"missing"},
+		{"type":"advisor_20260301","name":"empty","model":""},
+		{"type":"advisor_20260301","name":"no-base","model":"(high)"}
+	]`
+	wantModels := []any{
+		"claude-opus-5-5", "claude-haiku-4-5-20251001", "claude-sonnet-4-6", "claude-opus-4-6",
+		"claude-opus-5-5(custom)", "claude-haiku-4-5-20251001", "keep-me(high)", "keep-me(8192)",
+		float64(42), nil, nil, "", "(high)",
+	}
+	for _, oauth := range []bool{false, true} {
+		for _, native := range []bool{false, true} {
+			for _, mode := range []string{"messages", "stream", "count_tokens"} {
+				for _, override := range []bool{false, true} {
+					t.Run(fmt.Sprintf("oauth=%t/native=%t/%s/override=%t", oauth, native, mode, override), func(t *testing.T) {
+						cfg := &model.Config{Name: "advisor", URLs: channelURLsForTest("https://api.anthropic.com")}
+						if oauth {
+							cfg.AuthType, cfg.OAuthCredential = model.AuthTypeAnthropicOAuth, credentialJSON
+						}
+						if override {
+							cfg.CustomRequestRules = &model.CustomRequestRules{Body: []model.CustomBodyRule{{
+								Action: model.RuleActionOverride, Path: "tools.0.model", Value: json.RawMessage(`"override-model(high)"`),
+							}}}
+						}
+						body := []byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"hello"}],"tools":` + tools + `}`)
+						headers := http.Header{"Content-Type": {"application/json"}}
+						if native {
+							body = setJSONValue(body, "metadata.user_id", `{"device_id":"advisor-device","account_uuid":"","session_id":"advisor-session"}`)
+							body = setJSONRaw(body, "system", `[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.325.abc; cc_entrypoint=cli; cch=4d721;"}]`)
+							headers.Set("User-Agent", "claude-cli/"+anthropicCLIVersion+" (external, cli)")
+						}
+						requestPath := "/v1/messages"
+						if mode == "count_tokens" {
+							requestPath += "/count_tokens"
+						}
+						body = setJSONValue(body, "stream", mode == "stream")
+						requestContext := &requestContext{
+							ctx: context.Background(), startTime: time.Now(), isStreaming: mode == "stream",
+							clientProtocol: protocol.Anthropic, upstreamProtocol: protocol.Anthropic,
+						}
+						request, err := (newTestServer(&Server{})).buildProxyRequest(requestContext, cfg, "advisor-access", http.MethodPost,
+							body, headers, "", requestPath, cfg.GetURLs()[0])
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer func() { _ = request.Body.Close() }()
+						out, err := io.ReadAll(request.Body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if got := gjson.GetBytes(out, "model").String(); got != "claude-sonnet-4-6" {
+							t.Fatalf("request model=%q, body=%s", got, out)
+						}
+						for i, want := range wantModels {
+							if i == 0 && override {
+								want = "override-model(high)"
+							}
+							if got := gjson.GetBytes(out, fmt.Sprintf("tools.%d.model", i)).Value(); !reflect.DeepEqual(got, want) {
+								t.Fatalf("tool %d model=%#v, want %#v; body=%s", i, got, want, out)
+							}
+						}
+						if gjson.GetBytes(out, "tools.10.model").Exists() {
+							t.Fatalf("missing advisor model was added: %s", out)
+						}
+						if native && mode != "count_tokens" {
+							resigned, err := finalizeAnthropicCCH(bytes.Clone(out))
+							if err != nil || !bytes.Equal(resigned, out) {
+								t.Fatalf("advisor rewrite left stale CCH: err=%v body=%s", err, out)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+/**
+ * @brief 验证 advisor 归一不会改写已应用渠道规则的重放或 ZAI 专有请求。
+ * @param t 测试上下文。
+ */
+func TestAnthropicAdvisorToolModelsPreserveReplayAndZAI(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		name   string
+		cfg    *model.Config
+		replay bool
+		model  string
+	}{
+		{name: "replay", cfg: &model.Config{}, replay: true, model: "claude-sonnet-4-6"},
+		{name: "ZAI", cfg: &model.Config{AuthType: model.AuthTypeZAIOAuth}, model: "GLM-5.1"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			body := []byte(`{"model":"` + testCase.model + `","max_tokens":1024,"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"advisor_20260301","name":"advisor","model":"override-model(high)"}]}`)
+			out, _, err := (newTestServer(&Server{})).prepareTranslatedUpstreamBody(testCase.cfg, protocol.Anthropic, "/v1/messages",
+				testCase.model, body, body, "advisor-access", http.Header{}, testCase.replay,
+				anthropicOfficialTestURL, testCase.replay, protocol.Anthropic)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := gjson.GetBytes(out, "tools.0.model").String(); got != "override-model(high)" {
+				t.Fatalf("advisor model=%q, want existing override; body=%s", got, out)
+			}
+		})
+	}
 }
 
 func TestNormalizeAnthropicMessagesBodyPatchesOnlyChangedMembers(t *testing.T) {
@@ -1972,7 +2751,6 @@ func TestResponsesRetryBodyForUnknownParameter_Guards(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			res := &fwResult{Status: tt.resStatus, Body: tt.errorBody}
@@ -2035,7 +2813,6 @@ func TestResponsesRetryBodyForUnknownParameter_RequiresCodexResponsesScope(t *te
 		},
 	}
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			if _, _, ok := responsesRetryBodyForUnknownParameter(tc.upstream, tc.plan, res); ok {
@@ -2317,6 +3094,54 @@ func TestCodexRetryBodyFor400_UsesSSEErrorStatusForEncryptedContent(t *testing.T
 	}
 }
 
+// 去掉加密推理后仍报加密失效（或本就没有可删的推理）时，把工具输出和消息里的
+// 加密片段换成文字占位：条目数量、call_id 配对和 compaction 都保持不变。
+func TestCodexRetryBodyFor400_ReplacesEncryptedPartsWhenNoReasoningLeft(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"model":"gpt-5.5","input":[
+		{"type":"compaction","encrypted_content":"keep-compaction"},
+		{"type":"function_call","call_id":"call-1","name":"view_image","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call-1","output":[
+			{"type":"input_text","text":"before"},
+			{"type":"encrypted_content","encrypted_content":"gAAAAABfunction-output"}
+		]},
+		{"type":"agent_message","id":"amsg_1","content":[{"type":"encrypted_content","encrypted_content":"gAAAAABagent"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+	]}`)
+	res := &fwResult{
+		Status:        http.StatusOK,
+		SSEErrorEvent: []byte(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded.","param":null},"sequence_number":1}`),
+	}
+
+	got, strategy, ok := codexRetryBodyFor400(protocol.Codex, nil, protocol.TransformPlan{TranslatedBody: body}, res)
+	if !ok || strategy != "replace_codex_encrypted_parts" {
+		t.Fatalf("ok=%v strategy=%q, want replace_codex_encrypted_parts", ok, strategy)
+	}
+	if n := len(gjson.GetBytes(got, "input").Array()); n != 5 {
+		t.Fatalf("retry input items=%d, want 5: %s", n, got)
+	}
+	if got := gjson.GetBytes(got, "input.0.encrypted_content").String(); got != "keep-compaction" {
+		t.Fatalf("compaction encrypted_content changed: %q", got)
+	}
+	if callID := gjson.GetBytes(got, "input.2.call_id").String(); callID != "call-1" {
+		t.Fatalf("function_call_output call_id=%q, want call-1", callID)
+	}
+	if text := gjson.GetBytes(got, "input.2.output.0.text").String(); text != "before" {
+		t.Fatalf("plain tool output part changed: %q", text)
+	}
+	for _, path := range []string{"input.2.output.1", "input.3.content.0"} {
+		part := gjson.GetBytes(got, path)
+		if part.Get("type").String() != "input_text" || part.Get("text").String() == "" || part.Get("encrypted_content").Exists() {
+			t.Fatalf("%s should become an input_text placeholder, got %s", path, part.Raw)
+		}
+	}
+
+	if _, _, ok := codexRetryBodyFor400(protocol.Codex, nil, protocol.TransformPlan{TranslatedBody: got}, res); ok {
+		t.Fatal("a body without encrypted parts must not produce another retry")
+	}
+}
+
 func TestCodexRetryBodyFor400_DoesNotRetryCommittedSSEError(t *testing.T) {
 	t.Parallel()
 
@@ -2430,6 +3255,75 @@ func TestPrepareCodexResponsesBodyForUpstream_NormalizesToolSchemas(t *testing.T
 	}
 }
 
+/**
+ * @brief 验证 Codex OAuth HTTP 和 compact 出站只删除工具参数的 uniqueItems 关键字。
+ * @param t 当前测试上下文。
+ */
+func TestCodexOAuthOutboundStripsUniqueItemsFromToolSchemas(t *testing.T) {
+	srv := newTestServer(&Server{})
+	body := []byte(`{"model":"gpt-test","input":[],"tools":[
+		{"type":"function","name":"pick","strict":true,"parameters":{"type":"object","properties":{
+			"options":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+			"uniqueItems":{"type":"boolean","default":{"uniqueItems":true},"enum":[{"uniqueItems":false}]}
+		},"$defs":{"nested":{"anyOf":[{"type":"array","items":{"type":"string"},"uniqueItems":false}]}}}},
+		{"type":"namespace","name":"workspace","tools":[
+			{"type":"function","name":"tag","parameters":{"type":"array","items":{"type":"string"},"\u0075niqueItems":true}}
+		]}
+	],"text":{"format":{"type":"json_schema","name":"result","schema":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}}`)
+	tests := []struct {
+		name     string                 ///< 出站场景。
+		authType string                 ///< 实际上游认证方式。
+		path     string                 ///< 上游请求路径。
+		want     []gjson.Type           ///< 各 schema 关键字的预期类型，Null 表示已移除。
+		rules    []model.CustomBodyRule ///< 最后执行的 OAuth 请求体规则。
+	}{
+		{name: "OAuth Responses", authType: model.AuthTypeCodexOAuth, path: "/v1/responses", want: []gjson.Type{gjson.Null, gjson.Null, gjson.Null}},
+		{name: "OAuth compact", authType: model.AuthTypeCodexOAuth, path: "/v1/responses/compact", want: []gjson.Type{gjson.Null, gjson.Null, gjson.Null}},
+		{name: "API Key Responses", authType: model.AuthTypeAPIKey, path: "/v1/responses", want: []gjson.Type{gjson.True, gjson.False, gjson.True}},
+		{
+			name: "OAuth body rule override", authType: model.AuthTypeCodexOAuth, path: "/v1/responses",
+			want:  []gjson.Type{gjson.False, gjson.Null, gjson.Null},
+			rules: []model.CustomBodyRule{{Action: model.RuleActionOverride, Path: "tools.0.parameters.properties.options.uniqueItems", Value: json.RawMessage(`false`)}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &model.Config{AuthType: tt.authType, CodexAccessToken: "at-test", CustomRequestRules: &model.CustomRequestRules{Body: tt.rules}}
+			reqCtx := &requestContext{ctx: context.Background(), clientProtocol: protocol.Codex, upstreamProtocol: protocol.Codex}
+			req, err := srv.buildProxyRequest(reqCtx, cfg, "sk-test", http.MethodPost, body,
+				http.Header{"Content-Type": {"application/json"}}, "", tt.path, "https://codex.example.test")
+			if err != nil {
+				t.Fatalf("buildProxyRequest: %v", err)
+			}
+			defer func() { _ = req.Body.Close() }()
+			wire, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatalf("read outgoing request: %v", err)
+			}
+			for i, schemaPath := range []string{
+				"tools.0.parameters.properties.options",
+				"tools.0.parameters.$defs.nested.anyOf.0",
+				"tools.1.tools.0.parameters",
+			} {
+				schema := gjson.GetBytes(wire, schemaPath)
+				if schema.Get("type").String() != "array" || schema.Get("items.type").String() != "string" {
+					t.Fatalf("%s array schema was lost: %s", schemaPath, schema.Raw)
+				}
+				if field := schema.Get("uniqueItems"); field.Type != tt.want[i] || field.Exists() != (tt.want[i] != gjson.Null) {
+					t.Errorf("%s.uniqueItems = %s, want %v", schemaPath, field.Raw, tt.want[i])
+				}
+			}
+			literal := gjson.GetBytes(wire, "tools.0.parameters.properties.uniqueItems")
+			if literal.Get("type").String() != "boolean" || literal.Get("default.uniqueItems").Type != gjson.True || literal.Get("enum.0.uniqueItems").Type != gjson.False {
+				t.Errorf("literal property or its data changed: %s", literal.Raw)
+			}
+			if gjson.GetBytes(wire, "text.format.schema.uniqueItems").Type != gjson.True {
+				t.Errorf("output schema changed: %s", gjson.GetBytes(wire, "text.format.schema").Raw)
+			}
+		})
+	}
+}
+
 func TestTranslatedStreamChunkCompletes(t *testing.T) {
 	t.Parallel()
 
@@ -2521,8 +3415,7 @@ func TestDetectProtocolFromSSEPrefix_SkipsUndecisiveEvents(t *testing.T) {
 	t.Parallel()
 
 	prefix := []byte(
-		"event: ping\n" +
-			"data: {\"type\":\"ping\"}\n\n" +
+		": keepalive\n\n" +
 			"event: message_start\n" +
 			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
 	)
@@ -2585,7 +3478,7 @@ func TestHandleTranslatedStreamSuccessResponse_TreatsTranslatedStopAsComplete(t 
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
 
-	s := &Server{protocolRegistry: reg}
+	s := newTestServer(&Server{protocolRegistry: reg})
 	reqCtx := &requestContext{
 		ctx:         context.Background(),
 		startTime:   time.Now(),
@@ -2664,7 +3557,7 @@ func TestHandleTranslatedStreamSuccessResponse_SynthesizesTerminatorWhenUpstream
 
 				reg := protocol.NewRegistry()
 				builtin.Register(reg)
-				s := &Server{protocolRegistry: reg}
+				s := newTestServer(&Server{protocolRegistry: reg})
 				reqCtx := &requestContext{
 					ctx:         context.Background(),
 					startTime:   time.Now(),
@@ -2704,7 +3597,7 @@ func TestHandleTranslatedStreamSuccessResponse_SynthesizesTerminatorWhenUpstream
 }
 
 func TestHandleErrorResponse_MergesBodyReadErrorIntoResult(t *testing.T) {
-	s := &Server{} // 关键：logService 为 nil，若 handleErrorResponse 仍写 DB 日志会直接 panic
+	s := newTestServer(&Server{}) // 关键：logService 为 nil，若 handleErrorResponse 仍写 DB 日志会直接 panic
 
 	reqCtx := &requestContext{
 		startTime: time.Now(),
@@ -2719,7 +3612,7 @@ func TestHandleErrorResponse_MergesBodyReadErrorIntoResult(t *testing.T) {
 	}
 
 	readStats := &streamReadStats{firstByteSec: 1.234}
-	res, _, err := s.handleErrorResponse(reqCtx, resp, http.Header{}, readStats)
+	res, _, err := s.handleErrorResponse(reqCtx, resp, http.Header{}, readStats, nil)
 	if err != nil {
 		t.Fatalf("expected err=nil, got %v", err)
 	}
@@ -2788,12 +3681,12 @@ func TestAnthropicOAuthFinalizerBuildsClaudeCodeWireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	request.Header.Set("Authorization", "Bearer attacker")
-	injectAnthropicOAuthHeadersWithFingerprint(request, cfg, "oauth-access", body, false, nil)
+	injectAnthropicOAuthHeadersWithFingerprint(request, "oauth-access", body, false, nil)
 	if headerValueFold(request.Header, "authorization") != "Bearer oauth-access" || headerValueFold(request.Header, "x-api-key") != "" ||
 		headerValueFold(request.Header, "anthropic-version") != "2023-06-01" ||
 		!strings.Contains(headerValueFold(request.Header, "anthropic-beta"), "oauth-2025-04-20") ||
-		headerValueFold(request.Header, "X-Claude-Code-Session-Id") != "" || headerValueFold(request.Header, "x-client-request-id") == "" ||
-		headerValueFold(request.Header, "X-Stainless-OS") != "Linux" ||
+		headerValueFold(request.Header, "X-Claude-Code-Session-Id") != anthropicSessionIDFromBody(body) || headerValueFold(request.Header, "x-client-request-id") == "" ||
+		headerValueFold(request.Header, "X-Stainless-OS") != "MacOS" ||
 		headerValueFold(request.Header, "X-Stainless-Arch") != "arm64" ||
 		headerValueFold(request.Header, "X-Stainless-Runtime-Version") != anthropicStainlessRuntimeVersion {
 		t.Fatalf("Anthropic OAuth headers = %v", request.Header)
@@ -2837,6 +3730,8 @@ func TestAnthropicOAuthMimicUsesFableSystemAndSamplingDefaults(t *testing.T) {
 		{name: "Sonnet 5 never sends temperature", model: "claude-sonnet-5", extra: `,"temperature":0.3`,
 			wantBlocks: 3, wantMaxTokens: 64000},
 		{name: "Opus 5.5 output ceiling", model: "claude-opus-5-5", wantBlocks: 3, wantMaxTokens: 128000},
+		{name: "Opus 5.6 output ceiling", model: "claude-opus-5-6", wantBlocks: 3, wantMaxTokens: 128000},
+		{name: "Sonnet 5.6 output ceiling", model: "claude-sonnet-5-6", wantBlocks: 3, wantMaxTokens: 128000},
 		{name: "caller max_tokens kept", model: "claude-opus-5-5", extra: `,"max_tokens":1024`, wantBlocks: 3, wantMaxTokens: 1024},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -2929,7 +3824,7 @@ func TestAnthropicClaudeCodeMimicHeadersOmitStreamHelper(t *testing.T) {
 			injectAnthropicAPIKeyHeaders(req, &model.Config{Name: "anthropic-api-key"}, "sk-ant-key", body, false)
 		}},
 		{name: "oauth", inject: func(req *http.Request) {
-			injectAnthropicOAuthHeadersWithFingerprint(req, &model.Config{AuthType: model.AuthTypeAnthropicOAuth}, "oauth-access", body, false, nil)
+			injectAnthropicOAuthHeadersWithFingerprint(req, "oauth-access", body, false, nil)
 		}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -2987,7 +3882,7 @@ func TestAnthropicOAuthPreservesNativeClaudeCodeBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	injectAnthropicOAuthHeadersWithFingerprint(req, cfg, "oauth-access", finalized, true, nil, nativeHeaders)
+	injectAnthropicOAuthHeadersWithFingerprint(req, "oauth-access", finalized, true, nil, nativeHeaders)
 	if got := headerValueFold(req.Header, "x-stainless-helper-method"); got != "stream" {
 		t.Fatalf("native helper header=%q, want stream", got)
 	}
@@ -3098,16 +3993,19 @@ func TestAnthropicClaude55GuardUsesCallerBody(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			body := []byte(testCase.body)
-			got, _, err := (&Server{}).prepareTranslatedUpstreamBody(
+			callerProtocol := protocol.OpenAI
+			if testCase.callerIsAnthropic {
+				callerProtocol = protocol.Anthropic
+			}
+			got, _, err := (newTestServer(&Server{})).prepareTranslatedUpstreamBody(
 				cfg, protocol.Anthropic, "/v1/messages", testCase.model, body, body,
-				"sk-ant-key", http.Header{}, false, anthropicOfficialTestURL, false, testCase.callerIsAnthropic,
+				"sk-ant-key", http.Header{}, false, anthropicOfficialTestURL, false, callerProtocol,
 			)
 			if (err != nil) != testCase.wantErr {
 				t.Fatalf("err=%v, wantErr=%v", err, testCase.wantErr)
 			}
 			if err != nil {
-				var validationErr *requestValidationError
-				if !errors.As(err, &validationErr) {
+				if _, ok := errors.AsType[*requestValidationError](err); !ok {
 					t.Fatalf("err=%T %v, want requestValidationError", err, err)
 				}
 				return
@@ -3159,9 +4057,9 @@ func TestAnthropicOAuthNativeClaudeCodeRetryPreservesCallerCCH(t *testing.T) {
 		t.Fatalf("native OAuth body changed before retry:\n got %s\nwant %s", finalized, body)
 	}
 
-	replayed, _, err := (&Server{}).prepareTranslatedUpstreamBody(
+	replayed, _, err := (newTestServer(&Server{})).prepareTranslatedUpstreamBody(
 		cfg, protocol.Anthropic, "/v1/messages", "", finalized, finalized,
-		"", headers, true, anthropicOfficialTestURL, false, true,
+		"", headers, true, anthropicOfficialTestURL, false, protocol.Anthropic,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -3213,7 +4111,7 @@ func TestAnthropicOAuthPreservesMarkerlessHaikuHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	injectAnthropicOAuthHeadersWithFingerprint(req, cfg, "oauth-access", finalized, true, nil, headers)
+	injectAnthropicOAuthHeadersWithFingerprint(req, "oauth-access", finalized, true, nil, headers)
 	if got := req.Header.Get("Anthropic-Beta"); got != betas {
 		t.Fatalf("helper beta profile = %q, want exact %q", got, betas)
 	}
@@ -3263,27 +4161,32 @@ func TestAnthropicOAuthPreservesStructuredHaikuHelper(t *testing.T) {
 		credential.DeviceID, sessionID)
 	body := fmt.Appendf(nil, `{"model":"claude-haiku-4-5-20251001","messages":[{"role":"user","content":[{"type":"text","text":"helper probe"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.220; cc_entrypoint=cli; cch=00000;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"Return a short title."}],"tools":[],"metadata":{"user_id":%q},"max_tokens":32000,"thinking":{"type":"disabled"},"temperature":1,"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}},"stream":true}`, userID)
 	betas := "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,structured-outputs-2025-12-15"
-	headers := http.Header{
-		"Accept": {"application/json"}, "Accept-Encoding": {"gzip, deflate, br, zstd"}, "Content-Type": {"application/json"},
-		"User-Agent": {"claude-cli/2.1.220 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {betas},
-		"Anthropic-Version": {"2023-06-01"}, "Anthropic-Dangerous-Direct-Browser-Access": {"true"},
-		"X-Claude-Code-Session-Id": {sessionID}, "X-Client-Request-Id": {"66666666-7777-4888-8999-aaaaaaaaaaaa"},
-		"X-Stainless-Async": {"async"}, "X-Stainless-Lang": {"js"}, "X-Stainless-Runtime": {"node"},
-		"X-Stainless-Package-Version": {"0.94.0"}, "X-Stainless-Runtime-Version": {"v26.3.0"},
-		"X-Stainless-OS": {"MacOS"}, "X-Stainless-Arch": {"arm64"}, "X-Stainless-Retry-Count": {"0"}, "X-Stainless-Timeout": {"600"},
-	}
-	finalized, err := finalizeAnthropicClaudeCodeMessagesBody(
-		body, &model.Config{AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: credentialJSON}, "", headers, anthropicOfficialTestURL,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(finalized, []byte(`"cache_control"`)) || !gjson.GetBytes(finalized, "thinking.type").Exists() ||
-		gjson.GetBytes(finalized, "temperature").Num != 1 || !gjson.GetBytes(finalized, "stream").Bool() {
-		t.Fatalf("structured helper shape changed: %s", finalized)
-	}
-	if got := gjson.GetBytes(finalized, "system.0.text").String(); strings.Contains(got, "cch=00000") || !strings.Contains(got, " cch=") {
-		t.Fatalf("structured helper CCH was not refreshed: %q", got)
+	// Claude Code 后台会话发送 X-App: cli-bg，与前台 cli 同属原生辅助请求。
+	for _, xApp := range []string{"cli", "cli-bg"} {
+		t.Run(xApp, func(t *testing.T) {
+			headers := http.Header{
+				"Accept": {"application/json"}, "Accept-Encoding": {"gzip, deflate, br, zstd"}, "Content-Type": {"application/json"},
+				"User-Agent": {"claude-cli/2.1.220 (external, cli)"}, "X-App": {xApp}, "Anthropic-Beta": {betas},
+				"Anthropic-Version": {"2023-06-01"}, "Anthropic-Dangerous-Direct-Browser-Access": {"true"},
+				"X-Claude-Code-Session-Id": {sessionID}, "X-Client-Request-Id": {"66666666-7777-4888-8999-aaaaaaaaaaaa"},
+				"X-Stainless-Async": {"async"}, "X-Stainless-Lang": {"js"}, "X-Stainless-Runtime": {"node"},
+				"X-Stainless-Package-Version": {"0.94.0"}, "X-Stainless-Runtime-Version": {"v26.3.0"},
+				"X-Stainless-OS": {"MacOS"}, "X-Stainless-Arch": {"arm64"}, "X-Stainless-Retry-Count": {"0"}, "X-Stainless-Timeout": {"600"},
+			}
+			finalized, err := finalizeAnthropicClaudeCodeMessagesBody(
+				body, &model.Config{AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: credentialJSON}, "", headers, anthropicOfficialTestURL,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(finalized, []byte(`"cache_control"`)) || !gjson.GetBytes(finalized, "thinking.type").Exists() ||
+				gjson.GetBytes(finalized, "temperature").Num != 1 || !gjson.GetBytes(finalized, "stream").Bool() {
+				t.Fatalf("structured helper shape changed: %s", finalized)
+			}
+			if got := gjson.GetBytes(finalized, "system.0.text").String(); strings.Contains(got, "cch=00000") || !strings.Contains(got, " cch=") {
+				t.Fatalf("structured helper CCH was not refreshed: %q", got)
+			}
+		})
 	}
 }
 
@@ -3491,9 +4394,118 @@ func TestAnthropicOAuthDecodesAdvertisedClaudeCodeResponseEncodings(t *testing.T
 	}
 }
 
+/**
+ * @brief 验证第一方请求头随客户端版本和请求类型变化。
+ * @param t 测试上下文。
+ */
+func TestAnthropicFirstPartyMessagesProfile(t *testing.T) {
+	t.Parallel()
+	srv := newTestServer(&Server{store: newCodexAuthTestStore(t)})
+	const billingID = "d13474bd-45f5-4506-8f19-075c819d3caf"
+	const nativeBetas = "claude-code-20250219,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24," +
+		"thinking-display-updates-2026-08-18,message-threads-2026-08-12,caller-feature"
+	const nativeBody = `{"model":"claude-sonnet-5","thinking":{"type":"adaptive"},"system":[{"type":"text",` +
+		`"text":"x-anthropic-billing-header: cc_version=2.1.334.abc; cc_entrypoint=sdk-cli; cc_prompt_id=` + billingID + `;"}],` +
+		`"metadata":{"user_id":"{\"device_id\":\"device\",\"session_id\":\"session\"}"},` +
+		`"diagnostics":{"previous_message_id":"msg_1"},"thread":{"type":"create"},"messages":[{"role":"user","content":"hi"}]}`
+	for _, tc := range []struct {
+		name, url, body        string
+		oauth                  bool
+		native                 bool
+		subagent               bool
+		wantFirstParty         bool
+		version, class, want1P string
+	}{
+		{name: "confirmed native OAuth thread", url: "https://api.anthropic.com", body: nativeBody, oauth: true, native: true, wantFirstParty: true, want1P: "main"},
+		{name: "old API key client", url: "https://api.anthropic.com", body: nativeBody, native: true, version: "2.1.344", class: "custom", wantFirstParty: true},
+		{name: "first supported client", url: "https://api.anthropic.com", body: nativeBody, native: true, version: "2.1.345", wantFirstParty: true, want1P: "main"},
+		{name: "caller class", url: "https://api.anthropic.com", body: nativeBody, native: true, version: "2.1.351", class: "custom", want1P: "custom", wantFirstParty: true},
+		{name: "new subagent", url: "https://api.anthropic.com", body: nativeBody, native: true, version: "2.1.351", subagent: true, wantFirstParty: true},
+		{name: "confirmed subagent", url: "https://api.anthropic.com", body: nativeBody, native: true, subagent: true, wantFirstParty: true},
+		{name: "third party", url: "https://relay.example", body: nativeBody, native: true},
+		{name: "mimic API key", url: "https://api.anthropic.com", body: `{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"}]}`, class: "untrusted", wantFirstParty: true, want1P: "main"},
+		{name: "probe", url: "https://api.anthropic.com", body: `{"model":"claude-sonnet-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &model.Config{ID: 92, Name: "Anthropic", URLs: model.ChannelURLs{{URL: tc.url, Protocols: []string{"anthropic"}}}}
+			if tc.oauth {
+				credentialJSON, err := (&anthropicauth.Credential{
+					Type: anthropicauth.ChannelType, AccessToken: "access", RefreshToken: "refresh",
+					Expired: "2030-01-01T00:00:00Z", AccountUUID: "4f64ea2b-9066-4ee0-939f-2f9b9d5e049c",
+				}).JSON()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.AuthType, cfg.OAuthCredential = model.AuthTypeAnthropicOAuth, credentialJSON
+			}
+			headers := http.Header{"Content-Type": {"application/json"}, "X-Claude-Code-Prompt-Id": {"untrusted"}}
+			if tc.class != "" {
+				headers.Set("X-Claude-1P-Request-Class", tc.class)
+			}
+			if tc.native {
+				if tc.version == "" {
+					tc.version = "2.1.334"
+				}
+				headers.Set("User-Agent", "claude-cli/"+tc.version+" (external, sdk-cli)")
+				headers.Set("Anthropic-Beta", nativeBetas)
+				headers.Del("X-Claude-Code-Prompt-Id")
+			}
+			if tc.subagent {
+				headers.Set("X-Claude-Code-Agent-Id", "subagent-1")
+			}
+			reqCtx := &requestContext{ctx: t.Context(), startTime: time.Now(), clientProtocol: protocol.Anthropic, upstreamProtocol: protocol.Anthropic}
+			req, err := srv.buildProxyRequest(reqCtx, cfg, "upstream-key", http.MethodPost, []byte(tc.body), headers, "", "/v1/messages", tc.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			promptID := headerValueFold(req.Header, "X-Claude-Code-Prompt-Id")
+			requestClass := headerValueFold(req.Header, "X-Claude-Code-Request-Class")
+			if got := headerValueFold(req.Header, "X-Claude-1P-Request-Class"); got != tc.want1P {
+				t.Fatalf("1P request class = %q, want %q, UA = %q", got, tc.want1P, headerValueFold(req.Header, "User-Agent"))
+			}
+			sandyPlover := headerValueFold(req.Header, "X-Claude-Code-Sandy-Plover")
+			betas := strings.Split(headerValueFold(req.Header, "Anthropic-Beta"), ",")
+			if !tc.wantFirstParty {
+				if promptID != "" || requestClass != "" || sandyPlover != "" || slices.Contains(betas, "tool-provenance-2026-10-26") {
+					t.Fatalf("unexpected first-party profile: %v", req.Header)
+				}
+				return
+			}
+			wantClass := "main"
+			if tc.subagent {
+				wantClass = ""
+			}
+			if requestClass != wantClass || sandyPlover != "[]" || uuid.Validate(promptID) != nil {
+				t.Fatalf("first-party request class=%q sandy-plover=%q prompt ID=%q", requestClass, sandyPlover, promptID)
+			}
+			if !slices.Contains(betas, "tool-provenance-2026-10-26") || !slices.Contains(betas, "thinking-binding-controls-2026-08-01") {
+				t.Fatalf("missing first-party betas: %v", betas)
+			}
+			if !tc.native {
+				return
+			}
+			if promptID != billingID {
+				t.Fatalf("prompt ID=%q, want body ID %s", promptID, billingID)
+			}
+			if got := gjson.GetBytes(reqCtx.translatedBody, "diagnostics.previous_message_id").String(); got != "msg_1" {
+				t.Fatalf("caller diagnostics previous_message_id=%q", got)
+			}
+			if tc.oauth {
+				const want = "claude-code-20250219,oauth-2025-04-20,prompt-caching-scope-2026-01-05," +
+					"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21," +
+					"effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18," +
+					"extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,message-threads-2026-08-12,caller-feature"
+				if got := strings.Join(betas, ","); got != want {
+					t.Fatalf("thread capabilities = %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
 // 指纹路径重建请求头后，渠道规则仍可设置其他头；OAuth 账号身份头最终由指纹决定。
 func TestAnthropicOAuthBuildProxyRequestKeepsCustomHeaderRules(t *testing.T) {
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{store: newCodexAuthTestStore(t)})
 	credentialJSON, err := (&anthropicauth.Credential{
 		Type: anthropicauth.ChannelType, AccessToken: "access", RefreshToken: "refresh",
 		Expired: "2030-01-01T00:00:00Z", AccountUUID: "account-uuid",
@@ -3528,7 +4540,7 @@ func TestAnthropicOAuthBuildProxyRequestKeepsCustomHeaderRules(t *testing.T) {
 	}
 	if headerValueFold(request.Header, "Authorization") != "Bearer oauth-access" ||
 		headerValueFold(request.Header, "User-Agent") != "claude-cli/"+anthropicCLIVersion+" (external, cli)" ||
-		headerValueFold(request.Header, "X-Stainless-OS") != "Linux" ||
+		headerValueFold(request.Header, "X-Stainless-OS") != "MacOS" ||
 		headerValueFold(request.Header, "X-Configured") != "must-drop" ||
 		strings.Contains(headerValueFold(request.Header, "Anthropic-Beta"), "attacker-beta") ||
 		!strings.Contains(headerValueFold(request.Header, "Anthropic-Beta"), "oauth-2025-04-20") ||
@@ -3776,7 +4788,7 @@ func TestAnthropicMimicBillingOmitsCCH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	injectAnthropicOAuthHeadersWithFingerprint(oauthRequest, oauthCfg, "oauth-access", oauthBody, false, nil, callerHeaders)
+	injectAnthropicOAuthHeadersWithFingerprint(oauthRequest, "oauth-access", oauthBody, false, nil, callerHeaders)
 	injectAnthropicAPIKeyHeaders(apiKeyRequest, apiKeyCfg, "sk-ant-key", apiKeyBody, false, callerHeaders)
 
 	if headerValueFold(apiKeyRequest.Header, "x-api-key") != "sk-ant-key" ||
@@ -3801,7 +4813,7 @@ func TestAnthropicMimicBillingOmitsCCH(t *testing.T) {
 			t.Fatalf("API key %s is empty: %v", name, apiKeyRequest.Header)
 		}
 	}
-	if headerValueFold(oauthRequest.Header, "X-Claude-Code-Session-Id") != "" ||
+	if headerValueFold(oauthRequest.Header, "X-Claude-Code-Session-Id") != anthropicSessionIDFromBody(oauthBody) ||
 		headerValueFold(oauthRequest.Header, "X-Stainless-Runtime-Version") != anthropicStainlessRuntimeVersion ||
 		!strings.Contains(headerValueFold(oauthRequest.Header, "Anthropic-Beta"), "extended-cache-ttl-2025-04-11") {
 		t.Fatalf("OAuth mimic headers = %v", oauthRequest.Header)
@@ -3982,14 +4994,15 @@ func TestSynthesizedAnthropicAPIKeyIdentityIsStable(t *testing.T) {
 	if first == nil || again == nil || other == nil {
 		t.Fatal("synthesized credential is nil")
 	}
-	if first.DeviceID != again.DeviceID || first.AccountUUID != again.AccountUUID {
+	if first.DeviceID != again.DeviceID {
 		t.Fatalf("identity drifted across calls: %+v vs %+v", first, again)
 	}
-	if first.DeviceID == other.DeviceID || first.AccountUUID == other.AccountUUID {
+	if first.DeviceID == other.DeviceID {
 		t.Fatalf("distinct API keys share an identity: %+v vs %+v", first, other)
 	}
-	if _, err := uuid.Parse(first.AccountUUID); err != nil {
-		t.Fatalf("account_uuid=%q is not a UUID: %v", first.AccountUUID, err)
+	// 真实 CLI 只在订阅 OAuth 登录时写 account_uuid，API Key 用户发空串。
+	if first.AccountUUID != "" {
+		t.Fatalf("account_uuid=%q, want empty for an API key credential", first.AccountUUID)
 	}
 	if synthesizeAnthropicAPIKeyCredential("   ") != nil {
 		t.Fatal("blank API key must not synthesize an identity")
@@ -4026,7 +5039,7 @@ func TestAnthropicClaudeCodeRetryReplaysUnsignedMimicWire(t *testing.T) {
 	cfg := &model.Config{Name: "anthropic-api-key"}
 	const requestBody = `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`
 
-	server := &Server{}
+	server := newTestServer(&Server{})
 	for _, testCase := range []struct {
 		name   string
 		target *url.URL
@@ -4052,7 +5065,7 @@ func TestAnthropicClaudeCodeRetryReplaysUnsignedMimicWire(t *testing.T) {
 			}
 			replayed, _, err := server.prepareTranslatedUpstreamBody(
 				cfg, protocol.Anthropic, "/v1/messages", "", finalized, finalized,
-				"sk-ant-key", headers, true, testCase.target, false, true)
+				"sk-ant-key", headers, true, testCase.target, false, protocol.Anthropic)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4077,10 +5090,10 @@ func TestPrepareTranslatedUpstreamBodyInjectsAnyrouterFallbackTools(t *testing.T
 		"Anthropic-Beta": {"claude-code-20250219"},
 	}
 
-	got, _, err := (&Server{}).prepareTranslatedUpstreamBody(
+	got, _, err := (newTestServer(&Server{})).prepareTranslatedUpstreamBody(
 		anyrouterAnthropicCfg(), protocol.Anthropic, "/v1/messages", "",
 		[]byte(body), []byte(body), "sk-ant-key", headers, false, anthropicThirdPartyTestURL,
-		false, true,
+		false, protocol.Anthropic,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -4093,6 +5106,28 @@ func TestPrepareTranslatedUpstreamBodyInjectsAnyrouterFallbackTools(t *testing.T
 		if name := gjson.GetBytes(got, fmt.Sprintf("tools.%d.name", index)).String(); name != want {
 			t.Fatalf("tools.%d.name = %q, want %q; body = %s", index, name, want, got)
 		}
+	}
+}
+
+/**
+ * @brief Verifies Gemini visibility reaches the OpenCode Claude request body.
+ * @param t Test context.
+ */
+func TestPrepareTranslatedUpstreamBodyOpenCodeGeminiThinkingDisplay(t *testing.T) {
+	t.Parallel()
+	const modelName = "claude-sonnet-4-6"
+	translated := []byte(`{"model":"claude-sonnet-4-6","max_tokens":1600,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"}}`)
+	source := []byte(`{"generationConfig":{"thinking_config":{"includeThoughts":true}}}`)
+	target := mustParseTestURL("https://opencode.ai/zen/go/v1/messages")
+	body, _, err := (newTestServer(&Server{})).prepareTranslatedUpstreamBody(
+		&model.Config{AuthType: model.AuthTypeAPIKey}, protocol.Anthropic, "/v1/messages", modelName,
+		translated, source, "sk-key", http.Header{}, false, target, false, protocol.Gemini,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(body, "thinking.display").Str; got != "summarized" {
+		t.Fatalf("thinking.display = %q, want summarized. Body: %s", got, body)
 	}
 }
 
@@ -4112,10 +5147,10 @@ func TestPrepareTranslatedUpstreamBodyFillsXAIAnthropicToolDescriptions(t *testi
 	for _, test := range tests {
 		t.Run(test.target, func(t *testing.T) {
 			t.Parallel()
-			got, _, err := (&Server{}).prepareTranslatedUpstreamBody(
+			got, _, err := (newTestServer(&Server{})).prepareTranslatedUpstreamBody(
 				&model.Config{}, protocol.Anthropic, "/v1/messages", "",
 				[]byte(body), []byte(body), "sk-key", http.Header{}, false, mustParseTestURL(test.target),
-				false, false,
+				false, protocol.OpenAI,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -4141,14 +5176,14 @@ func TestPrepareTranslatedUpstreamBodyCapsAntigravityOutputUsingRequestModel(t *
 		t.Fatalf("antigravity catalog missing MaxCompletionTokens for %s", modelName)
 	}
 	want := int64(info.MaxCompletionTokens)
-	body := []byte(fmt.Sprintf(
+	body := fmt.Appendf(nil,
 		`{"model":%q,"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"maxOutputTokens":%d}}}`,
 		modelName, want*2,
-	))
+	)
 	cfg := &model.Config{AuthType: model.AuthTypeAntigravityOAuth, AntigravityProjectID: "gravity-project"}
-	got, _, err := (&Server{}).prepareTranslatedUpstreamBody(
+	got, _, err := (newTestServer(&Server{})).prepareTranslatedUpstreamBody(
 		cfg, protocol.Gemini, "/v1internal:generateContent", modelName,
-		body, body, "", http.Header{}, false, nil, false, false,
+		body, body, "", http.Header{}, false, nil, false, protocol.Gemini,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -4207,8 +5242,10 @@ func TestAnthropicNativeClaudeCodeWithoutCCHPassesThrough(t *testing.T) {
 	}
 }
 
-// TestAnthropicNativeClaudeCodeDetection 守住 sub2api 的最终转发判定与 UA 丢失恢复。
-// 直接请求依赖 UA + 可解析 metadata；转发请求依赖非空 metadata + billing block。
+/**
+ * @brief 验证原生身份、入口冲突及中转丢失 UA 时的恢复行为。
+ * @param t 测试上下文。
+ */
 func TestAnthropicNativeClaudeCodeDetection(t *testing.T) {
 	t.Parallel()
 	headers := http.Header{
@@ -4226,6 +5263,8 @@ func TestAnthropicNativeClaudeCodeDetection(t *testing.T) {
 		want    bool
 	}{
 		{name: "direct JSON metadata", body: validBody, headers: headers, want: true},
+		{name: "matching entrypoint", body: strings.Replace(validBody, `device_id`, `cc_entrypoint\":\"cli\",\"device_id`, 1), headers: headers, want: true},
+		{name: "conflicting entrypoint with billing", body: strings.Replace(billingBody, "relay-user", `{\"device_id\":\"d\",\"session_id\":\"s\",\"cc_entrypoint\":\"sdk-cli\"}`, 1), headers: headers},
 		{name: "missing X-App and beta", body: validBody, headers: http.Header{"User-Agent": headers.Values("User-Agent")}, want: true},
 		{name: "missing metadata", body: `{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}],"max_tokens":1024}`, headers: headers},
 		{name: "invalid metadata", body: `{"model":"claude-opus-5","metadata":{"user_id":"invalid"},"messages":[{"role":"user","content":"hi"}],"max_tokens":1024}`, headers: headers},
@@ -4350,8 +5389,7 @@ func TestAnthropicNativeOAuthHeadersRecoverMissingClientIdentity(t *testing.T) {
 			if !isNativeAnthropicClaudeCodeRequest([]byte(requestBody), testCase.headers) {
 				t.Fatal("caller wire was not recognized")
 			}
-			injectAnthropicOAuthHeadersWithFingerprint(req, &model.Config{AuthType: model.AuthTypeAnthropicOAuth},
-				"oauth-access", []byte(requestBody), true, nil, testCase.headers)
+			injectAnthropicOAuthHeadersWithFingerprint(req, "oauth-access", []byte(requestBody), true, nil, testCase.headers)
 			if got := headerValueFold(req.Header, "User-Agent"); got != cliUserAgent {
 				t.Fatalf("User-Agent=%q, want %q", got, cliUserAgent)
 			}
@@ -4415,13 +5453,35 @@ func TestValidAnthropicClaudeCLIUserAgent(t *testing.T) {
 	}
 }
 
+func anthropicTestCLIVersion(t testing.TB, majorDelta, minorDelta, patchDelta int) string {
+	t.Helper()
+	var major, minor, patch int
+	if _, err := fmt.Sscanf(anthropicCLIVersion, "%d.%d.%d", &major, &minor, &patch); err != nil {
+		t.Fatalf("parse baseline CLI version %q: %v", anthropicCLIVersion, err)
+	}
+	major, minor, patch = major+majorDelta, minor+minorDelta, patch+patchDelta
+	if patch < 0 {
+		minor--
+		patch = 999
+	}
+	if minor < 0 {
+		major--
+		minor = 999
+	}
+	if major < 0 {
+		t.Fatal("baseline CLI version has no older version")
+	}
+	return fmt.Sprintf("%d.%d.%d", major, minor, patch)
+}
+
 func TestAnthropicClientVersionFloorsOldCLI(t *testing.T) {
 	t.Parallel()
-	old := http.Header{"User-Agent": {"claude-cli/2.1.209 (external, cli)"}}
+	older := anthropicTestCLIVersion(t, 0, 0, -1)
+	old := http.Header{"User-Agent": {"claude-cli/" + older + " (external, cli)"}}
 	if got := anthropicClientVersion(old); got != anthropicCLIVersion {
 		t.Fatalf("old client version=%q, want pin %q", got, anthropicCLIVersion)
 	}
-	newer := "2.1.999"
+	newer := anthropicTestCLIVersion(t, 0, 0, 1)
 	fresh := http.Header{"User-Agent": {"claude-cli/" + newer + " (external, cli)"}}
 	if got := anthropicClientVersion(fresh); got != newer {
 		t.Fatalf("newer client version=%q, want %q", got, newer)
@@ -4435,7 +5495,7 @@ func TestAnthropicClientVersionFloorsOldCLI(t *testing.T) {
 		t.Fatal("current pin must still be native")
 	}
 	nativeOld := nativeOK.Clone()
-	nativeOld.Set("User-Agent", "claude-cli/2.1.209 (external, cli)")
+	nativeOld.Set("User-Agent", "claude-cli/"+older+" (external, cli)")
 	if !isNativeAnthropicClaudeCodeRequest([]byte(`{"metadata":{"user_id":"{\"device_id\":\"d\",\"session_id\":\"s\"}"}}`), nativeOld) {
 		t.Fatal("a valid older Claude CLI must still passthrough without body rewriting")
 	}
@@ -4453,7 +5513,7 @@ func TestCodexPurchasedCreditsReachProxyLog(t *testing.T) {
 					"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-credits\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}}\n\n"
 				reqCtx := &requestContext{ctx: context.Background(), startTime: time.Now(), isStreaming: streaming, responsesSSEUpstreamNonStream: !streaming}
 				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}
-				result, _, err := (&Server{}).handleSuccessResponse(reqCtx, resp, resp.Header.Clone(), newRecorder(), string(protocol.Codex), &streamReadStats{}, nil)
+				result, _, err := (newTestServer(&Server{})).handleSuccessResponse(reqCtx, resp, resp.Header.Clone(), newRecorder(), string(protocol.Codex), &streamReadStats{}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -4463,6 +5523,56 @@ func TestCodexPurchasedCreditsReachProxyLog(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+/**
+ * @brief 原生后台请求仅在官方 OAuth Messages 出站时补齐归因，保留原提示词及缓存策略。
+ * @param t 测试上下文。
+ */
+func TestAnthropicNativeBackgroundBilling(t *testing.T) {
+	t.Parallel()
+	const official = "https://api.anthropic.com"
+	const body = `{"model":"claude-opus-5-5","max_tokens":3072,
+		"system":[{"type":"text","text":"Classify the task.","cache_control":{"type":"ephemeral"}}],
+		"messages":[{"role":"user","content":"<tools-used-before-summary>Read</tools-used-before-summary>"}],
+		"metadata":{"user_id":"{\"device_id\":\"device\",\"session_id\":\"session\"}"}}`
+	headers := http.Header{
+		"Content-Type": {"application/json"},
+		"X-App":        {"cli-bg"},
+		"User-Agent":   {"claude-cli/" + anthropicCLIVersion + " (external, cli)"},
+	}
+	for _, tc := range []struct {
+		name, origin, path string
+		oauth, wantBilling bool
+	}{
+		{"official OAuth", official, "/v1/messages", true, true},
+		{"API key", official, "/v1/messages", false, false},
+		{"relay", "https://relay.example", "/v1/messages", true, false},
+		{"count tokens", official, "/v1/messages/count_tokens", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(&Server{})
+			cfg := anthropicGoldenConfig(t, anthropicGoldenCase{oauth: tc.oauth})
+			ctx := &requestContext{ctx: t.Context(), clientProtocol: protocol.Anthropic, upstreamProtocol: protocol.Anthropic}
+			req, err := srv.buildProxyRequest(ctx, cfg, "test-token", http.MethodPost, []byte(body), headers, "", tc.path, tc.origin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = req.Body.Close() }()
+			got, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := gjson.Get(body, "system").Value().([]any)
+			if tc.wantBilling {
+				billing := anthropicBillingHeader(gjson.Get(body, "messages.0.content").String(), anthropicCLIVersion)
+				want = append([]any{map[string]any{"type": "text", "text": billing}}, want...)
+			}
+			if system := gjson.GetBytes(got, "system"); !reflect.DeepEqual(system.Value(), want) {
+				t.Fatalf("system = %s, want %#v", system.Raw, want)
+			}
+		})
 	}
 }
 
@@ -4501,11 +5611,11 @@ func TestAnthropicNativeTitleHelperPreservesStructuredOutput(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			headers := http.Header{
-				"User-Agent":                  {"claude-cli/2.1.293 (external, cli)"},
+				"User-Agent":                  {"claude-cli/" + anthropicCLIVersion + " (external, cli)"},
 				"X-App":                       {"cli"},
 				"Anthropic-Beta":              {test.betas},
-				"X-Stainless-Package-Version": {"0.128.0"},
-				"X-Stainless-Runtime-Version": {"v26.3.0"},
+				"X-Stainless-Package-Version": {anthropicStainlessPackageVersion},
+				"X-Stainless-Runtime-Version": {anthropicStainlessRuntimeVersion},
 				"X-Stainless-Runtime":         {"node"},
 				"X-Stainless-Lang":            {"js"},
 				"X-Stainless-OS":              {"MacOS"},
@@ -4515,7 +5625,7 @@ func TestAnthropicNativeTitleHelperPreservesStructuredOutput(t *testing.T) {
 				ctx: context.Background(), startTime: time.Now(), isStreaming: true,
 				clientProtocol: protocol.Anthropic, upstreamProtocol: protocol.Anthropic,
 			}
-			request, err := (&Server{}).buildProxyRequest(reqCtx, cfg, "synthetic-access", http.MethodPost,
+			request, err := (newTestServer(&Server{})).buildProxyRequest(reqCtx, cfg, "synthetic-access", http.MethodPost,
 				[]byte(body), headers, "", "/v1/messages", "https://api.anthropic.com")
 			if err != nil {
 				t.Fatal(err)
@@ -4547,6 +5657,77 @@ func TestAnthropicNativeTitleHelperPreservesStructuredOutput(t *testing.T) {
 			for _, name := range []string{"User-Agent", "X-Stainless-Package-Version", "X-Stainless-Runtime-Version"} {
 				if got, want := headerValueFold(request.Header, name), headers.Get(name); got != want {
 					t.Fatalf("native header %s = %q, want %q", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAnthropicOAuthSoftwareProfileSurvivesReplayAndAccountSwitch(t *testing.T) {
+	newer := anthropicTestCLIVersion(t, 0, 0, 1)
+	server := newTestServer(&Server{})
+	body := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"metadata":{"user_id":"{\"device_id\":\"d\",\"session_id\":\"s\"}"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=` + newer + `.abc; cc_entrypoint=cli;"}],"messages":[{"role":"user","content":"hello"}]}`)
+	headers := http.Header{
+		"User-Agent": {"claude-cli/" + newer + " (external, cli)"}, "X-Stainless-Lang": {"js"},
+		"X-Stainless-Package-Version": {"0.129.0"}, "X-Stainless-Runtime": {"node"},
+		"X-Stainless-Runtime-Version": {"v26.13.0"},
+	}
+	requestContext := &requestContext{ctx: context.Background(), startTime: time.Now(),
+		clientProtocol: protocol.Anthropic, upstreamProtocol: protocol.Anthropic,
+		transformPlan: protocol.TransformPlan{OriginalBody: body},
+	}
+	for _, target := range []struct{ account, os, arch string }{
+		{"one", "Linux", "x64"}, {"one", "Linux", "x64"}, {"two", "MacOS", "arm64"},
+	} {
+		credential := &anthropicauth.Credential{Type: anthropicauth.ChannelType, AccessToken: "test-token", RefreshToken: "test-refresh",
+			Expired: "2030-01-01T00:00:00Z", AccountUUID: target.account, Fingerprint: &anthropicauth.Fingerprint{StainlessOS: target.os, StainlessArch: target.arch}}
+		payload, err := credential.JSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := &model.Config{Name: target.account, AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: payload,
+			CustomRequestRules: &model.CustomRequestRules{Headers: []model.CustomHeaderRule{
+				{Action: model.RuleActionOverride, Name: "User-Agent", Value: "fake-client"},
+				{Action: model.RuleActionOverride, Name: "X-Stainless-Runtime-Version", Value: "v1.0.0"},
+				{Action: model.RuleActionOverride, Name: "X-Stainless-Package-Version", Value: "0.1.0"},
+				{Action: model.RuleActionOverride, Name: "X-Stainless-OS", Value: "Windows"},
+			}},
+		}
+		request, err := server.buildProxyRequest(requestContext, cfg, "test-token", http.MethodPost,
+			body, headers, "", "/v1/messages", "https://api.anthropic.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err = io.ReadAll(request.Body)
+		_ = request.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]string{
+			"User-Agent": "claude-cli/" + newer + " (external, cli)", "X-Stainless-Package-Version": "0.129.0",
+			"X-Stainless-Runtime-Version": "v26.13.0", "X-Stainless-OS": target.os, "X-Stainless-Arch": target.arch,
+		} {
+			if got := headerValueFold(request.Header, name); got != want {
+				t.Errorf("account %s: %s=%q, want %q", target.account, name, got, want)
+			}
+		}
+		if got := anthropicBillingVersion(body); got != newer {
+			t.Fatalf("billing version=%q, want %q", got, newer)
+		}
+	}
+}
+
+func BenchmarkResponsesForeignResourceRetry(b *testing.B) {
+	for _, count := range []int{1000, 2000} {
+		payload := []byte(`{"input":[` + strings.TrimSuffix(strings.Repeat(`{"id":"msg_history","type":"message","role":"user","content":"`+strings.Repeat("x", 1024)+`"},`, count), ",") + `]}`)
+		plan := protocol.TransformPlan{TranslatedBody: payload}
+		res := &fwResult{Status: http.StatusBadRequest, Body: []byte(`{"error":{"message":"The requested item was created under a different Azure OpenAI resource."}}`)}
+		b.Run(fmt.Sprintf("items_%d", count), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				if _, _, ok := responsesRetryBodyForForeignResource(protocol.Codex, plan, res); !ok {
+					b.Fatal("resource IDs were not removed")
 				}
 			}
 		})

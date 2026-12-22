@@ -13,8 +13,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
@@ -23,6 +25,7 @@ import (
 	"ccLoad/internal/storage"
 	sqlstore "ccLoad/internal/storage/sql"
 	"ccLoad/internal/util"
+	"ccLoad/internal/version"
 
 	"github.com/gin-gonic/gin"
 )
@@ -84,9 +87,14 @@ func TestAdminModels_CodeBuddyLiveCatalog(t *testing.T) {
 	}
 }
 
-// OpenCode lists System One-only jev-* models in its OpenAI catalog; official
-// endpoints split them out by channel kind.
+/**
+ * @brief OpenCode 官方目录按渠道类型区分普通模型和决策模型。
+ * @param t 测试上下文。
+ */
 func TestAdminModels_OpenCodeOfficialDiscoveryCatalog(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	t.Cleanup(cleanup)
+	server.channelCache = storage.NewChannelCache(store, time.Minute)
 	for _, tc := range []struct {
 		name, endpoint, upstream, key, authType string
 		wantModels                              []string
@@ -113,7 +121,6 @@ func TestAdminModels_OpenCodeOfficialDiscoveryCatalog(t *testing.T) {
 		}
 		for _, saved := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/saved=%v", tc.name, saved), func(t *testing.T) {
-				server := newInMemoryServer(t)
 				requests := 0
 				server.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
 					requests++
@@ -128,7 +135,7 @@ func TestAdminModels_OpenCodeOfficialDiscoveryCatalog(t *testing.T) {
 				if saved {
 					ctx := context.Background()
 					cfg, err := server.store.CreateConfig(ctx, &model.Config{
-						Name: "OpenCode catalog", AuthType: authType, Enabled: true,
+						Name: tc.name, AuthType: authType, Enabled: true,
 						URLs:         model.ChannelURLs{{URL: tc.endpoint, Protocols: protocols}},
 						ModelEntries: []model.ModelEntry{{Model: "big-pickle"}},
 					})
@@ -164,6 +171,150 @@ func TestAdminModels_OpenCodeOfficialDiscoveryCatalog(t *testing.T) {
 				slices.Sort(names)
 				if !slices.Equal(names, tc.wantModels) {
 					t.Fatalf("catalog models=%v, want %v", names, tc.wantModels)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 决策渠道按官方域名读取原生目录，仅暴露目录内已支持的决策模型。
+ * @param t 测试上下文
+ */
+func TestAdminModels_SystemOneNativeDiscoveryCatalog(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	t.Cleanup(cleanup)
+	server.channelCache = storage.NewChannelCache(store, time.Minute)
+	for _, tc := range []struct {
+		name, endpoint, upstream, authHeader, authValue, catalog string
+		wantModels                                               []string
+	}{
+		{
+			name: "gemini root", endpoint: "https://generativelanguage.googleapis.com", upstream: "https://generativelanguage.googleapis.com/v1beta/models",
+			authHeader: "X-Goog-Api-Key", authValue: "catalog-key",
+			catalog:    `{"models":[{"name":"models/gemini-3-flash-preview"},{"name":"models/gemini-decision-1","supportedGenerationMethods":["createDecision"]}]}`,
+			wantModels: []string{"gemini-decision-1"},
+		},
+		{
+			name: "gemini version", endpoint: "https://generativelanguage.googleapis.com/v1beta/", upstream: "https://generativelanguage.googleapis.com/v1beta/models",
+			authHeader: "X-Goog-Api-Key", authValue: "catalog-key",
+			catalog: `{"models":[{"name":"models/gemini-decision-1"}]}`, wantModels: []string{"gemini-decision-1"},
+		},
+		{
+			name: "gemini endpoint", endpoint: "https://generativelanguage.googleapis.com/v1beta/decisions", upstream: "https://generativelanguage.googleapis.com/v1beta/models",
+			authHeader: "X-Goog-Api-Key", authValue: "catalog-key",
+			catalog: `{"models":[{"name":"models/gemini-decision-1"}]}`, wantModels: []string{"gemini-decision-1"},
+		},
+		{
+			name: "gemini unavailable", endpoint: "https://generativelanguage.googleapis.com", upstream: "https://generativelanguage.googleapis.com/v1beta/models",
+			authHeader: "X-Goog-Api-Key", authValue: "catalog-key",
+			catalog: `{"models":[{"name":"models/gemini-3-flash-preview"}]}`,
+		},
+		{
+			name: "openai root", endpoint: "https://api.openai.com", upstream: "https://api.openai.com/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"data":[{"id":"gpt-5.6-luna"},{"id":"gpt-6-luna"},{"id":"gpt-6"}]}`, wantModels: []string{"gpt-6-luna"},
+		},
+		{
+			name: "openai version", endpoint: "https://api.openai.com/v1/", upstream: "https://api.openai.com/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"data":[{"id":"gpt-6-luna"}]}`, wantModels: []string{"gpt-6-luna"},
+		},
+		{
+			name: "openai endpoint", endpoint: "https://api.openai.com/v1/decisions", upstream: "https://api.openai.com/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"data":[{"id":"gpt-6-luna"}]}`, wantModels: []string{"gpt-6-luna"},
+		},
+		{
+			name: "openai unavailable", endpoint: "https://api.openai.com", upstream: "https://api.openai.com/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"data":[{"id":"gpt-5.6-luna"}]}`,
+		},
+		{
+			name: "aliyun", endpoint: "https://deployment.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", upstream: "https://deployment.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"object":"list","data":[{"id":"qwen-max"}],"has_more":false}`,
+		},
+		{
+			name: "relay", endpoint: "https://generativelanguage.googleapis.com.example/v1", upstream: "https://generativelanguage.googleapis.com.example/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"models":[{"name":"jev-latest"},{"name":"gemini-decision-1"}]}`, wantModels: []string{"jev-latest", "gemini-decision-1"},
+		},
+		{
+			name: "jev endpoint", endpoint: "https://api.typesafe.ai/v1/systemone", upstream: "https://api.typesafe.ai/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"models":[{"name":"jev-latest"}]}`, wantModels: []string{"jev-latest"},
+		},
+		{
+			name: "opencode version", endpoint: "https://opencode.ai/zen/v1", upstream: "https://opencode.ai/zen/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"data":[{"id":"jev-latest"},{"id":"gpt-6"}]}`, wantModels: []string{"jev-latest"},
+		},
+		{
+			name: "opencode endpoint", endpoint: "https://opencode.ai/zen/v1/systemone", upstream: "https://opencode.ai/zen/v1/models",
+			authHeader: "Authorization", authValue: "Bearer catalog-key",
+			catalog: `{"data":[{"id":"jev-latest"},{"id":"gpt-6"}]}`, wantModels: []string{"jev-latest"},
+		},
+	} {
+		for _, saved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/saved=%v", tc.name, saved), func(t *testing.T) {
+				requests := 0
+				client := &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+					requests++
+					if r.Method != http.MethodGet || r.URL.String() != tc.upstream || r.Header.Get(tc.authHeader) != tc.authValue {
+						t.Errorf("unexpected catalog request: %s %s, headers=%v", r.Method, r.URL, r.Header)
+					}
+					if tc.authHeader != "Authorization" && r.Header.Get("Authorization") != "" {
+						t.Error("Gemini catalog received Bearer authentication")
+					}
+					return jsonResponse(r, tc.catalog)
+				})}
+				util.SetModelsFetcherHTTPClientForTesting(client)
+				t.Cleanup(func() { util.SetModelsFetcherHTTPClientForTesting(sharedTestHTTPClient) })
+				var response *httptest.ResponseRecorder
+				if saved {
+					ctx := context.Background()
+					cfg, err := server.store.CreateConfig(ctx, &model.Config{
+						Name: tc.name, AuthType: model.AuthTypeSystemOne, Enabled: true,
+						URLs: model.ChannelURLs{{URL: tc.endpoint}}, ModelEntries: []model.ModelEntry{{Model: "old-decision-model"}},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := server.store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "catalog-key"}}); err != nil {
+						t.Fatal(err)
+					}
+					c, w := newTestContext(t, newRequest(http.MethodGet, fmt.Sprintf("/admin/channels/%d/models/fetch?protocol=openai&per_key=true", cfg.ID), nil))
+					c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(cfg.ID)}}
+					server.HandleFetchModels(c)
+					response = w
+				} else {
+					c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/fetch", map[string]any{
+						"auth_type": model.AuthTypeSystemOne, "protocol": "openai", "api_keys": []string{"catalog-key"}, "per_key": true,
+						"urls": []map[string]any{{"url": tc.endpoint}},
+					}))
+					server.HandleFetchModelsPreview(c)
+					response = w
+				}
+				result := mustParseAPIResponse[FetchModelsResponse](t, response.Body.Bytes())
+				if len(tc.wantModels) == 0 {
+					if response.Code != http.StatusOK || result.Success || !strings.Contains(result.Error, "上游未返回任何模型") || requests != 1 {
+						t.Fatalf("unavailable decision model: status=%d requests=%d response=%s", response.Code, requests, response.Body.String())
+					}
+					return
+				}
+				if response.Code != http.StatusOK || !result.Success || result.Data.Source != "api" || result.Data.Protocol != util.ProtocolSystemOne || requests != 1 {
+					t.Fatalf("catalog status=%d requests=%d response=%s", response.Code, requests, response.Body.String())
+				}
+				names := make([]string, 0, len(result.Data.Models))
+				for _, entry := range result.Data.Models {
+					names = append(names, entry.Model)
+					if entry.RedirectModel != entry.Model {
+						t.Errorf("model redirect=%q, want %q", entry.RedirectModel, entry.Model)
+					}
+				}
+				if !slices.Equal(names, tc.wantModels) || len(result.Data.KeyModels) != 1 || !slices.Equal(result.Data.KeyModels[0].Models, result.Data.Models) {
+					t.Fatalf("catalog models=%v per-key=%+v, want %v", names, result.Data.KeyModels, tc.wantModels)
 				}
 			})
 		}
@@ -461,6 +612,278 @@ func TestAdminModels_FetchModelsPreview(t *testing.T) {
 
 }
 
+/**
+ * @brief 模型预览、已保存渠道与批量刷新共用默认 UA 和渠道请求头规则，并保留协议认证头。
+ * @param t 测试上下文。
+ */
+func TestAdminModels_DiscoveryRequestHeaders(t *testing.T) {
+	defaultUA := "ccLoad/" + version.Version
+	for _, tc := range []struct {
+		name, mode, protocol, action, wantUA string
+		perKey                               bool
+	}{
+		{name: "preview default", mode: "preview", protocol: "openai", wantUA: defaultUA},
+		{name: "preview override", mode: "preview", protocol: "anthropic", action: model.RuleActionOverride, wantUA: "catalog-client/1.0"},
+		{name: "preview remove", mode: "preview", protocol: "openai", action: model.RuleActionRemove},
+		{name: "preview per key", mode: "preview", protocol: "gemini", action: model.RuleActionOverride, wantUA: "catalog-client/1.0", perKey: true},
+		{name: "saved default", mode: "saved", protocol: "codex", wantUA: defaultUA},
+		{name: "saved override", mode: "saved", protocol: "anthropic", action: model.RuleActionOverride, wantUA: "catalog-client/1.0"},
+		{name: "saved per key remove", mode: "saved", protocol: "openai", action: model.RuleActionRemove, perKey: true},
+		{name: "batch override", mode: "batch", protocol: "openai", action: model.RuleActionOverride, wantUA: "catalog-client/1.0", perKey: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := []string{"sk-first"}
+			if tc.perKey {
+				keys = append(keys, "sk-second")
+			}
+			headers := make(chan http.Header, len(keys))
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				headers <- r.Header.Clone()
+				w.Header().Set("Content-Type", "application/json")
+				if tc.protocol == "gemini" {
+					_, _ = io.WriteString(w, `{"models":[{"name":"models/discovered-model"}]}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"data":[{"id":"discovered-model"}]}`)
+			}))
+			t.Cleanup(upstream.Close)
+			util.SetModelsFetcherHTTPClientForTesting(upstream.Client())
+			t.Cleanup(func() { util.SetModelsFetcherHTTPClientForTesting(sharedTestHTTPClient) })
+			server, store, cleanup := setupAdminTestServer(t)
+			t.Cleanup(cleanup)
+			rules := &model.CustomRequestRules{Headers: []model.CustomHeaderRule{
+				{Action: model.RuleActionOverride, Name: "Authorization", Value: "Bearer injected"},
+				{Action: model.RuleActionOverride, Name: "x-api-key", Value: "injected"},
+				{Action: model.RuleActionOverride, Name: "x-goog-api-key", Value: "injected"},
+				{Action: model.RuleActionAppend, Name: "X-Refresh-Token", Value: "injected"},
+			}}
+			if tc.action != "" {
+				rules.Headers = append(rules.Headers, model.CustomHeaderRule{Action: tc.action, Name: "User-Agent", Value: tc.wantUA},
+					model.CustomHeaderRule{Action: model.RuleActionOverride, Name: "X-Catalog", Value: "first"},
+					model.CustomHeaderRule{Action: model.RuleActionAppend, Name: "X-Catalog", Value: "second"})
+			}
+			urls := model.ChannelURLs{{URL: upstream.URL, Protocols: []string{tc.protocol}}}
+			var response *httptest.ResponseRecorder
+			if tc.mode == "preview" {
+				c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/fetch", map[string]any{
+					"urls": urls, "protocol": tc.protocol, "api_keys": keys, "per_key": tc.perKey, "custom_request_rules": rules,
+				}))
+				server.HandleFetchModelsPreview(c)
+				response = w
+			} else {
+				ctx := context.Background()
+				cfg, err := store.CreateConfig(ctx, &model.Config{
+					Name: tc.name, Enabled: true, URLs: urls, CustomRequestRules: rules,
+					ModelEntries: []model.ModelEntry{{Model: "old-model"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				apiKeys := make([]*model.APIKey, len(keys))
+				for i, key := range keys {
+					apiKeys[i] = &model.APIKey{ChannelID: cfg.ID, KeyIndex: i, APIKey: key}
+				}
+				if err := store.CreateAPIKeysBatch(ctx, apiKeys); err != nil {
+					t.Fatal(err)
+				}
+				if tc.mode == "batch" {
+					c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/refresh-batch", BatchRefreshModelsRequest{
+						ChannelIDs: []int64{cfg.ID}, Mode: "replace",
+					}))
+					server.HandleBatchRefreshModels(c)
+					result := mustParseAPIResponse[struct {
+						Results []BatchRefreshModelsItem `json:"results"`
+					}](t, w.Body.Bytes())
+					if w.Code != http.StatusOK || !result.Success || len(result.Data.Results) != 1 || result.Data.Results[0].Status != "updated" {
+						t.Fatalf("batch status=%d body=%s", w.Code, w.Body.String())
+					}
+					stored, err := store.GetConfig(ctx, cfg.ID)
+					if err != nil || len(stored.ModelEntries) != 1 || stored.ModelEntries[0].Model != "discovered-model" {
+						t.Fatalf("batch persisted models=%+v error=%v", stored, err)
+					}
+				} else {
+					server.channelCache = storage.NewChannelCache(store, time.Minute)
+					c, w := newTestContext(t, newRequest(http.MethodGet, fmt.Sprintf("/admin/channels/%d/models/fetch?per_key=%t", cfg.ID, tc.perKey), nil))
+					c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(cfg.ID)}}
+					server.HandleFetchModels(c)
+					response = w
+				}
+			}
+			if response != nil {
+				result := mustParseAPIResponse[FetchModelsResponse](t, response.Body.Bytes())
+				if response.Code != http.StatusOK || !result.Success || result.Data.Source != "api" || len(result.Data.Models) != 1 || result.Data.Models[0].Model != "discovered-model" {
+					t.Fatalf("fetch status=%d body=%s", response.Code, response.Body.String())
+				}
+				if tc.perKey && len(result.Data.KeyModels) != len(keys) {
+					t.Fatalf("key models=%+v, want %d keys", result.Data.KeyModels, len(keys))
+				}
+			}
+			if len(headers) != len(keys) {
+				t.Fatalf("upstream requests=%d, want %d", len(headers), len(keys))
+			}
+			seenKeys := make([]string, 0, len(keys))
+			for range keys {
+				header := <-headers
+				if got := header.Get("User-Agent"); got != tc.wantUA {
+					t.Errorf("User-Agent=%q, want %q", got, tc.wantUA)
+				}
+				if tc.action == model.RuleActionRemove {
+					if _, present := header["User-Agent"]; present {
+						t.Errorf("removed User-Agent was sent: %v", header.Values("User-Agent"))
+					}
+				}
+				if tc.action != "" && !slices.Equal(header.Values("X-Catalog"), []string{"first", "second"}) {
+					t.Errorf("X-Catalog=%v, want ordered override and append values", header.Values("X-Catalog"))
+				}
+				key := strings.TrimPrefix(header.Get("Authorization"), "Bearer ")
+				if tc.protocol == "gemini" {
+					key = header.Get("X-Goog-Api-Key")
+				}
+				seenKeys = append(seenKeys, key)
+				for _, name := range []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "X-Refresh-Token"} {
+					want := ""
+					if name == "Authorization" && tc.protocol != "gemini" {
+						want = "Bearer " + key
+					}
+					if name == "X-Api-Key" && tc.protocol == "anthropic" || name == "X-Goog-Api-Key" && tc.protocol == "gemini" {
+						want = key
+					}
+					if got := header.Get(name); got != want {
+						t.Errorf("%s=%q, want %q", name, got, want)
+					}
+				}
+			}
+			slices.Sort(seenKeys)
+			if !slices.Equal(seenKeys, keys) {
+				t.Fatalf("upstream credentials=%v, want %v", seenKeys, keys)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 未保存渠道的模型预览在发起上游请求前拒绝非法请求头规则。
+ * @param t 测试上下文。
+ */
+func TestAdminModels_DiscoveryRejectsInvalidHeaderRules(t *testing.T) {
+	var requests atomic.Int32
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"unexpected-model"}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	server, _, cleanup := setupAdminTestServer(t)
+	t.Cleanup(cleanup)
+	for _, rule := range []model.CustomHeaderRule{
+		{Action: model.RuleActionOverride, Name: "X-Test\r\nInjected", Value: "value"},
+		{Action: model.RuleActionOverride, Name: "User-Agent", Value: "client\r\nX-Injected: value"},
+	} {
+		t.Run(rule.Name, func(t *testing.T) {
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/fetch", map[string]any{
+				"urls": model.ChannelURLs{{URL: upstream.URL, Protocols: []string{"openai"}}}, "api_keys": []string{"sk-test"},
+				"custom_request_rules": &model.CustomRequestRules{Headers: []model.CustomHeaderRule{rule}},
+			}))
+			server.HandleFetchModelsPreview(c)
+			result := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
+			if w.Code != http.StatusBadRequest || result.Success || !strings.Contains(result.Error, "custom_request_rules.headers[0]") {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("invalid rules reached upstream %d times", got)
+	}
+}
+
+/**
+ * @brief 模型发现最终错误保留 Cloudflare 验证和 HTTP 状态，不向管理端回显验证页。
+ * @param t 测试上下文。
+ */
+func TestAdminModels_DiscoveryCloudflareChallenge(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		challenge  bool
+		perKey     bool
+	}{
+		{name: "preview", mode: "preview", challenge: true},
+		{name: "preview per key", mode: "preview", challenge: true, perKey: true},
+		{name: "saved", mode: "saved", challenge: true},
+		{name: "saved per key", mode: "saved", challenge: true, perKey: true},
+		{name: "batch", mode: "batch", challenge: true},
+		{name: "ordinary forbidden", mode: "preview"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.challenge {
+					w.Header().Set("cf-mitigated", "challenge")
+				}
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `<html>challenge-page-private-marker</html>`)
+			}))
+			t.Cleanup(upstream.Close)
+			server, store, cleanup := setupAdminTestServer(t)
+			t.Cleanup(cleanup)
+			urls := model.ChannelURLs{{URL: upstream.URL, Protocols: []string{"openai"}}}
+			var response *httptest.ResponseRecorder
+			var message string
+			if tc.mode == "preview" {
+				c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/fetch", map[string]any{
+					"urls": urls, "api_keys": []string{"sk-first", "sk-second"}, "per_key": tc.perKey,
+				}))
+				server.HandleFetchModelsPreview(c)
+				response = w
+			} else {
+				ctx := context.Background()
+				cfg, err := store.CreateConfig(ctx, &model.Config{Name: tc.name, Enabled: true, URLs: urls, ModelEntries: []model.ModelEntry{{Model: "old-model"}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "sk-first"}, {ChannelID: cfg.ID, KeyIndex: 1, APIKey: "sk-second"}}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.mode == "batch" {
+					c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/refresh-batch", BatchRefreshModelsRequest{ChannelIDs: []int64{cfg.ID}}))
+					server.HandleBatchRefreshModels(c)
+					result := mustParseAPIResponse[struct {
+						Results []BatchRefreshModelsItem `json:"results"`
+					}](t, w.Body.Bytes())
+					if w.Code != http.StatusOK || !result.Success || len(result.Data.Results) != 1 || result.Data.Results[0].Status != "failed" {
+						t.Fatalf("batch status=%d body=%s", w.Code, w.Body.String())
+					}
+					message = result.Data.Results[0].Error
+				} else {
+					server.channelCache = storage.NewChannelCache(store, time.Minute)
+					c, w := newTestContext(t, newRequest(http.MethodGet, fmt.Sprintf("/admin/channels/%d/models/fetch?per_key=%t", cfg.ID, tc.perKey), nil))
+					c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(cfg.ID)}}
+					server.HandleFetchModels(c)
+					response = w
+				}
+			}
+			if response != nil {
+				result := mustParseAPIResponse[FetchModelsResponse](t, response.Body.Bytes())
+				if response.Code != http.StatusOK || result.Success {
+					t.Fatalf("fetch status=%d body=%s", response.Code, response.Body.String())
+				}
+				message = result.Error
+			}
+			if !strings.Contains(message, "HTTP 403") {
+				t.Fatalf("upstream status lost: %q", message)
+			}
+			if tc.challenge && (strings.Contains(message, "challenge-page-private-marker") || strings.Contains(message, "<html>")) {
+				t.Fatalf("challenge response leaked: %q", message)
+			}
+			if got := strings.Contains(message, "Cloudflare"); got != tc.challenge {
+				t.Fatalf("Cloudflare classification=%t, want %t: %q", got, tc.challenge, message)
+			}
+			if tc.challenge && !strings.Contains(message, "验证") {
+				t.Fatalf("challenge error lacks actionable explanation: %q", message)
+			}
+		})
+	}
+}
+
 func TestAdminModels_FetchModelsUsesChannelProxy(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
@@ -510,10 +933,9 @@ func TestAdminModels_FetchModelsUsesChannelProxy(t *testing.T) {
 	server, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
 	t.Cleanup(func() {
-		server.proxyTransports.Range(func(_, value any) bool {
-			closeUpstreamHTTPClient(value.(*http.Client))
-			return true
-		})
+		if server.credentialTransports != nil {
+			server.credentialTransports.closeAll()
+		}
 	})
 
 	t.Run("preview", func(t *testing.T) {
@@ -575,6 +997,24 @@ func TestAdminModels_FetchModelsUsesChannelProxy(t *testing.T) {
 		server.HandleFetchModelsPreview(c)
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid proxy_url") {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("malformed preview proxy with credentials", func(t *testing.T) {
+		const username = "preview-fixture-user"
+		const password = "preview-fixture-pass"
+		payload := map[string]any{
+			"protocol":  "openai",
+			"urls":      []map[string]any{{"url": upstream.URL}},
+			"api_keys":  []string{"sk-proxy"},
+			"proxy_url": "socks5://" + username + ":" + password + "%ZZ@proxy.example:1080",
+		}
+		c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/fetch", payload))
+		server.HandleFetchModelsPreview(c)
+		body := w.Body.String()
+		if w.Code != http.StatusBadRequest || !strings.Contains(body, "invalid proxy_url") ||
+			strings.Contains(body, username) || strings.Contains(body, password) {
+			t.Fatalf("status=%d body=%s", w.Code, body)
 		}
 	})
 }
@@ -1087,6 +1527,10 @@ func TestAdminModels_HandleFetchModels(t *testing.T) {
 	})
 }
 
+/**
+ * @brief 验证手动获取和批量刷新只合并同组有 high 的思考档，保留上游名称和独立变体。
+ * @param t 测试上下文。
+ */
 func TestAdminModels_HandleFetchModels_AntigravityOAuth(t *testing.T) {
 	const accessToken = "antigravity-access-token-that-must-not-leak"
 	var primaryUnavailable atomic.Bool
@@ -1116,28 +1560,29 @@ func TestAdminModels_HandleFetchModels_AntigravityOAuth(t *testing.T) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"models":{
-			"claude-opus-5-5-low":{},
-			"claude-opus-5-5-medium":{},
-			"claude-opus-5-5-high":{},
 			"CLAUDE-SONNET-5-5-HIGH":{},
-			"gemini-4-argon-high":{},
-			"gemini-3.8-flash":{},
-			"gemini-3.8-flash-high":{},
-			"gemini-3.8-flash-medium":{},
-			"gemini-3.7-flash":{},
-			"gemini-3.6-flash-high":{},
+			"claude-sonnet-5-5-low":{},
+			"claude-sonnet-5-5-medium":{},
+			"chat_20706":{},
+			"chat_23310":{},
+			"gemini-2.5-flash-thinking":{},
+			"gemini-2.5-pro":{},
 			"gemini-3-flash":{},
-			"gemini-3-flash-agent":{},
-			"gemini-3.1-flash-image":{},
-			"gemini-pro-agent":{},
-			"gemini-3.1-pro":{},
-			"gemini-3.1-pro-low":{},
-			"gpt-oss-120b-medium":{},
-			"gemini-3.1-flash-lite":{},
-			"gemini-3.5-flash-lite":{},
-			"gemini-3.5-flash-low":{},
-			"gemini-3.5-flash-extra-low":{},
-			"gemini-2.5-flash":{}
+			"gemini-3.8-flash-medium":{},
+			"gemini-4-hydrogen":{},
+			"gemini-4-hydrogen-minimal":{},
+			"gemini-4-hydrogen-high":{},
+			"gemini-4-hydrogen-max":{},
+			"gemini-4-hydrogen-sonar":{},
+			"gemini-4-hydrogen-tiered":{},
+			"gemini-4-hydrogen-tiered-high":{},
+			"gemini-4-hydrogen-tiered-xhigh":{},
+			"gemini-helium-high":{},
+			"gemini-helium-tiered-high":{},
+			"gemini-helium-tiered-xhigh":{},
+			"tab_flash_lite_preview":{},
+			"tab_jump_flash_lite_preview":{},
+			"upstream-only-model":{}
 		}}`))
 	}))
 	t.Cleanup(upstream.Close)
@@ -1192,15 +1637,14 @@ func TestAdminModels_HandleFetchModels_AntigravityOAuth(t *testing.T) {
 	}
 	resp := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
 	want := []model.ModelEntry{
-		{Model: "claude-opus-5-5-high", RedirectModel: "claude-opus-5-5-high"},
-		{Model: "claude-sonnet-5-5-high", RedirectModel: "claude-sonnet-5-5-high"},
+		{Model: "CLAUDE-SONNET-5-5-HIGH", RedirectModel: "CLAUDE-SONNET-5-5-HIGH"},
 		{Model: "gemini-3-flash", RedirectModel: "gemini-3-flash"},
-		{Model: "gemini-3.1-flash-image", RedirectModel: "gemini-3.1-flash-image"},
-		{Model: "gemini-3.1-flash-lite", RedirectModel: "gemini-3.1-flash-lite"},
-		{Model: "gemini-3.5-flash-lite", RedirectModel: "gemini-3.5-flash-lite"},
-		{Model: "gemini-3.8-flash-high", RedirectModel: "gemini-3.8-flash-high"},
-		{Model: "gemini-4-argon-high", RedirectModel: "gemini-4-argon-high"},
-		{Model: "gpt-oss-120b-medium", RedirectModel: "gpt-oss-120b-medium"},
+		{Model: "gemini-3.8-flash-medium", RedirectModel: "gemini-3.8-flash-medium"},
+		{Model: "gemini-4-hydrogen", RedirectModel: "gemini-4-hydrogen"},
+		{Model: "gemini-4-hydrogen-high", RedirectModel: "gemini-4-hydrogen-high"},
+		{Model: "gemini-4-hydrogen-tiered", RedirectModel: "gemini-4-hydrogen-tiered"},
+		{Model: "gemini-helium-high", RedirectModel: "gemini-helium-high"},
+		{Model: "upstream-only-model", RedirectModel: "upstream-only-model"},
 	}
 	if !resp.Success || !reflect.DeepEqual(resp.Data.Models, want) || resp.Data.Protocol != "gemini" {
 		t.Fatalf("unexpected response: %s", w.Body.String())
@@ -1269,25 +1713,29 @@ func TestAdminModels_HandleFetchModels_AntigravityOAuth(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证模型发现保留 daily 的失败，并允许显式覆盖上游地址。
+ * @param t 测试上下文。
+ */
 func TestAdminModels_HandleFetchModels_AntigravityDefaultEndpoints(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
 		configuredURL string
 		overrideURL   string
 		dailyFails    bool
-		wantURLs      []string
+		wantURL       string
 	}{
 		{
-			name: "legacy production URL still starts with daily", configuredURL: antigravityProdBaseURL,
-			wantURLs: []string{antigravityDailyBaseURL},
+			name: "legacy production URL uses daily", configuredURL: antigravityProdBaseURL,
+			wantURL: antigravityDailyBaseURL,
 		},
 		{
-			name: "daily failure uses daily sandbox", configuredURL: antigravityDailyBaseURL, dailyFails: true,
-			wantURLs: []string{antigravityDailyBaseURL, antigravitySandboxDailyBaseURL},
+			name: "daily failure is preserved", configuredURL: antigravityDailyBaseURL, dailyFails: true,
+			wantURL: antigravityDailyBaseURL,
 		},
 		{
 			name: "explicit global URL overrides provider defaults", configuredURL: antigravityDailyBaseURL,
-			overrideURL: antigravityProdBaseURL, wantURLs: []string{antigravityProdBaseURL},
+			overrideURL: antigravityProdBaseURL, wantURL: antigravityProdBaseURL,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1300,10 +1748,13 @@ func TestAdminModels_HandleFetchModels_AntigravityDefaultEndpoints(t *testing.T)
 				baseURL := req.URL.Scheme + "://" + req.URL.Host
 				gotURLs = append(gotURLs, baseURL)
 				status := http.StatusOK
-				body := `{"models":{"gemini-3.8-flash-high":{}}}`
+				body := `{"models":{"upstream-only-model":{}}}`
 				if tt.dailyFails && baseURL == antigravityDailyBaseURL {
 					status = http.StatusServiceUnavailable
 					body = `{"error":{"message":"temporarily unavailable"}}`
+				} else if tt.dailyFails {
+					status = http.StatusForbidden
+					body = `{"error":{"message":"Sandbox Service Lockdown"}}`
 				}
 				return &http.Response{
 					StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}},
@@ -1317,12 +1768,19 @@ func TestAdminModels_HandleFetchModels_AntigravityDefaultEndpoints(t *testing.T)
 			server.HandleFetchModels(c)
 
 			resp := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
-			wantModels := []model.ModelEntry{{Model: "gemini-3.8-flash-high", RedirectModel: "gemini-3.8-flash-high"}}
-			if w.Code != http.StatusOK || !resp.Success || !reflect.DeepEqual(resp.Data.Models, wantModels) {
+			wantModels := []model.ModelEntry{{Model: "upstream-only-model", RedirectModel: "upstream-only-model"}}
+			if w.Code != http.StatusOK {
+				t.Fatalf("unexpected HTTP status %d: %s", w.Code, w.Body.String())
+			}
+			if tt.dailyFails {
+				if resp.Success || !strings.Contains(resp.Error, "Antigravity metadata upstream returned HTTP 503") {
+					t.Errorf("daily error was not preserved: %s", w.Body.String())
+				}
+			} else if !resp.Success || !reflect.DeepEqual(resp.Data.Models, wantModels) {
 				t.Fatalf("unexpected model response: %s", w.Body.String())
 			}
-			if !reflect.DeepEqual(gotURLs, tt.wantURLs) {
-				t.Fatalf("model discovery URLs = %v, want %v", gotURLs, tt.wantURLs)
+			if wantURLs := []string{tt.wantURL}; !reflect.DeepEqual(gotURLs, wantURLs) {
+				t.Fatalf("model discovery URLs = %v, want %v", gotURLs, wantURLs)
 			}
 			persisted, err := server.store.GetConfig(context.Background(), cfg.ID)
 			if err != nil {
@@ -1335,42 +1793,195 @@ func TestAdminModels_HandleFetchModels_AntigravityDefaultEndpoints(t *testing.T)
 	}
 }
 
-func TestAdminModels_HandleFetchModels_AnthropicOAuthIncludesCurrentModels(t *testing.T) {
-	server, store, cleanup := setupAdminTestServer(t)
-	defer cleanup()
-	server.channelCache = storage.NewChannelCache(store, time.Minute)
-
-	cfg, err := store.CreateConfig(context.Background(), &model.Config{
-		Name: "Anthropic models", AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: "deliberately-not-json",
-		URLs:         model.ChannelURLs{{URL: "https://api.anthropic.com", Protocols: []string{"anthropic"}}},
-		ModelEntries: []model.ModelEntry{{Model: "existing-model"}}, Enabled: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	c, w := newTestContext(t, newRequest(http.MethodGet, fmt.Sprintf("/admin/channels/%d/models/fetch", cfg.ID), nil))
-	c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", cfg.ID)}}
-	server.HandleFetchModels(c)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
-	}
-	resp := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
-	if !resp.Success || resp.Data.Protocol != "anthropic" || resp.Data.Source != "predefined" {
-		t.Fatalf("unexpected response: %s", w.Body.String())
-	}
-	for _, name := range []string{"claude-fable-5-1", "claude-haiku-5-5"} {
-		found := false
-		for _, entry := range resp.Data.Models {
-			if entry.Model == name && entry.RedirectModel == name {
-				found = true
-				break
+/**
+ * @brief 验证渠道 URL 与全局 URL 均能选择账号授权的 AICode 模型目录。
+ * @param t 测试上下文。
+ */
+func TestAdminModels_HandleFetchModels_AntigravityAICodeCatalog(t *testing.T) {
+	const catalog = `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["agent"]}},"availableExperiences":[{"name":"agent","model":{"modelId":"account-specific-model"},"surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M660"}}]}`
+	for _, tc := range []struct {
+		name, configuredURL, overrideURL string
+		catalogDenied                    bool
+	}{
+		{name: "channel URL", configuredURL: antigravityauth.AICodeAPIBaseURL},
+		{name: "global override", configuredURL: antigravityDailyBaseURL, overrideURL: antigravityauth.AICodeAPIBaseURL},
+		{name: "denied catalog", configuredURL: antigravityauth.AICodeAPIBaseURL, catalogDenied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newInMemoryServerWithSettings(t, map[string]string{config.AntigravityURLSettingKey: tc.overrideURL})
+			server.antigravityService.ClientID = "configured-client"
+			server.antigravityService.ClientSecret = "configured-secret"
+			var paths []string
+			server.antigravityClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				paths = append(paths, req.URL.Path)
+				switch req.URL.Path {
+				case "/token":
+					return jsonResponse(req, `{"scope":"`+antigravityauth.AICodeScope+`","access_token":"scoped-token","expires_in":3600}`)
+				case "/v1alpha:fetchLicenses", "/v1alpha:fetchConfig":
+					if req.URL.Host != "aicode.googleapis.com" || req.Header.Get("Authorization") != "Bearer scoped-token" {
+						t.Fatalf("unexpected catalog request: %s %v", req.URL, req.Header)
+					}
+					if req.URL.Path == "/v1alpha:fetchLicenses" {
+						return jsonResponse(req, `{"licenses":[{"userTier":"paid-tier"}]}`)
+					}
+					if tc.catalogDenied {
+						return jsonResponseStatus(req, http.StatusForbidden, `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`)
+					}
+					return jsonResponse(req, catalog)
+				default:
+					t.Fatalf("unexpected upstream request: %s", req.URL)
+					return nil, nil
+				}
+			})}
+			cfg := createAntigravityOAuthChannelForAdminTest(t, server, tc.configuredURL)
+			channelID := fmt.Sprint(cfg.ID)
+			c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/channels/"+channelID+"/models/fetch", nil))
+			c.Params = gin.Params{{Key: "id", Value: channelID}}
+			server.HandleFetchModels(c)
+			resp := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
+			if tc.catalogDenied {
+				if resp.Success || !strings.Contains(w.Body.String(), "HTTP 403") {
+					t.Fatalf("denied catalog response: %s", w.Body.String())
+				}
+			} else if w.Code != http.StatusOK || !resp.Success || !slices.Equal(resp.Data.Models, []model.ModelEntry{{Model: "account-specific-model", RedirectModel: "account-specific-model"}}) {
+				t.Fatalf("unexpected catalog response: %s", w.Body.String())
 			}
-		}
-		if !found {
-			t.Errorf("%s missing from fetched models: %#v", name, resp.Data.Models)
-		}
+			if !slices.Equal(paths, []string{"/token", "/v1alpha:fetchLicenses", "/v1alpha:fetchConfig"}) {
+				t.Fatalf("upstream requests = %v", paths)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证管理接口使用账号凭证发现全部分页模型，并在认证失效时刷新。
+ * @param t 测试上下文
+ */
+func TestAdminModels_HandleFetchModels_AnthropicOAuthIncludesCurrentModels(t *testing.T) {
+	for _, refresh := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refresh=%t", refresh), func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			server.channelCache = storage.NewChannelCache(store, time.Minute)
+			var requests, refreshes int
+			server.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/oauth/token" {
+					refreshes++
+					return jsonResponse(r, `{"access_token":"new-token","refresh_token":"new-refresh","expires_in":3600,"token_type":"Bearer"}`)
+				}
+				if r.URL.String() != "https://anthropic-models.test/v1/models" && r.URL.String() != "https://anthropic-models.test/v1/models?after_id=claude-haiku-5-5" {
+					t.Errorf("unexpected URL %s", r.URL)
+				}
+				if r.Method != http.MethodGet || r.Header.Get("anthropic-version") != "2023-06-01" || r.Header.Get("anthropic-beta") != "oauth-2025-04-20" {
+					t.Errorf("unexpected model request: method=%s headers=%v", r.Method, r.Header)
+				}
+				if r.Header.Get("x-api-key") != "" {
+					t.Error("OAuth request must use Bearer authentication")
+				}
+				requests++
+				if refresh && r.Header.Get("Authorization") == "Bearer old-token" {
+					return jsonResponseStatus(r, http.StatusUnauthorized, `{}`)
+				}
+				wantToken := "Bearer old-token"
+				if refresh {
+					wantToken = "Bearer new-token"
+				}
+				if r.Header.Get("Authorization") != wantToken {
+					t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+				}
+				if r.URL.Query().Get("after_id") == "" {
+					return jsonResponse(r, `{"data":[{"id":"claude-haiku-5-5"}],"has_more":true,"last_id":"claude-haiku-5-5"}`)
+				}
+				return jsonResponse(r, `{"data":[{"id":"claude-fable-5-2"}],"has_more":false,"last_id":"claude-fable-5-2"}`)
+			})}
+			service := anthropicauth.NewService(server.client)
+			service.TokenURL = "https://anthropic-models.test/v1/oauth/token"
+			server.anthropicCredentials = newAnthropicCredentialManager(service, store, server.getClientForChannel, nil)
+			raw, err := (&anthropicauth.Credential{
+				Type: anthropicauth.ChannelType, AccessToken: "old-token", RefreshToken: "old-refresh",
+				Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			}).JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := store.CreateConfig(context.Background(), &model.Config{
+				Name: "Anthropic models", AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: string(raw),
+				URLs:         model.ChannelURLs{{URL: "https://anthropic-models.test", Protocols: []string{"anthropic"}}},
+				ModelEntries: []model.ModelEntry{{Model: "existing-model"}}, Enabled: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, w := newTestContext(t, newRequest(http.MethodGet, fmt.Sprintf("/admin/channels/%d/models/fetch", cfg.ID), nil))
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(cfg.ID)}}
+			server.HandleFetchModels(c)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			resp := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
+			want := []model.ModelEntry{{Model: "claude-fable-5-2", RedirectModel: "claude-fable-5-2"}, {Model: "claude-haiku-5-5", RedirectModel: "claude-haiku-5-5"}}
+			if !resp.Success || resp.Data.Protocol != "anthropic" || resp.Data.Source != "api" || !reflect.DeepEqual(resp.Data.Models, want) {
+				t.Fatalf("unexpected response: %s", w.Body.String())
+			}
+			wantRequests, wantRefreshes := 2, 0
+			if refresh {
+				wantRequests, wantRefreshes = 3, 1
+			}
+			if requests != wantRequests || refreshes != wantRefreshes {
+				t.Fatalf("requests=%d refreshes=%d", requests, refreshes)
+			}
+			persisted, err := store.GetConfig(context.Background(), cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(persisted.ModelEntries, cfg.ModelEntries) {
+				t.Fatal("fetching models changed channel model configuration")
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证上游目录失败和无效分页直接报错，不以预设模型掩盖错误。
+ * @param t 测试上下文
+ */
+func TestAdminModels_AnthropicOAuthCatalogErrors(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "unavailable", status: http.StatusServiceUnavailable, body: `{}`},
+		{name: "malformed JSON", status: http.StatusOK, body: `{`},
+		{name: "missing cursor", status: http.StatusOK, body: `{"data":[{"id":"claude-fable-5-2"}],"has_more":true}`},
+		{name: "repeated cursor", status: http.StatusOK, body: `{"data":[{"id":"claude-fable-5-2"}],"has_more":true,"last_id":"same-cursor"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			calls := 0
+			server.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return jsonResponseStatus(r, test.status, test.body)
+			})}
+			server.anthropicCredentials = newAnthropicCredentialManager(anthropicauth.NewService(server.client), store, server.getClientForChannel, nil)
+			raw, err := (&anthropicauth.Credential{Type: anthropicauth.ChannelType, AccessToken: "token", RefreshToken: "refresh", Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339)}).JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := &model.Config{AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: string(raw), URLs: model.ChannelURLs{{URL: "https://anthropic-models.test", Protocols: []string{"anthropic"}}}}
+			resp, err := server.fetchModelsForChannel(context.Background(), cfg, "", modelFetchFirstAvailableKey)
+			if err == nil || resp != nil {
+				t.Fatalf("response=%+v error=%v", resp, err)
+			}
+			wantCalls := 1
+			if test.name == "repeated cursor" {
+				wantCalls = 2
+			}
+			if calls != wantCalls {
+				t.Fatalf("calls=%d want=%d", calls, wantCalls)
+			}
+		})
 	}
 }
 
@@ -1445,92 +2056,114 @@ func TestAdminModels_HandleFetchModels_AntigravityCapacityDoesNotCooldownURLs(t 
 	}
 }
 
+/**
+ * @brief 验证模型发现与批量刷新合并套餐允许的图片模型，去重并保留原始能力快照和自定义价格
+ * @param t 测试上下文
+ */
 func TestAdminModels_HandleFetchModels_CodexOAuth(t *testing.T) {
-	const accessToken = "codex-access-token-that-must-not-leak"
-	server, store, cleanup := setupAdminTestServer(t)
-	defer cleanup()
-	server.channelCache = storage.NewChannelCache(store, time.Minute)
-	var manifestRequests atomic.Int32
-	server.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
-		manifestRequests.Add(1)
-		if r.URL.Path != "/backend-api/codex/models" || r.URL.Query().Get("client_version") != codexauth.DefaultClientVersion ||
-			r.Header.Get("Authorization") != "Bearer "+accessToken || r.Header.Get("ChatGPT-Account-Id") != "account-models" {
-			t.Fatalf("unexpected Codex manifest request: %s, headers=%v", r.URL, r.Header)
-		}
-		return jsonResponse(r, `{"models":[{"slug":"gpt-6-astra","service_tiers":[{"id":"ultrafast","name":"Ultrafast","description":"Lowest latency; 6x Standard token pricing."}]},{"slug":"unknown-tier"},{"slug":"no-tiers","service_tiers":[]}]}`)
-	})}
-	server.codexCredentials = newCodexCredentialManager(codexauth.NewService(server.client), store, nil, nil)
+	for _, plan := range []string{"free", "pro", "unknown"} {
+		t.Run(plan, func(t *testing.T) {
+			const accessToken = "codex-access-token-that-must-not-leak"
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			server.channelCache = storage.NewChannelCache(store, time.Minute)
+			var manifestRequests atomic.Int32
+			server.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+				manifestRequests.Add(1)
+				if r.URL.Path != "/backend-api/codex/models" || r.URL.Query().Get("client_version") != codexauth.DefaultClientVersion ||
+					r.Header.Get("Authorization") != "Bearer "+accessToken || r.Header.Get("ChatGPT-Account-Id") != "account-models" {
+					t.Fatalf("unexpected Codex manifest request: %s, headers=%v", r.URL, r.Header)
+				}
+				return jsonResponse(r, `{"models":[{"slug":"gpt-6-astra","service_tiers":[{"id":"ultrafast","name":"Ultrafast","description":"Lowest latency; 6x Standard token pricing."}]},{"slug":"unknown-tier"},{"slug":"no-tiers","service_tiers":[]},{"slug":"gpt-image-2.6"}]}`)
+			})}
+			server.codexCredentials = newCodexCredentialManager(codexauth.NewService(server.client), store, nil, nil)
 
-	credential := &codexauth.Credential{
-		Type: codexauth.ChannelType, AccessToken: accessToken, RefreshToken: "refresh-token",
-		Expired: time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339), AccountID: "account-models", PlanType: "free",
-	}
-	payload, err := credential.JSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := store.CreateConfig(context.Background(), &model.Config{
-		Name: "Codex models", AuthType: model.AuthTypeCodexOAuth, OAuthCredential: payload,
-		URLs:         model.ChannelURLs{{URL: codexUpstreamURL, Exact: true, Protocols: []string{"codex"}}},
-		ModelEntries: []model.ModelEntry{{Model: "gpt-6-astra", RedirectModel: "gpt-6-astra", Pricing: &util.CustomModelPrice{InputPrice: float64PtrForModelsTest(3), OutputPrice: float64PtrForModelsTest(5)}}}, Enabled: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+			credential := &codexauth.Credential{
+				Type: codexauth.ChannelType, AccessToken: accessToken, RefreshToken: "refresh-token",
+				Expired: time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339), AccountID: "account-models", PlanType: plan,
+			}
+			payload, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := store.CreateConfig(context.Background(), &model.Config{
+				Name: "Codex models", AuthType: model.AuthTypeCodexOAuth, OAuthCredential: payload,
+				URLs:         model.ChannelURLs{{URL: codexUpstreamURL, Exact: true, Protocols: []string{"codex"}}},
+				ModelEntries: []model.ModelEntry{{Model: "gpt-6-astra", RedirectModel: "gpt-6-astra", Pricing: &util.CustomModelPrice{InputPrice: new(3.0), OutputPrice: new(5.0)}}}, Enabled: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	c, w := newTestContext(t, newRequest(http.MethodGet, fmt.Sprintf("/admin/channels/%d/models/fetch", cfg.ID), nil))
-	c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", cfg.ID)}}
-	server.HandleFetchModels(c)
+			c, w := newTestContext(t, newRequest(http.MethodGet, fmt.Sprintf("/admin/channels/%d/models/fetch", cfg.ID), nil))
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", cfg.ID)}}
+			server.HandleFetchModels(c)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
-	}
-	if strings.Contains(w.Body.String(), accessToken) {
-		t.Fatalf("response leaked OAuth token: %s", w.Body.String())
-	}
-	resp := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
-	if !resp.Success || len(resp.Data.Models) != 3 || resp.Data.Protocol != "codex" || resp.Data.Source != "api" {
-		t.Fatalf("unexpected response: %s", w.Body.String())
-	}
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), accessToken) {
+				t.Fatalf("response leaked OAuth token: %s", w.Body.String())
+			}
+			wantModels := []string{"gpt-6-astra", "unknown-tier", "no-tiers", "gpt-image-2.6"}
+			if plan != "free" {
+				wantModels = append(wantModels, "gpt-image-1.5", "gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst")
+			}
+			resp := mustParseAPIResponse[FetchModelsResponse](t, w.Body.Bytes())
+			if !resp.Success || len(resp.Data.Models) != len(wantModels) || resp.Data.Protocol != "codex" || resp.Data.Source != "api" {
+				t.Fatalf("unexpected response: %s", w.Body.String())
+			}
 
-	batchRequest := map[string]any{"channel_ids": []int64{cfg.ID}, "mode": "replace"}
-	batchContext, batchResponse := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/refresh-batch", batchRequest))
-	server.HandleBatchRefreshModels(batchContext)
-	var batchResult struct {
-		Success bool `json:"success"`
-		Data    struct {
-			Updated int `json:"updated"`
-			Failed  int `json:"failed"`
-		} `json:"data"`
-	}
-	mustUnmarshalJSON(t, batchResponse.Body.Bytes(), &batchResult)
-	if batchResponse.Code != http.StatusOK || !batchResult.Success || batchResult.Data.Updated != 1 || batchResult.Data.Failed != 0 {
-		t.Fatalf("unexpected batch response: %s", batchResponse.Body.String())
-	}
-	persisted, err := store.GetConfig(context.Background(), cfg.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantPersisted := make([]string, len(resp.Data.Models))
-	for i, entry := range resp.Data.Models {
-		if entry.RedirectModel != entry.Model {
-			t.Fatalf("model[%d]=%+v, want identity redirect", i, entry)
-		}
-		wantPersisted[i] = entry.Model
-	}
-	if !reflect.DeepEqual(persisted.GetModels(), wantPersisted) {
-		t.Fatalf("persisted models = %#v, want %#v", persisted.GetModels(), wantPersisted)
-	}
-	if manifestRequests.Load() != 2 || persisted.ModelEntries[0].Pricing == nil {
-		t.Fatalf("manifest requests=%d, model pricing=%+v", manifestRequests.Load(), persisted.ModelEntries)
-	}
-	storedCredential, err := codexauth.ParseCredential([]byte(persisted.OAuthCredential))
-	if err != nil || storedCredential.ModelManifest == nil || len(storedCredential.ModelManifest.Models) != 3 {
-		t.Fatalf("manifest not persisted: credential=%+v, error=%v", storedCredential, err)
+			for _, name := range wantModels {
+				count := 0
+				for _, entry := range resp.Data.Models {
+					if entry.Model == name {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Fatalf("model %q occurs %d times, want exactly once", name, count)
+				}
+			}
+
+			batchRequest := map[string]any{"channel_ids": []int64{cfg.ID}, "mode": "replace"}
+			batchContext, batchResponse := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/models/refresh-batch", batchRequest))
+			server.HandleBatchRefreshModels(batchContext)
+			var batchResult struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Updated int `json:"updated"`
+					Failed  int `json:"failed"`
+				} `json:"data"`
+			}
+			mustUnmarshalJSON(t, batchResponse.Body.Bytes(), &batchResult)
+			if batchResponse.Code != http.StatusOK || !batchResult.Success || batchResult.Data.Updated != 1 || batchResult.Data.Failed != 0 {
+				t.Fatalf("unexpected batch response: %s", batchResponse.Body.String())
+			}
+			persisted, err := store.GetConfig(context.Background(), cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPersisted := make([]string, len(resp.Data.Models))
+			for i, entry := range resp.Data.Models {
+				if entry.RedirectModel != entry.Model {
+					t.Fatalf("model[%d]=%+v, want identity redirect", i, entry)
+				}
+				wantPersisted[i] = entry.Model
+			}
+			if !reflect.DeepEqual(persisted.GetModels(), wantPersisted) {
+				t.Fatalf("persisted models = %#v, want %#v", persisted.GetModels(), wantPersisted)
+			}
+			if manifestRequests.Load() != 2 || persisted.ModelEntries[0].Pricing == nil {
+				t.Fatalf("manifest requests=%d, model pricing=%+v", manifestRequests.Load(), persisted.ModelEntries)
+			}
+			storedCredential, err := codexauth.ParseCredential([]byte(persisted.OAuthCredential))
+			if err != nil || storedCredential.ModelManifest == nil || len(storedCredential.ModelManifest.Models) != 4 {
+				t.Fatalf("manifest not persisted: credential=%+v, error=%v", storedCredential, err)
+			}
+		})
 	}
 }
-
-func float64PtrForModelsTest(value float64) *float64 { return &value }
 
 func TestAdminModels_CodexManifestRefreshBoundaries(t *testing.T) {
 	for _, scenario := range []string{"refresh401", "unavailable", "invalid", "redirect", "expandedCredential", "oldEpoch", "baseURLOverride", "multipleURLs", "manualQuotaReset"} {
@@ -1652,6 +2285,76 @@ func TestAdminModels_CodexManifestRefreshBoundaries(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证同一时钟刻度内跨纪元的模型结果被拒绝，同纪元的合法结果仍可保存。
+ * @param t 当前测试上下文。
+ */
+func TestAdminModels_CodexManifestEpochAtSameTimestamp(t *testing.T) {
+	for _, scenario := range []string{"epoch changed", "unchanged epoch", "sample at epoch"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server, store, cleanup := setupAdminTestServer(t)
+				defer cleanup()
+				ctx := context.Background()
+				now := time.Now()
+				credential := &codexauth.Credential{
+					Type: codexauth.ChannelType, AccessToken: "manifest-access", RefreshToken: "manifest-refresh", AccountID: "account",
+					PlanType: "pro", Expired: now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+				}
+				if scenario == "sample at epoch" {
+					credential.RestartQuotaEpochFromPoll(now)
+				}
+				payload, err := credential.JSON()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := store.CreateConfig(ctx, &model.Config{
+					Name: "Codex same-tick epoch", Enabled: true, AuthType: model.AuthTypeCodexOAuth, OAuthCredential: payload,
+					URLs: model.ChannelURLs{{URL: codexUpstreamURL, Exact: true, Protocols: []string{"codex"}}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				server.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+					if scenario == "epoch changed" {
+						// 事件先后由同步调用保证，故意让请求与纪元重启拥有相同时间戳。
+						credential.RestartQuotaEpochFromPoll(now)
+						next, err := credential.JSON()
+						if err != nil {
+							t.Fatal(err)
+						}
+						updated, err := store.CompareAndSwapOAuthCredential(ctx, cfg.ID, model.AuthTypeCodexOAuth, payload, next)
+						if err != nil || !updated {
+							t.Fatalf("restart epoch: updated=%v err=%v", updated, err)
+						}
+					}
+					return jsonResponse(r, `{"models":[{"slug":"gpt-6-astra","service_tiers":[]}]}`)
+				})}
+				server.codexCredentials = newCodexCredentialManager(codexauth.NewService(server.client), store, nil, nil)
+				_, err = server.fetchModelsForChannel(ctx, cfg, "", modelFetchFirstAvailableKey)
+				wantSuccess := scenario != "epoch changed"
+				if (err == nil) != wantSuccess {
+					t.Fatalf("model refresh error=%v, want success=%v", err, wantSuccess)
+				}
+				stored, err := store.GetConfig(ctx, cfg.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				parsed, err := codexauth.ParseCredential([]byte(stored.OAuthCredential))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (parsed.ModelManifest != nil) != wantSuccess || !parsed.QuotaCostUsage.EpochTime().Equal(credential.QuotaCostUsage.EpochTime()) {
+					t.Fatal("model refresh persisted an invalid manifest or overwrote the current epoch")
+				}
+				if parsed.ModelManifest != nil && parsed.ModelManifest.SampledAt != now.UnixNano() {
+					t.Fatalf("sample time=%d, want fixed time=%d", parsed.ModelManifest.SampledAt, now.UnixNano())
+				}
+			})
+		})
+	}
+}
+
 type codexManifestAfterSwapStore struct {
 	storage.Store
 	afterSwap func(context.Context, int64, string) error
@@ -1760,6 +2463,11 @@ func TestAdminModels_HandleFetchModels_MultiKeyFallback(t *testing.T) {
 			http.Error(w, "invalid api key", http.StatusUnauthorized)
 			return
 		}
+		if auth == "Bearer sk-limited" {
+			w.Header().Set("Retry-After", "3600")
+			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
 		if auth != "Bearer sk-good" {
 			http.Error(w, "unexpected api key", http.StatusForbidden)
 			return
@@ -1787,7 +2495,8 @@ func TestAdminModels_HandleFetchModels_MultiKeyFallback(t *testing.T) {
 	if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
 		{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "sk-cooling", KeyStrategy: model.KeyStrategySequential},
 		{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "sk-bad", KeyStrategy: model.KeyStrategySequential},
-		{ChannelID: cfg.ID, KeyIndex: 2, APIKey: "sk-good", KeyStrategy: model.KeyStrategySequential},
+		{ChannelID: cfg.ID, KeyIndex: 2, APIKey: "sk-limited", KeyStrategy: model.KeyStrategySequential},
+		{ChannelID: cfg.ID, KeyIndex: 3, APIKey: "sk-good", KeyStrategy: model.KeyStrategySequential},
 	}); err != nil {
 		t.Fatalf("CreateAPIKeysBatch failed: %v", err)
 	}
@@ -1806,7 +2515,7 @@ func TestAdminModels_HandleFetchModels_MultiKeyFallback(t *testing.T) {
 	if !resp.Success || len(resp.Data.Models) != 1 || resp.Data.Models[0].Model != "gpt-5.4" {
 		t.Fatalf("unexpected response: %s", w.Body.String())
 	}
-	wantAuth := []string{"Bearer sk-bad", "Bearer sk-good"}
+	wantAuth := []string{"Bearer sk-bad", "Bearer sk-limited", "Bearer sk-good"}
 	if !reflect.DeepEqual(gotAuth, wantAuth) {
 		t.Fatalf("Authorization sequence=%v, want %v", gotAuth, wantAuth)
 	}
@@ -2039,6 +2748,10 @@ func TestAdminModels_HandleFetchModels_MultiURL_KeyErrorDoesNotCooldownURL(t *te
 	}
 }
 
+/**
+ * @brief 验证模型批量刷新在不同模式下保留配置和凭据授权，并刷新真实选路候选
+ * @param t 测试上下文
+ */
 func TestAdminModels_HandleBatchRefreshModels(t *testing.T) {
 	type batchRefreshData struct {
 		Mode      string                   `json:"mode"`
@@ -2409,9 +3122,8 @@ func TestAdminModels_HandleBatchRefreshModels(t *testing.T) {
 		if err := store.CreateAPIKeysBatch(ctx, originalKeys); err != nil {
 			t.Fatal(err)
 		}
-		payload := map[string]any{"client_protocol": "openai", "model": "new"}
-		if before := previewRoute(t, server, payload); len(before.Candidates) != 0 {
-			t.Fatalf("stale scope unexpectedly allowed new model: %+v", before)
+		if before, err := server.selectCandidatesByModelAndClientProtocol(ctx, "new", "openai"); err != nil || len(before) != 0 {
+			t.Fatalf("stale scope unexpectedly allowed new model: candidates=%+v err=%v", before, err)
 		}
 		request := BatchRefreshModelsRequest{ChannelIDs: []int64{cfg.ID}, Mode: "merge"}
 		refresh(t, server, ctx, request, "updated")
@@ -2437,8 +3149,8 @@ func TestAdminModels_HandleBatchRefreshModels(t *testing.T) {
 				t.Fatalf("key %d scope changed unexpectedly: %+v", i, keys[i])
 			}
 		}
-		if after := previewRoute(t, server, payload); len(after.Candidates) != 1 || after.Candidates[0].AvailableKeyCount != 1 {
-			t.Fatalf("new model is not routable with exactly its supporting key: %+v", after)
+		if after, err := server.selectCandidatesByModelAndClientProtocol(ctx, "new", "openai"); err != nil || len(after) != 1 || after[0].ID != cfg.ID {
+			t.Fatalf("new model is not routable with its refreshed key scope: candidates=%+v err=%v", after, err)
 		}
 		refresh(t, server, ctx, request, "unchanged")
 	})
@@ -2475,9 +3187,8 @@ func TestAdminModels_HandleBatchRefreshModels(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
-			payload := map[string]any{"client_protocol": tc.protocol, "model": "logical"}
-			if before := previewRoute(t, server, payload); len(before.Candidates) != 1 || before.Candidates[0].AvailableKeyCount != 1 {
-				t.Fatalf("logical model was not routable before refresh: %+v", before)
+			if before, err := server.selectCandidatesByModelAndClientProtocol(ctx, "logical", tc.protocol); err != nil || len(before) != 1 || before[0].ID != cfg.ID {
+				t.Fatalf("logical model was not routable before refresh: candidates=%+v err=%v", before, err)
 			}
 			refresh(t, server, ctx, BatchRefreshModelsRequest{ChannelIDs: []int64{cfg.ID}, Mode: "merge"}, "updated")
 			keys, err := store.GetAPIKeys(ctx, cfg.ID)
@@ -2487,8 +3198,8 @@ func TestAdminModels_HandleBatchRefreshModels(t *testing.T) {
 			if !keys[0].AllowsModel("logical") || !reflect.DeepEqual(keys[0].DetectedModels, []string{tc.target}) {
 				t.Fatalf("successful probe lost final upstream capability: %+v", keys[0])
 			}
-			if after := previewRoute(t, server, payload); len(after.Candidates) != 1 || after.Candidates[0].AvailableKeyCount != 1 {
-				t.Fatalf("logical model lost its confirmed upstream route after refresh: %+v", after)
+			if after, err := server.selectCandidatesByModelAndClientProtocol(ctx, "logical", tc.protocol); err != nil || len(after) != 1 || after[0].ID != cfg.ID {
+				t.Fatalf("logical model lost its confirmed upstream route after refresh: candidates=%+v err=%v", after, err)
 			}
 		})
 	}
@@ -3631,7 +4342,7 @@ func TestAdminModels_HandleBatchRefreshModels(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, w := newTestContext(t, newJSONRequestBytes(http.MethodPost, "/admin/channels/models/refresh-batch", []byte(tc.body)))
-			(&Server{}).HandleBatchRefreshModels(c)
+			(newTestServer(&Server{})).HandleBatchRefreshModels(c)
 			response := mustParseAPIResponse[batchRefreshData](t, w.Body.Bytes())
 			if w.Code != http.StatusBadRequest || response.Success || response.Error == "" {
 				t.Fatalf("invalid request status=%d body=%s", w.Code, w.Body.String())
@@ -4061,7 +4772,7 @@ func TestBatchRefreshModelsRechecksConcurrentKeyPolicyAndIdentity(t *testing.T) 
 				case "disable":
 					c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/1/key-disable", map[string]any{"key_index": 0}))
 					c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(cfg.ID)}}
-					(&Server{store: store}).HandleAPIKeyDisable(c)
+					(newTestServer(&Server{store: store})).HandleAPIKeyDisable(c)
 					if w.Code != http.StatusOK {
 						return fmt.Errorf("disable status=%d body=%s", w.Code, w.Body.String())
 					}

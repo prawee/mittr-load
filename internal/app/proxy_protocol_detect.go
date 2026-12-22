@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"ccLoad/internal/protocol"
+	chatresponses "ccLoad/internal/protocol/cliproxy/openai/openai/responses"
 
 	"github.com/bytedance/sonic"
 	"github.com/gin-gonic/gin"
@@ -122,17 +123,84 @@ var (
 	geminiNonTextKeys = []string{"inlineData", "inline_data", "fileData", "file_data"}
 )
 
-// requestHasNonTextContent 判断请求体是否含图片/文件等非文本内容。
-// 调用方已按 clientProtocol 完成协议校验，这里按协议走各自的字段路径：
-//
-//   - Anthropic：messages[].content[] 的 type，含 tool_result 嵌套 content[]
-//     （Claude Code 截图最常见的位置）；
-//   - OpenAI：messages[].content[] 的 type，content 可以是字符串、对象或数组；
-//   - Codex：input[].content[] 的 type，input 本身也可能是纯字符串；
-//   - Gemini：contents[].parts[] 或其 functionResponse.parts[] 存在
-//     inlineData/inline_data/fileData/file_data，图片/文档/音视频共用 part 形状，
-//     只能按字段存在性判定。
+/**
+ * @brief 在转换器折叠原始附件前识别 Cursor Local Agent 无法读取的媒体。
+ * @param client 源协议，空协议及 Chat、Anthropic 均使用 messages。
+ * @param body 客户端协议的原始输入。
+ * @return 首个不支持的附件类型；纯文本或可传递的图片返回空串。
+ */
+func cursorUnsupportedAttachment(client protocol.Protocol, body []byte) string {
+	root := gjson.ParseBytes(body)
+	var unsupported string
+	inspect := func(part gjson.Result) bool {
+		typ := part.Get("type").Str
+		switch typ {
+		case "document", "file", "input_file", "input_audio", "video_url", "input_video":
+			unsupported = typ
+		case "input_image", "image_url":
+			if part.Get("file_id").Exists() && !part.Get("image_url").Exists() {
+				unsupported = "file-backed image"
+			}
+		case "image":
+			if part.Get("source.type").Str == "file" || part.Get("source.file_id").Exists() {
+				unsupported = "file-backed image"
+			}
+		}
+		return unsupported != ""
+	}
+	if client == protocol.Gemini {
+		inspectGemini := func(part gjson.Result) bool {
+			for _, key := range geminiNonTextKeys {
+				data := part.Get(key)
+				if !data.Exists() {
+					continue
+				}
+				mime := data.Get("mimeType").Str
+				if mime == "" {
+					mime = data.Get("mime_type").Str
+				}
+				if !strings.HasPrefix(strings.ToLower(mime), "image/") {
+					unsupported = key
+					return true
+				}
+			}
+			return false
+		}
+		visitGeminiParts(root, inspectGemini)
+		return unsupported
+	}
+	messages := root.Get("messages")
+	if client == protocol.Codex {
+		messages = root.Get("input")
+	}
+	forEachJSONValue(messages, 0, func(message gjson.Result) bool {
+		switch message.Get("type").Str {
+		case "function_call_output", "custom_tool_call_output":
+			return forEachJSONValue(message.Get("output"), 0, inspect)
+		}
+		return forEachJSONValue(message.Get("content"), 0, func(part gjson.Result) bool {
+			if part.Get("type").Str == "tool_result" {
+				return forEachJSONValue(part.Get("content"), 0, inspect)
+			}
+			return inspect(part)
+		})
+	})
+	return unsupported
+}
+
+/**
+ * @brief 按客户端协议判断原始请求是否携带图片、文件或其他非文本块。
+ * @param clientProtocol 已按请求路径验证的客户端协议。
+ * @param body 客户端的原始请求。
+ * @return 消息或该协议支持的工具结果中含有非文本内容时为 true。
+ */
 func requestHasNonTextContent(clientProtocol protocol.Protocol, body []byte) bool {
+	// Tool result types and stringified image parts can be JSON-escaped.
+	if clientProtocol == protocol.Codex &&
+		(bytes.Contains(body, []byte("call_output")) || bytes.Contains(body, []byte(`\u`))) &&
+		hasCodexToolOutputMedia(body) {
+		return true
+	}
 	for _, marker := range multimodalMarkerWords {
 		if bytes.Contains(body, marker) {
 			switch clientProtocol {
@@ -158,6 +226,33 @@ func requestHasNonTextContent(clientProtocol protocol.Protocol, body []byte) boo
 			}
 			// 该 marker 只是候选，某个协议分支未命中不代表整体是纯文本：body 里
 			// 可能还包含其它 marker 词，得让外层循环继续匹配下一种 marker。
+		}
+	}
+	return false
+}
+
+/**
+ * @brief 检查 Responses 历史中的函数或自定义工具结果是否携带图片或文件。
+ * @param body 客户端的 Responses 请求。
+ * @return 工具结果包含媒体块或可解包的字符串化图片数组时为 true。
+ */
+func hasCodexToolOutputMedia(body []byte) bool {
+	for _, item := range parseJSONBytesNoCopy(body).Get("input").Array() {
+		switch item.Get("type").Str {
+		case "function_call_output", "custom_tool_call_output":
+			output := item.Get("output")
+			if output.Type == gjson.String {
+				if chatresponses.StringifiedToolOutputHasImage(output.Str) {
+					return true
+				}
+				continue
+			}
+			for _, part := range output.Array() {
+				switch part.Get("type").Str {
+				case "input_image", "image_url", "input_file", "file":
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -195,16 +290,28 @@ func hasNonTextType(body []byte, path string, tags map[string]bool) bool {
 // functionResponse.parts 承载工具返回的截图/文件（形状同顶层 part），与 Anthropic
 // tool_result 嵌套 content 对应，同样计入。
 func hasGeminiNonTextPart(body []byte) bool {
-	return forEachJSONValue(gjson.GetBytes(body, "contents.#.parts"), 0, func(part gjson.Result) bool {
-		if geminiMediaPart(part) {
-			return true
-		}
-		for _, path := range []string{"functionResponse.parts", "function_response.parts"} {
-			if forEachJSONValue(part.Get(path), 0, geminiMediaPart) {
+	return visitGeminiParts(gjson.ParseBytes(body), geminiMediaPart)
+}
+
+/**
+ * @brief 检查 Gemini 的消息和函数结果中的媒体块。
+ * @param root Gemini 请求对象。
+ * @param visit 检查一个 part，命中时结束遍历。
+ * @return 是否找到匹配的 part。
+ */
+func visitGeminiParts(root gjson.Result, visit func(gjson.Result) bool) bool {
+	return forEachJSONValue(root.Get("contents"), 0, func(content gjson.Result) bool {
+		return forEachJSONValue(content.Get("parts"), 0, func(part gjson.Result) bool {
+			if visit(part) {
 				return true
 			}
-		}
-		return false
+			for _, path := range []string{"functionResponse.parts", "function_response.parts"} {
+				if forEachJSONValue(part.Get(path), 0, visit) {
+					return true
+				}
+			}
+			return false
+		})
 	})
 }
 

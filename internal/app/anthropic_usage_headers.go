@@ -48,7 +48,7 @@ func (s *Server) persistDetectionAnthropicPassiveUsage(ctx context.Context, cfg 
 func (s *Server) observeAnthropicPassiveUsage(
 	cfg *model.Config, resp *http.Response, onUpdate func(anthropicPassiveUsageUpdate),
 ) {
-	if s == nil || s.anthropicCredentials == nil || cfg == nil || !cfg.UsesAnthropicOAuth() || resp == nil {
+	if !cfg.UsesAnthropicOAuth() {
 		return
 	}
 	statusOK := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
@@ -64,7 +64,7 @@ func (s *Server) observeAnthropicPassiveUsage(
 }
 
 func (s *Server) enqueueAnthropicPassiveUsage(channelID int64, update anthropicPassiveUsageUpdate) {
-	if s == nil || s.anthropicPassiveUsageCh == nil || channelID <= 0 || s.isShuttingDown.Load() {
+	if channelID <= 0 || s.isShuttingDown.Load() {
 		return
 	}
 	select {
@@ -93,9 +93,6 @@ func (s *Server) anthropicPassiveUsageWorker() {
 func (s *Server) persistAnthropicPassiveUsageUpdate(
 	ctx context.Context, cfg *model.Config, update anthropicPassiveUsageUpdate,
 ) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if _, err := s.anthropicCredentials.updatePassiveUsage(persistCtx, cfg, update); err != nil {
@@ -124,11 +121,19 @@ func stampAnthropicPassiveWindow(window *anthropicauth.PassiveUsageWindow, sampl
 	}
 }
 
+/**
+ * @brief 采集单个额度窗口，将上游超额使用率归一为已耗尽，丢弃非有限值和负数。
+ * @param headers 上游响应头
+ * @param utilizationHeader 使用率响应头名，数值以 1 表示 100%
+ * @param resetHeader 重置时间响应头名，支持 Unix 秒或毫秒
+ * @return 采集的窗口；使用率和重置时间均无效或缺失时返回 nil
+ */
 func sampleAnthropicPassiveWindow(headers http.Header, utilizationHeader, resetHeader string) *anthropicauth.PassiveUsageWindow {
 	window := &anthropicauth.PassiveUsageWindow{}
 	if raw := strings.TrimSpace(headers.Get(utilizationHeader)); raw != "" {
 		if value, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) &&
-			value >= 0 && value <= 1 {
+			value >= 0 {
+			value = min(value, 1)
 			window.Utilization = &value
 		}
 	}

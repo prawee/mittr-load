@@ -257,10 +257,9 @@ func estimateTextTokens(text string) int {
 	// 混合: 线性插值
 	charsPerToken := 4.0 - (4.0-1.5)*chineseRatio
 
-	tokens := int(float64(runeCount) / charsPerToken)
-	if tokens < 1 {
-		tokens = 1 // 最少1个token
-	}
+	tokens := max(int(float64(runeCount)/charsPerToken),
+		// 最少1个token
+		1)
 
 	return tokens
 }
@@ -280,6 +279,11 @@ func estimateContentBlocks(content any) int {
 		return 0
 	}
 }
+
+/**
+ * @brief 本地估算中每张图片的输入 token 数。
+ */
+const estimatedTokensPerImage = 1500
 
 // estimateContentBlock 估算单个内容块的token数量
 // 支持的内容类型：
@@ -306,7 +310,7 @@ func estimateContentBlock(block any) int {
 	case "image":
 		// 图片：官方文档显示约1000-2000 tokens
 		// 参考: https://docs.anthropic.com/en/docs/build-with-claude/vision
-		return 1500
+		return estimatedTokensPerImage
 
 	case "document":
 		source, _ := blockMap["source"].(map[string]any)

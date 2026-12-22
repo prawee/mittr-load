@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ const (
 	directImageGenerationPath          = "/images/generations"
 	imageGenerationDiagnosticBodyLimit = 64 << 10
 	imageGenerationAPIImages           = "images"
+	imageGenerationAPIMiniMax          = "minimax_image"
 	imageGenerationAPIChatCompletions  = "chat_completions"
 )
 
@@ -65,8 +67,14 @@ func (r *imageGenerationTestRequest) Validate() error {
 	if r.Prompt == "" || len(r.Prompt) > 32*1024 {
 		return errors.New("prompt is required and must not exceed 32 KiB")
 	}
+	if r.GenerationAPI == imageGenerationAPIMiniMax {
+		if !oneOf(r.Size, "", "auto") || !oneOf(r.Quality, "", "auto") || !oneOf(r.Background, "", "auto") || !oneOf(r.OutputFormat, "", "auto") {
+			return errors.New("MiniMax image generation uses automatic image options")
+		}
+		return nil
+	}
 	if !oneOf(r.GenerationAPI, imageGenerationAPIImages, imageGenerationAPIChatCompletions) {
-		return errors.New("generation_api must be images or chat_completions")
+		return errors.New("unsupported generation_api")
 	}
 	if r.GenerationAPI == imageGenerationAPIChatCompletions {
 		if !validChatImageGenerationSize(r.Size) {
@@ -125,15 +133,13 @@ func validImageGenerationOption(value string) bool {
 }
 
 func oneOf(value string, allowed ...string) bool {
-	for _, candidate := range allowed {
-		if value == candidate {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(allowed, value)
 }
 
-// HandleChannelImageGeneration 通过指定渠道和 Key 调用显式选择的生图接口。
+/**
+ * @brief 通过指定渠道和凭证调用所选生图接口，按上游接口校验图片选项
+ * @param c 管理端请求上下文
+ */
 func (s *Server) HandleChannelImageGeneration(c *gin.Context) {
 	id, err := ParseInt64Param(c, "id")
 	if err != nil {
@@ -152,8 +158,23 @@ func (s *Server) HandleChannelImageGeneration(c *gin.Context) {
 		RespondError(c, http.StatusNotFound, fmt.Errorf("channel not found"))
 		return
 	}
+	if imageReq.GenerationAPI == imageGenerationAPIMiniMax {
+		if cfg.GetAuthType() != model.AuthTypeAPIKey {
+			RespondErrorMsg(c, http.StatusBadRequest, "MiniMax image generation requires an API key channel")
+			return
+		}
+		cfg = cfg.Clone()
+		cfg.URLs = slices.DeleteFunc(cfg.URLs, func(entry model.ChannelURL) bool {
+			return miniMaxImageEndpoint(entry) == "" || (s.urlSelector != nil && s.urlSelector.IsDisabled(cfg.ID, entry.RuntimeURL()))
+		})
+		if len(cfg.URLs) == 0 {
+			RespondErrorMsg(c, http.StatusBadRequest, "Configure an official MiniMax image endpoint with automatic protocol selection")
+			return
+		}
+		cfg.ProtocolTransformMode = model.ProtocolTransformModeUpstream
+	}
 	modelLookup, _ := imageGenerationModelLookup(cfg, imageReq.Model)
-	selectedCfg, selectErr := s.selectChannelTestModel(cfg, &testutil.TestChannelRequest{Model: modelLookup, TargetModel: imageReq.TargetModel}, false)
+	selectedCfg, selectErr := s.selectChannelTestModel(cfg, &testutil.TestChannelRequest{Model: modelLookup, TargetModel: imageReq.TargetModel})
 	if selectErr == nil {
 		cfg = selectedCfg
 	}
@@ -168,13 +189,21 @@ func (s *Server) HandleChannelImageGeneration(c *gin.Context) {
 		if cfg.UsesXAIOAuth() {
 			selected, _ := s.firstModelRow(cfg, imageReq.Model)
 			responsesImage := xaiSupportsImageGeneration(s.resolveFinalUpstreamModel(cfg, selected, util.ProtocolOpenAI))
-			if !responsesImage && !validChatImageGenerationSize(imageReq.Size) {
-				RespondErrorMsg(c, http.StatusBadRequest, "xAI Images API size must use an aspect-ratio and 1K/2K value")
-				return
-			}
-			if !responsesImage && (!oneOf(imageReq.Quality, "", "auto") || !oneOf(imageReq.Background, "", "auto") || !oneOf(imageReq.OutputFormat, "", "auto")) {
-				RespondErrorMsg(c, http.StatusBadRequest, "xAI Images API does not support quality, background, or output_format")
-				return
+			if !responsesImage {
+				switch imageReq.Size {
+				case "1920x1080":
+					imageReq.Size = "16:9@2k"
+				case "1080x1920":
+					imageReq.Size = "9:16@2k"
+				}
+				if !validChatImageGenerationSize(imageReq.Size) {
+					RespondErrorMsg(c, http.StatusBadRequest, "xAI Images API size must use 1920x1080, 1080x1920, or an aspect-ratio and 1K/2K value")
+					return
+				}
+				if !oneOf(imageReq.Quality, "", "auto") || !oneOf(imageReq.Background, "", "auto") || !oneOf(imageReq.OutputFormat, "", "auto") {
+					RespondErrorMsg(c, http.StatusBadRequest, "xAI Images API does not support quality, background, or output_format")
+					return
+				}
 			}
 		} else if !validImageGenerationSize(imageReq.Size) {
 			RespondErrorMsg(c, http.StatusBadRequest, "Images API size must use pixel dimensions")
@@ -246,6 +275,9 @@ func (s *Server) HandleChannelImageGeneration(c *gin.Context) {
 	runtimeCfg = s.imageGenerationRuntimeConfig(runtimeCfg, imageReq.GenerationAPI)
 
 	result := s.testChannelImageGenerationByAPI(c.Request.Context(), runtimeCfg, keySelection.requestCredential, &imageReq)
+	if imageReq.GenerationAPI == imageGenerationAPIMiniMax {
+		result["upstream_protocol"] = imageGenerationAPIMiniMax
+	}
 	statusCode, _ := getResultInt(result["status_code"])
 	if cfg.UsesOAuth() && statusCode == http.StatusUnauthorized {
 		refreshedCfg, refreshedSelection, handled, refreshErr := s.prepareRejectedOAuthChannelTestAuth(
@@ -255,6 +287,9 @@ func (s *Server) HandleChannelImageGeneration(c *gin.Context) {
 			refreshErr = errors.New("OAuth credential refresh is unavailable")
 		}
 		if refreshErr != nil {
+			if errors.Is(refreshErr, errZAICredentialSiteChanged) {
+				result["cooldown_action"] = "credential_changed_no_cooldown"
+			}
 			message := "刷新 OAuth 凭证失败: " + refreshErr.Error()
 			if original := strings.TrimSpace(getResultString(result, "error")); original != "" {
 				message = original + "; " + message
@@ -511,7 +546,7 @@ func withCodexImageGenerationRuntime(cfg *model.Config) *model.Config {
 	}
 	runtimeCfg := cfg.Clone()
 	runtimeCfg.URLs = model.ChannelURLs{{
-		URL:       codexImagesURL(responsesURL, directImageGenerationPath, ""),
+		URL:       codexImagesURL(responsesURL, directImageGenerationPath),
 		Exact:     true,
 		Protocols: []string{util.ProtocolOpenAI},
 	}}
@@ -574,7 +609,7 @@ func (s *Server) testChannelImageGeneration(
 		if !hasNextURL {
 			break
 		}
-		continueFallback, shouldCooldown := shouldFallbackToNextURL(lastResult)
+		continueFallback, shouldCooldown := shouldFallbackToNextURL(cfg, lastResult)
 		if shouldCooldown && selector != nil {
 			selector.CooldownURL(cfg.ID, entry.url)
 		}
@@ -647,6 +682,12 @@ func (s *Server) testChannelImageGenerationWithURL(
 		requestPath = directImageGenerationPath
 	}
 	upstreamURL := buildUpstreamURL(selectedURL, requestPath, "")
+	if imageReq.GenerationAPI == imageGenerationAPIMiniMax {
+		upstreamURL = miniMaxImageEndpoint(model.ChannelURL{URL: model.StripExactUpstreamURLMarker(selectedURL), Exact: model.HasExactUpstreamURLMarker(selectedURL)})
+		if upstreamURL == "" {
+			return imageGenerationErrorResult(start, errors.New("invalid MiniMax image endpoint"))
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(body))
 	if err != nil {
 		return imageGenerationErrorResult(start, fmt.Errorf("创建HTTP请求失败: %w", err))
@@ -654,12 +695,14 @@ func (s *Server) testChannelImageGenerationWithURL(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", version.OutboundUserAgent())
-	if !cfg.UsesOAuth() {
+	if imageReq.GenerationAPI == imageGenerationAPIMiniMax {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	} else if !cfg.UsesOAuth() {
 		injectAPIKeyHeaders(req, apiKey, util.ProtocolOpenAI)
 	}
 	applyHeaderRules(req.Header, cfg.HeaderRules())
 	if cfg.UsesCodexOAuth() {
-		injectCodexHeaders(req, cfg, apiKey, false)
+		injectCodexHeaders(req, cfg, apiKey, body, false)
 	} else if cfg.UsesXAIOAuth() {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
@@ -721,18 +764,16 @@ func (s *Server) testChannelImageGenerationWithURL(
 		default:
 			result["error"] = readErr.Error()
 		}
+	} else if imageReq.GenerationAPI == imageGenerationAPIMiniMax {
+		parseMiniMaxImageResponse(result, resp, responseBody)
 	} else {
-		requestedOutputFormat := imageReq.OutputFormat
-		if cfg.UsesXAIOAuth() {
-			requestedOutputFormat = ""
-		}
-		parseImageGenerationResponse(result, resp, responseBody, requestedOutputFormat)
+		parseImageGenerationResponse(result, resp, responseBody)
 	}
 	// 成功响应可能包含数十 MiB 的 base64。不要再复制进诊断字段；
 	// 失败响应才需要原始 body 供错误分类和手工排障。
 	if success, _ := result["success"].(bool); !success && len(responseBody) > 0 {
 		diagnosticBody := imageGenerationDiagnosticBody(responseBody)
-		if _, hasStructuredError := result["api_error"]; !hasStructuredError {
+		if _, hasStructuredError := result["api_error"]; !hasStructuredError || imageReq.GenerationAPI == imageGenerationAPIMiniMax {
 			result["raw_response"] = diagnosticBody
 		}
 		if debugCapture != nil && debugCapture.respBuf != nil {
@@ -753,6 +794,10 @@ func imageGenerationRequestBody(cfg *model.Config, actualModel string, imageReq 
 	payload := map[string]any{
 		"model":  actualModel,
 		"prompt": imageReq.Prompt,
+	}
+	if imageReq.GenerationAPI == imageGenerationAPIMiniMax {
+		payload["response_format"] = "url"
+		return sonic.Marshal(payload)
 	}
 	if imageReq.Size != "" && imageReq.Size != "auto" {
 		payload["size"] = imageReq.Size
@@ -816,7 +861,7 @@ func (s *Server) testResponsesImageGeneration(
 	}
 	if cfg.UsesCodexOAuth() {
 		applyHeaderRules(req.Header, cfg.HeaderRules())
-		injectCodexHeaders(req, cfg, apiKey, true)
+		injectCodexHeaders(req, cfg, apiKey, body, true)
 	} else {
 		injectXAIAPIResponsesHeaders(req, apiKey)
 	}
@@ -842,7 +887,7 @@ func (s *Server) testResponsesImageGeneration(
 		if readErr != nil {
 			result["error"] = readErr.Error()
 		} else {
-			parseImageGenerationResponse(result, resp, responseBody, imageReq.OutputFormat)
+			parseImageGenerationResponse(result, resp, responseBody)
 		}
 		return annotateImageGenerationResult(result, actualModel)
 	}
@@ -882,14 +927,19 @@ func (s *Server) testResponsesImageGeneration(
 		result["error"] = err.Error()
 		return annotateImageGenerationResult(result, actualModel)
 	}
-	parseImageGenerationResponse(result, &http.Response{StatusCode: http.StatusOK, Status: "200 OK"}, imagesBody, imageReq.OutputFormat)
+	parseImageGenerationResponse(result, &http.Response{StatusCode: http.StatusOK, Status: "200 OK"}, imagesBody)
 	result["duration_ms"] = time.Since(start).Milliseconds()
 	result["first_byte_duration_ms"] = result["duration_ms"]
 	return annotateImageGenerationResult(result, actualModel)
 }
 
+/**
+ * @brief 生成 Codex Images 不支持指定模型的可操作错误
+ * @param modelName 实际请求的图像模型名
+ * @return 包含受支持模型列表的错误
+ */
 func codexImageUnsupportedModelError(modelName string) error {
-	return fmt.Errorf("模型 %s 不受 Codex Images API 支持；可用模型: gpt-image-1.5, gpt-image-2, gpt-image-2.5, gpt-image-2.5-flare, gpt-image-2.5-sunburst", modelName)
+	return fmt.Errorf("模型 %s 不受 Codex Images API 支持；可用模型: gpt-image-1.5, gpt-image-2, gpt-image-2.5, gpt-image-2.5-flare, gpt-image-2.5-sunburst, gpt-image-2.6, gpt-image-2.6-flare, gpt-image-2.6-sunburst", modelName)
 }
 
 func xaiImageGenerationRequestBody(actualModel string, imageReq *imageGenerationTestRequest) ([]byte, error) {
@@ -1006,11 +1056,16 @@ func imageGenerationDiagnosticBody(body []byte) string {
 	return string(body[:imageGenerationDiagnosticBodyLimit]) + "\n... response truncated"
 }
 
+/**
+ * @brief 解析生图结果，输出格式采用实际图片或上游回报，不从请求格式推断
+ * @param result 写入成功结果或结构化错误的响应容器
+ * @param resp 上游 HTTP 状态
+ * @param body 上游 JSON 正文
+ */
 func parseImageGenerationResponse(
 	result map[string]any,
 	resp *http.Response,
 	body []byte,
-	requestedOutputFormat string,
 ) {
 	var apiResponse map[string]any
 	if err := sonic.Unmarshal(body, &apiResponse); err != nil {
@@ -1049,16 +1104,16 @@ func parseImageGenerationResponse(
 			result[key] = value
 		}
 	}
-	if _, ok := result["output_format"]; !ok && requestedOutputFormat != "" && requestedOutputFormat != "auto" {
-		result["output_format"] = requestedOutputFormat
-	}
-	if _, ok := result["output_format"]; !ok {
-		if outputFormat := imageOutputFormatFromMIMEType(getResultString(images[0], "mime_type")); outputFormat != "" {
-			result["output_format"] = outputFormat
-		}
+	if outputFormat := getResultString(images[0], "output_format"); outputFormat != "" {
+		result["output_format"] = outputFormat
 	}
 }
 
+/**
+ * @brief 提取有效图片并保留实际输出格式，已识别的图片字节优先于声明
+ * @param apiResponse 上游生图响应
+ * @return 含 URL 或 base64 的图片列表，无有效图片时为空
+ */
 func extractImageGenerationData(apiResponse map[string]any) []map[string]any {
 	rawImages, ok := apiResponse["data"].([]any)
 	if !ok {
@@ -1076,6 +1131,9 @@ func extractImageGenerationData(apiResponse map[string]any) []map[string]any {
 			continue
 		}
 		normalized := map[string]any{}
+		if outputFormat, _ := image["output_format"].(string); outputFormat != "" {
+			normalized["output_format"] = outputFormat
+		}
 		if url != "" {
 			normalized["url"] = url
 		}
@@ -1083,6 +1141,7 @@ func extractImageGenerationData(apiResponse map[string]any) []map[string]any {
 			normalized["b64_json"] = base64JSON
 			if mimeType := imageMIMETypeFromBase64(base64JSON); mimeType != "" {
 				normalized["mime_type"] = mimeType
+				normalized["output_format"] = strings.TrimPrefix(mimeType, "image/")
 			}
 		}
 		if revisedPrompt, _ := image["revised_prompt"].(string); revisedPrompt != "" {

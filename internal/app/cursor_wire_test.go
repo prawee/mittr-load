@@ -10,33 +10,40 @@ import (
 	"testing"
 	"time"
 
+	"ccLoad/internal/cooldown"
 	"ccLoad/internal/cursorauth"
 	sdkv1 "ccLoad/internal/cursorauth/sdkgen/sdk/v1"
 	"ccLoad/internal/model"
+	"ccLoad/internal/privacy"
 	"ccLoad/internal/protocol"
 	"ccLoad/internal/util"
 )
 
+/**
+ * @brief 提供可配置的 Cursor 输出和错误，并记录最近一次请求。
+ */
 type fakeCursorRunner struct {
-	model              string
-	prompt             string
-	text               string
-	toolCalls          []cursorauth.ToolCall
-	err                error
-	eventErr           error
-	models             []string
-	apiKey             string
-	usage              *cursorauth.Usage
-	toolUsage          *cursorauth.Usage
-	toolUsageEstimated bool
-	replayed           bool
-	raw                [][]byte
-	pings              int
-	request            cursorauth.Request
+	model     string
+	prompt    string
+	text      string
+	toolCalls []cursorauth.ToolCall
+	err       error
+	eventErr  error
+	catalog   cursorauth.ModelCatalog
+	apiKey    string
+	usage     *cursorauth.Usage
+	replayed  bool
+	raw       [][]byte
+	pings     int
+	request   cursorauth.Request
 }
 
+/**
+ * @brief 模拟下游连接在部分 SSE 帧被接收后断开。
+ */
 type failingCursorResponseWriter struct {
-	header http.Header
+	header              http.Header ///< 当前 HTTP 响应头。
+	writesBeforeFailure int         ///< 断开前可成功接收的写入次数。
 }
 
 type blockingCursorRunner struct {
@@ -88,10 +95,28 @@ func (w *failingCursorResponseWriter) Header() http.Header {
 
 func (*failingCursorResponseWriter) WriteHeader(int) {}
 
-func (*failingCursorResponseWriter) Write([]byte) (int, error) {
+/**
+ * @brief 在连接失效前接收响应字节。
+ * @param p 待发送的响应字节。
+ * @return 接收字节数；连接失效时为零。
+ * @return 连接失效时返回 broken pipe，否则为 nil。
+ */
+func (w *failingCursorResponseWriter) Write(p []byte) (int, error) {
+	if w.writesBeforeFailure > 0 {
+		w.writesBeforeFailure--
+		return len(p), nil
+	}
 	return 0, errors.New("broken pipe")
 }
 
+/**
+ * @brief 记录请求并返回预设的 Cursor 事件序列。
+ * @param _ 请求上下文；测试替身无需等待上游。
+ * @param _ 渠道凭证；测试替身无需认证。
+ * @param request 已解析的当前请求。
+ * @return 预设事件通道；模拟启动错误时为 nil。
+ * @return 预设的启动错误；正常启动时为 nil。
+ */
 func (r *fakeCursorRunner) Run(_ context.Context, _ *cursorauth.Credential, request cursorauth.Request) (<-chan cursorauth.Event, error) {
 	r.request = request
 	r.model = request.Model
@@ -112,6 +137,9 @@ func (r *fakeCursorRunner) Run(_ context.Context, _ *cursorauth.Credential, requ
 	for _, payload := range raw {
 		events <- cursorauth.Event{RawResponse: append([]byte(nil), payload...)}
 	}
+	if r.text != "" && r.eventErr == nil {
+		events <- cursorauth.Event{Delta: r.text, Text: r.text}
+	}
 	for i := 0; i < r.pings; i++ {
 		events <- cursorauth.Event{Ping: true}
 	}
@@ -120,24 +148,28 @@ func (r *fakeCursorRunner) Run(_ context.Context, _ *cursorauth.Credential, requ
 		close(events)
 		return events, nil
 	}
-	if r.text != "" {
-		events <- cursorauth.Event{Delta: r.text, Text: r.text}
-	}
 	for i := range r.toolCalls {
 		call := r.toolCalls[i]
-		events <- cursorauth.Event{Text: r.text, ToolCall: &call, Usage: r.toolUsage, UsageEstimated: r.toolUsageEstimated}
+		events <- cursorauth.Event{Text: r.text, ToolCall: &call}
 	}
 	events <- cursorauth.Event{Text: r.text, Done: true, Usage: r.usage, Replayed: r.replayed}
 	close(events)
 	return events, nil
 }
 
-func (r *fakeCursorRunner) ListModels(_ context.Context, apiKey string) ([]string, error) {
+/**
+ * @brief 返回测试账号目录并记录目录所用的 Key。
+ * @param _ 未使用的测试上下文。
+ * @param apiKey 模型发现使用的 User API Key。
+ * @return 配置的测试目录；失败时为零值。
+ * @return 配置的测试错误，默认 nil。
+ */
+func (r *fakeCursorRunner) ListModels(_ context.Context, apiKey string) (cursorauth.ModelCatalog, error) {
 	r.apiKey = apiKey
 	if r.err != nil {
-		return nil, r.err
+		return cursorauth.ModelCatalog{}, r.err
 	}
-	return append([]string(nil), r.models...), nil
+	return r.catalog, nil
 }
 
 func TestForwardCursorAgentWritesAnthropicMessage(t *testing.T) {
@@ -258,17 +290,24 @@ func TestForwardCursorAgentAppearsInActiveRequestsEndpoint(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 首字、流式总时长、空闲与非流式总时长分别使用对应的超时设置。
+ * @param t 测试上下文。
+ */
 func TestForwardCursorAgentHonorsConfiguredTimeouts(t *testing.T) {
 	const timeout = 20 * time.Millisecond
 	tests := []struct {
-		name        string
-		streaming   bool
-		synchronous bool
-		firstByte   time.Duration
-		streamTotal time.Duration
-		nonStream   time.Duration
-		wantStatus  int
-		wantError   string
+		name         string
+		streaming    bool
+		synchronous  bool
+		ping         bool
+		firstByte    time.Duration
+		streamTotal  time.Duration
+		idle         time.Duration
+		idleOverride time.Duration
+		nonStream    time.Duration
+		wantStatus   int
+		wantError    string
 	}{
 		{
 			name: "stream first byte", streaming: true, firstByte: timeout,
@@ -283,6 +322,14 @@ func TestForwardCursorAgentHonorsConfiguredTimeouts(t *testing.T) {
 			wantStatus: util.StatusStreamIncomplete, wantError: "upstream stream timeout",
 		},
 		{
+			name: "stream idle after heartbeat", streaming: true, ping: true, idle: timeout,
+			wantStatus: util.StatusStreamIncomplete, wantError: "upstream stream idle timeout",
+		},
+		{
+			name: "OpenAI idle override", streaming: true, idle: time.Second, idleOverride: timeout,
+			wantStatus: util.StatusStreamIncomplete, wantError: "upstream stream idle timeout",
+		},
+		{
 			name: "non-stream total", nonStream: timeout,
 			wantStatus: http.StatusGatewayTimeout, wantError: "upstream timeout",
 		},
@@ -290,7 +337,7 @@ func TestForwardCursorAgentHonorsConfiguredTimeouts(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var runner cursorauth.Runner = &blockingCursorRunner{
-				started: make(chan struct{}), release: make(chan struct{}),
+				started: make(chan struct{}), release: make(chan struct{}), ping: test.ping,
 			}
 			if test.synchronous {
 				runner = synchronousBlockingCursorRunner{}
@@ -300,6 +347,8 @@ func TestForwardCursorAgentHonorsConfiguredTimeouts(t *testing.T) {
 			srv.firstByteTimeout = test.firstByte
 			srv.streamTimeout = test.streamTotal
 			srv.nonStreamTimeout = test.nonStream
+			srv.streamIdleTimeout = test.idle
+			srv.protocolTimeouts = map[string]protocolTimeoutConfig{string(protocol.OpenAI): {StreamIdleTimeout: test.idleOverride}}
 			body := []byte(`{"model":"composer-2.5","messages":[{"role":"user","content":"hi"}]}`)
 			if test.streaming {
 				body = []byte(`{"model":"composer-2.5","messages":[{"role":"user","content":"hi"}],"stream":true}`)
@@ -374,6 +423,39 @@ func TestForwardCursorAgentDebugPreservesRawSDKEvents(t *testing.T) {
 	}
 	if !strings.Contains(reqCtx.debugData.RespHeaders, "application/x-ndjson") {
 		t.Fatalf("raw debug response headers = %s", reqCtx.debugData.RespHeaders)
+	}
+}
+
+/**
+ * @brief 缺少 SDK 用量时，图片按张计入客户端输入估算，文本中的图片占位符不会按图片计数。
+ * @param t 测试上下文。
+ */
+func TestProxyCursorEstimatesInlineImages(t *testing.T) {
+	t.Parallel()
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "cursor-images", models: "composer-2.5", upstreamProtocol: "openai",
+		authType: model.AuthTypeCursorOAuth, oauthCredential: `{"api_key":"test-key","access_token":"test-session"}`,
+	}}, map[int]string{0: "https://unused.invalid"})
+	env.server.cursorRunner = cursorUsageEventsRunner{{Done: true, Text: "ok"}}
+	text := map[string]any{"type": "text", "text": "[image]"}
+	image := map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:image/png;base64,aW1n"}}
+	var inputs []int
+	for _, content := range [][]any{{text, text}, {text, image}, {image, image}} {
+		response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{
+			"model": "composer-2.5", "messages": []any{map[string]any{"role": "user", "content": content}},
+		}, nil)
+		var body struct {
+			Usage struct {
+				PromptTokens int `json:"prompt_tokens"`
+			} `json:"usage"`
+		}
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body)
+		}
+		inputs = append(inputs, body.Usage.PromptTokens)
+	}
+	if inputs[0] <= 0 || inputs[1]-inputs[0] != 1500 || inputs[2]-inputs[1] != 1500 {
+		t.Fatalf("estimated prompt tokens for zero, one and two images = %v", inputs)
 	}
 }
 
@@ -553,7 +635,11 @@ func TestForwardCursorResponsesStreamsRunningStatusAsPing(t *testing.T) {
 	}
 }
 
-func TestForwardCursorAgentRunningPingStopsFirstByteTimeout(t *testing.T) {
+/**
+ * @brief 验证空流心跳不提交响应，首输出仍受首字超时约束。
+ * @param t 测试上下文。
+ */
+func TestForwardCursorAgentRunningPingLeavesFirstByteTimeoutActive(t *testing.T) {
 	const timeout = 20 * time.Millisecond
 	runner := &blockingCursorRunner{
 		started: make(chan struct{}), release: make(chan struct{}), ping: true,
@@ -561,13 +647,7 @@ func TestForwardCursorAgentRunningPingStopsFirstByteTimeout(t *testing.T) {
 	srv := newInMemoryServer(t)
 	srv.cursorRunner = runner
 	srv.firstByteTimeout = timeout
-	done := make(chan struct{})
-	go func() {
-		<-runner.started
-		time.Sleep(60 * time.Millisecond)
-		close(runner.release)
-		close(done)
-	}()
+	rec := httptest.NewRecorder()
 	result, err := srv.forwardCursorAgent(
 		context.Background(),
 		&model.Config{ID: 24, Name: "Cursor-ping-timeout", AuthType: model.AuthTypeCursorOAuth},
@@ -578,14 +658,13 @@ func TestForwardCursorAgentRunningPingStopsFirstByteTimeout(t *testing.T) {
 			body:        []byte(`{"model":"composer-2.5","messages":[{"role":"user","content":"hi"}],"stream":true}`),
 			isStreaming: true, skipProxyLog: true,
 		},
-		httptest.NewRecorder(),
+		rec,
 	)
-	<-done
 	if err != nil {
 		t.Fatalf("forwardCursorAgent() error = %v", err)
 	}
-	if result == nil || !result.succeeded {
-		t.Fatalf("result = %+v, running ping should keep the first-byte timer from firing", result)
+	if result == nil || result.succeeded || result.status != util.StatusFirstByteTimeout || result.firstByteTime != 0 || rec.Body.Len() != 0 || rec.Flushed {
+		t.Fatalf("result = %+v body = %s, want an uncommitted first-byte timeout", result, rec.Body)
 	}
 }
 
@@ -640,9 +719,62 @@ func TestForwardCursorAgentRejectsCredentialOnlyForStructuredUnauthorized(t *tes
 	}
 }
 
+func TestForwardCursorAgentCoolsModelOnUsageLimit(t *testing.T) {
+	t.Parallel()
+	const message = "You've hit your usage limit for Opus Switch to a different model or set a Spend Limit to continue with Opus."
+	for _, test := range []struct {
+		name   string
+		runner *fakeCursorRunner
+	}{
+		{name: "run terminal error", runner: &fakeCursorRunner{eventErr: &cursorauth.BridgeError{
+			SDKCode: sdkv1.SdkErrorCode_SDK_ERROR_CODE_USAGE_LIMIT_EXCEEDED, Message: message,
+		}}},
+		{name: "send error", runner: &fakeCursorRunner{err: &cursorauth.BridgeError{
+			SDKCode: sdkv1.SdkErrorCode_SDK_ERROR_CODE_USAGE_LIMIT_EXCEEDED, Message: message,
+		}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			srv := newInMemoryServer(t)
+			srv.cursorRunner = test.runner
+			credential := &cursorauth.Credential{APIKey: "key", AccessToken: "session"}
+			credentialJSON, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := srv.store.CreateConfig(ctx, &model.Config{
+				Name: "cursor", URLs: model.ChannelURLs{{URL: "https://unused.invalid"}}, AuthType: model.AuthTypeCursorOAuth, Enabled: true, OAuthCredential: credentialJSON,
+				ModelEntries: []model.ModelEntry{{Model: "claude-opus-5"}, {Model: "claude-sonnet-5"}},
+			})
+			if err != nil {
+				t.Fatalf("CreateConfig: %v", err)
+			}
+			reqCtx := &proxyRequestContext{
+				originalModel: "claude-opus-5", clientProtocol: protocol.OpenAI,
+				requestPath: "/v1/chat/completions",
+				body:        []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}]}`),
+			}
+			result, err := srv.forwardCursorAgent(ctx, cfg, credential, reqCtx, httptest.NewRecorder())
+			if err != nil || result.status != http.StatusTooManyRequests || result.nextAction != cooldown.ActionRetryModel {
+				t.Fatalf("result=%+v err=%v, want 429 retry-model", result, err)
+			}
+			cooldowns, err := srv.store.GetAllModelCooldowns(ctx)
+			if err != nil {
+				t.Fatalf("GetAllModelCooldowns: %v", err)
+			}
+			if until := cooldowns[cfg.ID]["claude-opus-5"]; !until.After(time.Now()) {
+				t.Fatalf("opus cooldown = %v, all=%v", until, cooldowns)
+			}
+			if _, ok := cooldowns[cfg.ID]["claude-sonnet-5"]; ok {
+				t.Fatalf("sonnet must stay available: %v", cooldowns)
+			}
+		})
+	}
+}
+
 func TestTryCursorOAuthChannelSkipsUnsupportedFamilies(t *testing.T) {
 	t.Parallel()
-	srv := &Server{}
+	srv := newTestServer(&Server{})
 	cfg := &model.Config{ID: 3, AuthType: model.AuthTypeCursorOAuth}
 	result, err := srv.tryCursorOAuthChannel(context.Background(), cfg, &proxyRequestContext{
 		requestPath: "/v1beta/models/test:countTokens",
@@ -652,30 +784,38 @@ func TestTryCursorOAuthChannelSkipsUnsupportedFamilies(t *testing.T) {
 	}
 }
 
-func TestForwardCursorResponsesTreatsWriteFailureAsClientDisconnect(t *testing.T) {
+/**
+ * @brief 下游断开时，原生与转换流的正文及终态写入均按客户端取消处理。
+ * @param t 测试上下文。
+ */
+func TestForwardCursorAgentTreatsWriteFailureAsClientDisconnect(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
-	srv.cursorRunner = &fakeCursorRunner{text: "hello"}
-	originalBody := []byte(`{"model":"composer-2.5","input":[{"role":"user","content":"hello"}],"stream":true}`)
-	translatedBody, err := srv.protocolRegistry.TranslateRequest(
-		protocol.Codex, protocol.OpenAI, "composer-2.5", originalBody, true,
-	)
-	if err != nil {
-		t.Fatalf("translate request: %v", err)
-	}
-	result, err := srv.forwardCursorAgent(
-		context.Background(),
-		&model.Config{ID: 12, AuthType: model.AuthTypeCursorOAuth},
-		&cursorauth.Credential{APIKey: "key"},
-		&proxyRequestContext{
-			originalModel: "composer-2.5", clientProtocol: protocol.Codex,
-			requestPath: "/v1/responses", body: originalBody, translatedBody: translatedBody,
-			isStreaming: true, skipProxyLog: true,
-		},
-		&failingCursorResponseWriter{},
-	)
-	if err != nil || result == nil || result.status != StatusClientClosedRequest || !result.isClientCanceled {
-		t.Fatalf("result=%+v err=%v", result, err)
+	for _, tc := range []struct {
+		name                string
+		clientProtocol      protocol.Protocol
+		path                string
+		body                string
+		writesBeforeFailure int
+	}{
+		{"Responses output", protocol.Codex, "/v1/responses", `{"model":"composer-2.5","input":"hello","stream":true}`, 0},
+		{"Chat output", protocol.OpenAI, "/v1/chat/completions", `{"model":"composer-2.5","messages":[{"role":"user","content":"hello"}],"stream":true}`, 0},
+		{"Chat terminal", protocol.OpenAI, "/v1/chat/completions", `{"model":"composer-2.5","messages":[{"role":"user","content":"hello"}],"stream":true}`, 1},
+		{"Anthropic message start", protocol.Anthropic, "/v1/messages", `{"model":"composer-2.5","messages":[{"role":"user","content":"hello"}],"stream":true}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newInMemoryServer(t)
+			srv.cursorRunner = &fakeCursorRunner{text: "hello"}
+			result, err := srv.forwardCursorAgent(t.Context(),
+				&model.Config{ID: 12, AuthType: model.AuthTypeCursorOAuth},
+				&cursorauth.Credential{APIKey: "key"},
+				&proxyRequestContext{originalModel: "composer-2.5", clientProtocol: tc.clientProtocol,
+					requestPath: tc.path, body: []byte(tc.body), isStreaming: true, skipProxyLog: true},
+				&failingCursorResponseWriter{writesBeforeFailure: tc.writesBeforeFailure})
+			if err != nil || result == nil || result.status != StatusClientClosedRequest || !result.isClientCanceled ||
+				!result.succeeded || result.nextAction != cooldown.ActionReturnClient || !result.forwarded.ResponseCommitted {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+		})
 	}
 }
 
@@ -778,16 +918,22 @@ func TestForwardCursorAgentMapsAnthropicToolCalls(t *testing.T) {
 		t.Fatalf("tool input was re-encoded: got %s, want %s", got, want)
 	}
 }
+
+/**
+ * @brief Anthropic 工具收尾将非法参数编码为空对象，避免输出不可解析的工具参数。
+ * @param t 测试上下文。
+ */
 func TestCursorAnthropicStreamFinishEmitsEmptyObjectForInvalidToolArguments(t *testing.T) {
 	t.Parallel()
 	calls := []cursorauth.ToolCall{{
 		ID: "call_bash", Name: "bash", Arguments: json.RawMessage("this is not json"),
 	}}
-	raw := cursorAnthropicStreamFinish(calls, nil)
+	var stream cursorAnthropicStream
+	raw := stream.finish(calls, nil)
 
 	var partialJSON string
-	for _, event := range strings.Split(string(raw), "\n\n") {
-		for _, line := range strings.Split(event, "\n") {
+	for event := range strings.SplitSeq(string(raw), "\n\n") {
+		for line := range strings.SplitSeq(event, "\n") {
 			if !strings.HasPrefix(line, "data: ") {
 				continue
 			}
@@ -814,6 +960,10 @@ func TestCursorAnthropicStreamFinishEmitsEmptyObjectForInvalidToolArguments(t *t
 	}
 }
 
+/**
+ * @brief 验证仅发心跳便失败时保留 SDK 原错误，且不记录首内容时间。
+ * @param t 测试上下文。
+ */
 func TestForwardCursorResponsesKeepsOriginalSDKErrorAfterPing(t *testing.T) {
 	for _, toolType := range []string{"function", "custom"} {
 		t.Run(toolType, func(t *testing.T) {
@@ -832,32 +982,90 @@ func TestForwardCursorResponsesKeepsOriginalSDKErrorAfterPing(t *testing.T) {
 			if err != nil || result == nil || result.status != http.StatusBadGateway {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
-			seenOriginal := false
-			for _, line := range strings.Split(rec.Body.String(), "\n") {
-				if !strings.HasPrefix(line, "data: ") {
-					continue
-				}
-				var event struct {
-					Type     string `json:"type"`
-					Message  string `json:"message"`
-					Response struct {
-						Error struct {
-							Code string `json:"code"`
-						} `json:"error"`
-					} `json:"response"`
-				}
-				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
-					t.Fatal(err)
-				}
-				if event.Type == "error" && event.Message == "upstream SDK temporarily unavailable" {
-					seenOriginal = true
-				}
-				if event.Response.Error.Code == "invalid_tool_arguments" {
-					t.Errorf("SDK failure was incorrectly replaced with tool input failure: %s", line)
-				}
+			if result.firstByteTime != 0 {
+				t.Fatalf("firstByteTime = %.6f, ping without assistant content must not be timed", result.firstByteTime)
 			}
-			if !seenOriginal {
-				t.Errorf("original SDK error missing from client stream: %s", rec.Body.String())
+			if result.succeeded || result.forwarded.ResponseCommitted || rec.Body.Len() != 0 || rec.Flushed {
+				t.Fatalf("result=%+v body=%s, heartbeats alone must not commit the attempt", result, rec.Body)
+			}
+			var failure struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(result.body, &failure); err != nil || failure.Error.Message != "upstream SDK temporarily unavailable" {
+				t.Fatalf("SDK failure body=%s err=%v", result.body, err)
+			}
+		})
+	}
+}
+
+func TestForwardCursorAgentRecordsPrivacyCounts(t *testing.T) {
+	t.Parallel()
+	session := privacyOutputTestSession(t)
+	body, err := session.MaskJSON([]byte(`{"model":"claude-sonnet-5","messages":[{"role":"user","content":"use sk-proj-abcdefghijklmnopqrstuvwxyz123456"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newInMemoryServer(t)
+	srv.cursorRunner = &fakeCursorRunner{text: "ok"}
+	cfg := &model.Config{ID: 9, Name: "Cursor-privacy", AuthType: model.AuthTypeCursorOAuth}
+	reqCtx := &proxyRequestContext{
+		originalModel: "claude-sonnet-5", clientProtocol: protocol.OpenAI,
+		requestPath: "/v1/chat/completions", body: body,
+	}
+	result, err := srv.forwardCursorAgent(withPrivacySession(context.Background(), session), cfg, &cursorauth.Credential{AccessToken: "tok"}, reqCtx, httptest.NewRecorder())
+	if err != nil || result == nil || !result.succeeded {
+		t.Fatalf("result = %+v err = %v", result, err)
+	}
+	entry := buildProxyLogEntry(reqCtx, cfg, "claude-sonnet-5", "", http.StatusOK, 0, nil, "")
+	if entry.PrivacyMasked == nil || *entry.PrivacyMasked != (privacy.Counts{Secret: 1}) {
+		t.Fatalf("privacy counts = %+v, want secret 1", entry.PrivacyMasked)
+	}
+}
+
+/**
+ * @brief 验证模型思考后缀按客户端协议写入后，经协议转换到达 Cursor 请求的思考等级。
+ * @param t 测试上下文。
+ */
+func TestForwardCursorAgentPassesThinkingEffort(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		protocol protocol.Protocol
+		path     string
+		body     string
+		suffix   string
+		want     string
+	}{
+		{"openai", protocol.OpenAI, "/v1/chat/completions", `{"model":"composer-2.5","messages":[{"role":"user","content":"hi"}]}`, "(high)", "high"},
+		{"anthropic", protocol.Anthropic, "/v1/messages", `{"model":"composer-2.5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, "(high)", "high"},
+		{"responses", protocol.Codex, "/v1/responses", `{"model":"composer-2.5","input":[{"role":"user","content":"hi"}]}`, "(high)", "high"},
+		{"gemini", protocol.Gemini, "/v1beta/models/composer-2.5:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, "(high)", "high"},
+		{"anthropic disabled", protocol.Anthropic, "/v1/messages", `{"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, "", "none"},
+		{"anthropic none suffix", protocol.Anthropic, "/v1/messages", `{"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`, "(none)", "none"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := &fakeCursorRunner{text: "ok"}
+			srv := newInMemoryServer(t)
+			srv.cursorRunner = runner
+			result, err := srv.forwardCursorAgent(
+				context.Background(),
+				&model.Config{ID: 31, AuthType: model.AuthTypeCursorOAuth},
+				&cursorauth.Credential{APIKey: "key"},
+				&proxyRequestContext{
+					originalModel: "composer-2.5", requestedModel: "composer-2.5" + tc.suffix,
+					clientProtocol: tc.protocol, requestPath: tc.path, body: []byte(tc.body), skipProxyLog: true,
+				},
+				httptest.NewRecorder(),
+			)
+			if err != nil || result == nil || !result.succeeded {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			if runner.request.Effort != tc.want {
+				t.Fatalf("effort = %q, want %q", runner.request.Effort, tc.want)
 			}
 		})
 	}

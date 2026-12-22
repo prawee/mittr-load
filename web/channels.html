@@ -12,6 +12,7 @@
   <script src="/web/assets/js/theme-init.js?v=__VERSION__"></script>
   <link rel="stylesheet" href="/web/assets/css/styles.css?v=__VERSION__">
   <link rel="stylesheet" href="/web/assets/css/channels.css?v=__VERSION__">
+  <link rel="stylesheet" href="/web/assets/css/channels-zai.css?v=__VERSION__">
   <link rel="stylesheet" href="/web/assets/css/highlight-theme.css?v=__VERSION__">
   <script defer src="/web/assets/locales/zh-CN.js?v=__VERSION__"></script>
   <script defer src="/web/assets/locales/en.js?v=__VERSION__"></script>
@@ -29,12 +30,14 @@
   <script defer src="/web/assets/js/template-engine.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/date-range-selector.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-state.js?v=__VERSION__"></script>
+  <script defer src="/web/assets/js/channels-zai.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/oauth-plan-badge.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-render.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-filters.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-data.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-import-export.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-codex-auth.js?v=__VERSION__"></script>
+  <script defer src="/web/assets/js/channels-loomy-auth.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-keys.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/channels-urls.js?v=__VERSION__"></script>
   <script defer src="/web/assets/js/model-entry-parser.js?v=__VERSION__"></script>
@@ -58,7 +61,7 @@
             <div class="channel-page-hero">
               <div class="channel-page-heading">
                 <p class="page-subtitle" data-i18n="channels.description">
-                  配置API渠道、优先级和模型支持（<b>优先请求高优先级渠道，相同优先级按Key数量加权随机</b>）</p>
+                  配置API渠道、优先级和模型支持（<b>优先请求高优先级渠道，相同优先级按权重分配，未设权重按可用 Key 数</b>）</p>
               </div>
               <div class="channel-page-actions">
                 <div id="channelAddGroup" class="channel-page-menu">
@@ -67,86 +70,113 @@
                     <span data-i18n="common.add">添加</span>
                     <svg class="channel-page-menu__chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
                   </button>
-                  <div id="channelAddMenu" class="channel-page-menu__panel" role="menu">
+                  <div id="channelAddMenu" class="channel-page-menu__panel channel-page-menu__panel--channels" role="menu">
                     <div class="channel-page-menu__group-label" data-i18n="channels.menu.newChannel">新建渠道</div>
-                    <button id="addChannelBtn" data-action="show-add-modal" type="button" class="channel-page-menu__item" role="menuitem">
+                    <button id="addChannelBtn" data-action="show-add-modal" type="button" class="channel-page-menu__item channel-page-menu__item--wide" role="menuitem"
+                      data-i18n-title="channels.menu.apiKeyChannelDesc" title="手动填写 URL / Key / 模型，支持 ✨ 一键填充">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="api_key" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.menu.apiKeyChannel">API Key 渠道</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.menu.apiKeyChannelDesc">手动填写 URL / Key / 模型，支持 ✨ 一键填充</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="codex">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="codex"
+                      data-i18n-title="channels.oauth.providerCodexDesc" title="浏览器 OAuth 或 Personal Access Token">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="codex_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerCodex">Codex</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerCodexDesc">浏览器 OAuth 或 Personal Access Token</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="anthropic">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="anthropic"
+                      data-i18n-title="channels.oauth.providerAnthropicDesc" title="浏览器登录后粘贴授权码">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="anthropic_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerAnthropic">Anthropic</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerAnthropicDesc">浏览器登录后粘贴授权码</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="antigravity">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="antigravity"
+                      data-i18n-title="channels.oauth.providerAntigravityDesc" title="浏览器 OAuth 登录">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="antigravity_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerAntigravity">Antigravity</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerAntigravityDesc">浏览器 OAuth 登录</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="codebuddy">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="codebuddy"
+                      data-i18n-title="channels.oauth.providerCodeBuddyDesc" title="国内版 / 国际版，浏览器 OAuth 或认证文件">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="codebuddy_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerCodeBuddy">CodeBuddy</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerCodeBuddyDesc">国内版 / 国际版，浏览器 OAuth 或认证文件</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="xai">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="accio">
+                      <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="accio_oauth" data-provider-icon aria-hidden="true"></span>
+                      <span class="channel-page-menu__text">
+                        <span class="channel-page-menu__title">Accio</span>
+                        <span class="channel-page-menu__desc" data-i18n="channels.accio.description">国内版 / 国际版，浏览器授权或导入凭据 JSON</span>
+                      </span>
+                    </button>
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="qoder">
+                      <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="qoder_oauth" data-provider-icon aria-hidden="true"></span>
+                      <span class="channel-page-menu__text">
+                        <span class="channel-page-menu__title">Qoder</span>
+                        <span class="channel-page-menu__desc" data-i18n="channels.qoder.description">国内版 / 国际版，浏览器登录、PAT 或凭证 JSON</span>
+                      </span>
+                    </button>
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="xai"
+                      data-i18n-title="channels.oauth.providerXAIDesc" title="刷新令牌、SSO Cookie 或手动授权">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="xai_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerXAI">xAI</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerXAIDesc">刷新令牌、SSO Cookie 或手动授权</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="cursor">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="cursor"
+                      data-i18n-title="channels.oauth.providerCursorDesc" title="粘贴 Cursor User API Key">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="cursor_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerCursor">Cursor</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerCursorDesc">粘贴 Cursor User API Key</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="zed">
-                      <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="zed_oauth" data-provider-icon aria-hidden="true"></span>
-                      <span class="channel-page-menu__text">
-                        <span class="channel-page-menu__title" data-i18n="channels.oauth.providerZed">Zed</span>
-                        <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerZedDesc">使用 Zed 原生应用登录</span>
-                      </span>
-                    </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="zai">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="zai"
+                      data-i18n-title="channels.oauth.providerZAIDesc" title="ZCode 登录或 Coding Plan API Key">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="zai_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerZAI">Z.ai</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerZAIDesc">ZCode 登录或 Coding Plan API Key</span>
                       </span>
                     </button>
-                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="vertex">
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-oauth-provider="vertex"
+                      data-i18n-title="channels.oauth.providerVertexDesc" title="上传服务账号 JSON 密钥">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="vertex_oauth" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.oauth.providerVertex">Vertex</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.oauth.providerVertexDesc">上传服务账号 JSON 密钥</span>
                       </span>
                     </button>
-                    <button data-action="open-opencode-channel" type="button" class="channel-page-menu__item" role="menuitem">
+                    <button data-action="open-opencode-channel" type="button" class="channel-page-menu__item" role="menuitem"
+                      data-i18n-title="channels.menu.openCodeDesc" title="选择 Zen / Zen Go 接入">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="opencode" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title">OpenCode</span>
                         <span class="channel-page-menu__desc" data-i18n="channels.menu.openCodeDesc">选择 Zen / Zen Go 接入</span>
                       </span>
                     </button>
-                    <button id="addSystemOneChannelBtn" data-action="show-add-system-one-modal" type="button" class="channel-page-menu__item" role="menuitem">
+                    <!-- Loomy 与其他渠道入口共用标题和描述布局。 -->
+                    <button type="button" class="channel-page-menu__item" role="menuitem" data-action="open-loomy-login"
+                      data-i18n-title="channels.menu.loomyDesc" title="短信登录，支持每日签到">
+                      <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="loomy_session" data-provider-icon aria-hidden="true"></span>
+                      <span class="channel-page-menu__text">
+                        <span class="channel-page-menu__title">Loomy</span>
+                        <span class="channel-page-menu__desc" data-i18n="channels.menu.loomyDesc">短信登录，支持每日签到</span>
+                      </span>
+                    </button>
+                    <button id="addSystemOneChannelBtn" data-action="open-decision-channel" type="button" class="channel-page-menu__item channel-page-menu__item--wide" role="menuitem"
+                      data-i18n-title="channels.menu.systemOneChannelDesc" title="System One 决策接口，动态思考判断专用">
                       <span class="channel-page-menu__icon channel-provider-avatar" data-auth-type="system_one" data-provider-icon aria-hidden="true"></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.menu.systemOneChannel">决策渠道</span>
@@ -173,7 +203,7 @@
                       <span class="channel-page-menu__icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg></span>
                       <span class="channel-page-menu__text">
                         <span class="channel-page-menu__title" data-i18n="channels.menu.importCredentials">导入 OAuth 凭证文件</span>
-                        <span class="channel-page-menu__desc" data-i18n="channels.menu.importCredentialsDesc">Codex / Anthropic / Antigravity / CodeBuddy / xAI / Vertex 凭证 JSON 或压缩包，自动识别提供商并按优先级递增创建渠道</span>
+                        <span class="channel-page-menu__desc" data-i18n="channels.menu.importCredentialsDesc">Codex / Anthropic / Antigravity / Accio / CodeBuddy / Qoder / xAI / Vertex 凭证 JSON 或压缩包，自动识别提供商并按优先级递增创建渠道</span>
                       </span>
                     </button>
                   </div>
@@ -246,6 +276,79 @@
           </form>
         </dialog>
 
+        <dialog id="decisionChannelDialog" class="oauth-dialog oauth-dialog--compact"
+          aria-labelledby="decisionChannelDialogTitle" aria-describedby="decisionChannelDialogDescription">
+          <div class="oauth-dialog-header">
+            <div class="oauth-dialog-heading">
+              <h2 id="decisionChannelDialogTitle" data-i18n="channels.decision.dialogTitle">添加决策渠道</h2>
+              <p id="decisionChannelDialogDescription" class="oauth-dialog-description"
+                data-i18n="channels.decision.dialogDescription">选择决策服务并填写 API Key，继续后自动配置 decision-auto 模型映射。</p>
+            </div>
+            <button type="button" class="close-btn" data-action="close-decision-channel"
+              data-i18n-aria-label="common.close" aria-label="关闭">&times;</button>
+          </div>
+          <form id="decisionChannelForm" class="oauth-dialog-body">
+            <div class="oauth-field">
+              <label for="decisionChannelPreset" data-i18n="channels.decision.providerLabel">决策服务</label>
+              <select id="decisionChannelPreset" name="decision_preset" class="form-input">
+                <option value="typesafe" data-description="https://api.typesafe.ai · jev-1.14.0">TypeSafe</option>
+                <option value="gemini" data-description="https://generativelanguage.googleapis.com · gemini-decision-1">Gemini</option>
+                <option value="openai" data-description="https://api.openai.com · gpt-6-luna">OpenAI</option>
+                <option value="aliyun" data-i18n="channels.decision.aliyun" data-description="https://dashscope.aliyuncs.com · decision-model">阿里云</option>
+                <option value="vllm_sr" data-description="https://app.vllm-sr.ai · vllm-sr/d3-ultra">vllm-sr</option>
+                <option value="custom" data-i18n="channels.decision.custom"
+                  data-i18n-description="channels.decision.customDesc" data-description="手动填写 URL 与 decision-auto 的目标模型">自定义</option>
+              </select>
+            </div>
+            <div class="oauth-field">
+              <label for="decisionChannelKey">API Key</label>
+              <input id="decisionChannelKey" type="password" class="form-input" autocomplete="off" spellcheck="false" required>
+            </div>
+            <div class="oauth-actions">
+              <button type="button" class="btn btn-secondary" data-action="close-decision-channel"
+                data-i18n="common.cancel">取消</button>
+              <button type="submit" class="btn btn-primary" data-i18n="channels.openCode.continue">继续</button>
+            </div>
+          </form>
+        </dialog>
+
+        <dialog id="loomyLoginDialog" class="oauth-dialog oauth-dialog--compact" aria-labelledby="loomyLoginTitle">
+          <div class="oauth-dialog-header">
+            <h2 id="loomyLoginTitle" data-i18n="channels.loomy.login">Loomy 短信登录</h2>
+            <button id="loomyLoginClose" type="button" class="close-btn"
+              data-i18n-aria-label="common.close" aria-label="关闭">&times;</button>
+          </div>
+          <form id="loomyLoginForm" class="oauth-dialog-body">
+            <!-- 复用登录表单组件，验证码发送操作紧邻验证码输入。 -->
+            <div class="oauth-field">
+              <label for="loomyPhone" data-i18n="channels.loomy.phone">手机号</label>
+              <input id="loomyPhone" type="tel" autocomplete="tel" required maxlength="24" class="form-input">
+            </div>
+            <div class="oauth-field">
+              <label for="loomyCode" data-i18n="channels.loomy.code">验证码</label>
+              <!-- 复用公共并排表单布局，输入框在窄屏自动收缩。 -->
+              <div class="form-row-inline__content">
+                <input id="loomyCode" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required class="form-input field-grow">
+                <button id="loomySendCode" type="button" class="btn btn-secondary" data-i18n="channels.loomy.sendCode">发送验证码</button>
+              </div>
+            </div>
+            <!-- 代理沿用统一登录弹窗的位置、提示和说明，放在认证字段之后。 -->
+            <div class="oauth-field">
+              <label for="loomyProxy" data-i18n="channels.oauth.proxyURLLabel">代理（可选）</label>
+              <input id="loomyProxy" name="loomy_proxy_url" type="text"
+                class="form-input" autocomplete="off" autocapitalize="none" spellcheck="false"
+                data-i18n-placeholder="channels.proxyURLPlaceholder"
+                placeholder="http://… | https://… | socks5://… | socks5h://…"
+                aria-describedby="loomyProxyURLHint loomyLoginStatus">
+              <p id="loomyProxyURLHint" class="oauth-field-hint"
+                data-i18n="channels.oauth.proxyURLHint">授权、导入校验及读取账号与模型时经此代理，并保存为渠道代理。留空则直连；重新授权时留空会保留渠道原有代理。</p>
+            </div>
+            <p id="loomyLoginStatus" class="oauth-dialog-status" role="status" aria-live="polite" hidden></p>
+            <div class="oauth-actions">
+              <button id="loomyVerify" type="submit" class="btn btn-primary" disabled data-i18n="common.login">登录</button>
+            </div>
+          </form>
+        </dialog>
         <dialog id="oauthLoginDialog" class="oauth-dialog oauth-dialog--compact"
           aria-labelledby="oauthLoginDialogTitle" aria-describedby="oauthLoginDialogDescription">
           <div class="oauth-dialog-header">
@@ -272,12 +375,12 @@
                     data-i18n-description="channels.oauth.providerAntigravityDesc" data-description="浏览器 OAuth 登录">Antigravity</option>
                   <option value="codebuddy" data-i18n="channels.oauth.providerCodeBuddy" data-icon-auth-type="codebuddy_oauth"
                     data-i18n-description="channels.oauth.providerCodeBuddyDesc" data-description="国内版 / 国际版，浏览器 OAuth 或认证文件">CodeBuddy</option>
+                  <option value="accio" data-icon-auth-type="accio_oauth" data-i18n-description="channels.accio.description">Accio</option>
+                  <option value="qoder" data-icon-auth-type="qoder_oauth" data-i18n-description="channels.qoder.description" data-description="国内版 / 国际版，浏览器登录、PAT 或凭证 JSON">Qoder</option>
                   <option value="xai" data-i18n="channels.oauth.providerXAI" data-icon-auth-type="xai_oauth"
                     data-i18n-description="channels.oauth.providerXAIDesc" data-description="刷新令牌、SSO Cookie 或手动授权">xAI</option>
                   <option value="cursor" data-i18n="channels.oauth.providerCursor" data-icon-auth-type="cursor_oauth"
                     data-i18n-description="channels.oauth.providerCursorDesc" data-description="粘贴 Cursor User API Key">Cursor</option>
-                  <option value="zed" data-i18n="channels.oauth.providerZed" data-icon-auth-type="zed_oauth"
-                    data-i18n-description="channels.oauth.providerZedDesc" data-description="使用 Zed 原生应用登录">Zed</option>
                   <option value="zai" data-i18n="channels.oauth.providerZAI" data-icon-auth-type="zai_oauth"
                     data-i18n-description="channels.oauth.providerZAIDesc" data-description="ZCode 登录或 Coding Plan API Key">Z.ai</option>
                   <option value="vertex" data-i18n="channels.oauth.providerVertex" data-icon-auth-type="vertex_oauth"
@@ -340,6 +443,62 @@
                   </div>
                 </div>
               </div>
+              <div id="accioOAuthControls" class="oauth-provider-controls" hidden>
+                <div class="oauth-field">
+                  <label for="accioOAuthRegion" data-i18n="channels.accio.region">Accio 地区</label>
+                  <select id="accioOAuthRegion" class="form-input">
+                    <option value="" data-i18n="channels.accio.selectRegion">请选择地区</option>
+                    <option value="cn" data-i18n="channels.accio.cn">国内版</option>
+                    <option value="global" data-i18n="channels.accio.global">国际版</option>
+                  </select>
+                </div>
+                <div class="oauth-field">
+                  <label for="accioOAuthMethod" data-i18n="channels.accio.method">登录方式</label>
+                  <select id="accioOAuthMethod" class="form-input">
+                    <option value="oauth" data-i18n="channels.accio.methodBrowser">浏览器授权</option>
+                    <option value="json" data-i18n="channels.accio.json">凭据 JSON</option>
+                  </select>
+                </div>
+                <div id="accioCredentialField" class="oauth-field" hidden>
+                  <label for="accioCredentialFile" data-i18n="channels.accio.file">凭据文件</label>
+                  <input id="accioCredentialFile" type="file" class="form-input" accept=".json,application/json" aria-describedby="accioCredentialHint">
+                  <label for="accioCredentialContent" data-i18n="channels.accio.json">凭据 JSON</label>
+                  <textarea id="accioCredentialContent" class="form-input oauth-url" rows="7" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="accioCredentialHint oauthLoginDialogStatus"></textarea>
+                  <p id="accioCredentialHint" class="oauth-field-hint" data-i18n="channels.accio.jsonHint">选择文件或粘贴官方 / ccLoad 凭据 JSON，并明确选择地区。提交后清空。</p>
+                </div>
+              </div>
+              <div id="qoderOAuthControls" class="oauth-provider-controls" hidden>
+                <div class="oauth-field">
+                  <label for="qoderOAuthRegion" data-i18n="channels.qoder.region">Qoder 地区</label>
+                  <select id="qoderOAuthRegion" class="form-input">
+                    <option value="cn" data-i18n="channels.qoder.cn">国内版</option>
+                    <option value="global" data-i18n="channels.qoder.global">国际版</option>
+                  </select>
+                </div>
+                <div class="oauth-field">
+                  <label for="qoderOAuthMethod" data-i18n="channels.qoder.method">授权方式</label>
+                  <select id="qoderOAuthMethod" class="form-input">
+                    <option value="oauth" data-i18n="channels.qoder.methodBrowser">浏览器授权</option>
+                    <option value="pat">Personal Access Token (PAT)</option>
+                    <option value="json" data-i18n="channels.qoder.json">凭证 JSON</option>
+                  </select>
+                </div>
+                <div id="qoderPATField" class="oauth-field" hidden>
+                  <label for="qoderPAT">Personal Access Token (PAT)</label>
+                  <input id="qoderPAT" type="password" class="form-input" autocomplete="off" spellcheck="false">
+                </div>
+                <div id="qoderJSONField" class="oauth-field" hidden>
+                  <label for="qoderCredentialContent" data-i18n="channels.qoder.json">凭证 JSON</label>
+                  <textarea id="qoderCredentialContent" class="form-input oauth-url" rows="7" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="qoderCredentialHint"></textarea>
+                  <p id="qoderCredentialHint" class="oauth-field-hint" data-i18n="channels.qoder.jsonHint">粘贴 ccLoad Qoder 凭证 JSON，region 必须与所选地区一致；提交后清空。</p>
+                </div>
+                <p class="oauth-field-hint" data-i18n="channels.qoder.checkinHint">国内版签到不需要组件。国际版自动签到在 Linux / macOS 自动下载官方组件；Windows 复用已安装的 Qoder 或 qodercli 组件。缺少组件不影响推理。</p>
+                <div id="qoderUMIDControls" class="oauth-field" hidden>
+                  <p id="qoderUMIDStatus" class="oauth-field-hint" role="status"></p>
+                  <progress id="qoderUMIDProgress" aria-labelledby="qoderUMIDStatus" hidden></progress>
+                  <button id="qoderUMIDInstall" type="button" class="btn btn-secondary" data-i18n="channels.qoder.install" hidden>安装官方签到组件</button>
+                </div>
+              </div>
               <div id="codebuddyOAuthControls" class="oauth-provider-controls" hidden>
                 <div class="oauth-field">
                   <label for="codebuddyOAuthEdition" data-i18n="channels.codebuddy.editionLabel">CodeBuddy 版本</label>
@@ -367,7 +526,14 @@
               </div>
               <div id="zaiOAuthControls" class="oauth-provider-controls" hidden>
                 <div class="oauth-field">
-                  <label for="zaiOAuthMethod" data-i18n="channels.zai.methodLabel">Z.ai 授权方式</label>
+                  <label for="zaiOAuthSite" data-i18n="channels.zai.siteLabel">ZCode 版本</label>
+                  <select id="zaiOAuthSite" name="zai_site" class="form-input">
+                    <option value="zai" data-i18n="channels.zai.siteInternational">国际版 Z.ai</option>
+                    <option value="bigmodel" data-i18n="channels.zai.siteDomestic">国内版 BigModel</option>
+                  </select>
+                </div>
+                <div class="oauth-field">
+                  <label for="zaiOAuthMethod" data-i18n="channels.zai.methodLabel">ZCode 授权方式</label>
                   <select id="zaiOAuthMethod" name="zai_oauth_method" class="form-input">
                     <option value="oauth" data-i18n="channels.zai.methodOAuth">浏览器授权（ZCode 登录）</option>
                     <option value="api_key" data-i18n="channels.zai.methodAPIKey">Coding Plan API Key</option>
@@ -395,17 +561,6 @@
                   </p>
                   <p id="cursorAPIKeyHint" class="oauth-field-hint"
                     data-i18n="channels.cursor.apiKeyHint">提交后输入会立即从页面清除。ccLoad 用它换取 CLI 会话令牌。</p>
-                </div>
-              </div>
-              <div id="zedOAuthControls" class="oauth-provider-controls" hidden>
-                <div class="oauth-field">
-                  <label for="zedSystemID" data-i18n="channels.zed.systemIDLabel">Zed system ID（可选；试用需要）</label>
-                  <input id="zedSystemID" name="zed_system_id" type="text"
-                    class="form-input" autocomplete="off" autocapitalize="none" spellcheck="false"
-                    placeholder="9d4b8c17-12ae-4091-96bc-1a79ce2de601"
-                    aria-describedby="zedSystemIDHint oauthLoginDialogStatus">
-                  <p id="zedSystemIDHint" class="oauth-field-hint"
-                    data-i18n="channels.zed.systemIDHint">本机运行 ccLoad 时会自动读取 Zed。没有该值时仍可尝试登录，但 Zed 试用权限可能不可用；远程或容器部署可填写本机 Zed 数据库中的 system_id。</p>
                 </div>
               </div>
               <div id="vertexOAuthControls" class="oauth-provider-controls" hidden>
@@ -506,6 +661,8 @@
               <label for="oauthImportProviderSelect" data-i18n="channels.oauth.credentialType">认证类型</label>
               <select id="oauthImportProviderSelect" name="oauth_import_provider" class="form-input">
                 <option value="auto" data-i18n="channels.oauth.providerAuto">自动判断</option>
+                <option value="accio">Accio</option>
+                <option value="qoder">Qoder</option>
                 <option value="codebuddy" data-i18n="channels.oauth.providerCodeBuddy">CodeBuddy</option>
                 <option value="codex" data-i18n="channels.oauth.providerCodex">Codex</option>
                 <option value="antigravity" data-i18n="channels.oauth.providerAntigravity">Antigravity</option>
@@ -581,12 +738,14 @@
                   <option value="codex_oauth">Codex</option>
                   <option value="anthropic_oauth">Anthropic</option>
                   <option value="antigravity_oauth">Antigravity</option>
+                  <option value="accio_oauth">Accio</option>
+                  <option value="qoder_oauth">Qoder</option>
                   <option value="codebuddy_oauth">CodeBuddy</option>
                   <option value="xai_oauth">xAI</option>
                   <option value="cursor_oauth">Cursor</option>
-                  <option value="zed_oauth">Zed</option>
                   <option value="zai_oauth">Z.ai</option>
                   <option value="vertex_oauth">Vertex</option>
+                  <option value="loomy_session">Loomy</option>
                 </select>
               </div>
               <div class="oauth-field">
@@ -843,6 +1002,22 @@
                     <span id="batchPriorityError" class="channel-batch-advanced__error" role="alert" hidden></span>
                   </div>
                   <div class="channel-batch-advanced__field">
+                    <label for="batchWeight" data-i18n="channels.batchWeight">权重</label>
+                    <div class="channel-batch-advanced__control">
+                      <input id="batchWeight" class="channel-batch-input" type="number" value="0" min="0"
+                        max="10000" step="1" inputmode="numeric"
+                        aria-describedby="batchWeightHint batchWeightError" disabled>
+                      <button id="batchApplyWeightBtn" type="button"
+                        class="btn btn-sm channel-batch-action channel-batch-action--apply"
+                        data-action="batch-set-weight" disabled>
+                        <span data-i18n="channels.batchApplyWeight">设置权重</span>
+                      </button>
+                    </div>
+                    <span id="batchWeightHint" class="channel-batch-advanced__hint"
+                      data-i18n="channels.batchWeightHint">同优先级内按权重分配请求，0 按可用 Key 数</span>
+                    <span id="batchWeightError" class="channel-batch-advanced__error" role="alert" hidden></span>
+                  </div>
+                  <div class="channel-batch-advanced__field">
                     <label for="batchCostMultiplier" data-i18n="channels.batchCostMultiplier">Key 倍率</label>
                     <div class="channel-batch-advanced__control">
                       <input id="batchCostMultiplier" class="channel-batch-input" type="number" value="1" min="0"
@@ -1073,6 +1248,11 @@
                     aria-label="一键填充渠道配置">
                     <span class="channel-quick-add-emoji" aria-hidden="true">✨</span>
                   </button>
+                  <label id="channelEnabledWrapper" class="channel-editor-switch">
+                    <input type="checkbox" id="channelEnabled" checked>
+                    <span class="channel-editor-switch__track" aria-hidden="true"></span>
+                    <span data-i18n="channels.enableChannel">启用</span>
+                  </label>
                 </div>
               </div>
               <div class="channel-editor-field channel-editor-field--protocol">
@@ -1080,16 +1260,17 @@
                 <input id="protocolTransformModeValue" type="hidden" value="auto">
                 <div id="protocolTransformModeSelectContainer" class="channel-editor-protocol-select"></div>
               </div>
-              <div class="channel-editor-field">
-                <label class="form-label" for="channelPriority" data-i18n="channels.priority">优先级</label>
-                <input type="number" id="channelPriority" class="form-input" value="0" min="-99999" max="9999999" step="1">
-              </div>
-              <div class="channel-editor-field channel-editor-field--switches">
-                <label id="channelEnabledWrapper" class="channel-editor-switch">
-                  <input type="checkbox" id="channelEnabled" checked>
-                  <span class="channel-editor-switch__track" aria-hidden="true"></span>
-                  <span data-i18n="channels.enableChannel">启用</span>
-                </label>
+              <div class="channel-editor-routing-row">
+                <div class="channel-editor-field">
+                  <label class="form-label" for="channelPriority" data-i18n="channels.priority">优先级</label>
+                  <input type="number" id="channelPriority" class="form-input" value="0" min="-99999" max="9999999" step="1">
+                </div>
+                <div class="channel-editor-field">
+                  <label class="form-label" for="channelWeight" data-i18n="channels.weight">权重</label>
+                  <input type="number" id="channelWeight" class="form-input" min="0" max="10000" step="1"
+                    data-i18n-placeholder="channels.weightAutoPlaceholder" placeholder="自动"
+                    data-i18n-title="channels.weightHint" title="同优先级内按权重分配请求，留空按可用 Key 数">
+                </div>
                 <div class="channel-editor-websocket-control">
                   <label class="channel-editor-switch" data-i18n-title="channels.enableWebsocketsHelp"
                     title="实际使用 Codex Responses 上游协议时复用原生 WebSocket">
@@ -1177,6 +1358,14 @@
                 <span class="models-hint channel-key-priority-hint" data-i18n="channels.keyPriorityHint">优先请求高优先级 Key，同优先级轮询</span>
             </div>
             <div class="channel-editor-section-actions channel-editor-section-actions--keys">
+              <button type="button" id="addKeyBtn" class="btn btn-secondary btn-sm channel-editor-action-btn" data-action="add-inline-key"
+                data-i18n-title="channels.addKeyTitle" title="添加Key">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"
+                    stroke-linejoin="round" />
+                </svg>
+                <span data-i18n="channels.addKey">添加</span>
+              </button>
               <button type="button" id="importKeysBtn" class="btn btn-secondary btn-sm channel-editor-action-btn" data-action="open-key-import-modal">
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
                   <path d="M8 3.5V12M8 12L5 9M8 12L11 9" stroke="currentColor" stroke-width="1.5"
@@ -1251,6 +1440,7 @@
                   <th style="width: 160px;" data-i18n="channels.tableApiKeyNote">备注</th>
                   <th class="inline-key-col-multiplier" data-i18n="channels.costMultiplier">倍率</th>
                   <th style="width: 64px;" data-i18n="channels.keyPriority" data-i18n-title="channels.keyPriorityHint" title="优先请求高优先级 Key，同优先级轮询">优先级</th>
+                  <th style="width: 64px;" data-i18n="channels.keyWeight" data-i18n-title="channels.keyWeightHint" title="同优先级 Key 按权重分配请求，0 为等分">权重</th>
                   <th style="width: 108px;"></th>
                   <th style="width: 104px;">
                     <select id="keyStatusFilter" class="modal-inline-select" data-change-action="filter-keys-by-status">
@@ -1556,6 +1746,18 @@
               </div>
             </div>
             <p id="channelScheduledCheckScheduleHint" class="advanced-settings-inline-help" data-i18n="channels.scheduledCheckScheduleHint">按服务端时间，每天从开始时间按间隔执行至当天结束；错过的检测不补跑。</p>
+            <div id="channelReachabilityGroup" class="advanced-settings-scheduled-row" hidden>
+              <label class="form-label channel-editor-checkbox-label">
+                <input type="checkbox" id="channelReachabilityEnabled" aria-describedby="channelReachabilityHelp">
+                <span data-i18n="channels.reachability.enable">连通性检测</span>
+              </label>
+              <div class="advanced-settings-scheduled-field">
+                <label class="form-label" for="channelReachabilityIntervalMinutes" data-i18n="channels.scheduledCheckIntervalMinutes">检测间隔（分钟）</label>
+                <input id="channelReachabilityIntervalMinutes" class="form-input" type="number" min="1" max="1440" step="1" value="15" disabled aria-describedby="channelReachabilityIntervalMinutesError">
+                <small id="channelReachabilityIntervalMinutesError" class="advanced-settings-field-help" role="status" hidden></small>
+              </div>
+            </div>
+            <p id="channelReachabilityHelp" class="advanced-settings-inline-help" data-i18n="channels.reachability.help" hidden>检测接口能否连接，不调用模型。</p>
           </div>
           </section>
           <fieldset id="channelManagementGroup" class="channel-editor-section advanced-settings-management" data-editor-section="management" hidden>
@@ -1649,6 +1851,11 @@
                 <small id="channelManagementUserIDError" class="advanced-settings-management-error" role="status" hidden></small>
               </div>
             </div>
+            <div id="channelManagementBalancePreviewField" class="advanced-settings-other-field" hidden>
+              <button type="button" id="channelManagementBalancePreviewBtn" class="btn btn-secondary btn-sm"
+                data-action="preview-channel-management-balance" data-i18n="channels.management.previewBalance">查询余额</button>
+              <small id="channelManagementBalancePreviewResult" class="advanced-settings-field-help" role="status" hidden></small>
+            </div>
             <div id="channelManagementCheckinField" class="advanced-settings-management-checkin" hidden>
               <label class="form-label channel-editor-checkbox-label" for="channelManagementDailyCheckinEnabled">
                 <input type="checkbox" id="channelManagementDailyCheckinEnabled">
@@ -1700,6 +1907,14 @@
                 <span class="channel-editor-switch__track" aria-hidden="true"></span>
                 <span data-i18n="channels.oauthQuotaPassthrough">允许向客户端返回上游账号的额度信息</span>
               </label>
+            </div>
+            <div id="channelZAIFreeFirstField" class="channel-editor-field" hidden>
+              <label class="channel-editor-switch">
+                <input type="checkbox" id="channelZAIFreeFirst" aria-describedby="channelZAIFreeFirstHint">
+                <span class="channel-editor-switch__track" aria-hidden="true"></span>
+                <span data-i18n="channels.zai.freeFirst">优先使用体验额度</span>
+              </label>
+              <p id="channelZAIFreeFirstHint" class="codex-credential-description"></p>
             </div>
             <p id="codexCredentialViewDescription" class="codex-credential-description" data-i18n="channels.oauthCredentialFullDescription">默认显示解码视图；如需备份或复制用于重新导入，请切换到原始视图。</p>
             <div class="oauth-credential-layout">
@@ -2348,6 +2563,11 @@
           data-index="{{index}}" min="-99999" max="9999999" step="1" aria-label="{{priorityLabel}}" title="{{priorityHint}}"
           style="width: 52px; padding: 4px 5px; border: 1px solid var(--neutral-300); border-radius: 6px; font-size: 13px;">
       </td>
+      <td class="inline-key-col-weight" data-mobile-label="{{weightLabel}}">
+        <input type="number" value="{{weight}}" class="inline-key-weight-input modal-inline-input"
+          data-index="{{index}}" min="0" max="10000" step="1" aria-label="{{weightLabel}}" title="{{weightHint}}"
+          style="width: 52px; padding: 4px 5px; border: 1px solid var(--neutral-300); border-radius: 6px; font-size: 13px;">
+      </td>
       <td class="inline-key-col-actions" style="text-align: center;" data-mobile-label="{{mobileLabelActions}}">{{{actionsHtml}}}</td>
       <td class="inline-key-col-status" data-mobile-label="{{mobileLabelStatus}}">{{{cooldownHtml}}}</td>
     </tr>
@@ -2355,7 +2575,7 @@
 
   <template id="tpl-key-empty">
     <tr>
-      <td colspan="7" style="padding: 30px; text-align: center; color: var(--neutral-500); font-size: 14px;">
+      <td colspan="8" style="padding: 30px; text-align: center; color: var(--neutral-500); font-size: 14px;">
         {{message}}
       </td>
     </tr>
@@ -2466,6 +2686,7 @@
                 <div class="ch-name-main"><strong title="{{name}}">{{name}}</strong>{{{nameMultiplierBadge}}}{{{oauthPlanBadge}}}</div>
               </div>
               <div class="ch-url-line"><span class="ch-url-text" title="{{url}}">{{url}}</span>{{{modelsHtml}}}</div>
+              <div data-reachability-channel-id="{{id}}" aria-live="polite">{{{reachabilityHtml}}}</div>
             </div>
           </div>
           <div class="ch-refresh-result-slot">{{{batchRefreshStatusHtml}}}</div>
@@ -2475,6 +2696,9 @@
       <td class="ch-col-quota {{quotaCellClass}}" data-mobile-label="{{mobileLabelQuota}}">{{{quotaHtml}}}</td>
       <td class="ch-col-priority" data-mobile-label="{{mobileLabelPriority}}">
         {{{effectivePriorityHtml}}}
+      </td>
+      <td class="ch-col-weight" data-mobile-label="{{mobileLabelWeight}}">
+        {{{weightHtml}}}
       </td>
       <td class="ch-col-actions" data-mobile-label="{{mobileLabelActions}}">
         <div class="ch-actions-stack">

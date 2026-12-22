@@ -16,12 +16,19 @@ import (
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/oauthcost"
+	"ccLoad/internal/privacy"
 	sqlstore "ccLoad/internal/storage/sql"
+	"ccLoad/internal/util"
 )
 
+/**
+ * @brief 从已迁移的空库快照创建独立的 SQLite 测试库。
+ * @param t 测试上下文。
+ * @return 调用方负责关闭的内存库。
+ */
 func createTestSQLiteStore(t *testing.T) *sqlstore.SQLStore {
 	t.Helper()
-	store, err := CreateSQLiteStore(t.TempDir() + "/hybrid_test.db")
+	store, err := CreateSQLiteStore(":memory:")
 	if err != nil {
 		t.Fatalf("创建测试 SQLite 失败: %v", err)
 	}
@@ -74,7 +81,227 @@ func allLedgerRows(t *testing.T, store *sqlstore.SQLStore) []sqlstore.OAuthQuota
 	return rows
 }
 
+/**
+ * @brief 验证 SQL 存储的刷新授权原子申领、状态读取和不可覆盖回执契约
+ * @param t 测试上下文
+ * @param store 待验证的独立数据库存储
+ */
+func assertCodexRefreshJournal(t *testing.T, store Store) {
+	t.Helper()
+	ctx := context.Background()
+	key := codexauth.RefreshGrantKey(codexauth.DefaultClientID, "journal-refresh")
+	if receipt, exists, err := store.RefreshRead(ctx, key); err != nil || exists || receipt != nil {
+		t.Fatalf("unknown grant = (%q, %v, %v)", receipt, exists, err)
+	}
+	if err := store.RefreshComplete(ctx, key, []byte(`{"access_token":"unclaimed"}`)); err == nil {
+		t.Fatal("unclaimed grant accepted a receipt")
+	}
+
+	var claims atomic.Int64
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 16 {
+		wg.Go(func() {
+			claimed, err := store.RefreshClaim(ctx, key, "test-owner")
+			if err != nil {
+				errs <- err
+			}
+			if claimed {
+				claims.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent claim: %v", err)
+	}
+	if got := claims.Load(); got != 1 {
+		t.Fatalf("successful claims = %d, want 1", got)
+	}
+	if receipt, exists, err := store.RefreshRead(ctx, key); err != nil || !exists || receipt != nil {
+		t.Fatalf("pending grant = (%q, %v, %v)", receipt, exists, err)
+	}
+	want := `{"access_token":"next-access","refresh_token":"next-refresh"}`
+	if err := store.RefreshComplete(ctx, key, []byte(want)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RefreshComplete(ctx, key, []byte(`{"access_token":"overwrite"}`)); err == nil {
+		t.Fatal("completed grant accepted an overwrite")
+	}
+	if claimed, err := store.RefreshClaim(ctx, key, "test-owner"); err != nil || claimed {
+		t.Fatalf("completed claim = (%v, %v), want (false, nil)", claimed, err)
+	}
+	if receipt, exists, err := store.RefreshRead(ctx, key); err != nil || !exists || string(receipt) != want {
+		t.Fatalf("completed grant = (%q, %v, %v), want %q", receipt, exists, err, want)
+	}
+	otherKey := codexauth.RefreshGrantKey(codexauth.DefaultClientID, "other-refresh")
+	if claimed, err := store.RefreshClaim(ctx, otherKey, "test-owner"); err != nil || !claimed {
+		t.Fatalf("different grant claim = (%v, %v), want (true, nil)", claimed, err)
+	}
+	if err := store.RefreshRelease(ctx, otherKey, "other-owner"); err == nil {
+		t.Fatal("foreign owner released a claim")
+	}
+	if err := store.RefreshRelease(ctx, otherKey, "test-owner"); err != nil {
+		t.Fatal(err)
+	}
+	if receipt, exists, err := store.RefreshRead(ctx, otherKey); err != nil || exists || receipt != nil {
+		t.Fatalf("released claim = (%q, %v, %v)", receipt, exists, err)
+	}
+	if err := store.RefreshRelease(ctx, otherKey, "test-owner"); err == nil {
+		t.Fatal("duplicate release succeeded")
+	}
+	if claimed, err := store.RefreshClaim(ctx, otherKey, "next-owner"); err != nil || !claimed {
+		t.Fatalf("reclaim = (%v, %v), want (true, nil)", claimed, err)
+	}
+	if err := store.RefreshRelease(ctx, otherKey, "test-owner"); err == nil {
+		t.Fatal("stale owner released a later claim")
+	}
+	if receipt, exists, err := store.RefreshRead(ctx, otherKey); err != nil || !exists || receipt != nil {
+		t.Fatalf("later claim = (%q, %v, %v)", receipt, exists, err)
+	}
+	if err := store.RefreshComplete(ctx, otherKey, []byte(want)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RefreshRelease(ctx, otherKey, "next-owner"); err == nil {
+		t.Fatal("completed claim was released")
+	}
+}
+
+/**
+ * @brief 验证 SQLite 刷新 journal 的完整存储契约
+ * @param t 测试上下文
+ */
+func TestCodexRefreshJournal_SQLite(t *testing.T) {
+	t.Parallel()
+	store := createTestSQLiteStore(t)
+	t.Cleanup(func() { _ = store.Close() })
+	assertCodexRefreshJournal(t, store)
+}
+
+/**
+ * @brief 验证刷新 journal 在重启及渠道删除后重导入时仍然保留
+ * @param t 测试上下文
+ */
+func TestCodexRefreshJournal_PersistsAcrossRestartAndChannelReimport(t *testing.T) {
+	t.Parallel()
+	path := t.TempDir() + "/refresh.db"
+	store, err := CreateSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	channelID := createCodexQuotaChannel(t, store, time.Now())
+	cfg, err := store.GetConfig(ctx, channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := codexauth.RefreshGrantKey(codexauth.DefaultClientID, "refresh")
+	pendingKey := codexauth.RefreshGrantKey(codexauth.DefaultClientID, "pending-refresh")
+	for _, claimKey := range []string{key, pendingKey} {
+		if claimed, err := store.RefreshClaim(ctx, claimKey, "test-owner"); err != nil || !claimed {
+			t.Fatalf("claim = (%v, %v)", claimed, err)
+		}
+	}
+	want := `{"access_token":"durable-access","refresh_token":"durable-refresh"}`
+	if err := store.RefreshComplete(ctx, key, []byte(want)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteConfig(ctx, channelID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ImportChannelBatch(ctx, []*model.ChannelWithKeys{{Config: cfg}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = CreateSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt, exists, err := store.RefreshRead(ctx, key); err != nil || !exists || string(receipt) != want {
+		t.Fatalf("durable receipt = (%q, %v, %v), want %q", receipt, exists, err, want)
+	}
+	if receipt, exists, err := store.RefreshRead(ctx, pendingKey); err != nil || !exists || receipt != nil {
+		t.Fatalf("durable pending grant = (%q, %v, %v)", receipt, exists, err)
+	}
+	for _, claimKey := range []string{key, pendingKey} {
+		if claimed, err := store.RefreshClaim(ctx, claimKey, "test-owner"); err != nil || claimed {
+			t.Fatalf("durable claim = (%v, %v), want (false, nil)", claimed, err)
+		}
+	}
+}
+
+/**
+ * @brief 验证混合刷新 journal 只使用 SQLite，主库状态与故障不改变权威判断
+ * @param t 测试上下文
+ */
+func TestHybridStore_RefreshJournalUsesSQLiteOnly(t *testing.T) {
+	t.Parallel()
+	primary := createTestSQLiteStore(t)
+	sqlite := createTestSQLiteStore(t)
+	hybrid := NewHybridStore(sqlite, primary)
+	t.Cleanup(func() { _ = hybrid.Close() })
+	ctx := context.Background()
+	key := codexauth.RefreshGrantKey(codexauth.DefaultClientID, "local-refresh")
+	if claimed, err := hybrid.RefreshClaim(ctx, key, "test-owner"); err != nil || !claimed {
+		t.Fatalf("local claim = (%v, %v)", claimed, err)
+	}
+	if receipt, exists, err := primary.RefreshRead(ctx, key); err != nil || exists || receipt != nil {
+		t.Fatalf("primary received local claim = (%q, %v, %v)", receipt, exists, err)
+	}
+	if err := primary.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hybrid.RefreshRelease(ctx, key, "test-owner"); err != nil {
+		t.Fatalf("primary outage blocked local release: %v", err)
+	}
+	if claimed, err := hybrid.RefreshClaim(ctx, key, "test-owner"); err != nil || !claimed {
+		t.Fatalf("local reclaim = (%v, %v)", claimed, err)
+	}
+	if err := hybrid.RefreshComplete(ctx, key, []byte(`{"access_token":"local"}`)); err != nil {
+		t.Fatalf("primary outage blocked local receipt: %v", err)
+	}
+	if _, exists, err := hybrid.RefreshRead(ctx, key); err != nil || !exists {
+		t.Fatalf("local receipt during primary outage = (%v, %v)", exists, err)
+	}
+	livePrimary := createTestSQLiteStore(t)
+	fallbackProbe := NewHybridStore(sqlite, livePrimary)
+	t.Cleanup(func() { _ = fallbackProbe.Close() })
+	if claimed, err := livePrimary.RefreshClaim(ctx, key, "test-owner"); err != nil || !claimed {
+		t.Fatalf("primary probe claim = (%v, %v)", claimed, err)
+	}
+	if err := livePrimary.RefreshComplete(ctx, key, []byte(`{"access_token":"primary"}`)); err != nil {
+		t.Fatal(err)
+	}
+	pendingKey := codexauth.RefreshGrantKey(codexauth.DefaultClientID, "primary-pending")
+	if claimed, err := livePrimary.RefreshClaim(ctx, pendingKey, "test-owner"); err != nil || !claimed {
+		t.Fatalf("primary pending probe claim = (%v, %v)", claimed, err)
+	}
+	if err := sqlite.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fallbackProbe.RefreshRead(ctx, key); err == nil {
+		t.Fatal("SQLite read failure did not surface")
+	}
+	if _, err := fallbackProbe.RefreshClaim(ctx, key, "test-owner"); err == nil {
+		t.Fatal("SQLite claim failure did not surface")
+	}
+	if err := fallbackProbe.RefreshRelease(ctx, pendingKey, "test-owner"); err == nil {
+		t.Fatal("SQLite release failure did not surface")
+	}
+	if err := fallbackProbe.RefreshComplete(ctx, pendingKey, []byte(`{"access_token":"fallback"}`)); err == nil {
+		t.Fatal("SQLite completion failure did not surface")
+	}
+	if receipt, exists, err := livePrimary.RefreshRead(ctx, pendingKey); err != nil || !exists || receipt != nil {
+		t.Fatalf("SQLite failure mutated primary grant = (%q, %v, %v)", receipt, exists, err)
+	}
+}
+
 func TestHybridStore_SQLiteSuccessDoesNotWaitForPrimary(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -117,6 +344,7 @@ func TestHybridStore_SQLiteSuccessDoesNotWaitForPrimary(t *testing.T) {
 }
 
 func TestHybridStore_ChannelFinalStateConvergesToPrimary(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -139,11 +367,9 @@ func TestHybridStore_ChannelFinalStateConvergesToPrimary(t *testing.T) {
 		ChannelID: created.ID,
 		KeyIndex:  0,
 		APIKey:    "secret",
+		Priority:  -9,
 	}}); err != nil {
 		t.Fatalf("CreateAPIKeysBatch: %v", err)
-	}
-	if err := hybrid.UpdateAPIKeyPriorities(ctx, created.ID, map[int]int{0: -9}); err != nil {
-		t.Fatal(err)
 	}
 	if err := hybrid.SetAPIKeyDisabled(ctx, created.ID, 0, true); err != nil {
 		t.Fatalf("SetAPIKeyDisabled: %v", err)
@@ -192,9 +418,19 @@ func TestHybridStore_ChannelFinalStateConvergesToPrimary(t *testing.T) {
 		t.Fatalf("模型冷却终态不一致: local=(%d,%d) primary=(%d,%d)",
 			localUntil, localDuration, primaryUntil, primaryDuration)
 	}
+	until := time.Now().Truncate(time.Second).Add(2 * time.Minute)
+	if err := hybrid.ExtendModelCooldowns(ctx, created.ID, []string{"batch-model-a", "batch-model-b"}, until); err != nil {
+		t.Fatalf("ExtendModelCooldowns: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, func() bool {
+		cooldowns, err := primary.GetAllModelCooldowns(ctx)
+		return err == nil && cooldowns[created.ID]["batch-model-a"].Equal(until) &&
+			cooldowns[created.ID]["batch-model-b"].Equal(until)
+	})
 }
 
 func TestHybridStore_OAuthQuotaCostConvergesWithoutReplicaDoubleCount(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -294,18 +530,12 @@ func TestHybridStore_OAuthQuotaCostConvergesWithoutReplicaDoubleCount(t *testing
 }
 
 func TestHybridStore_FullReconcileMirrorsOAuthQuotaLedger(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sqlite := createTestSQLiteStore(t)
 	primary := createTestSQLiteStore(t)
-	release := make(chan struct{})
-	hybrid := newHybridStore(sqlite, primary, func(initCtx context.Context) error {
-		select {
-		case <-release:
-			return nil
-		case <-initCtx.Done():
-			return initCtx.Err()
-		}
-	})
+	hybrid := NewHybridStore(sqlite, primary)
+	release := blockPrimarySync(t, hybrid)
 	hybrid.primarySync.configureReconcile(1, hybrid.reconcilePrimary, hybrid.markPrimaryReconcileDirty)
 	t.Cleanup(func() { _ = hybrid.Close() })
 
@@ -333,6 +563,7 @@ func TestHybridStore_FullReconcileMirrorsOAuthQuotaLedger(t *testing.T) {
 }
 
 func TestHybridStore_OAuthQuotaLedgerEqualDespiteSQLCollationOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sqlite := createTestSQLiteStore(t)
 	primary := createTestSQLiteStore(t)
@@ -370,6 +601,7 @@ func TestHybridStore_OAuthQuotaLedgerEqualDespiteSQLCollationOrder(t *testing.T)
 }
 
 func TestHybridStore_CreateUpdateDeleteKeepsTombstone(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -388,6 +620,8 @@ func TestHybridStore_CreateUpdateDeleteKeepsTombstone(t *testing.T) {
 		Description:            "hybrid channel restriction",
 		RPMLimit:               12,
 		IsActive:               true,
+		AllowedModels:          []string{"gpt-5"},
+		ModelRestrictionMode:   model.ModelRestrictionModeDeny,
 		AllowedChannelIDs:      []int64{created.ID},
 		ChannelRestrictionMode: model.ChannelRestrictionModeAllow,
 	}
@@ -397,6 +631,7 @@ func TestHybridStore_CreateUpdateDeleteKeepsTombstone(t *testing.T) {
 	waitForCondition(t, 3*time.Second, func() bool {
 		primaryToken, tokenErr := primary.GetAuthToken(ctx, token.ID)
 		return tokenErr == nil && primaryToken.RPMLimit == 12 && len(primaryToken.AllowedChannelIDs) == 1 &&
+			primaryToken.ModelRestrictionMode == model.ModelRestrictionModeDeny && len(primaryToken.AllowedModels) == 1 && primaryToken.AllowedModels[0] == "gpt-5" &&
 			hybrid.RuntimeMetrics().PrimarySyncPending == 0
 	})
 	if err := hybrid.DeleteConfig(ctx, created.ID); err != nil {
@@ -406,6 +641,7 @@ func TestHybridStore_CreateUpdateDeleteKeepsTombstone(t *testing.T) {
 		_, getErr := primary.GetConfig(ctx, created.ID)
 		primaryToken, tokenErr := primary.GetAuthToken(ctx, token.ID)
 		return getErr != nil && tokenErr == nil && primaryToken.RPMLimit == 12 && !primaryToken.IsActive && len(primaryToken.AllowedChannelIDs) == 0 &&
+			primaryToken.ModelRestrictionMode == model.ModelRestrictionModeDeny && len(primaryToken.AllowedModels) == 1 && primaryToken.AllowedModels[0] == "gpt-5" &&
 			hybrid.RuntimeMetrics().PrimarySyncPending == 0
 	})
 	if _, err := hybrid.GetConfig(ctx, created.ID); err == nil {
@@ -424,6 +660,7 @@ func TestHybridStore_CreateUpdateDeleteKeepsTombstone(t *testing.T) {
 }
 
 func TestHybridStore_ChannelReplicaUpdateIsAtomic(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -481,6 +718,7 @@ func TestHybridStore_ChannelReplicaUpdateIsAtomic(t *testing.T) {
 }
 
 func TestHybridStore_StaleNaturalKeysConvergeToSQLiteIDs(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	ctx := context.Background()
@@ -540,6 +778,7 @@ func TestHybridStore_StaleNaturalKeysConvergeToSQLiteIDs(t *testing.T) {
 }
 
 func TestHybridStore_OAuthCASHasSingleSQLiteWinner(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -608,6 +847,7 @@ func TestHybridStore_OAuthCASHasSingleSQLiteWinner(t *testing.T) {
 }
 
 func TestHybridStore_ChannelAuthTypeChangeConvergesByReplacingPrimaryAggregate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sqlite := createTestSQLiteStore(t)
 	primary := createTestSQLiteStore(t)
@@ -636,20 +876,13 @@ func TestHybridStore_HighCardinalityDirtyStateCollapsesToFullReconcile(t *testin
 	ctx := context.Background()
 	sqlite := createTestSQLiteStore(t)
 	primary := createTestSQLiteStore(t)
-	release := make(chan struct{})
-	hybrid := newHybridStore(sqlite, primary, func(initCtx context.Context) error {
-		select {
-		case <-release:
-			return nil
-		case <-initCtx.Done():
-			return initCtx.Err()
-		}
-	})
+	hybrid := NewHybridStore(sqlite, primary)
+	release := blockPrimarySync(t, hybrid)
 	hybrid.primarySync.configureReconcile(2, hybrid.reconcilePrimary, hybrid.markPrimaryReconcileDirty)
 	t.Cleanup(func() { _ = hybrid.Close() })
 
 	const configCount = primaryReconcilePageSize + 5
-	for i := 0; i < configCount; i++ {
+	for i := range configCount {
 		if _, err := hybrid.CreateConfig(ctx, &model.Config{
 			Name: fmt.Sprintf("bounded-%d", i), AuthType: model.AuthTypeAPIKey,
 			URLs: model.ChannelURLs{{URL: "https://example.com"}}, Enabled: true,
@@ -658,7 +891,7 @@ func TestHybridStore_HighCardinalityDirtyStateCollapsesToFullReconcile(t *testin
 		}
 	}
 	if pending := hybrid.RuntimeMetrics().PrimarySyncPending; pending != 2 {
-		t.Fatalf("pending=%d, want initializer + one full reconciliation", pending)
+		t.Fatalf("pending=%d, want blocker + one full reconciliation", pending)
 	}
 	close(release)
 	waitForCondition(t, 2*time.Second, func() bool {
@@ -668,6 +901,7 @@ func TestHybridStore_HighCardinalityDirtyStateCollapsesToFullReconcile(t *testin
 }
 
 func TestHybridStore_AnalyticsReadFailureCanUsePrimaryHistory(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -691,6 +925,7 @@ func TestHybridStore_AnalyticsReadFailureCanUsePrimaryHistory(t *testing.T) {
 }
 
 func TestHybridStore_AuthoritativeSQLiteFailureIsReturned(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -711,7 +946,8 @@ func TestHybridStore_AuthoritativeSQLiteFailureIsReturned(t *testing.T) {
 }
 
 func TestPrimaryWriteBehindDoesNotClearNewGeneration(t *testing.T) {
-	w := newPrimaryWriteBehindWithInitializer(10*time.Millisecond, time.Second, nil)
+	t.Parallel()
+	w := newPrimaryWriteBehind(10*time.Millisecond, time.Second)
 	t.Cleanup(w.close)
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -732,7 +968,8 @@ func TestPrimaryWriteBehindDoesNotClearNewGeneration(t *testing.T) {
 }
 
 func TestPrimaryWriteBehindRetriesFailedFinalState(t *testing.T) {
-	w := newPrimaryWriteBehindWithInitializer(10*time.Millisecond, time.Second, nil)
+	t.Parallel()
+	w := newPrimaryWriteBehind(10*time.Millisecond, time.Second)
 	t.Cleanup(w.close)
 	var attempts atomic.Int64
 	w.enqueue("state", "retry", func(context.Context) error {
@@ -748,7 +985,8 @@ func TestPrimaryWriteBehindRetriesFailedFinalState(t *testing.T) {
 }
 
 func TestPrimaryWriteBehindDoesNotRetryBestEffortLogs(t *testing.T) {
-	w := newPrimaryWriteBehindWithInitializer(10*time.Millisecond, time.Second, nil)
+	t.Parallel()
+	w := newPrimaryWriteBehind(10*time.Millisecond, time.Second)
 	t.Cleanup(w.close)
 	var attempts atomic.Int64
 	w.enqueueBestEffort("logs/latest", "logs", func(context.Context) error {
@@ -763,7 +1001,8 @@ func TestPrimaryWriteBehindDoesNotRetryBestEffortLogs(t *testing.T) {
 }
 
 func TestPrimaryWriteBehindPublishesReconcileOnlyAfterDirtyMarker(t *testing.T) {
-	w := newPrimaryWriteBehindWithInitializer(10*time.Millisecond, time.Second, nil)
+	t.Parallel()
+	w := newPrimaryWriteBehind(10*time.Millisecond, time.Second)
 	t.Cleanup(w.close)
 	dirtyStarted := make(chan struct{})
 	releaseDirty := make(chan struct{})
@@ -798,6 +1037,7 @@ func TestPrimaryWriteBehindPublishesReconcileOnlyAfterDirtyMarker(t *testing.T) 
 }
 
 func TestHybridStore_CloseIsIdempotent(t *testing.T) {
+	t.Parallel()
 	hybrid := NewHybridStore(createTestSQLiteStore(t), createTestSQLiteStore(t))
 	if err := hybrid.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
@@ -864,6 +1104,7 @@ func TestHybridStore_MySQLWriteBehindIntegration(t *testing.T) {
 }
 
 func TestHybridStore_ChannelManagementCASMarksDirtyOnlyOnSuccess(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -907,30 +1148,45 @@ func TestHybridStore_ChannelManagementCASMarksDirtyOnlyOnSuccess(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证日志展示元数据随真实日志独立复制到混合模式主库
+ * @param t 测试上下文
+ */
 func TestHybridStoreDecisionMetadataReplicated(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
 	t.Cleanup(func() { _ = hybrid.Close() })
 	ctx := context.Background()
 	metadata := &model.ReasoningDecision{Status: "applied", SuggestedEffort: "high", ClientEffort: "xhigh", CostUnknown: true}
+	masked := &privacy.Counts{Word: 3}
+	estimate := &model.TokenUsageEstimate{InputTokens: 200, OutputTokens: 30}
+	breakdown := &util.StandardCostBreakdown{Input: util.CostComponent{Quantity: 20, PricePerMillion: 5000, Cost: 0.1}, Total: 0.1}
 	entry := &model.LogEntry{Time: model.JSONTime{Time: time.Now()}, ClientProtocol: "system_one", ReasoningDecision: metadata,
-		Model: "jev-latest", StatusCode: 200, Cost: 0.1, InputTokens: 20}
+		PrivacyMasked: masked, PrivacyMaskNS: 12345, UsageEstimate: estimate, Model: "jev-latest", StatusCode: 200, Cost: 0.1, InputTokens: 20, CostBreakdown: breakdown}
 	if err := hybrid.AddLog(ctx, entry); err != nil {
 		t.Fatal(err)
 	}
+	replicated := func(logs []*model.LogEntry) bool {
+		return len(logs) == 1 && logs[0].ReasoningDecision != nil && *logs[0].ReasoningDecision == *metadata &&
+			logs[0].PrivacyMasked != nil && *logs[0].PrivacyMasked == *masked && logs[0].PrivacyMaskNS == entry.PrivacyMaskNS &&
+			logs[0].UsageEstimate != nil && *logs[0].UsageEstimate == *estimate &&
+			logs[0].CostBreakdown != nil && *logs[0].CostBreakdown == *breakdown && logs[0].InputTokens == 20 && logs[0].Cost == 0.1
+	}
 	filter := &model.LogFilter{ClientProtocol: "system_one"}
 	logs, err := hybrid.ListLogs(ctx, time.Time{}, 10, 0, filter)
-	if err != nil || len(logs) != 1 || logs[0].ReasoningDecision == nil || *logs[0].ReasoningDecision != *metadata {
+	if err != nil || !replicated(logs) {
 		t.Fatalf("SQLite metadata = %+v, error = %v", logs, err)
 	}
 	waitForCondition(t, time.Second, func() bool {
 		logs, err := primary.ListLogs(ctx, time.Time{}, 10, 0, filter)
-		return err == nil && len(logs) == 1 && logs[0].ReasoningDecision != nil && *logs[0].ReasoningDecision == *metadata
+		return err == nil && replicated(logs)
 	})
 }
 
 func TestHybridStore_ChannelAndKeyTransactionsConverge(t *testing.T) {
+	t.Parallel()
 	primary := createTestSQLiteStore(t)
 	sqlite := createTestSQLiteStore(t)
 	hybrid := NewHybridStore(sqlite, primary)
@@ -948,7 +1204,7 @@ func TestHybridStore_ChannelAndKeyTransactionsConverge(t *testing.T) {
 		return err == nil && len(keys) == 1 && keys[0].APIKey == "old"
 	})
 	cfg.Name = "replaced-keys"
-	cfg, err = hybrid.UpdateConfigWithAPIKeys(ctx, cfg.ID, cfg, []*model.APIKey{{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "new", AllowedModels: []string{"a"}, ModelScopeAuto: true}})
+	cfg, err = hybrid.UpdateChannelIfEditVersion(ctx, cfg.ID, cfg, []*model.APIKey{{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "new", AllowedModels: []string{"a"}, ModelScopeAuto: true}}, true, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -974,4 +1230,26 @@ func TestHybridStore_ChannelAndKeyTransactionsConverge(t *testing.T) {
 		return err == nil && keyErr == nil && len(got.ModelEntries) == 2 && len(keys) == 1 &&
 			reflect.DeepEqual(keys[0].AllowedModels, []string{"a", "b"}) && keys[0].ModelScopeAuto
 	})
+}
+
+/**
+ * @brief 让主库同步 worker 停在一个 best-effort 任务上，便于观察排队状态。
+ * @param t 测试上下文。
+ * @param h 待阻塞的混合存储。
+ * @return 关闭后放行 worker 的通道。
+ */
+func blockPrimarySync(t *testing.T, h *HybridStore) chan struct{} {
+	t.Helper()
+	release, started := make(chan struct{}), make(chan struct{})
+	h.primarySync.enqueueBestEffort("test/block", "test blocker", func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	<-started
+	return release
 }

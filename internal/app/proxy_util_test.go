@@ -16,6 +16,14 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+/**
+ * @brief Gemini 原生请求中思考控制字段的完整路径。
+ */
+const (
+	geminiThinkingLevelPath  = "generationConfig.thinkingConfig." + geminiThinkingLevelKey  ///< 等级路径。
+	geminiThinkingBudgetPath = "generationConfig.thinkingConfig." + geminiThinkingBudgetKey ///< 预算路径。
+)
+
 func TestWriteResponseWithHeaders_PreservesContentType(t *testing.T) {
 	t.Parallel()
 
@@ -82,6 +90,24 @@ func TestWriteResponseWithHeaders_DisablesWriteTimeoutBeforeWriting(t *testing.T
 
 func TestBuildLogEntry_StreamDiagMsg(t *testing.T) {
 	channelID := int64(1)
+
+	t.Run("上游错误按 UTF-8 字符边界截断", func(t *testing.T) {
+		const prefix = "upstream status 503: "
+		for _, last := range []string{"x", "中"} {
+			body := strings.Repeat("x", 2047-len(prefix)) + last + "tail"
+			entry := buildLogEntry(logEntryParams{
+				StatusCode: http.StatusServiceUnavailable,
+				Result:     &fwResult{UpstreamStatus: http.StatusServiceUnavailable, Body: []byte(body)},
+			})
+			want := prefix + strings.Repeat("x", 2047-len(prefix))
+			if last == "x" {
+				want += last
+			}
+			if entry.Message != want {
+				t.Fatalf("truncation at %q: got %d bytes, want %d", last, len(entry.Message), len(want))
+			}
+		}
+	})
 
 	t.Run("正常成功响应", func(t *testing.T) {
 		res := &fwResult{
@@ -196,7 +222,7 @@ func TestBuildLogEntry_StreamDiagMsg(t *testing.T) {
 			Result:       res,
 			ErrMsg:       "unexpected EOF",
 		})
-		if !strings.Contains(entry.Message, "before HTTP response (no response body)") ||
+		if !strings.HasPrefix(entry.Message, "upstream connection failed before HTTP response") ||
 			!strings.Contains(entry.Message, "unexpected EOF") {
 			t.Fatalf("transport error message=%q", entry.Message)
 		}
@@ -277,6 +303,27 @@ func TestExtractThinkingEffortReadsCodexReasoningEffort(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 读取 Gemini SDK 请求中的蛇形思考等级。
+ * @param t 测试上下文。
+ */
+func TestExtractThinkingEffortReadsGeminiSDKConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{
+		`{"generation_config":{"thinking_config":{"thinking_level":" HIGH "}}}`,
+		`{"generationConfig":{"thinking_config":{"thinkingLevel":"high"}}}`,
+		`{"generationConfig":null,"generation_config":{"thinkingConfig":{"thinking_level":"high"}}}`,
+		`{"generationConfig":{"thinkingConfig":{"thinkingLevel":null},"thinking_config":{"thinking_level":"high"}}}`,
+		`{"request":{"generationConfig":{"thinkingConfig":{"includeThoughts":true}},"generation_config":{"thinkingConfig":{"thinkingLevel":"high"}}}}`,
+		`{"generationConfig":{"thinkingConfig":{"thinkingLevel":"high"},"thinking_config":{"thinking_level":"low"}},"generation_config":{"thinking_config":{"thinking_level":"medium"}}}`,
+	} {
+		if got := extractThinkingEffortFromJSON([]byte(body)); got != "high" {
+			t.Errorf("thinking_effort=%q, want high. body=%s", got, body)
+		}
+	}
+}
+
 func TestThinkingEffortFromRequestPrefersModelSuffix(t *testing.T) {
 	t.Parallel()
 
@@ -286,6 +333,16 @@ func TestThinkingEffortFromRequestPrefersModelSuffix(t *testing.T) {
 	}`))
 	if got != "max" {
 		t.Fatalf("thinking_effort=%q, want max", got)
+	}
+
+	for requested, want := range map[string]string{
+		"gpt-5.6-sol(50000)":  "max",
+		"gpt-5.5(50000)":      "xhigh",
+		"custom-model(50000)": "xhigh",
+	} {
+		if got := thinkingEffortFromRequest(requested, nil); got != want {
+			t.Errorf("thinking effort for %s = %q, want %q", requested, got, want)
+		}
 	}
 
 	// (none)/(auto) 在部分协议上以删除字段表达，只能从后缀读回来。
@@ -323,6 +380,20 @@ func TestApplyThinkingSuffixWritesClientProtocolFields(t *testing.T) {
 			requestedModel: "gpt-5.6-sol(max)",
 			body:           `{"model":"gpt-5.6-sol","reasoning_effort":"low"}`,
 			wantStrings:    map[string]string{"reasoning_effort": "max"},
+		},
+		{
+			name:           "numeric budget above xhigh uses max on capable model",
+			clientProtocol: protocol.Codex,
+			requestedModel: "gpt-5.6-sol(32769)",
+			body:           `{"model":"gpt-5.6-sol"}`,
+			wantStrings:    map[string]string{"reasoning.effort": "max"},
+		},
+		{
+			name:           "unknown model keeps compatible numeric budget tier",
+			clientProtocol: protocol.OpenAI,
+			requestedModel: "custom-model(50000)",
+			body:           `{"model":"custom-model"}`,
+			wantStrings:    map[string]string{"reasoning_effort": "xhigh"},
 		},
 		{
 			name:           "openai 无 max 的模型夹到 xhigh",
@@ -410,14 +481,13 @@ func TestApplyThinkingSuffixWritesClientProtocolFields(t *testing.T) {
 			wantInts:       map[string]int64{"thinking.budget_tokens": 8192},
 		},
 		{
-			name:           "anthropic 日期 ID 同样写 adaptive 不查 catalog",
+			name:           "anthropic 日期 ID 使用手动预算",
 			clientProtocol: protocol.Anthropic,
 			requestedModel: "claude-sonnet-4-5-20250929(high)",
 			body:           `{"model":"claude-sonnet-4-5-20250929","messages":[]}`,
-			wantStrings: map[string]string{
-				"thinking.type":        "adaptive",
-				"output_config.effort": "high",
-			},
+			wantStrings:    map[string]string{"thinking.type": "enabled"},
+			wantInts:       map[string]int64{"thinking.budget_tokens": 24576},
+			wantAbsent:     []string{"output_config.effort"},
 		},
 		{
 			name:           "gemini xhigh 收敛到 high",
@@ -433,6 +503,44 @@ func TestApplyThinkingSuffixWritesClientProtocolFields(t *testing.T) {
 			body:           `{"contents":[],"generationConfig":{"thinkingConfig":{"thinkingLevel":"high"}}}`,
 			wantInts:       map[string]int64{geminiThinkingBudgetPath: 0},
 			wantAbsent:     []string{geminiThinkingLevelPath},
+		},
+		{
+			name:           "Gemini SDK 限额和摘要开关与显式等级并存",
+			clientProtocol: protocol.Gemini,
+			requestedModel: "gemini-3-pro(high)",
+			body:           `{"contents":[],"generation_config":{"max_output_tokens":370,"thinking_config":{"thinking_budget":300,"include_thoughts":true}}}`,
+			wantStrings:    map[string]string{"generation_config.thinking_config.thinking_level": "high", "generation_config.thinking_config.include_thoughts": "true"},
+			wantInts:       map[string]int64{"generation_config.max_output_tokens": 370},
+			wantAbsent:     []string{"generationConfig", "generation_config.thinking_config.thinking_budget"},
+		},
+		{
+			name:           "Gemini 显式预算覆盖混合命名的等级",
+			clientProtocol: protocol.Gemini,
+			requestedModel: "gemini-2.5-pro(512)",
+			body:           `{"contents":[],"generation_config":{"maxOutputTokens":1000,"thinkingConfig":{"thinking_level":"high","includeThoughts":true}}}`,
+			wantStrings:    map[string]string{"generation_config.thinkingConfig.includeThoughts": "true"},
+			wantInts:       map[string]int64{"generation_config.maxOutputTokens": 1000, "generation_config.thinkingConfig.thinkingBudget": 512},
+			wantAbsent:     []string{"generationConfig", "generation_config.thinkingConfig.thinking_level"},
+		},
+		{
+			name:           "Gemini 显式 auto 覆盖所有别名容器中的等级与预算",
+			clientProtocol: protocol.Gemini,
+			requestedModel: "gemini-2.5-pro(auto)",
+			body: `{"contents":[],
+				"generationConfig":{"maxOutputTokens":128,"thinkingLevel":"low",
+					"thinkingConfig":{"thinkingLevel":"low","includeThoughts":true},
+					"thinking_config":{"thinking_budget":123,"thinking_level":"low","include_thoughts":false}},
+				"generation_config":{"max_output_tokens":999,"top_p":0.9,"thinking_level":"high",
+					"thinkingConfig":{"thinkingBudget":456},"thinking_config":{"thinking_level":"high","include_thoughts":true}}}`,
+			wantStrings: map[string]string{
+				"generationConfig.thinkingConfig.includeThoughts": "true",
+				"generationConfig.top_p":                          "0.9",
+			},
+			wantInts: map[string]int64{geminiThinkingBudgetPath: -1, "generationConfig.maxOutputTokens": 128},
+			wantAbsent: []string{
+				"generationConfig.thinkingLevel", "generationConfig.max_output_tokens",
+				geminiThinkingLevelPath, "generationConfig.thinking_config", "generation_config",
+			},
 		},
 		{
 			name:           "未识别后缀不改写",
@@ -591,7 +699,7 @@ func TestBuildUpstreamURL_RewritesExactCodexResponsesForAlphaSearch(t *testing.T
 			name:        "official oauth responses",
 			baseURL:     codexUpstreamURL + "#",
 			requestPath: "/v1/alpha/search",
-			want:        codexAlphaSearchURL,
+			want:        "https://chatgpt.com/backend-api/codex/alpha/search",
 		},
 		{
 			name:        "v1 responses",
@@ -645,41 +753,6 @@ func TestBuildUpstreamURL_RewritesExactCodexResponsesForAlphaSearch(t *testing.T
 				t.Fatalf("buildUpstreamURL = %q, want %q", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestResolveProxyBillingModel_AlphaSearchUsesSearchCall(t *testing.T) {
-	t.Parallel()
-
-	got := resolveProxyBillingModel("/v1/alpha/search", "", "")
-	if got != util.BillingModelSearchCall {
-		t.Fatalf("billing model=%q, want %q", got, util.BillingModelSearchCall)
-	}
-
-	// 普通 chat 路径仍按模型计费
-	got = resolveProxyBillingModel("/v1/responses", "gpt-5.4", "gpt-5.4")
-	if got != "gpt-5.4" {
-		t.Fatalf("billing model=%q, want gpt-5.4", got)
-	}
-}
-
-func TestBuildLogEntry_AlphaSearchFixedCost(t *testing.T) {
-	t.Parallel()
-
-	entry := buildLogEntry(logEntryParams{
-		RequestModel: "",
-		RequestPath:  "/v1/alpha/search",
-		ChannelID:    1,
-		StatusCode:   http.StatusOK,
-		Duration:     1.2,
-		Result:       &fwResult{Status: 200},
-	})
-
-	if entry.Model != util.BillingModelSearchCall {
-		t.Fatalf("model=%q, want %q", entry.Model, util.BillingModelSearchCall)
-	}
-	if !floatEquals(entry.Cost, 0.01) {
-		t.Fatalf("cost=%.6f, want 0.01", entry.Cost)
 	}
 }
 
@@ -1045,9 +1118,9 @@ func TestPrepareRequestBody_FuzzyMatch(t *testing.T) {
 			t.Parallel()
 
 			// 构造 Server（只设置 modelFuzzyMatch）
-			s := &Server{
+			s := newTestServer(&Server{
 				modelFuzzyMatch: tt.modelFuzzyMatch,
-			}
+			})
 
 			// 构造 Config
 			cfg := &model.Config{
@@ -1083,7 +1156,7 @@ func TestPrepareRequestBody_FuzzyMatch(t *testing.T) {
 func TestAPIKeyModelScopeUsesLogicalModelBeforeRedirect(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{modelFuzzyMatch: true}
+	s := newTestServer(&Server{modelFuzzyMatch: true})
 	cfg := &model.Config{
 		URLs: model.ChannelURLs{{URL: "https://api.example.com"}},
 		ModelEntries: []model.ModelEntry{
@@ -1109,9 +1182,9 @@ func TestAPIKeyModelScopeUsesLogicalModelBeforeRedirect(t *testing.T) {
 func TestPrepareRequestBody_PreservesLargeIntegersOnModelRewrite(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{
+	s := newTestServer(&Server{
 		modelFuzzyMatch: true,
-	}
+	})
 	cfg := &model.Config{
 		ModelEntries: []model.ModelEntry{
 			{Model: "gemini-3-flash-preview"},
@@ -1323,15 +1396,27 @@ func TestReplaceJSONRequestModel_LeavesBodyWithoutModelUntouched(t *testing.T) {
 	}
 }
 
-func TestRewriteUpstreamRequestPath_StripsThinkingSuffix(t *testing.T) {
+/**
+ * @brief 验证 Gemini 路径按最后一个冒号拆分模型与动作，含冒号的模型 ID 保持完整。
+ * @param t 测试上下文。
+ */
+func TestExtractModelFromPath_ModelIDWithColons(t *testing.T) {
 	t.Parallel()
 
-	got := rewriteUpstreamRequestPath(
-		"/v1beta/models/gemini-2.5-pro(high):generateContent",
-		"gemini-2.5-pro",
-	)
-	want := "/v1beta/models/gemini-2.5-pro:generateContent"
-	if got != want {
+	for path, want := range map[string]string{
+		"/v1beta/models/qwen3:32b:streamGenerateContent": "qwen3:32b",
+		"/v1beta/models/org:model:v1:generateContent":    "org:model:v1",
+		"/v1beta/models/gemini-2.5-pro:generateContent":  "gemini-2.5-pro",
+		"/v1beta/models/gemini-2.5-pro":                  "gemini-2.5-pro",
+		"/v1beta/models/qwen3:32b:countTokens/extra":     "qwen3:32b",
+		"/v1/chat/completions":                           "",
+	} {
+		if got := extractModelFromPath(path); got != want {
+			t.Errorf("extractModelFromPath(%q)=%q, want %q", path, got, want)
+		}
+	}
+	got := rewriteUpstreamRequestPath("/v1beta/models/qwen3:32b:streamGenerateContent", "qwen3:72b")
+	if want := "/v1beta/models/qwen3:72b:streamGenerateContent"; got != want {
 		t.Fatalf("rewriteUpstreamRequestPath()=%q, want %q", got, want)
 	}
 }
@@ -1388,10 +1473,8 @@ func TestInjectAnthropicBetaFlagUsesExactTokensAndDropsEmptyValues(t *testing.T)
 	if got != "foo-"+flag+"-bar,oauth-2025-04-20,"+flag {
 		t.Fatalf("anthropic-beta = %q, want exact token append without empty values", got)
 	}
-	for _, token := range strings.Split(got, ",") {
-		if token == flag {
-			return
-		}
+	if slices.Contains(strings.Split(got, ","), flag) {
+		return
 	}
 	t.Fatalf("anthropic-beta = %q, exact flag token missing", got)
 }

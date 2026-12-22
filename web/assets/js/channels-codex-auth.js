@@ -16,6 +16,8 @@ let xaiImportStopPromise = null;
 let activeZAIKeyFlow = null;
 let activeCursorImportFlow = null;
 let activeCodeBuddyFileFlow = null;
+let activeQoderImportFlow = null;
+let activeAccioImportFlow = null;
 let activeVertexImportFlow = null;
 let oauthPagehideBound = false;
 let activeOAuthCredentialCleanup = null;
@@ -38,12 +40,14 @@ const oauthUsageLastOperationByChannelID = new Map();
 let oauthUsageOperationSequence = 0;
 const activeChannelUsageAutoRefreshPendingIDs = new Set();
 const OAUTH_PROVIDER_CONFIGS = Object.freeze({
+  accio: Object.freeze({ provider: 'accio', label: 'Accio', i18n: 'channels.accio', callbackPlaceholder: 'http://localhost:PORT/auth/callback-accio?code=...&state=...', pollOnly: false }),
+  qoder: Object.freeze({ provider: 'qoder', label: 'Qoder', i18n: 'channels.qoder', callbackPlaceholder: '', pollOnly: true }),
   codebuddy: Object.freeze({
     provider: 'codebuddy', label: 'CodeBuddy', i18n: 'channels.codebuddy',
     callbackPlaceholder: '', pollOnly: true
   }),
   'codebuddy-international': Object.freeze({
-    provider: 'codebuddy-international', label: 'WorkBuddy International', i18n: 'channels.codebuddyInternational',
+    provider: 'codebuddy-international', label: 'CodeBuddy International', i18n: 'channels.codebuddyInternational',
     callbackPlaceholder: '', pollOnly: true
   }),
   codex: Object.freeze({
@@ -67,10 +71,6 @@ const OAUTH_PROVIDER_CONFIGS = Object.freeze({
   zai: Object.freeze({
     provider: 'zai', label: 'Z.ai', i18n: 'channels.zai',
     callbackPlaceholder: '', pollOnly: true
-  }),
-  zed: Object.freeze({
-    provider: 'zed', label: 'Zed', i18n: 'channels.zed',
-    callbackPlaceholder: 'http://localhost:PORT/?user_id=...&access_token=...'
   })
 });
 
@@ -155,6 +155,15 @@ function oauthCredentialExpiryState(credential, nowMs = Date.now()) {
   return { expiresAt, tone: remaining < 60 * 60 * 1000 ? 'warning' : 'ok', text };
 }
 
+/**
+ * @brief 按认证能力生成非空的凭证概要行。
+ * @param authType 渠道认证类型。
+ * @param credential 已解析私有凭证，可为空。
+ * @param credentialInfo 后端提供的安全凭证能力摘要。
+ * @param expiry 预先解析的凭证有效期状态。
+ * @return 返回用于概要展示的行数组。
+ * @details Loomy 使用 user_id 显示账号，不把缺少 refresh_token 误报为缺失能力。
+ */
 function oauthCredentialSummaryRows(authType, credential, credentialInfo, expiry) {
   const t = key => window.t(`channels.oauthCredential.${key}`);
   const provider = typeof channelAuthTypeFilterLabel === 'function' ? channelAuthTypeFilterLabel(authType) : authType;
@@ -172,7 +181,8 @@ function oauthCredentialSummaryRows(authType, credential, credentialInfo, expiry
       note: expiry?.text || '',
       tone: expiry?.tone || ''
     },
-    { label: 'Refresh Token', value: refreshToken ? t('refreshTokenAuto') : t('refreshTokenMissing') },
+    // Loomy 使用不可续期的 session，不将无 refresh token 显示成缺少配置。
+    { label: 'Refresh Token', value: authType === 'loomy_session' ? '' : (refreshToken ? t('refreshTokenAuto') : t('refreshTokenMissing')) },
     { label: t('lastRefresh'), value: lastRefresh },
     {
       label: t('accountId'),
@@ -248,6 +258,15 @@ async function copyOAuthCredential(copier = window.copyToClipboard) {
   await copier(currentOAuthCredentialJSON);
 }
 
+/**
+ * @brief 按渠道认证能力切换凭证、Key、续期与额度编辑状态。
+ * @param authType 渠道认证类型。
+ * @param credential 已解析的私有凭证，默认无凭证。
+ * @param channel 当前渠道快照，创建模式可为空。
+ * @param credentialInfo 后端提供的凭证能力摘要，可为空。
+ * @param credentialView 凭证显示模式，默认 decoded。
+ * @note 修改编辑器 DOM 与只读状态；凭证支持和额度查询支持分别判断。
+ */
 function applyChannelAuthEditorMode(
   authType,
   credential = null,
@@ -260,14 +279,16 @@ function applyChannelAuthEditorMode(
   const xaiOAuth = authType === 'xai_oauth';
   const anthropicOAuth = authType === 'anthropic_oauth';
   const zaiOAuth = authType === 'zai_oauth';
-  const cursorOAuth = authType === 'cursor_oauth';
-  const zedOAuth = authType === 'zed_oauth';
-  const credentialVisible = codexOAuth || authType === 'antigravity_oauth' || authType === 'codebuddy_oauth' || xaiOAuth || anthropicOAuth || zaiOAuth || cursorOAuth || zedOAuth || authType === 'vertex_oauth';
+  syncZAIOptions(authType, credential, channel, freeFirst => {
+    if (currentOAuthCredential) renderOAuthCredential({ ...currentOAuthCredential, free_first: freeFirst }, currentOAuthCredentialInfo, currentOAuthCredentialView);
+  });
+  const credentialVisible = isCredentialChannelAuthType(authType);
   const oauth = credentialVisible;
   const keyHeader = document.getElementById('channelAPIKeyHeader');
   const keyTable = document.getElementById('channelAPIKeyTable');
   const hiddenKey = document.getElementById('channelApiKey');
   const importButton = document.getElementById('importKeysBtn');
+  const addButton = document.getElementById('addKeyBtn');
   const batchDeleteButton = document.getElementById('batchDeleteKeysBtn');
   const selectAll = document.getElementById('selectAllKeys');
   const credentialTab = document.getElementById('codexCredentialTab');
@@ -305,6 +326,7 @@ function applyChannelAuthEditorMode(
     if (oauth) hiddenKey.value = '';
   }
   if (importButton) importButton.disabled = oauth;
+  if (addButton) addButton.disabled = oauth;
   if (batchDeleteButton) batchDeleteButton.disabled = oauth;
   if (selectAll) selectAll.disabled = oauth;
   if (credentialTab) credentialTab.hidden = !credentialVisible;
@@ -322,7 +344,7 @@ function applyChannelAuthEditorMode(
   if (credentialViewSwitch) credentialViewSwitch.hidden = !codexOAuth;
   if (credentialRefreshButton) {
     credentialRefreshButton.hidden = !oauthCredentialRefreshTarget(authType) || Boolean(
-      codexPersonalAccessToken || (authType === 'codebuddy_oauth' && !credential?.refresh_token) || (zaiOAuth && !String(credential?.access_token || '').trim())
+      codexPersonalAccessToken || (authType === 'qoder_oauth' && !credential?.refresh_token && !credential?.pat) || (['codebuddy_oauth', 'accio_oauth'].includes(authType) && !credential?.refresh_token) || (zaiOAuth && !String(credential?.access_token || '').trim())
     );
   }
   currentOAuthCredentialAuthType = authType;
@@ -370,8 +392,24 @@ function selectedOAuthProvider(provider = (typeof document !== 'undefined'
   return provider === 'codebuddy' ? codeBuddyOAuthProvider() : oauthProviderConfig(provider).provider;
 }
 
+/**
+ * @brief 通过公共状态组件更新渠道凭证提示。
+ * @param message 提示文本；空值隐藏提示。
+ * @param kind 提示级别，空值使用默认样式。
+ * @note 原地更新状态节点的文本和样式。
+ */
 function setCodexAuthStatus(message, kind = '') {
-  const status = document.getElementById('codexAuthStatus');
+  setOAuthStatus(document.getElementById('codexAuthStatus'), message, kind);
+}
+
+/**
+ * @brief 统一更新认证状态提示，保持隐藏状态与级别样式一致。
+ * @param status 目标 DOM 状态节点；为空时不操作。
+ * @param message 纯文本提示；空值隐藏节点。
+ * @param kind 提示级别，写入 data-kind。
+ * @note 使用 textContent，禁止把上游消息作为 HTML 注入。
+ */
+function setOAuthStatus(status, message, kind = '') {
   if (!status) return;
   status.textContent = message || '';
   status.hidden = !message;
@@ -396,20 +434,24 @@ function codexOAuthDelay(ms, signal = undefined) {
   });
 }
 
+/**
+ * @brief 更新 Codex 登录对话框的公共认证状态。
+ * @param message 纯文本提示；空值隐藏。
+ * @param kind 提示级别，空值使用默认样式。
+ * @note 修改对应对话框的状态节点。
+ */
 function setCodexOAuthDialogStatus(message, kind = '') {
-  const status = document.getElementById('oauthLoginDialogStatus');
-  if (!status) return;
-  status.textContent = message || '';
-  status.hidden = !message;
-  status.dataset.kind = kind;
+  setOAuthStatus(document.getElementById('oauthLoginDialogStatus'), message, kind);
 }
 
+/**
+ * @brief 更新凭证导入对话框的公共认证状态。
+ * @param message 纯文本提示；空值隐藏。
+ * @param kind 提示级别，空值使用默认样式。
+ * @note 修改导入状态节点。
+ */
 function setOAuthCredentialImportStatus(message, kind = '') {
-  const status = document.getElementById('oauthCredentialImportStatus');
-  if (!status) return;
-  status.textContent = message || '';
-  status.hidden = !message;
-  status.dataset.kind = kind;
+  setOAuthStatus(document.getElementById('oauthCredentialImportStatus'), message, kind);
 }
 
 function getOAuthCredentialImportProgressElements(prefix = 'oauthCredentialImport') {
@@ -550,6 +592,11 @@ function openOAuthLoginDialog(trigger = null, provider = 'codex') {
     codebuddyEditionSelect.value = 'domestic';
     codebuddyEditionSelect.disabled = false;
   }
+  const zaiSite = document.getElementById('zaiOAuthSite');
+  if (zaiSite) {
+    zaiSite.value = 'zai';
+    zaiSite.disabled = false;
+  }
   authorizeButton.disabled = false;
   if (loginActions) loginActions.hidden = false;
   sessionFields.hidden = true;
@@ -559,6 +606,12 @@ function openOAuthLoginDialog(trigger = null, provider = 'codex') {
   callbackURL.removeAttribute?.('aria-invalid');
   resetXAIOAuthDialog();
   resetCodexPersonalAccessTokenDialog();
+  for (const id of ['qoderOAuthRegion', 'qoderOAuthMethod']) {
+    const field = document.getElementById(id);
+    if (field) { field.disabled = false; field.value = id === 'qoderOAuthRegion' ? 'cn' : 'oauth'; }
+  }
+  clearQoderSecrets();
+  resetAccioDialog();
   syncOAuthProviderFields();
   setCodexAuthStatus('');
   setCodexOAuthDialogStatus('');
@@ -570,8 +623,15 @@ function openOAuthLoginDialog(trigger = null, provider = 'codex') {
 function closeOAuthLoginDialogElement() {
   const dialog = document.getElementById('oauthLoginDialog');
   if (dialog?.open) dialog.close();
+  if (document.getElementById('oauthProviderSelect')?.value === 'accio') clearAccioOAuthSession();
   resetXAIOAuthDialog();
   resetCodexPersonalAccessTokenDialog();
+  for (const id of ['qoderOAuthRegion', 'qoderOAuthMethod']) {
+    const field = document.getElementById(id);
+    if (field) { field.disabled = false; field.value = id === 'qoderOAuthRegion' ? 'cn' : 'oauth'; }
+  }
+  clearQoderSecrets();
+  resetAccioDialog();
   const trigger = oauthLoginDialogTrigger;
   oauthLoginDialogTrigger = null;
   trigger?.focus?.();
@@ -625,6 +685,19 @@ function clearCodexPersonalAccessToken(input = document.getElementById('codexPer
 
 function syncOAuthProviderFields() {
   const provider = document.getElementById('oauthProviderSelect')?.value || 'codex';
+  syncQoderOAuthFields(provider);
+  const accio = provider === 'accio';
+  const accioControls = document.getElementById('accioOAuthControls');
+  const accioRegion = document.getElementById('accioOAuthRegion');
+  const accioJSON = accio && document.getElementById('accioOAuthMethod')?.value === 'json';
+  const accioCredentialField = document.getElementById('accioCredentialField');
+  const accioContent = document.getElementById('accioCredentialContent');
+  if (accioControls) accioControls.hidden = !accio;
+  if (accioRegion) accioRegion.required = accio;
+  if (accioCredentialField) accioCredentialField.hidden = !accioJSON;
+  if (accioContent) accioContent.required = accioJSON;
+  if (!accioJSON) clearAccioSecrets();
+  if (!accio) resetAccioDialog();
   const codebuddyMethod = document.getElementById('codebuddyOAuthMethod')?.value || 'oauth';
   const codebuddyProvider = provider === 'codebuddy' || provider === 'codebuddy-international';
   const codebuddyFile = codebuddyProvider && codebuddyMethod === 'file';
@@ -653,7 +726,6 @@ function syncOAuthProviderFields() {
   const codex = provider === 'codex';
   const zai = provider === 'zai';
   const cursor = provider === 'cursor';
-  const zed = provider === 'zed';
   const vertex = provider === 'vertex';
   const zaiAPIKey = zai && zaiMethod === 'api_key';
   const cursorAPIKey = cursor;
@@ -667,8 +739,6 @@ function syncOAuthProviderFields() {
   const cursorControls = document.getElementById('cursorOAuthControls');
   const cursorAPIKeyField = document.getElementById('cursorAPIKeyField');
   const cursorAPIKeyInput = document.getElementById('cursorUserAPIKey');
-  const zedControls = document.getElementById('zedOAuthControls');
-  const zedSystemID = document.getElementById('zedSystemID');
   const vertexControls = document.getElementById('vertexOAuthControls');
   const vertexFile = document.getElementById('vertexCredentialFile');
   const vertexContent = document.getElementById('vertexCredentialContent');
@@ -684,8 +754,6 @@ function syncOAuthProviderFields() {
   if (codexControls) codexControls.hidden = !codex;
   if (zaiControls) zaiControls.hidden = !zai;
   if (cursorControls) cursorControls.hidden = !cursor;
-  if (zedControls) zedControls.hidden = !zed;
-  if (zedSystemID && !zed) zedSystemID.removeAttribute?.('aria-invalid');
   if (vertexControls) vertexControls.hidden = !vertex;
   if (vertexContent) vertexContent.required = vertex;
   if (!vertex) {
@@ -706,7 +774,7 @@ function syncOAuthProviderFields() {
   // Let Cursor's custom empty-value handler run so it can open the Dashboard.
   // Keep the input required for assistive technology and other form semantics.
   if (authorizeButton) authorizeButton.formNoValidate = cursorAPIKey;
-  if (sessionFields && (codebuddyFile || xai || codexPersonalAccessToken || zaiAPIKey || cursorAPIKey || vertex)) sessionFields.hidden = true;
+  if (sessionFields && (accioJSON || codebuddyFile || xai || codexPersonalAccessToken || zaiAPIKey || cursorAPIKey || vertex)) sessionFields.hidden = true;
   if (codexPersonalAccessTokenField) codexPersonalAccessTokenField.hidden = !codexPersonalAccessToken;
   if (codexPersonalAccessTokenInput) {
     codexPersonalAccessTokenInput.required = codexPersonalAccessToken;
@@ -719,14 +787,16 @@ function syncOAuthProviderFields() {
     if (!textarea.required) textarea.removeAttribute?.('aria-invalid');
   }
   if (description) {
-    const descriptionKey = codebuddyFile
+    const descriptionKey = accio
+      ? 'channels.accio.description'
+      : provider === 'qoder'
+      ? 'channels.qoder.description'
+      : codebuddyFile
       ? 'channels.codebuddy.fileHint'
       : codexPersonalAccessToken
       ? 'channels.codex.personalAccessTokenDescription'
       : vertex
       ? 'channels.vertex.description'
-      : zed
-      ? 'channels.zed.oauthDescription'
       : cursor
       ? 'channels.cursor.apiKeyDescription'
       : zai
@@ -743,7 +813,7 @@ function syncOAuthProviderFields() {
   }
   if (authorizeButton) {
     authorizeButton.hidden = false;
-    const method = codebuddyProvider ? codebuddyMethod : codex ? codexMethod : (xai ? xaiMethod : (zai ? zaiMethod : 'oauth'));
+    const method = accio ? document.getElementById('accioOAuthMethod')?.value : provider === 'qoder' ? document.getElementById('qoderOAuthMethod')?.value : codebuddyProvider ? codebuddyMethod : codex ? codexMethod : (xai ? xaiMethod : (zai ? zaiMethod : 'oauth'));
     setOAuthAuthorizeButtonLabel(provider, method, authorizeButton);
   }
 }
@@ -752,7 +822,11 @@ function setOAuthAuthorizeButtonLabel(provider, method, button = document.getEle
   if (!button) return;
   const codebuddyInternational = provider === 'codebuddy-international' ||
     (provider === 'codebuddy' && codeBuddyEdition() === 'international');
-  const key = (provider === 'codebuddy' || codebuddyInternational) && method === 'file'
+  const key = provider === 'accio' && method === 'json'
+    ? 'channels.accio.import'
+    : provider === 'qoder' && method !== 'oauth'
+    ? 'channels.qoder.import'
+    : (provider === 'codebuddy' || codebuddyInternational) && method === 'file'
     ? (codebuddyInternational ? 'channels.codebuddyInternational.fileSubmit' : 'channels.codebuddy.fileSubmit')
     : provider === 'cursor'
     ? 'channels.cursor.apiKeySubmit'
@@ -823,6 +897,12 @@ function showOAuthSession(session, provider = 'codex') {
     codebuddyEditionSelect.disabled = true;
   }
   providerSelect.disabled = true;
+  if (config.provider === 'qoder') {
+    for (const id of ['qoderOAuthRegion', 'qoderOAuthMethod']) {
+      const field = document.getElementById(id);
+      if (field) field.disabled = true;
+    }
+  }
   if (loginActions) loginActions.hidden = true;
   else if (authorizeButton) authorizeButton.hidden = true;
   sessionFields.hidden = false;
@@ -893,14 +973,14 @@ async function cancelOAuth(provider, state, fetcher = fetchDataWithAuth) {
 
 // submitZAICodingPlanKey imports a Coding Plan key without a browser round trip.
 // The secret is cleared from the page before the request is awaited.
-async function submitZAICodingPlanKey(input, fetcher = fetchDataWithAuth, signal = undefined, proxyURL = '') {
+async function submitZAICodingPlanKey(input, fetcher = fetchDataWithAuth, signal = undefined, proxyURL = '', site = 'zai') {
   let apiKey = String(input?.value || '').trim();
   if (!apiKey) {
     input?.setAttribute?.('aria-invalid', 'true');
     input?.focus?.();
     throw new Error(window.t('channels.zai.apiKeyRequired'));
   }
-  let body = JSON.stringify({ api_key: apiKey, proxy_url: String(proxyURL || '').trim() });
+  let body = JSON.stringify({ api_key: apiKey, proxy_url: String(proxyURL || '').trim(), site });
   apiKey = '';
   clearZAICodingPlanKey(input);
   try {
@@ -924,6 +1004,339 @@ async function loadCredentialFile(input, content, fileRequiredKey) {
   const previous = content.value;
   const body = await file.text();
   if (input.files?.[0] === file && content.value === previous) content.value = body;
+}
+
+function clearAccioSecrets() {
+  for (const id of ['accioCredentialFile', 'accioCredentialContent']) {
+    const field = document.getElementById(id);
+    if (field) { field.value = ''; field.removeAttribute?.('aria-invalid'); }
+  }
+}
+
+function clearAccioOAuthSession() {
+  for (const id of ['oauthAuthorizationURL', 'oauthCallbackURL']) {
+    const field = document.getElementById(id);
+    if (field) field.value = '';
+  }
+  document.getElementById('oauthOpenLink')?.removeAttribute?.('href');
+  const session = document.getElementById('oauthSessionFields');
+  const actions = document.getElementById('oauthLoginActions');
+  if (session) session.hidden = true;
+  if (actions) actions.hidden = false;
+}
+
+function resetAccioDialog() {
+  clearAccioSecrets();
+  for (const id of ['accioCredentialFile', 'accioOAuthRegion', 'accioOAuthMethod']) {
+    const field = document.getElementById(id);
+    if (field) { field.value = id === 'accioOAuthMethod' ? 'oauth' : ''; field.disabled = false; }
+  }
+}
+
+async function submitAccioCredential(region, input, fetcher = fetchDataWithAuth, signal = undefined) {
+  const secret = String(input?.value || '').trim();
+  if (input) input.value = '';
+  if (!['cn', 'global'].includes(region)) throw new Error(window.t('channels.accio.invalidRegion'));
+  if (!secret || new TextEncoder().encode(secret).length > 1048576) throw new Error(window.t('channels.accio.contentRequired'));
+  let credential;
+  try { credential = JSON.parse(secret); } catch { throw new Error(window.t('channels.accio.invalidJSON')); }
+  if (!credential || typeof credential !== 'object' || Array.isArray(credential) ||
+      (credential.type !== undefined && credential.type !== 'accio') ||
+      (credential.region !== undefined && credential.region !== region)) {
+    throw new Error(window.t('channels.accio.invalidJSON'));
+  }
+  signal?.throwIfAborted();
+  return fetcher('/admin/accio/credentials/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ region, credential }), signal
+  });
+}
+
+async function importAccioFromDialog(button) {
+  const region = document.getElementById('accioOAuthRegion');
+  const method = document.getElementById('accioOAuthMethod');
+  const input = document.getElementById('accioCredentialContent');
+  const file = document.getElementById('accioCredentialFile');
+  const provider = document.getElementById('oauthProviderSelect');
+  const flow = { controller: new AbortController(), button };
+  activeAccioImportFlow = flow;
+  button.disabled = true;
+  button.setAttribute?.('aria-busy', 'true');
+  if (region) region.disabled = true;
+  if (method) method.disabled = true;
+  if (file) { file.disabled = true; file.value = ''; }
+  try {
+    setCodexOAuthDialogStatus(window.t('channels.accio.importing'));
+    await submitAccioCredential(region?.value, input, fetchDataWithAuth, flow.controller.signal);
+    if (activeAccioImportFlow !== flow) return;
+    closeOAuthLoginDialogElement();
+    setCodexAuthStatus(window.t('channels.accio.oauthComplete'), 'success');
+    await reloadChannelsList();
+  } catch (error) {
+    if (activeAccioImportFlow === flow) setCodexOAuthDialogStatus(error?.message || window.t('channels.accio.oauthFailed'), 'error');
+  } finally {
+    if (activeAccioImportFlow === flow) {
+      activeAccioImportFlow = null;
+      button.disabled = false;
+      button.removeAttribute?.('aria-busy');
+      if (region) region.disabled = false;
+      if (method) method.disabled = false;
+      if (file) file.disabled = false;
+      if (provider) provider.disabled = false;
+    }
+  }
+}
+
+function clearQoderSecrets() {
+  for (const id of ['qoderPAT', 'qoderCredentialContent']) {
+    const field = document.getElementById(id);
+    if (field) field.value = '';
+  }
+}
+
+function syncQoderOAuthFields(provider) {
+  const selected = provider === 'qoder';
+  const method = document.getElementById('qoderOAuthMethod')?.value || 'oauth';
+  const controls = document.getElementById('qoderOAuthControls');
+  if (controls) controls.hidden = !selected;
+  for (const [kind, fieldID, inputID] of [['pat', 'qoderPATField', 'qoderPAT'], ['json', 'qoderJSONField', 'qoderCredentialContent']]) {
+    const enabled = selected && method === kind;
+    const field = document.getElementById(fieldID);
+    const input = document.getElementById(inputID);
+    if (field) field.hidden = !enabled;
+    if (input) { input.required = enabled; if (!enabled) input.value = ''; }
+  }
+  if (selected && method !== 'oauth') {
+    const session = document.getElementById('oauthSessionFields');
+    if (session) session.hidden = true;
+  }
+  const international = selected && document.getElementById('qoderOAuthRegion')?.value === 'global';
+  const umid = document.getElementById('qoderUMIDControls');
+  if (umid) umid.hidden = !international;
+  if (international) void loadQoderUMIDStatus().catch(() => {});
+}
+
+// Consume the secret before awaiting the request, including rejected imports.
+async function submitQoderCredential(region, method, input, fetcher = fetchDataWithAuth, signal = undefined) {
+  const secret = String(input?.value || '').trim();
+  if (input) input.value = '';
+  if (!['cn', 'global'].includes(region)) throw new Error(window.t('channels.qoder.invalidRegion'));
+  if (!secret || new TextEncoder().encode(secret).length > 1048576) throw new Error(window.t('channels.qoder.contentRequired'));
+  const payload = { region };
+  if (method === 'pat') {
+    payload.pat = secret;
+  } else if (method === 'json') {
+    let credential;
+    try { credential = JSON.parse(secret); } catch { throw new Error(window.t('channels.qoder.invalidJSON')); }
+    if (!credential || typeof credential !== 'object' || Array.isArray(credential) || credential.type !== 'qoder' || credential.region !== region) {
+      throw new Error(window.t('channels.qoder.invalidJSON'));
+    }
+    payload.credential = credential;
+  } else {
+    throw new Error(window.t('channels.qoder.invalidMethod'));
+  }
+  signal?.throwIfAborted();
+  return fetcher('/admin/qoder/credentials/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal
+  });
+}
+
+async function importQoderFromDialog(button) {
+  const region = document.getElementById('qoderOAuthRegion');
+  const method = document.getElementById('qoderOAuthMethod');
+  const input = document.getElementById(method?.value === 'pat' ? 'qoderPAT' : 'qoderCredentialContent');
+  const flow = { controller: new AbortController(), button };
+  activeQoderImportFlow = flow;
+  button.disabled = true;
+  if (region) region.disabled = true;
+  if (method) method.disabled = true;
+  try {
+    setCodexOAuthDialogStatus(window.t('channels.qoder.importing'));
+    await submitQoderCredential(region?.value, method?.value, input, fetchDataWithAuth, flow.controller.signal);
+    if (activeQoderImportFlow !== flow) return;
+    closeOAuthLoginDialogElement();
+    setCodexAuthStatus(window.t('channels.qoder.oauthComplete'), 'success');
+    await reloadChannelsList();
+  } catch (error) {
+    if (activeQoderImportFlow === flow) setCodexOAuthDialogStatus(error?.message || window.t('channels.qoder.oauthFailed'), 'error');
+  } finally {
+    if (activeQoderImportFlow === flow) {
+      activeQoderImportFlow = null;
+      button.disabled = false;
+      if (region) region.disabled = false;
+      if (method) method.disabled = false;
+    }
+  }
+}
+
+const QODER_UMID_POLL_INTERVAL_MS = 500;
+let qoderUMIDInstalling = false;
+let qoderUMIDWatching = false;
+// Bumped on every render; a status requested before a newer render is stale.
+let qoderUMIDRenderVersion = 0;
+
+function qoderUMIDDownloadProgress(status) {
+  const progress = status?.progress;
+  return progress?.phase === 'download' && progress.total > 0 ? progress : null;
+}
+
+function qoderUMIDStatusText(status, installing) {
+  if (!installing) {
+    if (status?.available) return window.t('channels.qoder.componentAvailable');
+    if (status?.install_supported && status?.error) return window.t('channels.qoder.installFailed', { error: status.error });
+    return window.t('channels.qoder.componentMissing');
+  }
+  const download = qoderUMIDDownloadProgress(status);
+  if (download) {
+    const downloaded = download.downloaded || 0;
+    const megabytes = bytes => (bytes / 1048576).toFixed(1);
+    return window.t('channels.qoder.installDownloading', {
+      downloaded: megabytes(downloaded),
+      total: megabytes(download.total),
+      percent: Math.floor(downloaded / download.total * 100)
+    });
+  }
+  return window.t(status?.progress?.phase === 'verify' ? 'channels.qoder.installVerifying' : 'channels.qoder.installing');
+}
+
+// The install button appears only when installing can help, and stays disabled while one runs.
+// A message replaces the status text when the status itself could not be loaded.
+function renderQoderUMIDStatus(status, message = '') {
+  qoderUMIDRenderVersion++;
+  const installing = qoderUMIDInstalling || Boolean(status?.installing);
+  const label = document.getElementById('qoderUMIDStatus');
+  if (label) label.textContent = message || qoderUMIDStatusText(status, installing);
+  const bar = document.getElementById('qoderUMIDProgress');
+  if (bar) {
+    bar.hidden = !installing;
+    const download = qoderUMIDDownloadProgress(status);
+    // Without a value the bar stays indeterminate until the download size is known.
+    if (download) {
+      bar.max = download.total;
+      bar.value = download.downloaded || 0;
+    } else {
+      bar.removeAttribute('value');
+    }
+  }
+  const button = document.getElementById('qoderUMIDInstall');
+  if (button) {
+    button.hidden = !installing && (Boolean(status?.available) || !status?.install_supported);
+    button.disabled = installing;
+  }
+}
+
+function qoderUMIDControlsVisible() {
+  const controls = document.getElementById('qoderUMIDControls');
+  return Boolean(controls && !controls.hidden && controls.closest('dialog')?.open);
+}
+
+async function loadQoderUMIDStatus(fetcher = fetchDataWithAuth, wait = codexOAuthDelay) {
+  const version = qoderUMIDRenderVersion;
+  let status;
+  try {
+    status = await fetcher('/admin/qoder/umid');
+  } catch (error) {
+    if (version === qoderUMIDRenderVersion && !qoderUMIDInstalling) {
+      renderQoderUMIDStatus(null, error?.message || window.t('channels.qoder.componentFailed'));
+    }
+    throw error;
+  }
+  if (version === qoderUMIDRenderVersion) renderQoderUMIDStatus(status);
+  if (status?.installing && !qoderUMIDInstalling) void watchQoderUMIDInstall(fetcher, wait);
+  return status;
+}
+
+// Polls until the server finishes installing; resolves null once nobody is waiting for the result.
+async function pollQoderUMIDInstall(fetcher, wait, active) {
+  for (;;) {
+    await wait(QODER_UMID_POLL_INTERVAL_MS);
+    if (!active()) return null;
+    const status = await fetcher('/admin/qoder/umid');
+    renderQoderUMIDStatus(status);
+    if (!status?.installing) return status;
+  }
+}
+
+// Follows an installation started elsewhere (such as automatic check-in) while the dialog shows it.
+async function watchQoderUMIDInstall(fetcher, wait) {
+  if (qoderUMIDWatching) return;
+  qoderUMIDWatching = true;
+  try {
+    await pollQoderUMIDInstall(fetcher, wait, () => !qoderUMIDInstalling && qoderUMIDControlsVisible());
+  } catch (error) {
+    if (!qoderUMIDInstalling) renderQoderUMIDStatus(null, error?.message || window.t('channels.qoder.componentFailed'));
+  } finally {
+    qoderUMIDWatching = false;
+  }
+}
+
+// The server installs in the background; this waits for the result while active() holds,
+// and resolves null when abandoned (for example, the dialog closed).
+async function installQoderUMID(fetcher = fetchDataWithAuth, wait = codexOAuthDelay, active = () => true) {
+  if (qoderUMIDInstalling) return null;
+  qoderUMIDInstalling = true;
+  renderQoderUMIDStatus({ install_supported: true, installing: true });
+  let status;
+  try {
+    status = await fetcher('/admin/qoder/umid/install', { method: 'POST' });
+    renderQoderUMIDStatus(status);
+    if (status?.installing) status = await pollQoderUMIDInstall(fetcher, wait, active);
+  } catch (error) {
+    qoderUMIDInstalling = false;
+    renderQoderUMIDStatus({ install_supported: true }, error?.message || window.t('channels.qoder.componentFailed'));
+    throw error;
+  }
+  qoderUMIDInstalling = false;
+  if (!status) return null;
+  renderQoderUMIDStatus(status);
+  if (!status.available) throw new Error(qoderUMIDStatusText(status, false));
+  if (window.showSuccess) window.showSuccess(window.t('channels.qoder.componentAvailable'));
+  return status;
+}
+
+function setupQoderOAuthActions() {
+  for (const id of ['qoderOAuthRegion', 'qoderOAuthMethod']) {
+    const field = document.getElementById(id);
+    if (field && !field.dataset.bound) {
+      field.addEventListener('change', syncOAuthProviderFields);
+      field.dataset.bound = '1';
+    }
+  }
+  const button = document.getElementById('qoderUMIDInstall');
+  if (button && !button.dataset.bound) {
+    button.addEventListener('click', () => installQoderUMID(fetchDataWithAuth, codexOAuthDelay, qoderUMIDControlsVisible).catch(error => {
+      setCodexOAuthDialogStatus(error?.message || window.t('channels.qoder.componentFailed'), 'error');
+    }));
+    button.dataset.bound = '1';
+  }
+}
+
+async function checkInQoder(channelID, fetcher = fetchDataWithAuth) {
+  const id = Number(channelID);
+  if (!Number.isInteger(id) || id <= 0) throw new Error('A saved Qoder channel is required');
+  const persisted = typeof channels !== 'undefined' && Array.isArray(channels) ? channels.find(channel => Number(channel.id) === id)?.oauth_usage : null;
+  const previous = getOAuthUsageState(id) || (persisted ? { status: 'ready', data: persisted } : null);
+  const operationID = ++oauthUsageOperationSequence;
+  oauthUsageOperationByChannelID.set(id, operationID);
+  oauthUsageLastOperationByChannelID.set(id, operationID);
+  oauthUsageStateByChannelID.set(id, { ...previous, status: previous?.data ? 'ready' : 'idle', checkin_status: 'loading', checkin_error: '' });
+  rerenderOAuthUsage();
+  try {
+    const result = await fetcher(`/admin/channels/${id}/qoder-checkin`, { method: 'POST' });
+    if (!['claimed', 'already_claimed', 'unavailable', 'missing_component'].includes(result?.status)) throw new Error(window.t('channels.qoder.checkinFailed'));
+    if (oauthUsageOperationByChannelID.get(id) !== operationID) return result;
+    oauthUsageOperationByChannelID.delete(id);
+    const data = result.usage && Array.isArray(result.usage.windows) ? result.usage : previous?.data;
+    oauthUsageStateByChannelID.set(id, { status: data ? 'ready' : 'idle', data, checkin_status: 'ready', checkin_result: result.status, checkin_message: window.t(`channels.qoder.${result.status}`) });
+    rerenderOAuthUsage();
+    return result;
+  } catch (error) {
+    if (oauthUsageOperationByChannelID.get(id) === operationID) {
+      oauthUsageOperationByChannelID.delete(id);
+      oauthUsageStateByChannelID.set(id, { ...previous, status: previous?.data ? 'ready' : 'error', error: error?.message, checkin_status: 'error', checkin_error: error?.message || window.t('channels.qoder.checkinFailed') });
+      rerenderOAuthUsage();
+    }
+    throw error;
+  }
 }
 
 // oauthImportQuery carries the import options of a raw credential body.
@@ -1148,8 +1561,13 @@ async function pollOAuthStatus(provider, state, options = {}) {
   throw new Error(window.t(`${config.i18n}.oauthTimedOut`));
 }
 
-async function startOAuth(provider, button) {
+async function startOAuth(provider, button, site = undefined) {
   const config = oauthProviderConfig(provider);
+  if (config.provider === 'zai') return startZAIOAuth(button, site, {
+    config, getActive: () => activeCodexOAuthFlow, setActive: flow => { activeCodexOAuthFlow = flow; },
+    setCodexAuthStatus, oauthStartOptions, oauthProxyURLValue, showOAuthSession,
+    setCodexOAuthDialogStatus, pollOAuthStatus, closeOAuthLoginDialogElement
+  });
   let resolveReady;
   let rejectReady;
   const ready = new Promise((resolve, reject) => {
@@ -1162,18 +1580,18 @@ async function startOAuth(provider, button) {
   try {
     if (button) button.disabled = true;
     setCodexAuthStatus(window.t(`${config.i18n}.oauthStarting`));
-    const systemIDInput = config.provider === 'zed' ? document.getElementById('zedSystemID') : null;
-    let startOptions;
-    try {
-      startOptions = oauthStartOptions(config.provider, {
-        proxyURL: oauthProxyURLValue(),
-        systemID: systemIDInput?.value
-      });
-      systemIDInput?.removeAttribute?.('aria-invalid');
-    } catch (error) {
-      systemIDInput?.setAttribute?.('aria-invalid', 'true');
-      systemIDInput?.focus?.();
-      throw error;
+    let startOptions = oauthStartOptions(config.provider, { proxyURL: oauthProxyURLValue() });
+    if (config.provider === 'accio') {
+      const region = document.getElementById('accioOAuthRegion')?.value;
+      if (!['cn', 'global'].includes(region)) throw new Error(window.t('channels.accio.invalidRegion'));
+      startOptions = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ region }) };
+      for (const id of ['accioOAuthRegion', 'accioOAuthMethod']) {
+        const field = document.getElementById(id);
+        if (field) field.disabled = true;
+      }
+    }
+    if (config.provider === 'qoder') {
+      startOptions = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ region: document.getElementById('qoderOAuthRegion')?.value }) };
     }
     const session = await fetchDataWithAuth(`/admin/${config.provider}/oauth/start`, startOptions);
     if (!session?.url || !session?.state) throw new Error(window.t(`${config.i18n}.oauthFailed`));
@@ -1197,10 +1615,8 @@ async function startOAuth(provider, button) {
       rejectReady(error);
     }
     if (flow.cancelling) return null;
-    const unavailable = config.provider === 'zai' && /unavailable/i.test(error?.message);
-    const message = unavailable
-      ? window.t(`${config.i18n}.oauthUnavailable`)
-      : (error?.message || window.t(`${config.i18n}.oauthFailed`));
+    // ZAI 在入口交给独立登录流程处理，此处保留其他提供商原有错误提示。
+    const message = error?.message || window.t(`${config.i18n}.oauthFailed`);
     setCodexAuthStatus(message, 'error');
     setCodexOAuthDialogStatus(message, 'error');
     if (window.showError) window.showError(message);
@@ -1209,6 +1625,12 @@ async function startOAuth(provider, button) {
     if (activeCodexOAuthFlow === flow) {
       activeCodexOAuthFlow = null;
       if (button) button.disabled = false;
+      if (config.provider === 'accio') {
+        for (const id of ['accioOAuthRegion', 'accioOAuthMethod']) {
+          const field = document.getElementById(id);
+          if (field) field.disabled = false;
+        }
+      }
     }
   }
 }
@@ -1219,15 +1641,9 @@ function oauthProxyURLValue() {
 
 // oauthStartOptions builds the start request; the proxy carries the whole login
 // and is saved on the channel it creates.
-function oauthStartOptions(provider, { proxyURL = '', systemID = '' } = {}) {
+function oauthStartOptions(provider, { proxyURL = '', site = 'zai' } = {}) {
   const body = { proxy_url: String(proxyURL || '').trim() };
-  if (provider === 'zed') {
-    body.system_id = String(systemID || '').trim();
-    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    if (body.system_id && (!uuidPattern.test(body.system_id) || /^0{8}-0{4}-0{4}-0{4}-0{12}$/i.test(body.system_id))) {
-      throw new Error(window.t('channels.zed.systemIDInvalid'));
-    }
-  }
+  if (provider === 'zai') body.site = site;
   return {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1265,6 +1681,23 @@ async function stopActiveXAIImport(options = {}) {
 }
 
 async function stopActiveOAuth(options = {}) {
+  if (activeAccioImportFlow) {
+    activeAccioImportFlow.controller.abort();
+    activeAccioImportFlow.button.disabled = false;
+    activeAccioImportFlow.button.removeAttribute?.('aria-busy');
+    activeAccioImportFlow = null;
+  }
+  clearAccioSecrets();
+  if (activeQoderImportFlow) {
+    activeQoderImportFlow.controller.abort();
+    activeQoderImportFlow.button.disabled = false;
+    activeQoderImportFlow = null;
+  }
+  clearQoderSecrets();
+  for (const id of ['qoderOAuthRegion', 'qoderOAuthMethod']) {
+    const field = document.getElementById(id);
+    if (field) field.disabled = false;
+  }
   const fileFlow = activeCodeBuddyFileFlow;
   if (fileFlow) {
     activeCodeBuddyFileFlow = null;
@@ -1298,6 +1731,10 @@ async function stopActiveOAuth(options = {}) {
     stopActiveZAIKeyImport(),
     stopActiveCursorImport()
   ]);
+  for (const id of ['accioCredentialFile', 'accioOAuthRegion', 'accioOAuthMethod']) {
+    const field = document.getElementById(id);
+    if (field) field.disabled = false;
+  }
   if (options.closeDialog !== false) {
     closeOAuthLoginDialogElement();
     setCodexAuthStatus('');
@@ -1333,6 +1770,9 @@ function stopActiveZAIKeyImport() {
   clearZAICodingPlanKey(flow?.input);
   const method = document.getElementById('zaiOAuthMethod');
   if (method) method.disabled = false;
+  // 浏览器授权仍存在时，取消 Key 导入不能解锁该授权的站点。
+  const site = document.getElementById('zaiOAuthSite');
+  if (site && activeCodexOAuthFlow?.provider !== 'zai') site.disabled = false;
 }
 
 function stopActiveCodexPersonalAccessToken() {
@@ -1352,6 +1792,10 @@ function stopActiveCodexPersonalAccessToken() {
 }
 
 async function stopActiveCodexOAuth(options = {}) {
+  if (activeCodexOAuthFlow?.provider === 'zai') return stopZAIOAuth(activeCodexOAuthFlow, options, {
+    getActive: () => activeCodexOAuthFlow, setActive: flow => { activeCodexOAuthFlow = flow; },
+    cancelOAuth, setCodexOAuthDialogStatus, closeOAuthLoginDialogElement, setCodexAuthStatus
+  });
   const closeDialog = options.closeDialog !== false;
   if (codexOAuthStopPromise) return codexOAuthStopPromise;
 
@@ -1404,12 +1848,13 @@ async function closeOAuthLoginDialog() {
 
 async function restartOAuth(provider, button) {
   const config = oauthProviderConfig(provider);
+  const site = activeCodexOAuthFlow?.site ?? document.getElementById('zaiOAuthSite')?.value ?? 'zai';
   try {
     if (button) button.disabled = true;
     await stopActiveOAuth({ closeDialog: false });
     setCodexOAuthDialogStatus(window.t(`${config.i18n}.oauthRestarting`));
     const authorizeButton = document.getElementById('oauthAuthorizeButton');
-    const completion = startOAuth(config.provider, authorizeButton);
+    const completion = startOAuth(config.provider, authorizeButton, site);
     const newFlow = activeCodexOAuthFlow;
     if (newFlow?.ready) await newFlow.ready;
     void completion;
@@ -1673,18 +2118,14 @@ async function readXAICredentialImportStream(response, onEvent, recovery) {
   };
 }
 
+/**
+ * @brief 复用渠道认证选项名称生成凭证清理的提供商文案。
+ * @param authType 渠道认证类型。
+ * @return 返回公共选项标签；未登记类型返回原类型文本。
+ */
 function oauthCredentialCleanupProviderLabel(authType) {
-  return ({
-    codex_oauth: 'Codex',
-    antigravity_oauth: 'Antigravity',
-    xai_oauth: 'xAI',
-    anthropic_oauth: 'Anthropic',
-    zai_oauth: 'Z.ai',
-    cursor_oauth: 'Cursor',
-    zed_oauth: 'Zed',
-    codebuddy_oauth: 'CodeBuddy',
-    vertex_oauth: 'Vertex'
-  })[authType] || authType;
+  // 与筛选及编辑器共用名称，未知类型仍保留原值。
+  return getChannelAuthTypeOptions().find(option => option.value === authType)?.label || authType;
 }
 
 function openOAuthCredentialCleanupDialog(trigger = null) {
@@ -2086,6 +2527,10 @@ async function cancelOAuthCredentialCleanup(
 
 function oauthCredentialRefreshTarget(authType) {
   switch (authType) {
+    case 'accio_oauth':
+      return { resource: 'accio-credential', label: 'Accio', i18n: 'channels.accio', keyNote: 'Accio OAuth AT' };
+    case 'qoder_oauth':
+      return { resource: 'qoder-credential', label: 'Qoder', i18n: 'channels.qoder', keyNote: 'Qoder OAuth AT' };
     case 'codebuddy_oauth':
       return { resource: 'codebuddy-credential', label: 'CodeBuddy', i18n: 'channels.codebuddy', keyNote: 'CodeBuddy OAuth AT' };
     case 'antigravity_oauth':
@@ -2094,8 +2539,6 @@ function oauthCredentialRefreshTarget(authType) {
       return { resource: 'anthropic-credential', label: 'Anthropic', i18n: 'channels.anthropic', keyNote: 'Anthropic OAuth AT' };
     case 'cursor_oauth':
       return { resource: 'cursor-credential', label: 'Cursor', i18n: 'channels.cursor', keyNote: 'Cursor OAuth AT' };
-    case 'zed_oauth':
-      return { resource: 'zed-credential', label: 'Zed', i18n: 'channels.zed', keyNote: 'Zed LLM JWT' };
     case 'xai_oauth':
       return { resource: 'xai-credential', label: 'xAI', i18n: 'channels.xai', keyNote: 'xAI OAuth AT' };
     case 'zai_oauth':
@@ -2190,13 +2633,19 @@ function hasAnthropicResetCredits(state) {
     Number(credit?.resets_left) > 0 && (!credit.expires_at || Date.parse(credit.expires_at) > Date.now()));
 }
 
+/**
+ * @brief 确认消耗持有的 Claude 重置券，兑换资格由上游判断。
+ * @param channelID 渠道 ID。
+ * @param fetcher 管理 API 请求函数。
+ * @param options 兑换后的刷新选项。
+ * @return 未确认、操作进行中或没有有效券时为 null，否则返回兑换结果；请求失败抛出错误。
+ */
 async function confirmAnthropicQuotaReset(channelID, fetcher = fetchDataWithAuth, options = {}) {
   const state = getAnthropicResetCreditsState(channelID);
   if (state?.reset_status === 'loading' || state?.status === 'loading') return null;
   if (!hasAnthropicResetCredits(state)) return null;
-  const credit = state.data.credits.find(item => item.redeemable) ||
-    state.data.credits.find(item => Number(item?.resets_left) > 0 &&
-      (!item.expires_at || Date.parse(item.expires_at) > Date.now()));
+  const credit = state.data.credits.find(item => Number(item?.resets_left) > 0 &&
+    (!item.expires_at || Date.parse(item.expires_at) > Date.now()));
   const message = window.t('channels.oauth.anthropicResetConfirm', {
     windows: anthropicResetWindowLabels(credit?.clears) || '—',
     count: Math.max(0, state.data.credits.reduce((sum, item) => sum + Math.max(0, Number(item.resets_left) || 0), 0) - 1)
@@ -2305,8 +2754,24 @@ function resetActiveChannelUsageAutoRefreshState() {
   activeChannelUsageAutoRefreshPendingIDs.clear();
 }
 
-// Every list load refreshes the displayed channels again; only an in-flight
-// request for the same channel is skipped.
+/**
+ * @brief 判断渠道是否正在执行会改变额度的签到或重置操作。
+ * @param channelID 要检查的渠道 ID。
+ * @return 签到或重置进行中返回 true，否则返回 false。
+ * @details 普通额度查询应避让变更操作，防止旧余额覆盖操作结果。
+ */
+function isOAuthUsageMutationPending(channelID) {
+  return anthropicResetCreditsByChannelID.get(channelID)?.reset_status === 'loading' ||
+    oauthUsageStateByChannelID.get(channelID)?.checkin_status === 'loading';
+}
+
+/**
+ * @brief 为当前列表的活跃渠道发起可避让变更操作的自动额度刷新。
+ * @param channelIDs 当前列表候选渠道 ID，内部去重并过滤无效值。
+ * @param fetcher 返回原始 HTTP Response 的认证请求函数，默认 fetchWithAuth。
+ * @return Promise：成功返回批量统计；只读、无可刷新渠道或失败时返回 null。
+ * @note 读取 SSE 并更新额度缓存；排除已有请求及变更中的渠道，代次校验阻止旧响应覆盖新状态。
+ */
 async function maybeAutoRefreshActiveChannelUsage(channelIDs, fetcher = fetchWithAuth) {
   const readOnly = typeof isTokenChannelsReadOnly === 'function' && isTokenChannelsReadOnly();
   if (readOnly) return null;
@@ -2314,7 +2779,7 @@ async function maybeAutoRefreshActiveChannelUsage(channelIDs, fetcher = fetchWit
     .map(Number)
     .filter(channelID => Number.isInteger(channelID) && channelID > 0)))
     .filter(channelID => !activeChannelUsageAutoRefreshPendingIDs.has(channelID) &&
-      anthropicResetCreditsByChannelID.get(channelID)?.reset_status !== 'loading');
+      !isOAuthUsageMutationPending(channelID));
   if (pendingIDs.length === 0) return null;
   for (const channelID of pendingIDs) activeChannelUsageAutoRefreshPendingIDs.add(channelID);
   const oauthOperationFloor = oauthUsageOperationSequence;
@@ -2372,12 +2837,22 @@ async function maybeAutoRefreshActiveChannelUsage(channelIDs, fetcher = fetchWit
   }
 }
 
+/**
+ * @brief 刷新单个渠道额度并按操作代次保护最新状态。
+ * @param channelID 有效的持久化渠道 ID。
+ * @param fetcher 返回已解包业务数据的认证请求函数。
+ * @param options 刷新选项对象，默认空对象。
+ * @param options.reload 是否刷新渠道列表；false 时仅更新额度显示。
+ * @return Promise：返回额度快照；变更操作进行中返回现有快照或 null。
+ * @throw Error 渠道 ID 无效、接口或响应格式错误，以及后续列表重载失败时。
+ * @note 可能更新额度缓存并重新加载列表。
+ */
 async function refreshOAuthUsage(channelID, fetcher = fetchDataWithAuth, options = {}) {
   const numericID = Number(channelID);
   if (!Number.isInteger(numericID) || numericID <= 0) {
     throw new Error('A saved OAuth channel is required');
   }
-  if (anthropicResetCreditsByChannelID.get(numericID)?.reset_status === 'loading') {
+  if (isOAuthUsageMutationPending(numericID)) {
     return getOAuthUsageState(numericID)?.data || null;
   }
   const operationID = ++oauthUsageOperationSequence;
@@ -2410,13 +2885,42 @@ async function refreshOAuthUsage(channelID, fetcher = fetchDataWithAuth, options
   }
 }
 
+/**
+ * @brief 通过公共签到流程领取国内 CodeBuddy 每日积分。
+ * @param channelID 有效的渠道 ID。
+ * @param fetcher 返回已解包业务结果的认证请求函数。
+ * @param options 签到后列表刷新选项。
+ * @return Promise：返回成功签到结果，必须包含有效额度快照。
+ * @throw Error 渠道、接口、签到状态、额度结果无效或后续重载失败时。
+ * @note 更新签到状态与额度，并按选项重载列表。
+ */
 async function checkInCodeBuddy(channelID, fetcher = fetchDataWithAuth, options = {}) {
+  return checkInOAuthChannel(channelID, { provider: 'codebuddy', label: 'CodeBuddy' }, fetcher, options);
+}
+
+/**
+ * @brief 统一处理提供商签到、并发结果保护与余额结果应用。
+ * @param channelID 有效的渠道 ID。
+ * @param provider 解构配置中的接口提供商标识。
+ * @param label 解构配置中的展示名称，用于响应校验错误。
+ * @param usageOptional 解构配置中的额度可缺省标志；默认 false。
+ * @param notice 解构配置中的成功提示生成函数，可缺省。
+ * @param fetcher 返回已解包签到业务结果的认证请求函数。
+ * @param options 签到后的刷新选项对象。
+ * @param options.reload false 时只重绘额度，不重载整个渠道列表。
+ * @return Promise：返回提供商签到响应；迟到响应仍可返回，但不覆盖更新代次的页面状态。
+ * @throw Error 渠道 ID、请求、签到状态或必需额度无效，以及后续列表刷新失败时。
+ * @note 标记签到进行中以供余额刷新避让，并按操作代次保护缓存；允许 Loomy 余额刷新失败时保留每日签到成功。
+ */
+async function checkInOAuthChannel(channelID, { provider, label, usageOptional = false, notice }, fetcher, options = {}) {
+  const i18n = `channels.${provider}`;
   const numericID = Number(channelID);
   if (!Number.isInteger(numericID) || numericID <= 0) {
-    throw new Error('A saved CodeBuddy channel is required');
+    throw new Error(`A saved ${label} channel is required`);
   }
   const channelList = typeof channels !== 'undefined' && Array.isArray(channels) ? channels : [];
-  const persistedUsage = channelList.find(channel => Number(channel?.id) === numericID)?.oauth_usage;
+  const channel = channelList.find(item => Number(item?.id) === numericID);
+  const persistedUsage = channel?.oauth_usage;
   const previous = oauthUsageStateByChannelID.get(numericID) ||
     (persistedUsage ? { status: 'ready', data: persistedUsage } : null);
   const operationID = ++oauthUsageOperationSequence;
@@ -2426,37 +2930,54 @@ async function checkInCodeBuddy(channelID, fetcher = fetchDataWithAuth, options 
     ...(previous || {}),
     status: previous?.data ? 'ready' : 'idle',
     checkin_status: 'loading',
-    checkin_error: ''
+    checkin_error: '',
+    ...(notice ? { checkin_notice: '' } : {})
   });
   rerenderOAuthUsage();
   try {
-    const result = await fetcher(`/admin/channels/${numericID}/codebuddy-checkin`, { method: 'POST' });
+    const result = await fetcher(`/admin/channels/${numericID}/${provider}-checkin`, { method: 'POST' });
     if (!result || !['success', 'already_checked'].includes(result.status) ||
-        !result.usage || !Array.isArray(result.usage.windows)) {
-      throw new Error(window.t('channels.codebuddy.checkinInvalid'));
+        (!usageOptional && (!result.usage || !Array.isArray(result.usage.windows)))) {
+      throw new Error((usageOptional && result?.warnings?.join('; ')) || window.t(`${i18n}.checkinInvalid`));
     }
     if (oauthUsageOperationByChannelID.get(numericID) !== operationID) return result;
     oauthUsageOperationByChannelID.delete(numericID);
+    // 列表加载失败后再刷新余额，也不能丢掉已经确认的当日签到状态。
+    if (provider === 'loomy' && result.day) {
+      // 等待期间筛选或自动刷新可能替换列表，必须更新当前渠道对象。
+      const currentChannel = (typeof channels !== 'undefined' && Array.isArray(channels) ? channels : [])
+        .find(item => Number(item?.id) === numericID && item.auth_type === 'loomy_session');
+      if (currentChannel && result.day > (currentChannel.loomy_last_checkin_day || '')) {
+        currentChannel.loomy_last_checkin_day = result.day;
+      }
+    }
+    // 附属余额查询失败不能抹掉已完成的签到或已有余额。
+    const usage = result.usage || previous?.data;
     oauthUsageStateByChannelID.set(numericID, {
-      status: 'ready',
-      data: result.usage,
+      status: usage ? 'ready' : 'idle',
+      data: usage,
       checkin_status: 'ready',
-      checkin_result: result.status
+      checkin_result: result.status,
+      // 余额缺省或随后的列表读取失败时，仍保留这次确认的签到日期。
+      ...(result.day ? { checkin_day: result.day } : {}),
+      ...(notice ? { checkin_notice: notice(result) } : {})
     });
+    // 先显示已完成的签到，列表刷新失败时也不能留下加载中的按钮。
+    rerenderOAuthUsage();
     if (options.reload !== false && typeof loadChannels === 'function') {
       await loadChannels({ refreshUsage: false });
-    } else {
-      rerenderOAuthUsage();
     }
     return result;
   } catch (error) {
-    const rawMessage = error?.message || window.t('channels.codebuddy.checkinFailed');
+    const rawMessage = error?.message || window.t(`${i18n}.checkinFailed`);
     // The API error is intentionally detailed for logs, but the channel row
     // should show only CodeBuddy's actionable upstream message.
-    const message = String(rawMessage).match(/\):\s*(.+)$/)?.[1]?.trim() || rawMessage;
+    const message = provider === 'codebuddy'
+      ? String(rawMessage).match(/\):\s*(.+)$/)?.[1]?.trim() || rawMessage
+      : rawMessage;
     if (oauthUsageOperationByChannelID.get(numericID) === operationID) {
       oauthUsageOperationByChannelID.delete(numericID);
-      oauthUsageStateByChannelID.set(numericID, previous?.data ? {
+      const state = previous?.data ? {
         ...previous,
         status: 'ready',
         checkin_status: 'error',
@@ -2466,7 +2987,8 @@ async function checkInCodeBuddy(channelID, fetcher = fetchDataWithAuth, options 
         error: message,
         checkin_status: 'error',
         checkin_error: message
-      });
+      };
+      oauthUsageStateByChannelID.set(numericID, { ...state, ...(notice ? { checkin_notice: '' } : {}) });
       rerenderOAuthUsage();
     }
     throw error;
@@ -2537,11 +3059,21 @@ async function resetCodexQuota(channelID, fetcher = fetchDataWithAuth, options =
   }
 }
 
+/**
+ * @brief 批量刷新允许执行的渠道额度并核对 SSE 完成结果。
+ * @param channelIDs 候选渠道 ID 集合，内部过滤无效、重复及变更中渠道。
+ * @param fetcher 返回原始 HTTP Response 的认证请求函数。
+ * @param options 批量刷新选项。
+ * @param options.reload 是否在结束后重新加载渠道列表。
+ * @return Promise：返回 total、succeeded、failed 统计；无可执行渠道时各项为零。
+ * @throw Error 请求、SSE、完成结果或额度格式无效，以及重载失败时。
+ * @note 消费 SSE 并按渠道操作代次更新缓存。
+ */
 async function refreshOAuthUsageBatch(channelIDs, fetcher = fetchWithAuth, options = {}) {
   const ids = Array.from(new Set((channelIDs || [])
     .map(id => Number(id))
     .filter(id => Number.isInteger(id) && id > 0 &&
-      anthropicResetCreditsByChannelID.get(id)?.reset_status !== 'loading')));
+      !isOAuthUsageMutationPending(id))));
   const summary = { total: ids.length, succeeded: 0, failed: 0 };
   if (ids.length === 0) return summary;
 
@@ -2612,6 +3144,12 @@ async function refreshOAuthUsageBatch(channelIDs, fetcher = fetchWithAuth, optio
   }
 }
 
+/**
+ * @brief 刷新当前选中且支持额度查询的渠道，并统一反馈统计。
+ * @param fetcher 返回原始 HTTP Response 的认证请求函数。
+ * @return Promise：成功或所选渠道均不支持时返回含 skipped 的统计；没有选择或捕获执行错误时返回 null。
+ * @note 修改批量操作状态并显示成功或错误提示，内部捕获请求失败。
+ */
 async function batchRefreshSelectedOAuthUsage(fetcher = fetchWithAuth) {
   const selectedIDs = typeof getSelectedChannelIDs === 'function' ? getSelectedChannelIDs() : [];
   if (selectedIDs.length === 0) {
@@ -2622,10 +3160,7 @@ async function batchRefreshSelectedOAuthUsage(fetcher = fetchWithAuth) {
   const channelList = typeof channels !== 'undefined' && Array.isArray(channels) ? channels : [];
   const eligibleIDs = selectedIDs.filter(id => {
     const channel = channelList.find(item => Number(item.id) === id);
-    if (typeof channelShowsOAuthUsage === 'function') {
-      return channelShowsOAuthUsage(channel);
-    }
-    return channel && ['codex_oauth', 'antigravity_oauth', 'xai_oauth', 'anthropic_oauth', 'zai_oauth', 'cursor_oauth', 'zed_oauth', 'codebuddy_oauth'].includes(channel.auth_type);
+    return channelShowsOAuthUsage(channel);
   });
   const skipped = selectedIDs.length - eligibleIDs.length;
   if (eligibleIDs.length === 0) {
@@ -2698,10 +3233,13 @@ function setupOAuthActions() {
   const codexPersonalAccessToken = document.getElementById('codexPersonalAccessToken');
   const xaiMethod = document.getElementById('xaiOAuthMethod');
   const xaiCredentialValues = document.getElementById('xaiCredentialValues');
+  setupQoderOAuthActions();
   const codebuddyMethod = document.getElementById('codebuddyOAuthMethod');
   const codebuddyEditionSelect = document.getElementById('codebuddyOAuthEdition');
   const codebuddyFile = document.getElementById('codebuddyCredentialFile');
   const codebuddyContent = document.getElementById('codebuddyCredentialContent');
+  const accioFile = document.getElementById('accioCredentialFile');
+  const accioContent = document.getElementById('accioCredentialContent');
   const zaiMethod = document.getElementById('zaiOAuthMethod');
   const zaiCodingPlanKey = document.getElementById('zaiCodingPlanKey');
   const cursorUserAPIKey = document.getElementById('cursorUserAPIKey');
@@ -2744,7 +3282,19 @@ function setupOAuthActions() {
     addMenu.dataset.oauthBound = '1';
   }
   if (providerSelect && typeof providerSelect.addEventListener === 'function' && !providerSelect.dataset?.oauthBound) {
-    providerSelect.addEventListener('change', syncOAuthProviderFields);
+    providerSelect.addEventListener('change', async () => {
+      if (activeCodexOAuthFlow?.provider === 'accio' || activeAccioImportFlow) {
+        try {
+          await stopActiveOAuth({ closeDialog: false });
+          clearAccioOAuthSession();
+          providerSelect.disabled = false;
+        } catch (error) {
+          setCodexOAuthDialogStatus(error?.message || window.t('channels.accio.oauthCancelFailed'), 'error');
+          return;
+        }
+      }
+      syncOAuthProviderFields();
+    });
     if (providerSelect.dataset) providerSelect.dataset.oauthBound = '1';
   }
   if (xaiMethod && !xaiMethod.dataset.bound) {
@@ -2773,6 +3323,36 @@ function setupOAuthActions() {
     });
     codebuddyFile.dataset.bound = '1';
   }
+  if (accioFile && accioContent && !accioFile.dataset.bound) {
+    accioFile.addEventListener('change', async () => {
+      try {
+        await loadCredentialFile(accioFile, accioContent, 'channels.accio.contentRequired');
+      } catch (error) {
+        setCodexOAuthDialogStatus(error?.message || window.t('channels.accio.invalidJSON'), 'error');
+      }
+    });
+    accioFile.dataset.bound = '1';
+  }
+  for (const id of ['accioOAuthMethod', 'accioOAuthRegion']) {
+    const field = document.getElementById(id);
+    if (!field || field.dataset.bound) continue;
+    field.addEventListener('change', async () => {
+      try {
+        if (activeCodexOAuthFlow?.provider === 'accio' || activeAccioImportFlow) {
+          await stopActiveOAuth({ closeDialog: false });
+        }
+        clearAccioSecrets();
+        clearAccioOAuthSession();
+        if (providerSelect) providerSelect.disabled = false;
+        setCodexAuthStatus('');
+        setCodexOAuthDialogStatus('');
+        syncOAuthProviderFields();
+      } catch (error) {
+        setCodexOAuthDialogStatus(error?.message || window.t('channels.accio.oauthCancelFailed'), 'error');
+      }
+    });
+    field.dataset.bound = '1';
+  }
   if (vertexFile && vertexContent && !vertexFile.dataset.bound) {
     vertexFile.addEventListener('change', async () => {
       try {
@@ -2791,12 +3371,16 @@ function setupOAuthActions() {
     loginForm.addEventListener('submit', async event => {
       event.preventDefault();
       if (activeCodexOAuthFlow || activeCodexPersonalAccessTokenFlow || activeXAIImportFlow ||
-        activeZAIKeyFlow || activeCursorImportFlow || activeCodeBuddyFileFlow || activeVertexImportFlow) return;
+        activeZAIKeyFlow || activeCursorImportFlow || activeCodeBuddyFileFlow || activeVertexImportFlow || activeQoderImportFlow || activeAccioImportFlow) return;
       providerSelect.disabled = true;
       const codebuddyProvider = providerSelect.value === 'codebuddy' || providerSelect.value === 'codebuddy-international';
       const codebuddyEditionValue = providerSelect.value === 'codebuddy-international'
         ? 'international' : codeBuddyEdition();
-      if (codebuddyProvider && codebuddyMethod?.value === 'file') {
+      if (providerSelect.value === 'accio' && document.getElementById('accioOAuthMethod')?.value === 'json') {
+        await importAccioFromDialog(authorizeButton);
+      } else if (providerSelect.value === 'qoder' && document.getElementById('qoderOAuthMethod')?.value !== 'oauth') {
+        await importQoderFromDialog(authorizeButton);
+      } else if (codebuddyProvider && codebuddyMethod?.value === 'file') {
         const flow = { controller: new AbortController(), button: authorizeButton };
         activeCodeBuddyFileFlow = flow;
         codebuddyMethod.disabled = true;
@@ -2958,14 +3542,16 @@ function setupOAuthActions() {
         }
       } else if (providerSelect.value === 'zai' && zaiMethod?.value === 'api_key') {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const flow = { button: authorizeButton, input: zaiCodingPlanKey, cancelling: false, controller };
+        const siteSelect = document.getElementById('zaiOAuthSite');
+        const flow = { button: authorizeButton, input: zaiCodingPlanKey, site: siteSelect?.value || 'zai', cancelling: false, controller };
         activeZAIKeyFlow = flow;
+        if (siteSelect) siteSelect.disabled = true;
         zaiMethod.disabled = true;
         authorizeButton.disabled = true;
         authorizeButton.setAttribute?.('aria-busy', 'true');
         try {
           setCodexOAuthDialogStatus(window.t('channels.zai.apiKeyValidating'));
-          const result = await submitZAICodingPlanKey(zaiCodingPlanKey, fetchDataWithAuth, controller?.signal, oauthProxyURLValue());
+          const result = await submitZAICodingPlanKey(zaiCodingPlanKey, fetchDataWithAuth, controller?.signal, oauthProxyURLValue(), flow.site);
           if (flow.cancelling || activeZAIKeyFlow !== flow) return;
           closeOAuthLoginDialogElement();
           const message = window.t('channels.zai.apiKeyComplete', { channel: result?.channel_name || '' });
@@ -2980,10 +3566,13 @@ function setupOAuthActions() {
           setCodexOAuthDialogStatus(message, 'error');
           if (window.showError) window.showError(message);
         } finally {
-          if (activeZAIKeyFlow === flow) activeZAIKeyFlow = null;
-          zaiMethod.disabled = false;
-          authorizeButton.disabled = false;
-          authorizeButton.removeAttribute?.('aria-busy');
+          if (activeZAIKeyFlow === flow) {
+            activeZAIKeyFlow = null;
+            zaiMethod.disabled = false;
+            if (siteSelect) siteSelect.disabled = false;
+            authorizeButton.disabled = false;
+            authorizeButton.removeAttribute?.('aria-busy');
+          }
         }
       } else {
         await startOAuth(selectedOAuthProvider(providerSelect.value), authorizeButton);
@@ -3339,6 +3928,11 @@ function setupOAuthActions() {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    submitAccioCredential,
+    submitQoderCredential,
+    checkInQoder,
+    loadQoderUMIDStatus,
+    installQoderUMID,
     loadCredentialFile,
     submitVertexCredential,
     submitCodeBuddyCredentialFile,

@@ -1,7 +1,6 @@
 package codebuddyauth
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,31 +59,54 @@ func TestFetchModelsLiveCatalog(t *testing.T) {
 	}
 }
 
-func TestInternationalFetchModelsUsesWorkBuddyFingerprint(t *testing.T) {
+func TestInternationalCredentialRequestsUseCodeBuddy(t *testing.T) {
 	t.Parallel()
-	client := &http.Client{Transport: codeBuddyRoundTripper(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "www.workbuddy.ai" {
-			return nil, fmt.Errorf("request host=%q, want www.workbuddy.ai", r.URL.Host)
-		}
-		if r.Header.Get("Origin") != WorkBuddyBaseURL || r.Header.Get("Referer") != WorkBuddyBaseURL+"/" {
-			return nil, fmt.Errorf("origin=%q referer=%q, want WorkBuddy", r.Header.Get("Origin"), r.Header.Get("Referer"))
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"agents":[{"name":"cli","models":["work-model"]}],"models":[{"id":"work-model"}]}}`)),
-		}, nil
-	})}
-	service := NewService(client)
-	names, err := service.FetchModels(context.Background(), &Credential{
-		AccessToken: "opaque-access",
-		BaseURL:     InternationalBaseURL,
-	})
-	if err != nil {
-		t.Fatalf("FetchModels: %v", err)
-	}
-	if strings.Join(names, ",") != "work-model" {
-		t.Fatalf("models=%v, want work-model", names)
+	for _, baseURL := range []string{InternationalBaseURL, WorkBuddyBaseURL} {
+		t.Run(baseURL, func(t *testing.T) {
+			client := &http.Client{Transport: codeBuddyRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "www.codebuddy.ai" || r.Header.Get("Origin") != InternationalBaseURL || r.Header.Get("Referer") != InternationalBaseURL+"/" {
+					t.Errorf("inconsistent international endpoint: URL=%s Origin=%q Referer=%q", r.URL, r.Header.Get("Origin"), r.Header.Get("Referer"))
+				}
+				var body string
+				switch r.URL.Path {
+				case "/v3/config":
+					if r.Method != http.MethodGet {
+						t.Errorf("catalog method=%s", r.Method)
+					}
+					body = `{"code":0,"data":{"agents":[{"name":"cli","models":["intl-model"]}],"models":[{"id":"intl-model"}]}}`
+				case "/v2/plugin/auth/token/refresh":
+					if r.Method != http.MethodPost || r.Header.Get("X-Refresh-Token") != "refresh" {
+						t.Error("invalid refresh request")
+					}
+					body = `{"code":0,"data":{"accessToken":"new-access","expiresIn":3600}}`
+				case "/v2/billing/meter/get-user-resource":
+					if r.Method != http.MethodPost {
+						t.Errorf("billing method=%s", r.Method)
+					}
+					body = `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacityRemain":42}]}}}}`
+				default:
+					t.Fatalf("unexpected request %s", r.URL)
+				}
+				if r.URL.Path != "/v2/plugin/auth/token/refresh" && (r.Header.Get("Authorization") != "Bearer opaque-access" || r.Header.Get("X-Refresh-Token") != "") {
+					t.Error("invalid credential headers")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			service := NewService(client)
+			credential := &Credential{AccessToken: "opaque-access", RefreshToken: "refresh", BaseURL: baseURL}
+			names, err := service.FetchModels(context.Background(), credential)
+			if err != nil || strings.Join(names, ",") != "intl-model" {
+				t.Fatalf("FetchModels=%v err=%v", names, err)
+			}
+			refreshed, err := service.Refresh(context.Background(), credential)
+			if err != nil || refreshed.AccessToken != "new-access" {
+				t.Fatalf("Refresh err=%v", err)
+			}
+			usage, err := service.UserResource(context.Background(), credential)
+			if err != nil || usage.Remain != 42 {
+				t.Fatalf("UserResource=%+v err=%v", usage, err)
+			}
+		})
 	}
 }
 
@@ -189,6 +212,107 @@ func TestPersonalUserResourceTotals(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证个人余额以完整分页为准，并区分合法空结果与无效响应。
+ * @param t 测试上下文。
+ */
+func TestPersonalUserResourcePagination(t *testing.T) {
+	t.Parallel()
+	const packageRow = `{"CapacitySize":10,"CapacityRemain":4}`
+	const lastRow = `{"CycleCapacitySize":3,"CycleCapacityRemain":2.5,"CapacityRemain":9}`
+	fullPage := strings.Repeat(packageRow+",", 99) + packageRow
+	pageData := func(rows string, count int) string {
+		return fmt.Sprintf(`{"Accounts":[%s],"TotalCount":%d}`, rows, count)
+	}
+	fullPageWithoutTotal := `{"Accounts":[` + fullPage + `]}`
+	for _, tc := range []struct {
+		name        string
+		pages       []string
+		wantRemain  float64
+		wantTotal   float64
+		wantNoTotal bool
+		wantError   bool
+	}{
+		{name: "empty accounts", pages: []string{pageData("", 0)}},
+		{name: "empty accounts without total", pages: []string{`{"Accounts":[]}`}},
+		{name: "multiple pages", pages: []string{pageData(fullPage, 101), pageData(lastRow, 101)}, wantRemain: 402.5, wantTotal: 1003},
+		{name: "exact page size", pages: []string{pageData(fullPage, 100)}, wantRemain: 400, wantTotal: 1000},
+		{name: "no total", pages: []string{fullPageWithoutTotal, `{"Accounts":[` + lastRow + `]}`}, wantRemain: 402.5, wantTotal: 1003},
+		{name: "known total beyond probe threshold", pages: append(slices.Repeat([]string{pageData(fullPage, 2001)}, 20), pageData(lastRow, 2001)), wantRemain: 8002.5, wantTotal: 20003},
+		{name: "empty probe page without total", pages: append(slices.Repeat([]string{fullPageWithoutTotal}, 20), `{"Accounts":[]}`), wantRemain: 8000, wantTotal: 20000},
+		{name: "full probe page without total", pages: slices.Repeat([]string{fullPageWithoutTotal}, 21), wantError: true},
+		{name: "missing accounts", pages: []string{`{"TotalCount":0}`}, wantError: true},
+		{name: "null accounts", pages: []string{`{"Accounts":null,"TotalCount":0}`}, wantError: true},
+		{name: "invalid accounts", pages: []string{`{"Accounts":{}}`}, wantError: true},
+		{name: "empty account", pages: []string{pageData(`{}`, 1)}, wantError: true},
+		{name: "null account", pages: []string{pageData(`null`, 1)}, wantError: true},
+		{name: "missing package balance", pages: []string{pageData(`{"CapacitySize":10}`, 1)}, wantError: true},
+		{name: "missing cycle balance", pages: []string{pageData(`{"CycleCapacitySize":10,"CapacityRemain":3}`, 1)}, wantError: true},
+		{name: "missing cycle balance with inferred total", pages: []string{pageData(`{"CycleCapacityUsed":10,"CapacityRemain":3}`, 1)}, wantError: true},
+		{name: "missing balance on later page", pages: []string{pageData(fullPage, 101), pageData(`{"CapacitySize":10}`, 101)}, wantError: true},
+		{name: "zero package balance", pages: []string{pageData(`{"CapacityRemain":0,"CapacitySize":10}`, 1)}, wantTotal: 10},
+		{name: "zero cycle balance", pages: []string{pageData(`{"CycleCapacityRemain":0,"CycleCapacityUsed":10}`, 1)}, wantTotal: 10},
+		{name: "zero cycle balance without total", pages: []string{pageData(`{"CycleCapacityRemain":0}`, 1)}, wantNoTotal: true},
+		{name: "precise package balance", pages: []string{pageData(`{"CapacitySizePrecise":"10.25","CapacityRemainPrecise":"2.5"}`, 1)}, wantRemain: 2.5, wantTotal: 10.25},
+		{name: "precise cycle balance", pages: []string{pageData(`{"CycleCapacitySizePrecise":"10.25","CycleCapacityRemainPrecise":"2.5","CapacityRemain":9}`, 1)}, wantRemain: 2.5, wantTotal: 10.25},
+		{name: "precise numeric balance", pages: []string{pageData(`{"CycleCapacityRemainPrecise":2.5,"CycleCapacityUsedPrecise":7.75}`, 1)}, wantRemain: 2.5, wantTotal: 10.25},
+		{name: "optional precise fields do not replace ordinary values", pages: []string{pageData(`{"CycleCapacitySize":8,"CycleCapacityRemain":0,"CycleCapacitySizePrecise":"","CycleCapacityRemainPrecise":7.5}`, 1)}, wantTotal: 8},
+		{name: "invalid precise balance alone", pages: []string{pageData(`{"CapacityRemainPrecise":"unknown"}`, 1)}, wantError: true},
+		{name: "invalid total", pages: []string{pageData("", -1)}, wantError: true},
+		{name: "too many accounts", pages: []string{pageData(fullPage+","+lastRow, 101)}, wantError: true},
+		{name: "total smaller than received", pages: []string{pageData(packageRow, 0)}, wantError: true},
+		{name: "short first page", pages: []string{pageData(packageRow, 2)}, wantError: true},
+		{name: "short later page without total", pages: []string{pageData(fullPage, 102), `{"Accounts":[` + lastRow + `]}`}, wantError: true},
+		{name: "total changed between pages", pages: []string{pageData(fullPage, 102), pageData(lastRow, 101)}, wantError: true},
+		{name: "later page missing accounts", pages: []string{pageData(fullPage, 101), `{}`}, wantError: true},
+		{name: "later request failed", pages: []string{pageData(fullPage, 101), ""}, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			client := &http.Client{Transport: codeBuddyRoundTripper(func(r *http.Request) (*http.Response, error) {
+				calls++
+				var req struct {
+					PageNumber int `json:"PageNumber"`
+					PageSize   int `json:"PageSize"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.PageNumber != calls || req.PageSize != 100 {
+					t.Fatalf("invalid page request: %+v, err=%v", req, err)
+				}
+				if calls > len(tc.pages) {
+					t.Fatalf("unexpected request for page %d", calls)
+				}
+				data := tc.pages[calls-1]
+				status, body := http.StatusOK, fmt.Sprintf(`{"code":0,"data":{"Response":{"Data":%s}}}`, data)
+				if data == "" {
+					status, body = http.StatusBadGateway, `{"code":10001}`
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			service := NewService(client)
+			usage, err := service.UserResource(t.Context(), &Credential{AccessToken: "access"})
+			if calls != len(tc.pages) {
+				t.Fatalf("requested %d pages, want %d", calls, len(tc.pages))
+			}
+			if tc.wantError {
+				if err == nil || usage != nil {
+					t.Fatalf("UserResource=%+v, err=%v, want error and no snapshot", usage, err)
+				}
+				return
+			}
+			if err != nil || usage.Remain != tc.wantRemain {
+				t.Fatalf("UserResource=%+v, err=%v, want remain=%g", usage, err, tc.wantRemain)
+			}
+			if tc.wantNoTotal {
+				if usage.Total != nil || usage.Used != nil {
+					t.Fatalf("UserResource=%+v, want no total or used credits", usage)
+				}
+			} else if usage.Total == nil || *usage.Total != tc.wantTotal || usage.Used == nil || *usage.Used != tc.wantTotal-tc.wantRemain {
+				t.Fatalf("UserResource=%+v, err=%v, want remain=%g total=%g", usage, err, tc.wantRemain, tc.wantTotal)
+			}
+		})
+	}
+}
+
 func TestEnterpriseUserResource(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -270,16 +394,16 @@ func TestInternationalOAuthUsesInternationalEndpoint(t *testing.T) {
 	var requests []string
 	client := &http.Client{Transport: codeBuddyRoundTripper(func(r *http.Request) (*http.Response, error) {
 		requests = append(requests, r.URL.String())
-		if r.URL.Host != "www.workbuddy.ai" {
-			t.Fatalf("request host=%q, want workbuddy host", r.URL.Host)
+		if r.URL.Host != "www.codebuddy.ai" {
+			t.Fatalf("request host=%q, want CodeBuddy host", r.URL.Host)
 		}
-		if r.Header.Get("Origin") != WorkBuddyBaseURL {
-			t.Fatalf("origin=%q, want %q", r.Header.Get("Origin"), WorkBuddyBaseURL)
+		if r.Header.Get("Origin") != InternationalBaseURL {
+			t.Fatalf("origin=%q, want %q", r.Header.Get("Origin"), InternationalBaseURL)
 		}
 		var body string
 		switch r.URL.Path {
 		case "/v2/plugin/auth/state":
-			body = `{"code":0,"data":{"state":"intl-state","authUrl":"https://www.workbuddy.ai/login"}}`
+			body = `{"code":0,"data":{"state":"intl-state","authUrl":"https://www.codebuddy.ai/login"}}`
 		case "/v2/plugin/auth/token":
 			body = `{"code":0,"data":{"accessToken":"intl-access","refreshToken":"intl-refresh","expiresIn":3600}}`
 		case "/v2/plugin/login/account":
@@ -293,7 +417,7 @@ func TestInternationalOAuthUsesInternationalEndpoint(t *testing.T) {
 	})}
 	service := NewService(client)
 	service.Now = func() time.Time { return time.Unix(1000, 0) }
-	login, err := service.StartAt(context.Background(), WorkBuddyBaseURL)
+	login, err := service.StartAt(context.Background(), InternationalBaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,15 +425,15 @@ func TestInternationalOAuthUsesInternationalEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if credential.BaseURL != WorkBuddyBaseURL || credential.UID != "intl-user" {
-		t.Fatalf("credential=%+v, want workbuddy endpoint and identity", credential)
+	if credential.BaseURL != InternationalBaseURL || credential.UID != "intl-user" {
+		t.Fatalf("credential=%+v, want CodeBuddy endpoint and identity", credential)
 	}
 	refreshed, err := service.Refresh(context.Background(), credential)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if refreshed.BaseURL != WorkBuddyBaseURL || refreshed.AccessToken != "intl-new-access" {
-		t.Fatalf("refreshed=%+v, want workbuddy endpoint", refreshed)
+	if refreshed.BaseURL != InternationalBaseURL || refreshed.AccessToken != "intl-new-access" {
+		t.Fatalf("refreshed=%+v, want CodeBuddy endpoint", refreshed)
 	}
 	if len(requests) != 4 {
 		t.Fatalf("requests=%v, want state/token/account/refresh", requests)
@@ -431,11 +555,11 @@ func TestLoginRefreshAndCredentialRoundTrip(t *testing.T) {
 	s := NewService(upstream.Client())
 	s.BaseURL = upstream.URL
 	s.Now = func() time.Time { return time.Unix(1000, 0) }
-	a, err := s.Start(context.Background())
+	a, err := s.StartAt(context.Background(), s.BaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.Start(context.Background())
+	b, err := s.StartAt(context.Background(), s.BaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,6 +585,9 @@ func TestLoginRefreshAndCredentialRoundTrip(t *testing.T) {
 		if fresh.AccessToken != "new-access" || fresh.RefreshToken != "rotated" || fresh.Domain != "team" || fresh.UID != "u1" {
 			t.Fatal("refresh lost fields")
 		}
+		if fresh.ExpiresAt != 8200 {
+			t.Fatalf("refreshed expiry = %d, want 8200", fresh.ExpiresAt)
+		}
 		raw, err := fresh.JSON()
 		if err != nil {
 			t.Fatal(err)
@@ -483,8 +610,14 @@ func TestCredentialImportAndFailureContracts(t *testing.T) {
 			t.Errorf("accepted invalid credential: %s", raw)
 		}
 	}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(401)
+	wantRetryAfter := time.Now().Add(5 * time.Minute).Truncate(time.Second)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Refresh-Token") == "retry-later" {
+			w.Header().Set("Retry-After", wantRetryAfter.UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = fmt.Fprint(w, `{"secret":"private-refresh-token"}`)
 	}))
 	defer upstream.Close()
@@ -495,21 +628,65 @@ func TestCredentialImportAndFailureContracts(t *testing.T) {
 	if !errors.As(err, &apiError) || apiError.StatusCode() != 401 || strings.Contains(err.Error(), "private") {
 		t.Fatalf("unsafe/incorrect error %v", err)
 	}
+	rateLimited := *c
+	rateLimited.RefreshToken = "retry-later"
+	_, err = s.Refresh(context.Background(), &rateLimited)
+	if !errors.As(err, &apiError) || apiError.StatusCode() != http.StatusServiceUnavailable || !apiError.RetryAfter().Equal(wantRetryAfter) {
+		t.Fatalf("refresh Retry-After = %v, want deadline %v", err, wantRetryAfter)
+	}
 	_, err = s.Refresh(context.Background(), &Credential{AccessToken: "a"})
 	if !errors.Is(err, ErrCannotRefresh) {
 		t.Fatalf("missing refresh: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = s.Start(ctx)
+	_, err = s.StartAt(ctx, s.BaseURL)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel: %v", err)
 	}
 }
 
+/**
+ * @brief Verify that WorkBuddy imports and saved credentials use Unix seconds for refresh and storage.
+ * @param t Test context.
+ */
+func TestWorkBuddyCredentialExpiry(t *testing.T) {
+	t.Parallel()
+	const expiresAt = 1_800_000_000
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"import seconds", `{"auth":{"accessToken":"a","expiresAt":1800000000}}`},
+		{"import milliseconds", `{"auth":{"accessToken":"a","expiresAt":1800000000123}}`},
+		{"saved milliseconds", `{"type":"codebuddy","access_token":"a","expires_at":1800000000123}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			credential, err := ParseCredential([]byte(tc.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if credential.ExpiresAt != expiresAt || !credential.NeedsRefresh(time.Unix(expiresAt-30, 0)) {
+				t.Fatalf("expiry = %d, want %d and refresh within lead time", credential.ExpiresAt, expiresAt)
+			}
+			stored, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var canonical Credential
+			if err := json.Unmarshal([]byte(stored), &canonical); err != nil {
+				t.Fatal(err)
+			}
+			if canonical.ExpiresAt != expiresAt {
+				t.Fatalf("stored expiry = %d, want %d", canonical.ExpiresAt, expiresAt)
+			}
+		})
+	}
+}
+
 func jwtWithIssuer(iss string) string {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
-	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"iss":%q}`, iss)))
+	payload := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil, `{"iss":%q}`, iss))
 	return header + "." + payload + ".sig"
 }
 
@@ -519,11 +696,11 @@ func TestChatHostFollowsJWTIssuer(t *testing.T) {
 		token, base, want string
 		intl              bool
 	}{
-		{jwtWithIssuer("https://www.workbuddy.ai/auth/realms/copilot"), InternationalBaseURL, "www.workbuddy.ai", true},
-		{jwtWithIssuer("https://www.codebuddy.ai/auth/realms/copilot"), InternationalBaseURL, "www.workbuddy.ai", true},
-		{"not-a-jwt", InternationalBaseURL, "www.workbuddy.ai", true},
+		{jwtWithIssuer("https://www.workbuddy.ai/auth/realms/copilot"), InternationalBaseURL, "www.codebuddy.ai", true},
+		{jwtWithIssuer("https://www.codebuddy.ai/auth/realms/copilot"), InternationalBaseURL, "www.codebuddy.ai", true},
+		{"not-a-jwt", InternationalBaseURL, "www.codebuddy.ai", true},
 		{"not-a-jwt", "", "copilot.tencent.com", false},
-		{"access", WorkBuddyBaseURL, "www.workbuddy.ai", true},
+		{"access", WorkBuddyBaseURL, "www.codebuddy.ai", true},
 	}
 	for _, tc := range cases {
 		c := &Credential{AccessToken: tc.token, BaseURL: tc.base}
@@ -537,27 +714,13 @@ func TestChatHostFollowsJWTIssuer(t *testing.T) {
 			t.Errorf("IsInternational()=%v want %v host=%s", c.IsInternational(), tc.intl, ChatHost(c))
 		}
 	}
-	if CompletionsURLForBaseURL(InternationalBaseURL) != WorkBuddyCompletionsURL {
-		t.Fatalf("international completions URL=%s", CompletionsURLForBaseURL(InternationalBaseURL))
+	for _, base := range []string{InternationalBaseURL, WorkBuddyBaseURL} {
+		if got := CompletionsURLForBaseURL(base); got != InternationalCompletionsURL {
+			t.Errorf("CompletionsURLForBaseURL(%q)=%q", base, got)
+		}
 	}
 	if !SameProductSite(InternationalBaseURL, WorkBuddyBaseURL) || SameProductSite(InternationalBaseURL, BaseURL) {
 		t.Fatal("codebuddy.ai and workbuddy.ai must be one international site")
-	}
-}
-
-func TestRewritePublicErrorURLsMapsWorkBuddyUsageLink(t *testing.T) {
-	t.Parallel()
-	body := []byte(`{"error":{"data":{"code":14018,"msg":"Please visit https://www.codebuddy.ai/profile/usage "}}}`)
-	got := RewritePublicErrorURLs(body, "www.workbuddy.ai")
-	if !bytes.Contains(got, []byte("https://www.workbuddy.ai/profile/usage")) {
-		t.Fatalf("workbuddy host: %s", got)
-	}
-	if bytes.Contains(got, []byte("codebuddy.ai")) {
-		t.Fatalf("codebuddy link leaked: %s", got)
-	}
-	same := RewritePublicErrorURLs(body, "www.codebuddy.ai")
-	if !bytes.Equal(same, body) {
-		t.Fatalf("codebuddy host must keep upstream copy, got %s", same)
 	}
 }
 
@@ -577,7 +740,7 @@ func TestApplyChatHeadersOmitsRefreshToken(t *testing.T) {
 	if h.Get("X-CodeBuddy-Request") != "1" || h.Get("X-Agent-Intent") != "craft" || h.Get("X-IDE-Type") != "CLI" {
 		t.Fatalf("missing CLI fingerprint: %v", h)
 	}
-	if h.Get("X-Domain") != "www.workbuddy.ai" || h.Get("Origin") != WorkBuddyBaseURL {
+	if h.Get("X-Domain") != "www.codebuddy.ai" || h.Get("Origin") != InternationalBaseURL {
 		t.Fatalf("host mismatch domain=%s origin=%s", h.Get("X-Domain"), h.Get("Origin"))
 	}
 	if h.Get("X-Conversation-Request-ID") == "" || h.Get("User-Agent") != "CLI/"+CLIVersion+" CodeBuddy/"+CLIVersion {

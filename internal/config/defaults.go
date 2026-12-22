@@ -16,6 +16,20 @@ const (
 	CodexMap429To503SettingKey = "codex_map_429_to_503"
 )
 
+/**
+ * @brief 脱敏占位符密钥的系统设置键，值为 32 字节随机密钥的十六进制
+ * @note 首次建库时生成，之后不变；管理接口不展示也不可写，更换会改写历史占位符并击穿 prompt cache
+ */
+const PrivacyPlaceholderKeySettingKey = "privacy_placeholder_key"
+
+/**
+ * @brief HTTP 代理请求正文共享内存预算的配置键与默认值
+ */
+const (
+	RequestBodyMemoryBudgetSettingKey   = "request_body_memory_budget_bytes" ///< 系统设置键，值为正整数字节数
+	DefaultRequestBodyMemoryBudgetBytes = 512 * 1024 * 1024                  ///< 默认 512 MiB，覆盖正文缓冲及解码工作区
+)
+
 // HTTP服务器配置常量
 const (
 	// DefaultMaxConcurrency 默认最大并发请求数
@@ -63,7 +77,7 @@ const (
 	// DefaultChannelTestContent 渠道测试与定时检测使用的默认内容。
 	DefaultChannelTestContent = "sonnet 4.0的发布日期是什么"
 
-	// DefaultAntigravitySensitiveWordsJSON Antigravity 和 CodeBuddy 系统指令默认敏感词。
+	// DefaultAntigravitySensitiveWordsJSON Antigravity、CodeBuddy、Qoder 和 Accio 系统指令默认敏感词。
 	DefaultAntigravitySensitiveWordsJSON = `["API","proxy","Claude","Anthropic"]`
 )
 
@@ -173,6 +187,8 @@ const (
 	// [INFO] 从2提升到5：避免高并发时频繁创建/销毁连接
 	// 设计原则：空闲连接数 = 最大连接数，减少连接重建开销
 	SQLiteMaxIdleConnsFile = 5
+
+	SQLiteAnalyticsReadConns = 4 ///< WAL 文件库日志分析读的只读连接数，与唯一写连接并发
 
 	// SQLiteConnMaxLifetime 连接最大生命周期
 	// [INFO] 从1分钟提升到5分钟：降低连接过期频率

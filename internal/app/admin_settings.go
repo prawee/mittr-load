@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	neturl "net/url"
@@ -15,6 +16,7 @@ import (
 
 	"ccLoad/internal/config"
 	"ccLoad/internal/model"
+	"ccLoad/internal/privacy"
 	"ccLoad/internal/util"
 	"ccLoad/internal/version"
 
@@ -46,14 +48,17 @@ func isContainerManagedUpdateSetting(key string) bool {
 	return key == autoUpdateIntervalSettingKey || key == autoUpdateChannelSettingKey
 }
 
-// 已下线功能的设置：库中旧行保留不删，管理接口不再展示或写入。
-var retiredSettingKeys = map[string]bool{
-	"TypeSafe_enabled": true,
-	"TypeSafe_api_key": true,
+/**
+ * @brief 管理接口不展示也不可写的设置：已下线功能的旧行，以及仅供程序内部使用的密钥
+ */
+var internalSettingKeys = map[string]bool{
+	"TypeSafe_enabled":                     true,
+	"TypeSafe_api_key":                     true,
+	config.PrivacyPlaceholderKeySettingKey: true,
 }
 
 func isHiddenSetting(key string) bool {
-	return retiredSettingKeys[key] || isContainerManagedUpdateSetting(key)
+	return internalSettingKeys[key] || isContainerManagedUpdateSetting(key)
 }
 
 func rejectContainerManagedUpdateSetting(c *gin.Context, key string) bool {
@@ -81,9 +86,7 @@ func (s *Server) completeCooldownBoundUpdates(ctx context.Context, requested map
 			finalValues[setting.Key] = setting.Value
 		}
 	}
-	for key, value := range requested {
-		finalValues[key] = value
-	}
+	maps.Copy(finalValues, requested)
 
 	minSeconds, err := strconv.Atoi(finalValues[cooldownMinSecondsSettingKey])
 	if err != nil {
@@ -103,9 +106,7 @@ func (s *Server) completeCooldownBoundUpdates(ctx context.Context, requested map
 	}
 
 	updates := make(map[string]string, len(requested)+1)
-	for key, value := range requested {
-		updates[key] = value
-	}
+	maps.Copy(updates, requested)
 	updates[cooldownMinSecondsSettingKey] = strconv.Itoa(minSeconds)
 	updates[cooldownMaxSecondsSettingKey] = strconv.Itoa(maxSeconds)
 	return updates, nil
@@ -123,14 +124,21 @@ func respondSettingCombinationError(c *gin.Context, err error) bool {
 	return true
 }
 
+// hotReloadedSettingKeys 保存后由 commitSettingUpdates 直接发布到运行态；其余设置需重启。
+var hotReloadedSettingKeys = map[string]bool{
+	modelMultimodalFallbackSettingKey: true,
+	modelCustomPricingSettingKey:      true,
+	reasoningAutoSettingKey:           true,
+	privacySettingKey:                 true,
+}
+
 func settingsRequireRestart(updates map[string]string) bool {
-	if len(updates) != 1 {
-		return true
+	for key := range updates {
+		if !hotReloadedSettingKeys[key] {
+			return true
+		}
 	}
-	_, hotReloadedMultimodal := updates[modelMultimodalFallbackSettingKey]
-	_, hotReloadedPricing := updates[modelCustomPricingSettingKey]
-	hotReloaded := hotReloadedMultimodal || hotReloadedPricing
-	return !hotReloaded
+	return false
 }
 
 // commitSettingUpdates 将持久化与运行态发布绑定成同一个有序操作。
@@ -158,6 +166,23 @@ func (s *Server) commitSettingUpdates(updates map[string]string, persist func() 
 		s.modelPricingUpdateMu.Lock()
 		defer s.modelPricingUpdateMu.Unlock()
 	}
+	var reasoningAuto *model.ReasoningAutoConfig
+	if value, ok := updates[reasoningAutoSettingKey]; ok {
+		parsed, err := ParseReasoningAutoConfig(value)
+		if err != nil {
+			return false, fmt.Errorf("parse validated reasoning auto setting: %w", err)
+		}
+		reasoningAuto = &parsed
+	}
+
+	var privacyPolicy *privacy.Policy
+	if value, ok := updates[privacySettingKey]; ok {
+		parsed, err := parsePrivacyPolicy(value)
+		if err != nil {
+			return false, fmt.Errorf("parse validated privacy setting: %w", err)
+		}
+		privacyPolicy = parsed
+	}
 
 	if err := persist(); err != nil {
 		return false, err
@@ -169,6 +194,12 @@ func (s *Server) commitSettingUpdates(updates map[string]string, persist func() 
 		if err := util.InstallCustomModelPricing(customPricing); err != nil {
 			return false, fmt.Errorf("install custom pricing setting: %w", err)
 		}
+	}
+	if reasoningAuto != nil {
+		s.reasoningAuto.Store(reasoningAuto)
+	}
+	if privacyPolicy != nil {
+		s.privacyPolicy.Store(privacyPolicy)
 	}
 	return settingsRequireRestart(updates), nil
 }
@@ -222,8 +253,11 @@ func (s *Server) AdminGetSetting(c *gin.Context) {
 	RespondJSON(c, http.StatusOK, setting)
 }
 
-// AdminBatchUpdateSettings 批量更新配置(事务保护)
-// POST /admin/settings/batch
+/**
+ * @brief 串行校验并批量保存系统设置，发布可热更新项，其余设置触发重启
+ * @param c POST /admin/settings/batch 的请求及响应上下文
+ * @note 校验或持久化失败时不发布运行态；设置更新期间持有 settingsUpdateMu
+ */
 func (s *Server) AdminBatchUpdateSettings(c *gin.Context) {
 	s.settingsUpdateMu.Lock()
 	defer s.settingsUpdateMu.Unlock()
@@ -244,7 +278,7 @@ func (s *Server) AdminBatchUpdateSettings(c *gin.Context) {
 			return
 		}
 		setting := s.configService.GetSetting(key)
-		if setting == nil || retiredSettingKeys[key] {
+		if setting == nil || internalSettingKeys[key] {
 			RespondErrorMsg(c, http.StatusBadRequest, fmt.Sprintf("unknown setting: %s", key))
 			return
 		}
@@ -252,7 +286,7 @@ func (s *Server) AdminBatchUpdateSettings(c *gin.Context) {
 		if key == reasoningAutoSettingKey {
 			policy, err := ParseReasoningAutoConfig(value)
 			if err == nil {
-				err = s.validateReasoningAutoChannel(c.Request.Context(), policy)
+				err = s.validateReasoningAutoModels(c.Request.Context(), policy)
 			}
 			if err != nil {
 				RespondErrorMsg(c, http.StatusBadRequest, fmt.Sprintf("invalid value for %s: %v", key, err))
@@ -297,7 +331,13 @@ func (s *Server) AdminBatchUpdateSettings(c *gin.Context) {
 	}
 }
 
-// validateSettingValue 验证配置值的合法性
+/**
+ * @brief 验证系统设置的值类型和各项取值约束
+ * @param key 系统设置键
+ * @param valueType 已登记的设置值类型
+ * @param value 待持久化的设置值
+ * @return 值合法时为 nil；格式或取值范围错误时返回错误
+ */
 func validateSettingValue(key, valueType, value string) error {
 	if key == globalCooldownDetectionRulesSettingKey {
 		_, err := parseGlobalCooldownDetectionRules(value)
@@ -316,9 +356,9 @@ func validateSettingValue(key, valueType, value string) error {
 		}
 		// 按配置项定义具体约束
 		switch key {
-		case "max_key_retries":
+		case "max_key_retries", config.RequestBodyMemoryBudgetSettingKey:
 			if intVal < 1 {
-				return fmt.Errorf("max_key_retries must be >= 1")
+				return fmt.Errorf("%s must be >= 1", key)
 			}
 		case "log_retention_days":
 			if intVal != LogRetentionDaysDisabled && (intVal < LogRetentionDaysMin || intVal > LogRetentionDaysMax) {
@@ -440,6 +480,9 @@ func validateSettingValue(key, valueType, value string) error {
 
 	case "json":
 		switch key {
+		case privacySettingKey:
+			_, err := privacy.ParseConfig(value)
+			return err
 		case reasoningAutoSettingKey:
 			_, err := ParseReasoningAutoConfig(value)
 			return err
@@ -509,18 +552,12 @@ func validateOptionalOAuthBaseURL(value string) error {
 // SetRestartFunc 注入当前 Server 的重启函数（由 main 包提供，避免循环依赖）。
 // 回调在锁外执行，允许重启流程并发访问 Server 而不会死锁。
 func (s *Server) SetRestartFunc(fn func()) {
-	if s == nil {
-		return
-	}
 	s.restartMu.Lock()
 	s.restartFunc = fn
 	s.restartMu.Unlock()
 }
 
 func (s *Server) restartFuncSnapshot() func() {
-	if s == nil {
-		return nil
-	}
 	s.restartMu.RLock()
 	fn := s.restartFunc
 	s.restartMu.RUnlock()

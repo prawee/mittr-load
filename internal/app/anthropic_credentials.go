@@ -18,15 +18,17 @@ import (
 )
 
 type anthropicCredentialManager struct {
-	mu               sync.RWMutex
-	entries          map[int64]*anthropicauth.Credential
-	refreshes        singleflight.Group
-	refreshTracker   *oauthCredentialRefreshTracker
-	service          *anthropicauth.Service
-	store            storage.Store
-	clientFor        func(*model.Config) *http.Client
-	invalidateConfig func(int64)
-	now              func() time.Time
+	mu                   sync.RWMutex
+	entries              map[int64]*anthropicauth.Credential
+	refreshes            singleflight.Group
+	refreshTracker       *oauthCredentialRefreshTracker
+	advisorOwners        *anthropicAdvisorOwners ///< 只记录刷新端点证实的 advisor 凭证连续性。
+	service              *anthropicauth.Service
+	store                storage.Store
+	clientFor            func(*model.Config) *http.Client
+	invalidateConfig     func(int64)
+	disableAccountOnHold func(context.Context, *model.Config, string, error) bool ///< 按失败凭证快照禁用渠道并失效缓存。
+	now                  func() time.Time
 }
 
 type anthropicCredentialMetadata struct {
@@ -74,16 +76,26 @@ func (m *anthropicCredentialManager) credentialAfterUnauthorized(
 	return m.credentialForRejectedAccessToken(ctx, cfg, true, rejectedAccessToken)
 }
 
+/**
+ * @brief 加载或刷新 Anthropic OAuth 凭证，合并同一令牌的并发刷新。
+ * @param ctx 请求上下文；取消时停止等待共享结果。
+ * @param cfg 原始渠道快照。
+ * @param forceRefresh 管理操作或上游拒绝触发的强制刷新。
+ * @param rejectedAccessToken 已实际被拒绝的 access token；主动刷新时为空。
+ * @return 可尝试的凭证；账号已确认受限时为 nil。
+ * @return 凭证加载或刷新失败的原因。
+ * @note 刷新成功可写入轮换凭证，确认账号受限可按快照禁用渠道。
+ */
 func (m *anthropicCredentialManager) credentialForRejectedAccessToken(
 	ctx context.Context,
 	cfg *model.Config,
 	forceRefresh bool,
 	rejectedAccessToken string,
 ) (*anthropicauth.Credential, error) {
-	if m == nil || m.service == nil || m.store == nil || cfg == nil || !cfg.UsesAnthropicOAuth() {
+	if !cfg.UsesAnthropicOAuth() {
 		return nil, errors.New("anthropic credential manager is unavailable")
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	credential, err := m.cachedOrParse(cfg)
@@ -102,7 +114,7 @@ func (m *anthropicCredentialManager) credentialForRejectedAccessToken(
 		forcedAccessToken = rejectedAccessToken
 	}
 	resultCh := m.refreshes.DoChan(oauthCredentialRefreshSingleflightKey(cfg.ID, forcedAccessToken, true), func() (any, error) {
-		refreshCtx := context.Background()
+		var refreshCtx context.Context
 		if m.refreshTracker != nil {
 			trackedCtx, done, beginErr := m.refreshTracker.begin()
 			if beginErr != nil {
@@ -110,7 +122,7 @@ func (m *anthropicCredentialManager) credentialForRejectedAccessToken(
 			}
 			defer done()
 			refreshCtx = trackedCtx
-		} else if ctx != nil {
+		} else {
 			refreshCtx = context.WithoutCancel(ctx)
 		}
 		currentCfg, getErr := m.store.GetConfig(refreshCtx, cfg.ID)
@@ -132,6 +144,9 @@ func (m *anthropicCredentialManager) credentialForRejectedAccessToken(
 		refreshed, refreshErr := service.Refresh(refreshCtx, current.RefreshToken)
 		if refreshErr != nil {
 			winner, getErr := m.store.GetConfig(refreshCtx, currentCfg.ID)
+			if errors.Is(getErr, model.ErrChannelNotFound) {
+				return nil, getErr
+			}
 			if getErr == nil && winner.OAuthCredential != currentCfg.OAuthCredential {
 				// Another instance may already have consumed Anthropic's one-time
 				// refresh token. Re-read its CAS winner before surfacing invalid_grant.
@@ -142,21 +157,24 @@ func (m *anthropicCredentialManager) credentialForRejectedAccessToken(
 					return cloneAnthropicCredential(winnerCredential), nil
 				}
 			}
-			return nil, newCodexCredentialRefreshError(currentCfg, fmt.Errorf("refresh Anthropic credential for channel %d: %w", currentCfg.ID, refreshErr))
+			failure := newCodexCredentialRefreshError(currentCfg, fmt.Errorf("refresh Anthropic credential for channel %d: %w", currentCfg.ID, refreshErr))
+			if errors.Is(refreshErr, anthropicauth.ErrAccountOnHold) && m.disableAccountOnHold != nil {
+				m.disableAccountOnHold(refreshCtx, currentCfg, "Anthropic", failure)
+			}
+			return nil, failure
 		}
 		return m.persistRefreshResult(refreshCtx, currentCfg, current, refreshed)
 	})
 	var result singleflight.Result
-	if ctx == nil {
-		result = <-resultCh
-	} else {
-		select {
-		case result = <-resultCh:
-		case <-ctx.Done():
-			return cloneAnthropicCredential(credential), ctx.Err()
-		}
+	select {
+	case result = <-resultCh:
+	case <-ctx.Done():
+		return cloneAnthropicCredential(credential), ctx.Err()
 	}
 	if result.Err != nil {
+		if errors.Is(result.Err, anthropicauth.ErrAccountOnHold) {
+			return nil, result.Err
+		}
 		return cloneAnthropicCredential(credential), result.Err
 	}
 	if _, redirected := result.Val.(oauthCredentialRefreshRedirect); redirected {
@@ -192,6 +210,11 @@ func (m *anthropicCredentialManager) persistRefreshResult(
 		payload, err := merged.JSON()
 		if err != nil {
 			return nil, err
+		}
+		if m.advisorOwners != nil {
+			// The token response already proves continuity of this grant. A
+			// competing store update never supplies either identity in the link.
+			m.advisorOwners.linkRefresh(current, merged)
 		}
 		updated, err := m.store.CompareAndSwapOAuthCredential(
 			ctx, currentCfg.ID, model.AuthTypeAnthropicOAuth, currentCfg.OAuthCredential, payload,
@@ -248,9 +271,6 @@ func (m *anthropicCredentialManager) cache(channelID int64, credential *anthropi
 }
 
 func (m *anthropicCredentialManager) invalidate(channelID int64) {
-	if m == nil {
-		return
-	}
 	m.mu.Lock()
 	delete(m.entries, channelID)
 	m.mu.Unlock()
@@ -261,7 +281,7 @@ func (m *anthropicCredentialManager) updateMetadata(
 	cfg *model.Config,
 	metadata anthropicCredentialMetadata,
 ) (bool, error) {
-	if m == nil || m.store == nil || cfg == nil || !cfg.UsesAnthropicOAuth() {
+	if !cfg.UsesAnthropicOAuth() {
 		return false, errors.New("anthropic credential manager is unavailable")
 	}
 	metadata.PlanType = strings.TrimSpace(metadata.PlanType)
@@ -337,7 +357,7 @@ func (m *anthropicCredentialManager) updatePassiveUsage(
 	cfg *model.Config,
 	update anthropicPassiveUsageUpdate,
 ) (bool, error) {
-	if m == nil || m.store == nil || cfg == nil || !cfg.UsesAnthropicOAuth() {
+	if !cfg.UsesAnthropicOAuth() {
 		return false, errors.New("anthropic credential manager is unavailable")
 	}
 	if update.FiveHour == nil && update.SevenDay == nil && update.SevenDayOverageIncluded == nil {

@@ -63,7 +63,7 @@ HTTP 200 但实际是错误的响应，和普通上游故障走同一条故障�
   - `protocol/builtin/register.go`：注册全部 12 个跨协议有向组合
   - `protocol/builtin/cliproxy_adapter.go`：ccLoad 自有的输入验证、JSON/SSE 规范化与流帧封装
   - `protocol/cliproxy/`：仓库内维护的纯 [CLIProxyAPI](https://github.com/caidaoli/CLIProxyAPI) 四协议核心及 allowlist provider 请求/响应适配器快照边界；来源、同步规则和 provider 实际导入状态见 [`UPSTREAM.md`](../../internal/protocol/cliproxy/UPSTREAM.md)
-  - 上游同步入口：Codex 调 `$sync-cliproxy-core`，Claude Code 调 `/sync-cliproxy-core`；一次原子操作固定一个 commit，同时同步核心和全部已登记 provider adapter
+  - 上游同步入口：Codex 调 `$sync-cliproxy-core`，Claude Code 调 `/sync-cliproxy-core`；一次原子操作固定一个 commit 区间，同时同步核心和全部已登记 provider adapter，并逐 commit 审查上游运行时（executor/auth/handlers）修复
   - 无法表示为目标协议的请求返回 `400 Bad Request`，不会触发渠道故障切换或冷却
   - 自动检测仅在未提交响应的 HTTP 400、非模型 404/405、结构化 `convert_request_failed` + `not implemented` 500，或请求到达 API 前的 Cloudflare 403 拦截页后本地转换；未声明协议的 Exact URL 跨协议直接转换
 - **冷却管理器**（DRY原则）：
@@ -72,6 +72,9 @@ HTTP 200 但实际是错误的响应，和普通上游故障走同一条故障�
   - 区分网络错误和HTTP错误的分类策略
   - Key/模型/渠道使用独立动作；`ActionRetryModel` 不再尝试同渠道其他 Key 或 URL
   - 结构化 `model_cooldown`、上游 HTTP 5xx、Key 级 429 限流、模型不可用 404 和明确表示模型退役的 410 按 `(channel_id, 实际上游模型)` 持久化，同渠道其他模型仍可选
+  - Codex OAuth 的 HTTP 429 明确指出工作区额度耗尽且当前额度池使用率达到 100% 时，同渠道共用该额度的已启用模型一起冷却。主额度和 Reserve 分开处理。无法确认额度归属时沿用原有冷却规则。
+  - Anthropic OAuth 的 HTTP 429 明确拒绝 Fable 独立周额度（`7d_oi`）且重置时间有效时，同渠道已启用的 Fable 模型一起冷却，其他模型仍可用。共享 5 小时或 7 天窗口被拒时，仍冷却整个渠道。
+  - Antigravity OAuth 返回 `QUOTA_EXHAUSTED` 时，只有当前周期的额度快照显示对应额度池已耗尽，且重置时间与错误一致，才会冷却同池模型。Argon 独立周额度只影响 Argon。Claude 与 GPT 共享标准额度，符合条件的 Claude 仍可使用积分。
   - 所有配置模型或所有启用 Key 均冷却时，自动升级为渠道冷却
 - **多URL选择器**（URLSelector）：
   - `url_selector.go`：单渠道多URL智能调度

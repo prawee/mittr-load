@@ -35,11 +35,6 @@ type HybridStore struct {
 	closeOnce   sync.Once
 	primarySync *primaryWriteBehind
 
-	// OAuth credential writes are serialized so the SQLite projection cannot apply them out of order.
-	// Credential reads take the read lock to avoid observing an in-flight swap.
-	// Periodic quota costs are read directly from the authoritative SQLite ledger.
-	oauthCredentialMu sync.RWMutex
-
 	sqliteReadFailCount atomic.Uint64
 	analyticsPrimary    atomic.Bool
 	primaryReconcileMu  sync.Mutex
@@ -63,15 +58,11 @@ type HybridRuntimeMetricsProvider interface {
 
 // NewHybridStore 创建混合存储实例
 func NewHybridStore(sqlite, primary *sqlstore.SQLStore) *HybridStore {
-	return newHybridStore(sqlite, primary, nil)
-}
-
-func newHybridStore(sqlite, primary *sqlstore.SQLStore, initialize func(context.Context) error) *HybridStore {
 	h := &HybridStore{
 		sqlite:  sqlite,
 		primary: primary,
 	}
-	h.primarySync = newPrimaryWriteBehindWithInitializer(primarySyncRetryDelay, primarySyncTimeout, initialize)
+	h.primarySync = newPrimaryWriteBehind(primarySyncRetryDelay, primarySyncTimeout)
 	h.primarySync.configureReconcile(primarySyncMaxPending, h.reconcilePrimary, h.markPrimaryReconcileDirty)
 	return h
 }
@@ -134,7 +125,11 @@ func execAnalytics(h *HybridStore, op string, fn func(*sqlstore.SQLStore) error)
 	return fn(h.primary)
 }
 
-// cloneLogEntryForSync 克隆写入主库的日志并剔除只允许本地保存的 DebugData。
+/**
+ * @brief 复制日志、展示元数据及计费明细快照，剔除仅允许本地保存的 DebugData
+ * @param e 待复制日志，可为 nil
+ * @return 独立的日志同步快照；输入为 nil 时返回 nil
+ */
 func cloneLogEntryForSync(e *model.LogEntry) *model.LogEntry {
 	if e == nil {
 		return nil
@@ -143,6 +138,18 @@ func cloneLogEntryForSync(e *model.LogEntry) *model.LogEntry {
 	if e.ReasoningDecision != nil {
 		decision := *e.ReasoningDecision
 		clone.ReasoningDecision = &decision
+	}
+	if e.PrivacyMasked != nil {
+		counts := *e.PrivacyMasked
+		clone.PrivacyMasked = &counts
+	}
+	if e.UsageEstimate != nil {
+		estimate := *e.UsageEstimate
+		clone.UsageEstimate = &estimate
+	}
+	if e.CostBreakdown != nil {
+		breakdown := *e.CostBreakdown
+		clone.CostBreakdown = &breakdown
 	}
 	// 同步到主库时丢弃 DebugData：调试原始请求/响应体仅保留在 SQLite，
 	// 避免膨胀主库；但 logs 表主数据仍需正常同步
@@ -169,22 +176,47 @@ func cloneLogEntriesForSync(entries []*model.LogEntry) []*model.LogEntry {
 // === Channel Management ===
 
 func (h *HybridStore) ListConfigs(ctx context.Context) ([]*model.Config, error) {
-	h.oauthCredentialMu.RLock()
-	defer h.oauthCredentialMu.RUnlock()
 	return h.sqlite.ListConfigs(ctx)
 }
 
 func (h *HybridStore) GetConfig(ctx context.Context, id int64) (*model.Config, error) {
-	h.oauthCredentialMu.RLock()
-	defer h.oauthCredentialMu.RUnlock()
 	return h.sqlite.GetConfig(ctx, id)
 }
 
-func (h *HybridStore) CreateConfig(ctx context.Context, c *model.Config) (*model.Config, error) {
-	if c != nil && c.UsesOAuth() {
-		h.oauthCredentialMu.Lock()
-		defer h.oauthCredentialMu.Unlock()
+/**
+ * @brief 从权威 SQLite 库读取渠道编辑快照。
+ * @param ctx 数据库操作上下文。
+ * @param id 渠道 ID。
+ * @return 与 Key 同一快照的渠道。
+ * @return 与渠道同一快照的 Key。
+ * @return 编辑版本。
+ * @return 渠道不存在或快照无法读取时的错误。
+ */
+func (h *HybridStore) GetChannelEditSnapshot(ctx context.Context, id int64) (*model.Config, []*model.APIKey, string, error) {
+	return h.sqlite.GetChannelEditSnapshot(ctx, id)
+}
+
+/**
+ * @brief 在权威 SQLite 库执行版本化渠道保存，成功后安排副本同步。
+ * @param ctx 数据库操作上下文。
+ * @param id 渠道 ID。
+ * @param upd 渠道表单配置。
+ * @param keys 要编辑的 Key。
+ * @param replaceKeys 为 true 时替换完整 Key 集合。
+ * @param expectedVersion 编辑版本，空值表示无条件写入。
+ * @param mergeManagement 锁内纯计算管理配置的回调，nil 时不修改。
+ * @return 保存后的渠道。
+ * @return 版本冲突或存储错误。
+ */
+func (h *HybridStore) UpdateChannelIfEditVersion(ctx context.Context, id int64, upd *model.Config, keys []*model.APIKey, replaceKeys bool, expectedVersion string, mergeManagement func(string) (string, error)) (*model.Config, error) {
+	updated, err := h.sqlite.UpdateChannelIfEditVersion(ctx, id, upd, keys, replaceKeys, expectedVersion, mergeManagement)
+	if err == nil {
+		h.markChannelDirty(id, false)
 	}
+	return updated, err
+}
+
+func (h *HybridStore) CreateConfig(ctx context.Context, c *model.Config) (*model.Config, error) {
 	result, err := h.sqlite.CreateConfig(ctx, c)
 	if err != nil {
 		return nil, err
@@ -208,9 +240,6 @@ func (h *HybridStore) CompareAndSwapOAuthCredential(
 	channelID int64,
 	expectedAuthType, expectedCredential, nextCredential string,
 ) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	updated, err := h.sqlite.CompareAndSwapOAuthCredential(ctx, channelID, expectedAuthType, expectedCredential, nextCredential)
 	if err != nil {
 		return updated, err
@@ -227,13 +256,61 @@ func (h *HybridStore) CompareAndSwapOAuthUsage(
 	channelID int64,
 	expectedAuthType, expectedCredential, nextCredential string,
 ) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
 	updated, err := h.sqlite.CompareAndSwapOAuthUsage(ctx, channelID, expectedAuthType, expectedCredential, nextCredential)
 	if err == nil && updated {
 		h.markChannelDirty(channelID, false)
 	}
 	return updated, err
+}
+
+/**
+ * @brief 仅在 SQLite 权威库申领 Codex 刷新授权
+ * @param ctx 数据库操作上下文
+ * @param key 客户端身份与刷新令牌的 SHA-256 十六进制摘要
+ * @param owner 本次申领独有的随机标识
+ * @return 首次申领返回 true；已存在时返回 false
+ * @return SQLite 操作或上下文取消时返回错误
+ * @note 不复制到主库，也不在 SQLite 失败时回退主库
+ */
+func (h *HybridStore) RefreshClaim(ctx context.Context, key, owner string) (bool, error) {
+	return h.sqlite.RefreshClaim(ctx, key, owner)
+}
+
+/**
+ * @brief 仅在 SQLite 权威库释放确证未发送的本次刷新申领
+ * @param ctx 数据库操作上下文
+ * @param key 已申领授权的 SHA-256 十六进制摘要
+ * @param owner 本次成功申领时提供的随机标识
+ * @return SQLite 失败、记录不存在、已完成或 owner 不匹配时返回错误
+ * @note 不复制到主库，也不在 SQLite 失败时回退主库。
+ */
+func (h *HybridStore) RefreshRelease(ctx context.Context, key, owner string) error {
+	return h.sqlite.RefreshRelease(ctx, key, owner)
+}
+
+/**
+ * @brief 仅从 SQLite 权威库读取 Codex 刷新回执
+ * @param ctx 数据库操作上下文
+ * @param key 已申领授权的 SHA-256 十六进制摘要
+ * @return 原始回执；未申领或结果未知时为 nil
+ * @return 记录存在时为 true；未申领或查询失败时为 false
+ * @return SQLite 查询或上下文取消时返回错误
+ * @note SQLite 失败时禁止回退主库
+ */
+func (h *HybridStore) RefreshRead(ctx context.Context, key string) ([]byte, bool, error) {
+	return h.sqlite.RefreshRead(ctx, key)
+}
+
+/**
+ * @brief 仅在 SQLite 权威库完成 Codex 刷新授权并保留唯一回执
+ * @param ctx 数据库操作上下文
+ * @param key 已申领授权的 SHA-256 十六进制摘要
+ * @param receipt 刷新交换结果序列化的私密回执
+ * @return SQLite 操作、上下文取消、未申领或已完成时返回错误
+ * @note 不复制到主库，也不在 SQLite 失败时回退主库
+ */
+func (h *HybridStore) RefreshComplete(ctx context.Context, key string, receipt []byte) error {
+	return h.sqlite.RefreshComplete(ctx, key, receipt)
 }
 
 // OAuthQuotaCostViews 读 SQLite 权威库；主库账本异步落后。
@@ -246,9 +323,6 @@ func (h *HybridStore) CompareAndSwapChannelManagement(
 	channelID int64,
 	expectedEnvelope, nextEnvelope string,
 ) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	updated, err := h.sqlite.CompareAndSwapChannelManagement(ctx, channelID, expectedEnvelope, nextEnvelope)
 	if err != nil || !updated {
 		return updated, err
@@ -258,8 +332,6 @@ func (h *HybridStore) CompareAndSwapChannelManagement(
 }
 
 func (h *HybridStore) ResetOAuthQuotaCostUsage(ctx context.Context, channelID int64, resetAt time.Time) error {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
 	if err := h.sqlite.ResetOAuthQuotaCostUsage(ctx, channelID, resetAt); err != nil {
 		return err
 	}
@@ -272,9 +344,6 @@ func (h *HybridStore) DisableOAuthChannelIfCredentialMatches(
 	channelID int64,
 	expectedAuthType, expectedCredential string,
 ) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	disabled, err := h.sqlite.DisableOAuthChannelIfCredentialMatches(
 		ctx, channelID, expectedAuthType, expectedCredential,
 	)
@@ -292,9 +361,6 @@ func (h *HybridStore) UpdateModelStateIfSnapshotMatches(
 	scheduledCheckModel string,
 	maxConcurrency *int,
 ) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	updated, err := h.sqlite.UpdateModelStateIfSnapshotMatches(
 		ctx, expected, modelEntries, scheduledCheckModel, maxConcurrency,
 	)
@@ -319,10 +385,6 @@ func (h *HybridStore) UpdateChannelEnabled(ctx context.Context, id int64, enable
 }
 
 func (h *HybridStore) BatchPatchConfigs(ctx context.Context, channelIDs []int64, patch model.BatchConfigPatch) (model.BatchConfigPatchResult, error) {
-	if patch.ModelImportMode != "" {
-		h.oauthCredentialMu.Lock()
-		defer h.oauthCredentialMu.Unlock()
-	}
 	result, err := h.sqlite.BatchPatchConfigs(ctx, channelIDs, patch)
 	if err != nil {
 		return model.BatchConfigPatchResult{}, err
@@ -335,9 +397,6 @@ func (h *HybridStore) BatchPatchConfigs(ctx context.Context, channelIDs []int64,
 }
 
 func (h *HybridStore) BatchDeleteModels(ctx context.Context, operations []model.BatchModelDeleteOperation) (model.BatchModelDeleteResult, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	result, err := h.sqlite.BatchDeleteModels(ctx, operations)
 	if err != nil {
 		return model.BatchModelDeleteResult{}, err
@@ -349,9 +408,6 @@ func (h *HybridStore) BatchDeleteModels(ctx context.Context, operations []model.
 }
 
 func (h *HybridStore) DeleteConfig(ctx context.Context, id int64) error {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	if err := h.sqlite.DeleteConfig(ctx, id); err != nil {
 		return err
 	}
@@ -363,9 +419,6 @@ func (h *HybridStore) DeleteConfigIfOAuthSnapshotMatches(
 	ctx context.Context,
 	expected *model.Config,
 ) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	deleted, err := h.sqlite.DeleteConfigIfOAuthSnapshotMatches(ctx, expected)
 	if err != nil || !deleted {
 		return deleted, err
@@ -378,9 +431,6 @@ func (h *HybridStore) DisableConfigIfOAuthSnapshotMatches(
 	ctx context.Context,
 	expected *model.Config,
 ) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
-
 	disabled, err := h.sqlite.DisableConfigIfOAuthSnapshotMatches(ctx, expected)
 	if err != nil || !disabled {
 		return disabled, err
@@ -390,14 +440,10 @@ func (h *HybridStore) DisableConfigIfOAuthSnapshotMatches(
 }
 
 func (h *HybridStore) GetEnabledChannelsByModel(ctx context.Context, modelName string) ([]*model.Config, error) {
-	h.oauthCredentialMu.RLock()
-	defer h.oauthCredentialMu.RUnlock()
 	return h.sqlite.GetEnabledChannelsByModel(ctx, modelName)
 }
 
 func (h *HybridStore) GetEnabledSystemOneChannelsByModel(ctx context.Context, modelName string) ([]*model.Config, error) {
-	h.oauthCredentialMu.RLock()
-	defer h.oauthCredentialMu.RUnlock()
 	return h.sqlite.GetEnabledSystemOneChannelsByModel(ctx, modelName)
 }
 
@@ -472,42 +518,6 @@ func (h *HybridStore) CreateAPIKeysBatch(ctx context.Context, keys []*model.APIK
 	return nil
 }
 
-func (h *HybridStore) UpdateAPIKeysStrategy(ctx context.Context, channelID int64, strategy string) error {
-	if err := h.sqlite.UpdateAPIKeysStrategy(ctx, channelID, strategy); err != nil {
-		return err
-	}
-
-	h.markChannelDirty(channelID, false)
-	return nil
-}
-
-func (h *HybridStore) UpdateAPIKeyNotes(ctx context.Context, channelID int64, notesByIndex map[int]string) error {
-	if err := h.sqlite.UpdateAPIKeyNotes(ctx, channelID, notesByIndex); err != nil {
-		return err
-	}
-
-	h.markChannelDirty(channelID, false)
-	return nil
-}
-
-func (h *HybridStore) UpdateAPIKeyCostMultipliers(ctx context.Context, channelID int64, multipliersByIndex map[int]float64) error {
-	if err := h.sqlite.UpdateAPIKeyCostMultipliers(ctx, channelID, multipliersByIndex); err != nil {
-		return err
-	}
-
-	h.markChannelDirty(channelID, false)
-	return nil
-}
-
-func (h *HybridStore) UpdateAPIKeyPriorities(ctx context.Context, channelID int64, prioritiesByIndex map[int]int) error {
-	if err := h.sqlite.UpdateAPIKeyPriorities(ctx, channelID, prioritiesByIndex); err != nil {
-		return err
-	}
-
-	h.markChannelDirty(channelID, false)
-	return nil
-}
-
 func (h *HybridStore) UpdateAPIKeyModelScopes(
 	ctx context.Context,
 	channelID int64,
@@ -559,6 +569,61 @@ func (h *HybridStore) GetAllChannelCooldowns(ctx context.Context) (map[int64]tim
 	return h.sqlite.GetAllChannelCooldowns(ctx)
 }
 
+/**
+ * @brief 在本地登记 Accio 临时额度冷却，登记成功时排队同步渠道。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param expectedCredential 预期的完整凭证原文。
+ * @param actualModel 发生额度错误的上游模型。
+ * @param now 本轮错误的时间基准。
+ * @return 临时截止时间，含轮次精度；未登记临时冷却时为零值。
+ * @return 创建新窗口并应查询额度时为 true。
+ * @return 模型非法、取消或本地存储失败时返回错误。
+ */
+func (h *HybridStore) BeginAccioQuotaCooldown(ctx context.Context, channelID int64, expectedCredential, actualModel string, now time.Time) (time.Time, bool, error) {
+	until, probe, err := h.sqlite.BeginAccioQuotaCooldown(ctx, channelID, expectedCredential, actualModel, now)
+	if err == nil && !until.IsZero() {
+		h.markChannelDirty(channelID, false)
+	}
+	return until, probe, err
+}
+
+/**
+ * @brief 在本地确认 Accio 账号额度窗口，确认后排队同步渠道。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param expectedCredential 预期的完整凭证原文。
+ * @param actualModel 发起额度查询的上游模型。
+ * @param provisionalUntil 临时冷却的原始结束时间，含轮次信息。
+ * @param resetAt 官方的额度恢复时间。
+ * @return 确认成功为 true；凭证或轮次已变化时为 false。
+ * @return 模型非法、取消或本地存储失败时返回错误。
+ */
+func (h *HybridStore) ConfirmAccioQuotaWindow(ctx context.Context, channelID int64, expectedCredential, actualModel string, provisionalUntil, resetAt time.Time) (bool, error) {
+	matched, err := h.sqlite.ConfirmAccioQuotaWindow(ctx, channelID, expectedCredential, actualModel, provisionalUntil, resetAt)
+	if err == nil && matched {
+		h.markChannelDirty(channelID, false)
+	}
+	return matched, err
+}
+
+/**
+ * @brief 在本地重授权 Accio 凭证并清理额度状态，成功后排队同步渠道。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param expectedCredential 预期的旧凭证原文。
+ * @param nextCredential 重授权后的完整凭证原文。
+ * @return 成功重授权时为 true；凭证已变化时为 false。
+ * @return 凭证非法、取消或本地存储失败时返回错误。
+ */
+func (h *HybridStore) ReauthorizeAccioCredential(ctx context.Context, channelID int64, expectedCredential, nextCredential string) (bool, error) {
+	matched, err := h.sqlite.ReauthorizeAccioCredential(ctx, channelID, expectedCredential, nextCredential)
+	if err == nil && matched {
+		h.markChannelDirty(channelID, false)
+	}
+	return matched, err
+}
+
 func (h *HybridStore) FetchChannelInfoBatch(ctx context.Context, channelIDs map[int64]bool) (map[int64]model.ChannelInfo, error) {
 	return h.sqlite.FetchChannelInfoBatch(ctx, channelIDs)
 }
@@ -598,6 +663,26 @@ func (h *HybridStore) SetChannelCooldown(ctx context.Context, channelID int64, u
 
 	h.markChannelDirty(channelID, false)
 	return nil
+}
+
+/**
+ * @brief 在权威库按 OAuth 凭证条件写入渠道冷却，成功后安排主库同步。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param expectedAuthType 失败凭证的 OAuth 类型。
+ * @param expectedCredential 与持久化原文匹配的凭证快照。
+ * @param now 冷却起算时间。
+ * @param statusCode 退避策略使用的状态码。
+ * @param duration 固定冷却时长，零值使用指数退避。
+ * @return 写入的冷却时长；渠道或凭证不匹配时为零。
+ * @return 参数无效或权威库写入失败时返回错误。
+ */
+func (h *HybridStore) CooldownChannelIfOAuthCredential(ctx context.Context, channelID int64, expectedAuthType, expectedCredential string, now time.Time, statusCode int, duration time.Duration) (time.Duration, error) {
+	applied, err := h.sqlite.CooldownChannelIfOAuthCredential(ctx, channelID, expectedAuthType, expectedCredential, now, statusCode, duration)
+	if err == nil && applied > 0 {
+		h.markChannelDirty(channelID, false)
+	}
+	return applied, err
 }
 
 func (h *HybridStore) GetAllKeyCooldowns(ctx context.Context) (map[int64]map[int]time.Time, error) {
@@ -662,6 +747,22 @@ func (h *HybridStore) SetModelCooldown(ctx context.Context, channelID int64, mod
 	return nil
 }
 
+/**
+ * @brief 原子延长 SQLite 权威库中的模型冷却，随后安排渠道终态复制。
+ * @param ctx 存储操作上下文。
+ * @param channelID 目标渠道 ID。
+ * @param models 非空模型列表，按归一化后的名称排序并去重。
+ * @param until 共用的冷却截止时间。
+ * @return 模型名称无效、取消或 SQLite 写入失败时返回错误，否则 nil。
+ */
+func (h *HybridStore) ExtendModelCooldowns(ctx context.Context, channelID int64, models []string, until time.Time) error {
+	if err := h.sqlite.ExtendModelCooldowns(ctx, channelID, models, until); err != nil {
+		return err
+	}
+	h.markChannelDirty(channelID, false)
+	return nil
+}
+
 func (h *HybridStore) ResetModelCooldown(ctx context.Context, channelID int64, model string) error {
 	if err := h.sqlite.ResetModelCooldown(ctx, channelID, model); err != nil {
 		return err
@@ -681,7 +782,7 @@ func (h *HybridStore) AddLog(ctx context.Context, e *model.LogEntry) error {
 	if e.Time.IsZero() {
 		e.Time = model.JSONTime{Time: time.Now()}
 	}
-	effects, err := h.addLogsLocked([]*model.LogEntry{e}, func() (sqlstore.OAuthQuotaLogEffects, error) {
+	effects, err := h.addLogs(func() (sqlstore.OAuthQuotaLogEffects, error) {
 		return h.sqlite.AddLogWithOAuthQuotaCost(ctx, e)
 	})
 	if err != nil {
@@ -702,7 +803,7 @@ func (h *HybridStore) BatchAddLogs(ctx context.Context, logs []*model.LogEntry) 
 			entry.Time = model.JSONTime{Time: now}
 		}
 	}
-	effects, err := h.addLogsLocked(logs, func() (sqlstore.OAuthQuotaLogEffects, error) {
+	effects, err := h.addLogs(func() (sqlstore.OAuthQuotaLogEffects, error) {
 		return h.sqlite.BatchAddLogsWithOAuthQuotaCost(ctx, logs)
 	})
 	if err != nil {
@@ -716,13 +817,13 @@ func (h *HybridStore) BatchAddLogs(ctx context.Context, logs []*model.LogEntry) 
 	return nil
 }
 
-// addLogsLocked 只在日志会改写凭据（Codex 已购额度）时与凭据 CAS 串行；
-// 周期额度只写账本，不触碰凭据，无需等待被动采样。
-func (h *HybridStore) addLogsLocked(logs []*model.LogEntry, write func() (sqlstore.OAuthQuotaLogEffects, error)) (sqlstore.OAuthQuotaLogEffects, error) {
-	if sqlstore.LogsChargeOAuthCredits(logs) {
-		h.oauthCredentialMu.Lock()
-		defer h.oauthCredentialMu.Unlock()
-	}
+/**
+ * @brief 在 SQLite 写入日志及其额度副作用，并安排被改写凭据的渠道同步主库
+ * @param write 在单个 SQLite 事务内写日志并累计 Codex 已购额度的函数
+ * @return 额度账本切片与凭据被改写的渠道 ID
+ * @return SQLite 写入失败时返回 write 的错误
+ */
+func (h *HybridStore) addLogs(write func() (sqlstore.OAuthQuotaLogEffects, error)) (sqlstore.OAuthQuotaLogEffects, error) {
 	effects, err := write()
 	if err != nil {
 		return effects, err
@@ -762,18 +863,6 @@ func (h *HybridStore) ListLogsRangeWithCount(ctx context.Context, since, until t
 		return result{entries: entries, count: count}, queryErr
 	})
 	return page.entries, page.count, err
-}
-
-func (h *HybridStore) CountLogs(ctx context.Context, since time.Time, filter *model.LogFilter) (int, error) {
-	return readAnalytics(h, "CountLogs", func(store *sqlstore.SQLStore) (int, error) {
-		return store.CountLogs(ctx, since, filter)
-	})
-}
-
-func (h *HybridStore) CountLogsRange(ctx context.Context, since, until time.Time, filter *model.LogFilter) (int, error) {
-	return readAnalytics(h, "CountLogsRange", func(store *sqlstore.SQLStore) (int, error) {
-		return store.CountLogsRange(ctx, since, until, filter)
-	})
 }
 
 func (h *HybridStore) GetTodayChannelURLStats(ctx context.Context, dayStart time.Time) ([]model.ChannelURLLogStat, error) {
@@ -948,8 +1037,8 @@ func (h *HybridStore) UpdateTokenLastUsed(ctx context.Context, tokenHash string,
 	return nil
 }
 
-func (h *HybridStore) UpdateTokenStats(ctx context.Context, tokenHash string, outcome model.TokenStatsOutcome, duration float64, isStreaming bool, firstByteTime float64, promptTokens int64, completionTokens int64, cacheReadTokens int64, cacheCreationTokens int64, costUSD float64, effectiveCostUSD float64, completedAt time.Time) error {
-	if err := h.sqlite.UpdateTokenStats(ctx, tokenHash, outcome, duration, isStreaming, firstByteTime, promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, costUSD, effectiveCostUSD, completedAt); err != nil {
+func (h *HybridStore) UpdateTokenStats(ctx context.Context, tokenHash string, outcome model.TokenStatsOutcome, duration float64, isStreaming bool, firstByteTime float64, promptTokens int64, completionTokens int64, reasoningTokens int64, cacheReadTokens int64, cacheCreationTokens int64, costUSD float64, effectiveCostUSD float64, completedAt time.Time) error {
+	if err := h.sqlite.UpdateTokenStats(ctx, tokenHash, outcome, duration, isStreaming, firstByteTime, promptTokens, completionTokens, reasoningTokens, cacheReadTokens, cacheCreationTokens, costUSD, effectiveCostUSD, completedAt); err != nil {
 		return err
 	}
 	token, err := h.sqlite.GetAuthTokenByValue(ctx, tokenHash)
@@ -1033,17 +1122,6 @@ func (h *HybridStore) LoadWebSessions(ctx context.Context) (map[string]model.Web
 // === Batch Operations ===
 
 func (h *HybridStore) ImportChannelBatch(ctx context.Context, channels []*model.ChannelWithKeys) (created, updated int, err error) {
-	hasOAuth := false
-	for _, channel := range channels {
-		if channel != nil && channel.Config != nil && channel.Config.UsesOAuth() {
-			hasOAuth = true
-			break
-		}
-	}
-	if hasOAuth {
-		h.oauthCredentialMu.Lock()
-		defer h.oauthCredentialMu.Unlock()
-	}
 	created, updated, err = h.sqlite.ImportChannelBatch(ctx, channels)
 	if err != nil {
 		return 0, 0, err
@@ -1119,17 +1197,7 @@ func (h *HybridStore) CreateConfigWithAPIKeys(ctx context.Context, c *model.Conf
 	return created, err
 }
 
-func (h *HybridStore) UpdateConfigWithAPIKeys(ctx context.Context, id int64, upd *model.Config, keys []*model.APIKey) (*model.Config, error) {
-	updated, err := h.sqlite.UpdateConfigWithAPIKeys(ctx, id, upd, keys)
-	if err == nil {
-		h.markChannelDirty(id, false)
-	}
-	return updated, err
-}
-
 func (h *HybridStore) UpdateModelStateAndAPIKeyScopesIfSnapshotMatches(ctx context.Context, expected *model.Config, modelEntries []model.ModelEntry, scheduledCheckModel string, keys []*model.APIKey, scopes map[int]model.APIKeyModelScope) (bool, error) {
-	h.oauthCredentialMu.Lock()
-	defer h.oauthCredentialMu.Unlock()
 	matched, err := h.sqlite.UpdateModelStateAndAPIKeyScopesIfSnapshotMatches(ctx, expected, modelEntries, scheduledCheckModel, keys, scopes)
 	if err == nil && matched {
 		h.markChannelDirty(expected.ID, false)

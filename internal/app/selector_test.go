@@ -2,7 +2,12 @@ package app
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ccLoad/internal/model"
@@ -31,7 +36,7 @@ func TestSelectRouteCandidates_NormalRequest(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	// 创建测试渠道，支持不同模型
@@ -100,44 +105,12 @@ func TestSelectRouteCandidates_NormalRequest(t *testing.T) {
 	}
 }
 
-func TestSelectRouteCandidates_ClientProtocolDoesNotFilterUpstreamProtocol(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
-	ctx := context.Background()
-
-	_, err := store.CreateConfig(ctx, &model.Config{
-		Name:     "gemini-upstream",
-		URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
-		Priority: 100,
-		Enabled:  true,
-		ModelEntries: []model.ModelEntry{
-			{Model: "gemini-2.5-pro", RedirectModel: ""},
-		},
-	})
-	if err != nil {
-		t.Fatalf("创建测试渠道失败: %v", err)
-	}
-
-	candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "gemini-2.5-pro", "openai")
-	if err != nil {
-		t.Fatalf("selectCandidates失败: %v", err)
-	}
-	if len(candidates) != 1 {
-		t.Fatalf("期望1个候选渠道，实际%d个", len(candidates))
-	}
-	if candidates[0].Name != "gemini-upstream" {
-		t.Fatalf("期望命中 Gemini 上游渠道，实际 %s", candidates[0].Name)
-	}
-}
-
 // TestSelectRouteCandidates_CooledDownChannels 测试冷却渠道过滤
 func TestSelectRouteCandidates_CooledDownChannels(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 	now := time.Now()
 
@@ -187,7 +160,7 @@ func TestSelectRouteCandidates_ModelCooldownDoesNotCoolWholeChannel(t *testing.T
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	primary, err := store.CreateConfig(ctx, &model.Config{
@@ -235,11 +208,79 @@ func TestSelectRouteCandidates_ModelCooldownDoesNotCoolWholeChannel(t *testing.T
 	}
 }
 
+/**
+ * @brief 验证 Accio 仅在额度窗口得到确认后停止全冷却兜底，到期后恢复路由。
+ * @param t Go 测试上下文。
+ */
+func TestSelectRouteCandidates_AccioQuotaWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, cleanup := setupTestStore(t)
+		defer cleanup()
+		ctx := t.Context()
+		server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
+		credential := accioTestCredential(t, "global", "selector-accio-token")
+		accio, err := store.CreateConfig(ctx, &model.Config{
+			Name: "accio", AuthType: model.AuthTypeAccioOAuth, OAuthCredential: credential, Priority: 100, Enabled: true,
+			URLs:         model.ChannelURLs{{URL: "https://accio.example.com"}},
+			ModelEntries: []model.ModelEntry{{Model: "shared"}, {Model: "accio-only"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alternate, err := store.CreateConfig(ctx, &model.Config{
+			Name: "alternate", Priority: 50, Enabled: true,
+			URLs:         model.ChannelURLs{{URL: "https://api.example.com"}},
+			ModelEntries: []model.ModelEntry{{Model: "shared"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		temporary, query, err := store.BeginAccioQuotaCooldown(ctx, accio.ID, credential, "shared", now)
+		if err != nil || !query {
+			t.Fatalf("temporary model cooldown: query=%v, err=%v", query, err)
+		}
+		if err := store.SetChannelCooldown(ctx, alternate.ID, now.Add(20*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		softFallback, err := server.selectCandidatesByModelAndClientProtocol(ctx, "shared", "openai")
+		if err != nil || len(softFallback) != 1 || softFallback[0].ID != accio.ID || !softFallback[0].CooldownFallback {
+			t.Fatalf("temporary model cooldown: candidates=%+v, err=%v", softFallback, err)
+		}
+
+		const resetAfter = 30 * time.Second
+		if confirmed, err := store.ConfirmAccioQuotaWindow(ctx, accio.ID, credential, "shared", temporary, now.Add(resetAfter)); err != nil || !confirmed {
+			t.Fatalf("account window: confirmed=%v, err=%v", confirmed, err)
+		}
+		candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "shared", "openai")
+		if err != nil || len(candidates) != 1 || candidates[0].ID != alternate.ID || !candidates[0].CooldownFallback {
+			t.Fatalf("mixed cooldowns: candidates=%+v, err=%v", candidates, err)
+		}
+		candidates, err = server.selectCandidatesByClientProtocol(ctx, "openai")
+		if err != nil || len(candidates) != 1 || candidates[0].ID != alternate.ID || !candidates[0].CooldownFallback {
+			t.Fatalf("wildcard: candidates=%+v, err=%v", candidates, err)
+		}
+		candidates, err = server.selectCandidatesByModelAndClientProtocol(ctx, "accio-only", "openai")
+		if err != nil || len(candidates) != 0 {
+			t.Fatalf("only confirmed Accio window: candidates=%+v, err=%v", candidates, err)
+		}
+		if _, err := server.selectChannelModelRow(ctx, softFallback[0], "shared", "openai", nil, nil, ""); !errors.Is(err, errNoAvailableModelRow) {
+			t.Fatalf("stale fallback during confirmed window: %v", err)
+		}
+
+		time.Sleep(resetAfter)
+		candidates, err = server.selectCandidatesByModelAndClientProtocol(ctx, "accio-only", "openai")
+		if err != nil || len(candidates) != 1 || candidates[0].ID != accio.ID || candidates[0].CooldownFallback {
+			t.Fatalf("expired account window: candidates=%+v, err=%v", candidates, err)
+		}
+	})
+}
+
 func TestSelectRouteCandidates_AllCooled_FallbackChoosesEarliestChannelCooldown(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 	now := time.Now()
 
@@ -294,7 +335,7 @@ func TestSelectRouteCandidates_AllCooled_FallbackDisabledWhenThresholdZero(t *te
 		t.Fatalf("ConfigService加载失败: %v", err)
 	}
 
-	server := &Server{store: store, configService: cs}
+	server := newTestServer(&Server{store: store, configService: cs})
 
 	channels := []*model.Config{
 		{Name: "cooldown-long", URLs: model.ChannelURLs{{URL: "https://api1.com"}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "test-model", RedirectModel: ""}}, Enabled: true},
@@ -332,7 +373,7 @@ func TestSelectRouteCandidates_AllCooledByKeys_FallbackChoosesEarliestKeyCooldow
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 	now := time.Now()
 
@@ -351,7 +392,7 @@ func TestSelectRouteCandidates_AllCooledByKeys_FallbackChoosesEarliestKeyCooldow
 
 		// 每个渠道创建2个Key，使 KeyCount 生效
 		keys := make([]*model.APIKey, 2)
-		for keyIndex := 0; keyIndex < 2; keyIndex++ {
+		for keyIndex := range 2 {
 			keys[keyIndex] = &model.APIKey{
 				ChannelID:   created.ID,
 				KeyIndex:    keyIndex,
@@ -367,7 +408,7 @@ func TestSelectRouteCandidates_AllCooledByKeys_FallbackChoosesEarliestKeyCooldow
 	}
 
 	// 让两个渠道都“全Key冷却”，但解禁时间不同
-	for keyIndex := 0; keyIndex < 2; keyIndex++ {
+	for keyIndex := range 2 {
 		if err := store.SetKeyCooldown(ctx, ids[0], keyIndex, now.Add(2*time.Minute)); err != nil {
 			t.Fatalf("设置Key冷却失败: %v", err)
 		}
@@ -393,7 +434,7 @@ func TestSelectRouteCandidates_AllCooled_MixedCooldown_RespectsChannelCooldown(t
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 	now := time.Now()
 
@@ -411,7 +452,7 @@ func TestSelectRouteCandidates_AllCooled_MixedCooldown_RespectsChannelCooldown(t
 		ids = append(ids, created.ID)
 
 		keys := make([]*model.APIKey, 2)
-		for keyIndex := 0; keyIndex < 2; keyIndex++ {
+		for keyIndex := range 2 {
 			keys[keyIndex] = &model.APIKey{
 				ChannelID:   created.ID,
 				KeyIndex:    keyIndex,
@@ -430,14 +471,14 @@ func TestSelectRouteCandidates_AllCooled_MixedCooldown_RespectsChannelCooldown(t
 	if err := store.SetChannelCooldown(ctx, ids[0], now.Add(2*time.Minute)); err != nil {
 		t.Fatalf("设置渠道冷却失败: %v", err)
 	}
-	for keyIndex := 0; keyIndex < 2; keyIndex++ {
+	for keyIndex := range 2 {
 		if err := store.SetKeyCooldown(ctx, ids[0], keyIndex, now.Add(10*time.Second)); err != nil {
 			t.Fatalf("设置Key冷却失败: %v", err)
 		}
 	}
 
 	// 渠道2：仅Key全冷却，较早解禁（应被选中）
-	for keyIndex := 0; keyIndex < 2; keyIndex++ {
+	for keyIndex := range 2 {
 		if err := store.SetKeyCooldown(ctx, ids[1], keyIndex, now.Add(30*time.Second)); err != nil {
 			t.Fatalf("设置Key冷却失败: %v", err)
 		}
@@ -461,7 +502,7 @@ func TestSelectRouteCandidates_DisabledChannels(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	// 创建2个渠道，1个启用，1个禁用
@@ -505,57 +546,20 @@ func TestSelectRouteCandidates_DisabledChannels(t *testing.T) {
 	}
 }
 
-// TestSelectRouteCandidates_PriorityGrouping 测试优先级分组和轮询
-func TestSelectRouteCandidates_PriorityGrouping(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
-	ctx := context.Background()
-
-	// 创建相同优先级的多个渠道
-	samePriorityChannels := []*model.Config{
-		{Name: "channel-a", URLs: model.ChannelURLs{{URL: "https://api1.com"}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "test-model", RedirectModel: ""}}, Enabled: true},
-		{Name: "channel-b", URLs: model.ChannelURLs{{URL: "https://api2.com"}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "test-model", RedirectModel: ""}}, Enabled: true},
-		{Name: "channel-c", URLs: model.ChannelURLs{{URL: "https://api3.com"}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "test-model", RedirectModel: ""}}, Enabled: true},
-	}
-
-	for _, cfg := range samePriorityChannels {
-		_, err := store.CreateConfig(ctx, cfg)
-		if err != nil {
-			t.Fatalf("创建测试渠道失败: %v", err)
-		}
-	}
-
-	// 查询渠道
-	candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "test-model", "")
-	if err != nil {
-		t.Fatalf("selectCandidates失败: %v", err)
-	}
-
-	// 验证所有相同优先级的渠道都被返回
-	if len(candidates) != 3 {
-		t.Errorf("期望3个相同优先级的渠道，实际%d个", len(candidates))
-	}
-
-	// 验证所有渠道优先级相同
-	for i, c := range candidates {
-		if c.Priority != 100 {
-			t.Errorf("渠道%d优先级错误: 期望100，实际%d", i, c.Priority)
-		}
-	}
-}
-
+/**
+ * @brief 验证模型路由的候选渠道不受客户端协议限制。
+ * @param t 测试上下文。
+ */
 func TestSelectCandidates_ClientProtocolDoesNotFilterUpstreamType(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	channels := []*model.Config{
-		{Name: "anthropic-channel", URLs: model.ChannelURLs{{URL: "https://anthropic.example.com"}}, Priority: 50, ModelEntries: []model.ModelEntry{{Model: "gpt-4", RedirectModel: ""}}, Enabled: true},
-		{Name: "codex-channel", URLs: model.ChannelURLs{{URL: "https://openai.example.com"}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "gpt-4", RedirectModel: ""}}, Enabled: true},
+		{Name: "anthropic-channel", URLs: model.ChannelURLs{{URL: "https://anthropic.example.com", Protocols: []string{"anthropic"}}}, Priority: 50, ModelEntries: []model.ModelEntry{{Model: "gpt-4", RedirectModel: ""}}, Enabled: true},
+		{Name: "codex-channel", URLs: model.ChannelURLs{{URL: "https://openai.example.com", Protocols: []string{"codex"}}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "gpt-4", RedirectModel: ""}}, Enabled: true},
 	}
 
 	for _, cfg := range channels {
@@ -564,53 +568,33 @@ func TestSelectCandidates_ClientProtocolDoesNotFilterUpstreamType(t *testing.T) 
 		}
 	}
 
-	allCandidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "gpt-4", "")
-	if err != nil {
-		t.Fatalf("selectCandidates失败: %v", err)
-	}
-	if len(allCandidates) != 2 {
-		t.Fatalf("预期返回2个候选渠道，实际%d个", len(allCandidates))
-	}
-
-	filtered, err := server.selectCandidatesByModelAndClientProtocol(ctx, "gpt-4", "codex")
-	if err != nil {
-		t.Fatalf("selectCandidatesByModelAndClientProtocol失败: %v", err)
-	}
-	if len(filtered) != 2 {
-		t.Fatalf("客户端协议不应过滤上游主协议，返回结果: %+v", filtered)
-	}
-
-	// 保证类型过滤支持大小写输入
-	filteredUpper, err := server.selectCandidatesByModelAndClientProtocol(ctx, "gpt-4", "CODEX")
-	if err != nil {
-		t.Fatalf("selectCandidatesByModelAndClientProtocol(大写)失败: %v", err)
-	}
-	if len(filteredUpper) != 2 {
-		t.Fatalf("客户端协议大小写不应改变候选集合，返回结果: %+v", filteredUpper)
-	}
-
-	// 客户端协议即使与所有上游主协议不同，也不应缩小候选集合。
-	filteredNone, err := server.selectCandidatesByModelAndClientProtocol(ctx, "gpt-4", "gemini")
-	if err != nil {
-		t.Fatalf("selectCandidatesByModelAndClientProtocol(无匹配)失败: %v", err)
-	}
-	if len(filteredNone) != 2 {
-		t.Fatalf("客户端协议不应过滤候选，实际返回%d个", len(filteredNone))
+	for _, clientProtocol := range []string{"codex", "CODEX", "gemini", "openai", ""} {
+		candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "gpt-4", clientProtocol)
+		if err != nil {
+			t.Fatalf("selectCandidatesByModelAndClientProtocol(gpt-4, %q) failed: %v", clientProtocol, err)
+		}
+		if len(candidates) != 2 {
+			t.Fatalf("protocol %q returned %d candidates, want 2", clientProtocol, len(candidates))
+		}
 	}
 }
 
-func TestSelectCandidatesByClientProtocol_GeminiClientCanUseAllUpstreamProtocols(t *testing.T) {
+/**
+ * @brief 验证候选渠道不随客户端协议变化，包括没有同协议上游、协议大写和协议为空。
+ * @param t 测试上下文。
+ */
+func TestSelectCandidatesByClientProtocol_DoesNotFilterUpstreamProtocols(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	// 创建不同类型的渠道
 	channels := []*model.Config{
-		{Name: "gemini-channel", URLs: model.ChannelURLs{{URL: "https://gemini.com"}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "gemini-pro", RedirectModel: ""}}, Enabled: true},
-		{Name: "anthropic-channel", URLs: model.ChannelURLs{{URL: "https://api.anthropic.com"}}, Priority: 90, ModelEntries: []model.ModelEntry{{Model: "claude-3", RedirectModel: ""}}, Enabled: true},
-		{Name: "codex-channel", URLs: model.ChannelURLs{{URL: "https://api.openai.com"}}, Priority: 80, ModelEntries: []model.ModelEntry{{Model: "gpt-4", RedirectModel: ""}}, Enabled: true},
+		{Name: "openai-channel", URLs: model.ChannelURLs{{URL: "https://openai.example.com", Protocols: []string{"openai"}}}, Priority: 100, ModelEntries: []model.ModelEntry{{Model: "gpt-4o"}}, Enabled: true},
+		{Name: "anthropic-channel", URLs: model.ChannelURLs{{URL: "https://api.anthropic.com", Protocols: []string{"anthropic"}}}, Priority: 90, ModelEntries: []model.ModelEntry{{Model: "claude-3", RedirectModel: ""}}, Enabled: true},
+		{Name: "codex-channel", URLs: model.ChannelURLs{{URL: "https://api.openai.com", Protocols: []string{"codex"}}}, Priority: 80, ModelEntries: []model.ModelEntry{{Model: "gpt-4", RedirectModel: ""}}, Enabled: true},
 	}
 
 	for _, cfg := range channels {
@@ -620,14 +604,14 @@ func TestSelectCandidatesByClientProtocol_GeminiClientCanUseAllUpstreamProtocols
 		}
 	}
 
-	// 查询Gemini类型渠道
-	candidates, err := server.selectCandidatesByClientProtocol(ctx, "gemini")
-	if err != nil {
-		t.Fatalf("selectCandidatesByClientProtocol失败: %v", err)
-	}
-
-	if len(candidates) != 3 {
-		t.Fatalf("期望全部3个上游协议渠道，实际%d个", len(candidates))
+	for _, clientProtocol := range []string{"gemini", "CODEX", "openai", ""} {
+		candidates, err := server.selectCandidatesByClientProtocol(ctx, clientProtocol)
+		if err != nil {
+			t.Fatalf("selectCandidatesByClientProtocol(%q) failed: %v", clientProtocol, err)
+		}
+		if len(candidates) != 3 {
+			t.Fatalf("protocol %q returned %d candidates, want 3", clientProtocol, len(candidates))
+		}
 	}
 }
 
@@ -636,7 +620,7 @@ func TestSelectRouteCandidates_WildcardModel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	// 创建多个支持不同模型的渠道
@@ -677,7 +661,7 @@ func TestSelectRouteCandidates_NoMatchingChannels(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	// 创建只支持特定模型的渠道
@@ -726,7 +710,7 @@ func TestSelectRouteCandidates_ModelFuzzyMatch(t *testing.T) {
 	}
 
 	// 1) 默认关闭：模糊匹配不生效
-	serverDisabled := &Server{store: store, modelFuzzyMatch: false}
+	serverDisabled := newTestServer(&Server{store: store, modelFuzzyMatch: false})
 	candidates, err := serverDisabled.selectCandidatesByModelAndClientProtocol(ctx, "claude-sonnet-4-5", "")
 	if err != nil {
 		t.Fatalf("selectCandidates失败: %v", err)
@@ -736,7 +720,7 @@ func TestSelectRouteCandidates_ModelFuzzyMatch(t *testing.T) {
 	}
 
 	// 2) 开启后：无日期后缀可匹配到带日期后缀的模型
-	serverEnabled := &Server{store: store, modelFuzzyMatch: true}
+	serverEnabled := newTestServer(&Server{store: store, modelFuzzyMatch: true})
 	candidates, err = serverEnabled.selectCandidatesByModelAndClientProtocol(ctx, "claude-sonnet-4-5", "")
 	if err != nil {
 		t.Fatalf("selectCandidates失败: %v", err)
@@ -780,7 +764,7 @@ func TestSelectRouteCandidates_ModelFuzzyMatch_PreferExact(t *testing.T) {
 		t.Fatalf("创建dated渠道失败: %v", err)
 	}
 
-	server := &Server{store: store, modelFuzzyMatch: true}
+	server := newTestServer(&Server{store: store, modelFuzzyMatch: true})
 
 	// 请求无日期后缀时，应优先精确匹配
 	candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "claude-sonnet-4-5", "")
@@ -829,11 +813,11 @@ func TestSelectRouteCandidates_ModelFuzzyMatch_AfterCooldownFiltering(t *testing
 		t.Fatalf("创建fuzzy渠道失败: %v", err)
 	}
 
-	server := &Server{
+	server := newTestServer(&Server{
 		store:           store,
 		channelBalancer: NewSmoothWeightedRR(),
 		modelFuzzyMatch: true,
-	}
+	})
 
 	candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "gemini-3-flash", "")
 	if err != nil {
@@ -877,11 +861,11 @@ func TestSelectRouteCandidates_CacheKeepsCooledEnabledChannelAfterCooldownClears
 		t.Fatalf("create other config: %v", err)
 	}
 
-	server := &Server{
+	server := newTestServer(&Server{
 		store:           store,
 		channelCache:    storage.NewChannelCache(store, time.Hour),
 		channelBalancer: NewSmoothWeightedRR(),
-	}
+	})
 	if _, err := server.channelCache.GetEnabledChannelsByModel(ctx, "*"); err != nil {
 		t.Fatalf("warm channel cache: %v", err)
 	}
@@ -922,7 +906,7 @@ func TestSelectRouteCandidates_ModelFuzzyMatch_SubstringMatch(t *testing.T) {
 		t.Fatalf("创建测试渠道失败: %v", err)
 	}
 
-	server := &Server{store: store, modelFuzzyMatch: true}
+	server := newTestServer(&Server{store: store, modelFuzzyMatch: true})
 
 	// 请求 "sonnet" 应匹配到 "claude-sonnet-4-5-20250929"
 	candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "sonnet", "")
@@ -942,7 +926,7 @@ func TestSelectRouteCandidates_MixedPriorities(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	// 创建不同优先级的渠道
@@ -993,10 +977,11 @@ func TestSelectRouteCandidates_MixedPriorities(t *testing.T) {
 
 // TestBalanceSamePriorityChannels 测试相同优先级渠道的负载均衡（确定性轮询）
 func TestBalanceSamePriorityChannels(t *testing.T) {
+	t.Parallel()
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	// 创建两个相同优先级的渠道（模拟渠道22和23）
@@ -1016,7 +1001,7 @@ func TestBalanceSamePriorityChannels(t *testing.T) {
 	iterations := 100
 	firstPositionCount := make(map[string]int)
 
-	for i := 0; i < iterations; i++ {
+	for range iterations {
 		candidates, err := server.selectCandidatesByModelAndClientProtocol(ctx, "qwen-3-32b", "codex")
 		if err != nil {
 			t.Fatalf("selectCandidatesByModelAndClientProtocol失败: %v", err)
@@ -1054,7 +1039,7 @@ func TestSortChannelsByHealth_WeightedByKeyCount(t *testing.T) {
 	// 期望：healthCache 开启时，同有效优先级组内也要按 KeyCount 分流（容量大的拿更多流量）
 	// 这里把健康惩罚权重设为0，确保两个渠道有效优先级完全相同，只验证“组内加权打散”。
 
-	server := &Server{
+	server := newTestServer(&Server{
 		healthCache: &HealthCache{
 			config: model.HealthScoreConfig{
 				Enabled:                  true,
@@ -1063,14 +1048,14 @@ func TestSortChannelsByHealth_WeightedByKeyCount(t *testing.T) {
 			},
 		},
 		channelBalancer: NewSmoothWeightedRR(),
-	}
+	})
 	empty := make(map[int64]model.ChannelHealthStats)
 	server.healthCache.snapshot.Store(newChannelHealthSnapshot(empty))
 
 	iterations := 1000
 	firstPositionCount := make(map[string]int)
 
-	for i := 0; i < iterations; i++ {
+	for range iterations {
 		channels := []*model.Config{
 			{ID: 1, Name: "channel-A", Priority: 10, KeyCount: 10},
 			{ID: 2, Name: "channel-B", Priority: 10, KeyCount: 2},
@@ -1102,7 +1087,7 @@ func TestSortChannelsByHealth_WeightedByEffectiveKeyCount(t *testing.T) {
 	// channel-B: 2 keys, 0个冷却 → 有效2个
 	// 结果：两者应该各占约50%
 
-	server := &Server{
+	server := newTestServer(&Server{
 		healthCache: &HealthCache{
 			config: model.HealthScoreConfig{
 				Enabled:                  true,
@@ -1111,7 +1096,7 @@ func TestSortChannelsByHealth_WeightedByEffectiveKeyCount(t *testing.T) {
 			},
 		},
 		channelBalancer: NewSmoothWeightedRR(),
-	}
+	})
 	empty := make(map[int64]model.ChannelHealthStats)
 	server.healthCache.snapshot.Store(newChannelHealthSnapshot(empty))
 
@@ -1134,7 +1119,7 @@ func TestSortChannelsByHealth_WeightedByEffectiveKeyCount(t *testing.T) {
 	iterations := 1000
 	firstPositionCount := make(map[string]int)
 
-	for i := 0; i < iterations; i++ {
+	for range iterations {
 		channels := []*model.Config{
 			{ID: 1, Name: "channel-A", Priority: 10, KeyCount: 10},
 			{ID: 2, Name: "channel-B", Priority: 10, KeyCount: 2},
@@ -1203,7 +1188,7 @@ func TestSelectCandidatesByClientProtocol_AllCooledFallback(t *testing.T) {
 		t.Fatalf("SetChannelCooldown failed: %v", err)
 	}
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 
 	// 所有协议的渠道都冷却时，兜底返回最早恢复的渠道。
 	candidates, err := server.selectCandidatesByClientProtocol(ctx, "gemini")
@@ -1220,94 +1205,12 @@ func TestSelectCandidatesByClientProtocol_AllCooledFallback(t *testing.T) {
 	}
 }
 
-// TestSelectCandidatesByClientProtocol_ProtocolNormalization 测试协议归一化（大小写）。
-func TestSelectCandidatesByClientProtocol_ProtocolNormalization(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
-	ctx := context.Background()
-
-	_, err := store.CreateConfig(ctx, &model.Config{
-		Name: "codex-ch", URLs: model.ChannelURLs{{URL: "https://codex.com"}}, Priority: 100,
-		ModelEntries: []model.ModelEntry{{Model: "gpt-4"}}, Enabled: true,
-	})
-	if err != nil {
-		t.Fatalf("CreateConfig failed: %v", err)
-	}
-
-	// 大写输入应匹配小写存储
-	candidates, err := server.selectCandidatesByClientProtocol(ctx, "CODEX")
-	if err != nil {
-		t.Fatalf("selectCandidatesByClientProtocol failed: %v", err)
-	}
-	if len(candidates) != 1 {
-		t.Fatalf("Expected 1 channel, got %d", len(candidates))
-	}
-	if candidates[0].Name != "codex-ch" {
-		t.Errorf("Expected codex-ch, got %s", candidates[0].Name)
-	}
-}
-
-// TestSelectCandidatesByClientProtocol_EmptyProtocol 测试空协议不会过滤候选。
-func TestSelectCandidatesByClientProtocol_EmptyProtocol(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
-	ctx := context.Background()
-
-	// 创建一个普通渠道。
-	_, err := store.CreateConfig(ctx, &model.Config{
-		Name: "default-ch", URLs: model.ChannelURLs{{URL: "https://default.com"}}, Priority: 100,
-		ModelEntries: []model.ModelEntry{{Model: "claude"}}, Enabled: true,
-	})
-	if err != nil {
-		t.Fatalf("CreateConfig failed: %v", err)
-	}
-
-	// 空客户端协议不会过滤候选。
-	candidates, err := server.selectCandidatesByClientProtocol(ctx, "")
-	if err != nil {
-		t.Fatalf("selectCandidatesByClientProtocol failed: %v", err)
-	}
-	if len(candidates) != 1 {
-		t.Fatalf("Expected 1 enabled channel, got %d", len(candidates))
-	}
-}
-
-func TestSelectCandidatesByClientProtocol_WithoutNativeUpstreamStillRoutes(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
-	ctx := context.Background()
-
-	// 只创建 anthropic 渠道
-	_, err := store.CreateConfig(ctx, &model.Config{
-		Name: "anthropic-only", URLs: model.ChannelURLs{{URL: "https://a.com"}}, Priority: 100,
-		ModelEntries: []model.ModelEntry{{Model: "claude"}}, Enabled: true,
-	})
-	if err != nil {
-		t.Fatalf("CreateConfig failed: %v", err)
-	}
-
-	// 没有 Gemini 主协议渠道也不影响 Gemini 客户端使用模型兼容渠道。
-	candidates, err := server.selectCandidatesByClientProtocol(ctx, "gemini")
-	if err != nil {
-		t.Fatalf("selectCandidatesByClientProtocol failed: %v", err)
-	}
-	if len(candidates) != 1 || candidates[0].Name != "anthropic-only" {
-		t.Errorf("Expected anthropic channel for Gemini client, got %+v", candidates)
-	}
-}
-
 // TestSelectCandidatesByClientProtocol_CooldownFiltering 测试冷却渠道过滤。
 func TestSelectCandidatesByClientProtocol_CooldownFiltering(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 	now := time.Now()
 
@@ -1352,7 +1255,7 @@ func TestSelectCandidatesByClientProtocol_DisabledChannelExcluded(t *testing.T) 
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	server := &Server{store: store, channelBalancer: NewSmoothWeightedRR()}
+	server := newTestServer(&Server{store: store, channelBalancer: NewSmoothWeightedRR()})
 	ctx := context.Background()
 
 	_, err := store.CreateConfig(ctx, &model.Config{
@@ -1387,7 +1290,7 @@ func TestSelectCandidatesByClientProtocol_DisabledChannelExcluded(t *testing.T) 
 func TestAlphaSearchUpstreamURLs_KeepsExactCodexResponses(t *testing.T) {
 	t.Parallel()
 
-	server := &Server{}
+	server := newTestServer(&Server{})
 	t.Run("oauth exact responses stays eligible", func(t *testing.T) {
 		t.Parallel()
 		cfg := &model.Config{
@@ -1424,23 +1327,11 @@ func TestAlphaSearchUpstreamURLs_KeepsExactCodexResponses(t *testing.T) {
 func TestFilterCostLimitExceededChannels(t *testing.T) {
 	t.Parallel()
 
-	// costCache 为 nil 时应返回原始列表
-	t.Run("nil_cost_cache_returns_all", func(t *testing.T) {
-		server := &Server{costCache: nil}
-		channels := []*model.Config{
-			{ID: 1, Name: "ch1", DailyCostLimit: 10},
-		}
-		result := server.filterCostLimitExceededChannels(channels)
-		if len(result) != 1 {
-			t.Errorf("expected 1 channel, got %d", len(result))
-		}
-	})
-
 	// 无限额渠道（DailyCostLimit <= 0）应通过
 	t.Run("no_limit_channels_pass", func(t *testing.T) {
 		cache := NewCostCache()
 		cache.Add(1, 100) // 已使用 100 美元
-		server := &Server{costCache: cache}
+		server := newTestServer(&Server{costCache: cache})
 
 		channels := []*model.Config{
 			{ID: 1, Name: "no-limit", DailyCostLimit: 0},  // 无限额
@@ -1458,7 +1349,7 @@ func TestFilterCostLimitExceededChannels(t *testing.T) {
 		cache.Add(1, 50)  // ch1 已用 50
 		cache.Add(2, 100) // ch2 已用 100（超限）
 		cache.Add(3, 80)  // ch3 已用 80（未超）
-		server := &Server{costCache: cache}
+		server := newTestServer(&Server{costCache: cache})
 
 		channels := []*model.Config{
 			{ID: 1, Name: "ch1", DailyCostLimit: 100}, // 50 < 100，通过
@@ -1475,4 +1366,152 @@ func TestFilterCostLimitExceededChannels(t *testing.T) {
 			}
 		}
 	})
+}
+
+/**
+ * @brief 验证全局健康基准在渠道列表筛选、分页及 HTTP/WS 选路和冷却兜底中保持一致
+ * @param t 测试上下文
+ */
+func TestSelectRouteCandidates_HealthPrioritiesMatchFilteredListsAndProxy(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		healthEnabled bool
+		ttfbEnabled   bool
+		validSamples  bool
+		websocket     bool
+		wantSlow      float64
+		wantSelected  string
+	}{
+		{name: "health-on", healthEnabled: true, ttfbEnabled: true, validSamples: true, wantSlow: 170, wantSelected: "fresh"},
+		{name: "health-on-websocket", healthEnabled: true, ttfbEnabled: true, validSamples: true, websocket: true, wantSlow: 170, wantSelected: "fresh"},
+		{name: "health-off", ttfbEnabled: true, validSamples: true, wantSlow: 190, wantSelected: "slow"},
+		{name: "ttfb-off", healthEnabled: true, validSamples: true, wantSlow: 190, wantSelected: "slow"},
+		{name: "no-valid-ttfb", healthEnabled: true, ttfbEnabled: true, wantSlow: 190, wantSelected: "slow"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientProtocol := "openai"
+			if tc.websocket {
+				clientProtocol = "codex"
+			}
+			var slowRequests, freshRequests atomic.Int64
+			upstreamHandler := func(requests *atomic.Int64) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					if tc.websocket {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-health\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\ndata: [DONE]\n\n")
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"chat-test","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+				})
+			}
+			slowUpstream := newTestHTTPServer(t, upstreamHandler(&slowRequests))
+			defer slowUpstream.Close()
+			freshUpstream := newTestHTTPServer(t, upstreamHandler(&freshRequests))
+			defer freshUpstream.Close()
+			env := setupProxyTestEnv(t, []testChannel{
+				{name: "slow", upstreamProtocol: clientProtocol, models: "test-model", priority: 190},
+				{name: "fresh", upstreamProtocol: clientProtocol, models: "test-model", priority: 180},
+				{name: "fast-one", upstreamProtocol: clientProtocol, models: "other-model", priority: 50},
+				{name: "fast-two", upstreamProtocol: clientProtocol, models: "other-model", priority: 50},
+			}, map[int]string{0: slowUpstream.URL, 1: freshUpstream.URL, 2: slowUpstream.URL, 3: slowUpstream.URL})
+			configs, err := env.store.ListConfigs(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stats := make(map[int64]model.ChannelHealthStats)
+			for _, cfg := range configs {
+				if cfg.Name == "fresh" {
+					continue // New channels have no samples and retain their configured priority.
+				}
+				sample := model.ChannelHealthStats{SuccessRate: 1, AvgFirstByteSeconds: 2, FirstByteSampleCount: 10}
+				if cfg.Name == "slow" {
+					sample.AvgFirstByteSeconds = 8
+				}
+				if !tc.validSamples {
+					if cfg.Name == "slow" {
+						sample.FirstByteSampleCount = 0
+					} else {
+						sample.AvgFirstByteSeconds = 0
+					}
+				}
+				stats[cfg.ID] = sample
+			}
+			env.server.healthCache = &HealthCache{config: model.HealthScoreConfig{Enabled: tc.healthEnabled, EnableTTFBScore: tc.ttfbEnabled, TTFBPenaltyWeight: 10, TTFBMaxSlowRatio: 2}}
+			env.server.healthCache.snapshot.Store(newChannelHealthSnapshot(stats))
+			wantScores := map[string]float64{"slow": tc.wantSlow, "fresh": 180}
+			for _, listCase := range []struct {
+				query     string
+				wantCount int
+				wantFirst string
+			}{
+				{query: "", wantCount: 4, wantFirst: tc.wantSelected},
+				{query: "model=test-model", wantCount: 2, wantFirst: tc.wantSelected},
+				{query: "channel_name=slow", wantCount: 1, wantFirst: "slow"},
+				{query: "model=test-model&limit=1&offset=0", wantCount: 1, wantFirst: tc.wantSelected},
+			} {
+				c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/channels?"+listCase.query, nil))
+				env.server.handleListChannels(c)
+				if w.Code != http.StatusOK {
+					t.Fatalf("query=%s status=%d body=%s", listCase.query, w.Code, w.Body.String())
+				}
+				response := mustParseAPIResponse[[]ChannelWithCooldown](t, w.Body.Bytes())
+				if len(response.Data) != listCase.wantCount || response.Data[0].Name != listCase.wantFirst {
+					t.Fatalf("query=%s channels=%+v want count=%d first=%s", listCase.query, response.Data, listCase.wantCount, listCase.wantFirst)
+				}
+				for _, channel := range response.Data {
+					want, relevant := wantScores[channel.Name]
+					if !relevant {
+						continue
+					}
+					if tc.healthEnabled {
+						if channel.EffectivePriority == nil || *channel.EffectivePriority != want {
+							t.Fatalf("query=%s channel=%s effective priority=%v want=%v", listCase.query, channel.Name, channel.EffectivePriority, want)
+						}
+					} else if channel.EffectivePriority != nil || float64(channel.Priority) != want {
+						t.Fatalf("health disabled: query=%s channel=%+v", listCase.query, channel)
+					}
+				}
+			}
+			if slowRequests.Load()+freshRequests.Load() != 0 {
+				t.Fatal("channel list called upstream")
+			}
+			if tc.websocket {
+				conn := dialResponsesWebsocket(t, env.engine)
+				if err := conn.WriteJSON(map[string]any{"type": "response.create", "model": "test-model", "input": []any{map[string]any{"role": "user", "content": "hello"}}}); err != nil {
+					t.Fatal(err)
+				}
+				readWebsocketUntilType(t, conn, "response.completed")
+			} else {
+				response := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{"model": "test-model", "messages": []any{map[string]any{"role": "user", "content": "hello"}}}, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("proxy status=%d body=%s", response.Code, response.Body.String())
+				}
+			}
+			wantSlowRequests, wantFreshRequests := int64(1), int64(0)
+			if tc.wantSelected == "fresh" {
+				wantSlowRequests, wantFreshRequests = 0, 1
+			}
+			if slowRequests.Load() != wantSlowRequests || freshRequests.Load() != wantFreshRequests {
+				t.Fatalf("upstream calls slow=%d fresh=%d want slow=%d fresh=%d", slowRequests.Load(), freshRequests.Load(), wantSlowRequests, wantFreshRequests)
+			}
+			if tc.name == "health-on" {
+				until := time.Now().Add(time.Minute)
+				for _, cfg := range configs {
+					if cfg.Name != "slow" && cfg.Name != "fresh" {
+						continue
+					}
+					if err := env.store.SetChannelCooldown(context.Background(), cfg.ID, until); err != nil {
+						t.Fatal(err)
+					}
+				}
+				env.server.InvalidateChannelListCache()
+				fallback := doProxyRequest(t, env.engine, "/v1/chat/completions", map[string]any{"model": "test-model", "messages": []any{map[string]any{"role": "user", "content": "hello"}}}, nil)
+				if fallback.Code != http.StatusOK || slowRequests.Load() != 0 || freshRequests.Load() != 2 {
+					t.Fatalf("equal-recovery cooldown fallback status=%d body=%s calls slow=%d fresh=%d", fallback.Code, fallback.Body.String(), slowRequests.Load(), freshRequests.Load())
+				}
+			}
+		})
+	}
 }

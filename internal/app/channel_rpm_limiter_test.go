@@ -30,35 +30,10 @@ func TestChannelRPMLimiterZeroLimitIsUnlimited(t *testing.T) {
 	clock := &channelRPMFakeClock{now: time.Unix(1000, 0)}
 	limiter := newRPMLimiter(clock.Now)
 
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		if !limiter.reserve(42, 0).allowed {
 			t.Fatalf("request %d rejected for zero RPM limit", i+1)
 		}
-	}
-}
-
-func TestChannelRPMLimiterRejectsAfterLimitWithinRollingMinute(t *testing.T) {
-	clock := &channelRPMFakeClock{now: time.Unix(1000, 0)}
-	limiter := newRPMLimiter(clock.Now)
-
-	if !limiter.reserve(7, 2).allowed {
-		t.Fatal("first request rejected")
-	}
-	if !limiter.reserve(7, 2).allowed {
-		t.Fatal("second request rejected")
-	}
-	if limiter.reserve(7, 2).allowed {
-		t.Fatal("third request allowed within the same minute")
-	}
-
-	clock.Advance(59 * time.Second)
-	if limiter.reserve(7, 2).allowed {
-		t.Fatal("request allowed before the rolling minute expired")
-	}
-
-	clock.Advance(time.Second)
-	if !limiter.reserve(7, 2).allowed {
-		t.Fatal("request rejected after the rolling minute expired")
 	}
 }
 
@@ -88,6 +63,11 @@ func TestChannelRPMLimiterReportsRetryAfter(t *testing.T) {
 	}
 	if result.retryAfter != time.Second {
 		t.Fatalf("retryAfter=%v, want %v", result.retryAfter, time.Second)
+	}
+
+	clock.Advance(time.Second)
+	if !limiter.reserve(7, 2).allowed {
+		t.Fatal("request rejected after the rolling minute expired")
 	}
 }
 
@@ -165,7 +145,7 @@ func TestDeleteChannelByIDRemovesChannelRPMState(t *testing.T) {
 func TestRPMLimiterDynamicLimitKeepsRollingWindow(t *testing.T) {
 	clock := &channelRPMFakeClock{now: time.Unix(1000, 0)}
 	limiter := newRPMLimiter(clock.Now)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if !limiter.reserve(7, 10).allowed {
 			t.Fatal("initial request rejected")
 		}
@@ -202,7 +182,7 @@ func TestRPMLimiterConcurrentAdmission(t *testing.T) {
 	var mu sync.Mutex
 	var accepted int
 	var workers sync.WaitGroup
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		workers.Go(func() {
 			if limiter.reserve(7, 10).allowed {
 				mu.Lock()

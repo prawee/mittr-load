@@ -2,15 +2,19 @@ package responses
 
 import (
 	"context"
-	"encoding/base64"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/MoeForge/moego/base64"
+
+	"github.com/MoeForge/moego/ojson"
+
+	"ccLoad/internal/protocol/cliproxy/util"
 )
 
-func parseSSEEvent(t *testing.T, chunk []byte) (string, gjson.Result) {
+func parseSSEEvent(t *testing.T, chunk []byte) (string, ojson.Result) {
 	t.Helper()
 
 	lines := strings.Split(string(chunk), "\n")
@@ -20,10 +24,286 @@ func parseSSEEvent(t *testing.T, chunk []byte) (string, gjson.Result) {
 
 	event := strings.TrimSpace(strings.TrimPrefix(lines[0], "event:"))
 	dataLine := strings.TrimSpace(strings.TrimPrefix(lines[1], "data:"))
-	if !gjson.Valid(dataLine) {
+	if !ojson.Valid(dataLine) {
 		t.Fatalf("invalid SSE data JSON: %q", dataLine)
 	}
-	return event, gjson.Parse(dataLine)
+	return event, ojson.Parse(dataLine)
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_OptionalRequestEcho(t *testing.T) {
+	provider := []byte(`{"modelVersion":"provider-model","responseId":"resp_echo","candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"totalTokenCount":2}}`)
+	for _, tc := range []struct {
+		name string
+		req  string
+		want map[string]string
+	}{
+		{
+			name: "nullable fields",
+			req:  `{"model":null,"instructions":null,"max_output_tokens":null,"max_tool_calls":null,"parallel_tool_calls":null,"previous_response_id":null,"prompt_cache_key":null,"reasoning":null,"safety_identifier":null,"service_tier":null,"store":null,"temperature":null,"text":null,"tool_choice":null,"tools":null,"top_logprobs":null,"top_p":null,"truncation":null,"user":null,"metadata":null}`,
+			want: map[string]string{"model": `"provider-model"`},
+		},
+		{
+			name: "falsy and composite fields are explicit values",
+			req: `{"model":"client-model","instructions":"","temperature":0,"top_p":0,"top_logprobs":0,"store":false,"parallel_tool_calls":false,"metadata":{},"tool_choice":{"type":"function","name":"lookup"},"tools":[
+				{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"const":9007199254740993}}}}
+			]}`,
+			want: map[string]string{
+				"model": `"client-model"`, "instructions": `""`, "temperature": "0", "top_p": "0",
+				"top_logprobs": "0", "store": "false", "parallel_tool_calls": "false", "metadata": "{}",
+				"tools":       `[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"const":9007199254740993}}}}]`,
+				"tool_choice": `{"type":"function","name":"lookup"}`,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(t *testing.T, response ojson.Result) {
+				t.Helper()
+				ojson.Parse(tc.req).ForEach(func(field, _ ojson.Result) bool {
+					got := response.Get(field.Str)
+					want := ojson.Parse(tc.want[field.Str])
+					if got.Exists() != want.Exists() || !reflect.DeepEqual(got.Value(), want.Value()) {
+						t.Errorf("%s = %q, want %q. response=%s", field.Str, got.Raw, want.Raw, response.Raw)
+					}
+					return true
+				})
+				const schemaValuePath = "tools.0.parameters.properties.key.const"
+				want := ojson.Get(tc.req, schemaValuePath).Raw
+				if got := response.Get(schemaValuePath).Raw; got != want {
+					t.Errorf("%s = %s, want %s", schemaValuePath, got, want)
+				}
+			}
+			t.Run("JSON", func(t *testing.T) {
+				got := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "", []byte(tc.req), nil, provider, nil)
+				check(t, ojson.ParseBytes(got))
+			})
+			t.Run("SSE", func(t *testing.T) {
+				var state any
+				for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "", []byte(tc.req), nil, append([]byte("data: "), provider...), &state) {
+					if event, payload := parseSSEEvent(t, chunk); event == "response.completed" {
+						check(t, payload.Get("response"))
+						return
+					}
+				}
+				t.Fatal("missing response.completed")
+			})
+		})
+	}
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_CompleteFunctionCallArgs(t *testing.T) {
+	const preciseArgs = `{"amount":9007199254740993,"query":"<tag>"}`
+	tests := []struct {
+		name, tool, request, args, wantArgs, wantStatus string
+	}{
+		{name: "function missing", tool: "ping", wantArgs: "{}", wantStatus: "completed"},
+		{name: "function null", tool: "ping", args: `,"args":null`, wantArgs: "{}", wantStatus: "completed"},
+		{name: "function array", tool: "ping", args: `,"args":[1,2]`, wantArgs: "{}", wantStatus: "completed"},
+		{name: "function string", tool: "ping", args: `,"args":"{\"query\":\"go\"}"`, wantArgs: "{}", wantStatus: "completed"},
+		{name: "function number", tool: "ping", args: `,"args":23`, wantArgs: "{}", wantStatus: "completed"},
+		{name: "function boolean", tool: "ping", args: `,"args":true`, wantArgs: "{}", wantStatus: "completed"},
+		{name: "function complete with markers", tool: "ping", args: `,"args":[1],"willContinue":false,"partialArgs":[]`, wantArgs: "{}", wantStatus: "completed"},
+		{name: "function object", tool: "ping", args: `,"args":` + preciseArgs, wantArgs: preciseArgs, wantStatus: "completed"},
+		{name: "search missing", tool: "tool_search", request: toolSearchFixtureRequest, wantArgs: "{}", wantStatus: "completed"},
+		{name: "search null", tool: "tool_search", request: toolSearchFixtureRequest, args: `,"args":null`, wantArgs: "{}", wantStatus: "completed"},
+		{name: "search array", tool: "tool_search", request: toolSearchFixtureRequest, args: `,"args":[1,2]`, wantArgs: "{}", wantStatus: "incomplete"},
+		{name: "search object", tool: "tool_search", request: toolSearchFixtureRequest, args: `,"args":` + preciseArgs, wantArgs: preciseArgs, wantStatus: "completed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const model = "gemini-3.8-flash"
+			raw := `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"` + tt.tool + `"` + tt.args + `}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1},"responseId":"resp_args"}`
+			checkItem := func(event string, item ojson.Result) {
+				t.Helper()
+				wantType := "function_call"
+				args := item.Get("arguments")
+				gotArgs := args.Str
+				if tt.tool == "tool_search" {
+					wantType = "tool_search_call"
+					gotArgs = args.Raw
+				}
+				if item.Get("type").Str != wantType || item.Get("status").Str != tt.wantStatus || gotArgs != tt.wantArgs {
+					t.Fatalf("%s item = %s, want %s with status %s and arguments %s", event, item.Raw, wantType, tt.wantStatus, tt.wantArgs)
+				}
+			}
+			var param any
+			out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), model, []byte(tt.request), nil, []byte(raw), &param)
+			checkItem("nonstream", ojson.GetBytes(out, "output.0"))
+			var state any
+			var delta, done string
+			var itemDone, completed ojson.Result
+			for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), model, []byte(tt.request), nil, []byte("data: "+raw), &state) {
+				event, data := parseSSEEvent(t, chunk)
+				switch event {
+				case "response.function_call_arguments.delta":
+					delta += data.Get("delta").Str
+				case "response.function_call_arguments.done":
+					done = data.Get("arguments").Str
+				case "response.output_item.done":
+					itemDone = data.Get("item")
+				case "response.completed":
+					completed = data.Get("response.output.0")
+				}
+			}
+			checkItem("output_item.done", itemDone)
+			checkItem("response.completed", completed)
+			if tt.tool == "ping" && (delta != tt.wantArgs || done != tt.wantArgs) {
+				t.Fatalf("stream delta = %q, done = %q, want %q", delta, done, tt.wantArgs)
+			}
+		})
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsResponse(t *testing.T) {
+	var param any
+	var deltas strings.Builder
+	var done, item, output string
+	parts := []string{
+		`{"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `","functionCall":{"name":"reply","id":"reply_1","willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":"下雨","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":"天","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":""}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[]"}]}}`,
+		`{"text":""}`,
+	}
+	for i, part := range parts {
+		finish := ""
+		if i == len(parts)-1 {
+			finish = `,"finishReason":"STOP"`
+		}
+		line := `data: {"candidates":[{"content":{"parts":[` + part + `]}` + finish + `}]}`
+		before := deltas.Len()
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			event, data := parseSSEEvent(t, chunk)
+			switch event {
+			case "response.function_call_arguments.delta":
+				deltas.WriteString(data.Get("delta").String())
+			case "response.function_call_arguments.done":
+				if i != 4 || done != "" {
+					t.Fatalf("unexpected done at frame %d", i)
+				}
+				done = data.Get("arguments").String()
+			case "response.output_item.done":
+				if data.Get("item.type").String() == "function_call" {
+					item = data.Get("item.arguments").String()
+				}
+			case "response.completed":
+				output = data.Get("response.output").Raw
+			}
+		}
+		if (i == 1 || i == 2) && deltas.Len() == before {
+			t.Fatalf("missing incremental text at frame %d", i)
+		}
+	}
+	// As in the executor, flush the stream when STOP carries no usage metadata.
+	for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte("[DONE]"), &param) {
+		if event, data := parseSSEEvent(t, chunk); event == "response.completed" {
+			output = data.Get("response.output").Raw
+		}
+	}
+	const want = `{"paragraphs":["下雨天"]}`
+	if deltas.String() != want || done != want || item != want || output == "" {
+		t.Fatalf("deltas=%s done=%s item=%s output=%s", deltas.String(), done, item, output)
+	}
+	replay := ojson.NewDocString(`{"input":[]}`)
+	_ = replay.SetRaw("input", output)
+	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.1-pro-preview", replay.Bytes(), false)
+	if !strings.Contains(string(translated), testResponsesGeminiThoughtSignature) {
+		t.Fatalf("missing first-frame signature: %s", translated)
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsParallelParts(t *testing.T) {
+	frames := []string{
+		`{"partIndex":7,"functionCall":{"name":"reply","id":"a","willContinue":true}},{"partIndex":9,"functionCall":{"name":"reply","id":"b","willContinue":true}}`,
+		`{"partIndex":9,"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"B","willContinue":true}],"willContinue":true}},{"partIndex":7,"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"A","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"1"}],"willContinue":true}},{"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"2"}],"willContinue":true}}`,
+		`{"functionCall":{}},{"functionCall":{}}`,
+	}
+	var param any
+	got := map[string]string{}
+	for _, parts := range frames {
+		line := `data: {"candidates":[{"content":{"parts":[` + parts + `]}}]}`
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			if event, data := parseSSEEvent(t, chunk); event == "response.output_item.done" {
+				got[data.Get("item.call_id").String()] = data.Get("item.arguments").String()
+			}
+		}
+	}
+	if len(got) != 2 || got["a"] != `{"x":"A1"}` || got["b"] != `{"x":"B2"}` {
+		t.Fatalf("mixed parallel arguments: %v", got)
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsParallel(t *testing.T) {
+	var param any
+	var completed bool
+	calls := []string{
+		`{"name":"reply","id":"a","willContinue":true}`,
+		`{"name":"reply","id":"b","willContinue":true}`,
+		`{"id":"b","partialArgs":[{"jsonPath":"$.text","stringValue":"B","willContinue":true}],"willContinue":true}`,
+		`{"partialArgs":[{"jsonPath":"$.text","stringValue":"A"}]}`,
+		`{"partialArgs":[{"jsonPath":"$.text","stringValue":"2"}]}`,
+	}
+	got := map[string]string{}
+	for i, fc := range calls {
+		finish := ""
+		if i == len(calls)-1 {
+			finish = `,"finishReason":"STOP"`
+		}
+		line := `data: {"candidates":[{"content":{"parts":[{"functionCall":` + fc + `}]}` + finish + `}],"usageMetadata":{"totalTokenCount":10}}`
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			event, data := parseSSEEvent(t, chunk)
+			if event == "response.output_item.done" {
+				got[data.Get("item.call_id").String()] = data.Get("item.arguments").String()
+			}
+			if event == "response.completed" {
+				completed = true
+			}
+		}
+	}
+	if !completed || len(got) != 2 || got["a"] != `{"text":"A"}` || got["b"] != `{"text":"B2"}` {
+		t.Fatalf("completed=%v calls=%v", completed, got)
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsDoesNotBindLateSignatureToSibling(t *testing.T) {
+	frames := []string{
+		`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"a","name":"first","willContinue":true}},{"functionCall":{"id":"b","name":"second","willContinue":true}}]}}]}`,
+		`{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `","functionCall":{"id":"a","partialArgs":[{"jsonPath":"$.x","stringValue":"A"}]}},{"functionCall":{"id":"b","partialArgs":[{"jsonPath":"$.x","stringValue":"B"}]}}]},"finishReason":"STOP"}],"usageMetadata":{"totalTokenCount":10}}`,
+	}
+	var param any
+	var output ojson.Result
+	for _, frame := range frames {
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte("data: "+frame), &param) {
+			if event, data := parseSSEEvent(t, chunk); event == "response.completed" {
+				output = data.Get("response.output")
+			}
+		}
+	}
+	if !output.IsArray() || len(output.Array()) != 3 {
+		t.Fatalf("completed response should contain two calls and the late signature: %s", output.Raw)
+	}
+	replay := ojson.NewDocString(`{"input":[]}`)
+	_ = replay.SetRaw("input", output.Raw)
+	translated, err := ConvertOpenAIResponsesRequestToGemini("gemini-3.1-pro-preview", replay.Bytes(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, content := range ojson.ParseBytes(translated).Get("contents").Array() {
+		for _, part := range content.Get("parts").Array() {
+			if part.Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature {
+				continue
+			}
+			if part.Get("functionCall.id").String() == "b" {
+				t.Fatalf("call b replayed the late signature for call a: %s", translated)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("replay lost the late signature: %s", translated)
+	}
 }
 
 func TestConvertGeminiResponseToOpenAIResponses_VertexStreamingPartialArgs(t *testing.T) {
@@ -343,11 +623,11 @@ func TestConvertGeminiResponseToOpenAIResponses_UnwrapAndAggregateText(t *testin
 	if responseID != "resp_req_vrtx_1" {
 		t.Fatalf("unexpected response id: got %q", responseID)
 	}
-	if createdModels != "gpt-5" {
-		t.Fatalf("response.created models = %q, want gpt-5", createdModels)
+	if createdModels != "test-model" {
+		t.Fatalf("response.created models = %q, want test-model", createdModels)
 	}
-	if inProgressModels != "gpt-5" {
-		t.Fatalf("response.in_progress models = %q, want gpt-5", inProgressModels)
+	if inProgressModels != "test-model" {
+		t.Fatalf("response.in_progress models = %q, want test-model", inProgressModels)
 	}
 	if instructions != "test instructions" {
 		t.Fatalf("unexpected instructions echo: got %q", instructions)
@@ -359,14 +639,14 @@ func TestConvertGeminiResponseToOpenAIResponses_UnwrapAndAggregateText(t *testin
 	if funcName != "mcp__serena__list_dir" {
 		t.Fatalf("unexpected function name: got %q", funcName)
 	}
-	if !gjson.Valid(funcArgs) {
+	if !ojson.Valid(funcArgs) {
 		t.Fatalf("invalid function arguments JSON: %q", funcArgs)
 	}
-	if gjson.Get(funcArgs, "recursive").Bool() != false {
-		t.Fatalf("unexpected recursive arg: %v", gjson.Get(funcArgs, "recursive").Value())
+	if ojson.Get(funcArgs, "recursive").Bool() != false {
+		t.Fatalf("unexpected recursive arg: %v", ojson.Get(funcArgs, "recursive").Value())
 	}
-	if gjson.Get(funcArgs, "relative_path").String() != "internal" {
-		t.Fatalf("unexpected relative_path arg: %q", gjson.Get(funcArgs, "relative_path").String())
+	if ojson.Get(funcArgs, "relative_path").String() != "internal" {
+		t.Fatalf("unexpected relative_path arg: %q", ojson.Get(funcArgs, "relative_path").String())
 	}
 }
 
@@ -400,7 +680,7 @@ func TestConvertGeminiResponseToOpenAIResponses_ConsecutiveSignedVisibleTextPres
 	var param any
 	added := make(map[string]string)
 	done := make(map[string]string)
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -426,7 +706,7 @@ func TestConvertGeminiResponseToOpenAIResponses_ConsecutiveSignedVisibleTextPres
 		}
 	}
 	seen := map[string]bool{}
-	completed.ForEach(func(_, item gjson.Result) bool {
+	completed.ForEach(func(_, item ojson.Result) bool {
 		if item.Get("type").String() == "reasoning" {
 			seen[decodedResponsesCarrierSignature(t, item.Get("encrypted_content").String())] = true
 		}
@@ -437,10 +717,10 @@ func TestConvertGeminiResponseToOpenAIResponses_ConsecutiveSignedVisibleTextPres
 	}
 
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(completed.Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	var visibleParts []gjson.Result
-	for _, part := range gjson.GetBytes(translated, "contents.0.parts").Array() {
+	var visibleParts []ojson.Result
+	for _, part := range ojson.GetBytesNoCopy(translated, "contents.0.parts").Array() {
 		if !part.Get("thought").Bool() && part.Get("text").String() != "" {
 			visibleParts = append(visibleParts, part)
 		}
@@ -454,19 +734,20 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_ConsecutiveSignedVisibl
 	signature2 := differentResponsesGeminiThoughtSignature(t)
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"a"},{"text":"b","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"c","thoughtSignature":"` + signature2 + `"}]},"finishReason":"STOP"}],"responseId":"signed-text-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	output := gjson.GetBytes(out, "output")
+	output := ojson.GetBytesNoCopy(out, "output")
 	if decodedResponsesCarrierSignature(t, output.Get("0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || output.Get("1.content.0.text").String() != "ab" || decodedResponsesCarrierSignature(t, output.Get("2.encrypted_content").String()) != signature2 || output.Get("3.content.0.text").String() != "c" {
 		t.Fatalf("non-stream signed visible text was not segmented: %s", out)
 	}
 
-	outputWithoutIDs := []byte(output.Raw)
-	outputWithoutIDs, _ = sjson.DeleteBytes(outputWithoutIDs, "0.id")
-	outputWithoutIDs, _ = sjson.DeleteBytes(outputWithoutIDs, "2.id")
+	outputWithoutIDsDoc := ojson.NewDocString(output.Raw)
+	_ = outputWithoutIDsDoc.Delete("0.id")
+	_ = outputWithoutIDsDoc.Delete("2.id")
+	outputWithoutIDs := outputWithoutIDsDoc.Bytes()
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", outputWithoutIDs)
+	request, _ = ojson.SetRawBytes(request, "input", outputWithoutIDs)
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	var visibleParts []gjson.Result
-	for _, part := range gjson.GetBytes(translated, "contents.0.parts").Array() {
+	var visibleParts []ojson.Result
+	for _, part := range ojson.GetBytesNoCopy(translated, "contents.0.parts").Array() {
 		if !part.Get("thought").Bool() && part.Get("text").String() != "" {
 			visibleParts = append(visibleParts, part)
 		}
@@ -483,7 +764,7 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedVisibleThenUnsignedPreserv
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range lines {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -493,9 +774,9 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedVisibleThenUnsignedPreserv
 		}
 	}
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(completed.Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	parts := gjson.GetBytes(translated, "contents.0.parts").Array()
+	parts := ojson.GetBytesNoCopy(translated, "contents.0.parts").Array()
 	if len(parts) != 2 || parts[0].Get("text").String() != "signed" || parts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature || parts[1].Get("text").String() != "unsigned" || parts[1].Get("thoughtSignature").String() != "" {
 		t.Fatalf("signed/unsigned visible boundary changed: output=%s translated=%s", completed.Raw, translated)
 	}
@@ -513,7 +794,7 @@ func TestConvertGeminiResponseToOpenAIResponses_LeadingCarrierDoesNotCrossSigned
 		`data: [DONE]`,
 	}
 	var param any
-	var streamOutput gjson.Result
+	var streamOutput ojson.Result
 	for _, line := range lines {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -525,11 +806,11 @@ func TestConvertGeminiResponseToOpenAIResponses_LeadingCarrierDoesNotCrossSigned
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"reason","thought":true,"thoughtSignature":"` + signature2 + `"},{"text":"answer"}]},"finishReason":"STOP"}],"responseId":"leading-before-signed-thought-nonstream"}`)
 	nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
 
-	for name, output := range map[string]gjson.Result{"stream": streamOutput, "non-stream": gjson.GetBytes(nonStream, "output")} {
+	for name, output := range map[string]ojson.Result{"stream": streamOutput, "non-stream": ojson.GetBytesNoCopy(nonStream, "output")} {
 		request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-		request, _ = sjson.SetRawBytes(request, "input", []byte(output.Raw))
+		request, _ = ojson.SetRawBytes(request, "input", []byte(output.Raw))
 		translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-		parts := gjson.GetBytes(translated, "contents.0.parts").Array()
+		parts := ojson.GetBytesNoCopy(translated, "contents.0.parts").Array()
 		if len(parts) != 3 || !parts[0].Get("text").Exists() || parts[0].Get("text").String() != "" || parts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature || parts[1].Get("text").String() != "reason" || !parts[1].Get("thought").Bool() || parts[1].Get("thoughtSignature").String() != signature2 || parts[2].Get("text").String() != "answer" || parts[2].Get("thoughtSignature").String() != "" {
 			t.Fatalf("%s leading carrier crossed signed thought: output=%s translated=%s", name, output.Raw, translated)
 		}
@@ -540,11 +821,11 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_SignedVisibleThenUnsign
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"signed","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"unsigned"}]},"finishReason":"STOP"}],"responseId":"signed-then-unsigned-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(gjson.GetBytes(out, "output").Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(ojson.GetBytesNoCopy(out, "output").Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	parts := gjson.GetBytes(translated, "contents.0.parts").Array()
+	parts := ojson.GetBytesNoCopy(translated, "contents.0.parts").Array()
 	if len(parts) != 2 || parts[0].Get("text").String() != "signed" || parts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature || parts[1].Get("text").String() != "unsigned" || parts[1].Get("thoughtSignature").String() != "" {
-		t.Fatalf("non-stream signed/unsigned visible boundary changed: output=%s translated=%s", gjson.GetBytes(out, "output").Raw, translated)
+		t.Fatalf("non-stream signed/unsigned visible boundary changed: output=%s translated=%s", ojson.GetBytesNoCopy(out, "output").Raw, translated)
 	}
 }
 
@@ -553,11 +834,11 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_TrailingCarrierDirectio
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"answer","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"","thoughtSignature":"` + signature2 + `"}]},"finishReason":"STOP"}],"responseId":"trailing-direction-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(gjson.GetBytes(out, "output").Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(ojson.GetBytesNoCopy(out, "output").Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	parts := gjson.GetBytes(translated, "contents.0.parts").Array()
+	parts := ojson.GetBytesNoCopy(translated, "contents.0.parts").Array()
 	if len(parts) != 2 || parts[0].Get("text").String() != "answer" || parts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature || !parts[1].Get("text").Exists() || parts[1].Get("text").String() != "" || parts[1].Get("thoughtSignature").String() != signature2 {
-		t.Fatalf("non-stream trailing carrier changed direction: output=%s translated=%s", gjson.GetBytes(out, "output").Raw, translated)
+		t.Fatalf("non-stream trailing carrier changed direction: output=%s translated=%s", ojson.GetBytesNoCopy(out, "output").Raw, translated)
 	}
 }
 
@@ -569,7 +850,7 @@ func TestConvertGeminiResponseToOpenAIResponses_TrailingCarrierDirectionSurvives
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range lines {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -579,12 +860,12 @@ func TestConvertGeminiResponseToOpenAIResponses_TrailingCarrierDirectionSurvives
 		}
 	}
 	withoutIDs := []byte(completed.Raw)
-	withoutIDs, _ = sjson.DeleteBytes(withoutIDs, "1.id")
-	withoutIDs, _ = sjson.DeleteBytes(withoutIDs, "2.id")
+	withoutIDs, _ = ojson.DeleteBytes(withoutIDs, "1.id")
+	withoutIDs, _ = ojson.DeleteBytes(withoutIDs, "2.id")
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", withoutIDs)
+	request, _ = ojson.SetRawBytes(request, "input", withoutIDs)
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	parts := gjson.GetBytes(translated, "contents.0.parts").Array()
+	parts := ojson.GetBytesNoCopy(translated, "contents.0.parts").Array()
 	if len(parts) != 2 || parts[0].Get("text").String() != "answer" || parts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature || !parts[1].Get("text").Exists() || parts[1].Get("text").String() != "" || parts[1].Get("thoughtSignature").String() != signature2 {
 		t.Fatalf("ID-stripped trailing carrier changed direction: output=%s translated=%s", completed.Raw, translated)
 	}
@@ -603,7 +884,7 @@ func TestConvertGeminiResponseToOpenAIResponses_VisibleSignatureDoesNotOverwrite
 	var param any
 	added := make(map[string]string)
 	done := make(map[string]string)
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -629,11 +910,11 @@ func TestConvertGeminiResponseToOpenAIResponses_VisibleSignatureDoesNotOverwrite
 		t.Fatalf("thought/visible signatures were not both preserved: %s", completed.Raw)
 	}
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(completed.Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
 	var signatures []string
 	visibleSignature := ""
-	for _, part := range gjson.GetBytes(translated, "contents.0.parts").Array() {
+	for _, part := range ojson.GetBytesNoCopy(translated, "contents.0.parts").Array() {
 		if signature := part.Get("thoughtSignature").String(); signature != "" {
 			signatures = append(signatures, signature)
 			if part.Get("text").String() == "answer" {
@@ -656,7 +937,7 @@ func TestConvertGeminiResponseToOpenAIResponses_FlushesVisibleSignatureBeforeLat
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -678,7 +959,7 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionAndTrailingSignaturesRou
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -688,10 +969,10 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionAndTrailingSignaturesRou
 		}
 	}
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(completed.Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
 	var signatures []string
-	for _, content := range gjson.GetBytes(translated, "contents").Array() {
+	for _, content := range ojson.GetBytesNoCopy(translated, "contents").Array() {
 		for _, part := range content.Get("parts").Array() {
 			if signature := part.Get("thoughtSignature").String(); signature != "" {
 				signatures = append(signatures, signature)
@@ -707,7 +988,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_FunctionAndTrailingSign
 	signature2 := differentResponsesGeminiThoughtSignature(t)
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `","functionCall":{"name":"run_command","args":{"command":"true"}}},{"text":"","thoughtSignature":"` + signature2 + `"}]},"finishReason":"STOP"}],"responseId":"function-trailing-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || gjson.GetBytes(out, "output.1.type").String() != "function_call" || decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.2.encrypted_content").String()) != signature2 {
+	if decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || ojson.GetBytesNoCopy(out, "output.1.type").String() != "function_call" || decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.2.encrypted_content").String()) != signature2 {
 		t.Fatalf("non-stream function/trailing order malformed: %s", out)
 	}
 }
@@ -716,7 +997,7 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionThenTrailingSignatureHas
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"preamble"},{"functionCall":{"name":"run_command","args":{"command":"true"}}},{"text":"","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"}]},"finishReason":"STOP"}],"responseId":"function-trailing-parity"}`)
 
 	var param any
-	var streamOutput gjson.Result
+	var streamOutput ojson.Result
 	streamEvents := ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, append([]byte("data: "), raw...), &param)
 	streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte("[DONE]"), &param)...)
 	for _, chunk := range streamEvents {
@@ -726,8 +1007,8 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionThenTrailingSignatureHas
 		}
 	}
 	nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	nonStreamOutput := gjson.GetBytes(nonStream, "output")
-	for name, output := range map[string]gjson.Result{"stream": streamOutput, "non-stream": nonStreamOutput} {
+	nonStreamOutput := ojson.GetBytesNoCopy(nonStream, "output")
+	for name, output := range map[string]ojson.Result{"stream": streamOutput, "non-stream": nonStreamOutput} {
 		items := output.Array()
 		if len(items) != 3 || items[0].Get("type").String() != "message" || items[1].Get("type").String() != "function_call" || items[2].Get("type").String() != "reasoning" {
 			t.Fatalf("%s function/trailing order malformed: %s", name, output.Raw)
@@ -737,9 +1018,9 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionThenTrailingSignatureHas
 			t.Fatalf("%s function/trailing carrier malformed: %s", name, output.Raw)
 		}
 		request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-		request, _ = sjson.SetRawBytes(request, "input", []byte(output.Raw))
+		request, _ = ojson.SetRawBytes(request, "input", []byte(output.Raw))
 		translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-		parts := gjson.GetBytes(translated, "contents.0.parts").Array()
+		parts := ojson.GetBytesNoCopy(translated, "contents.0.parts").Array()
 		if len(parts) != 2 || parts[0].Get("text").String() != "preamble" || parts[1].Get("functionCall.name").String() != "run_command" || parts[1].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature {
 			t.Fatalf("%s trailing function signature did not replay: %s", name, translated)
 		}
@@ -750,7 +1031,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_TrailingSignatureFollow
 	signature2 := differentResponsesGeminiThoughtSignature(t)
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"thought","thought":true,"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"","thoughtSignature":"` + signature2 + `"}]},"finishReason":"STOP"}],"responseId":"reasoning-trailing-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.1.encrypted_content").String()) != signature2 {
+	if decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.1.encrypted_content").String()) != signature2 {
 		t.Fatalf("non-stream reasoning/trailing order malformed: %s", out)
 	}
 }
@@ -758,7 +1039,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_TrailingSignatureFollow
 func TestConvertGeminiResponseToOpenAIResponsesNonStream_UnsignedThoughtDoesNotStealFunctionSignature(t *testing.T) {
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `","functionCall":{"name":"run_command","args":{"command":"true"}}},{"text":"later thought","thought":true}]},"finishReason":"STOP"}],"responseId":"function-unsigned-thought"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || gjson.GetBytes(out, "output.1.type").String() != "function_call" || gjson.GetBytes(out, "output.2.summary.0.text").String() != "later thought" || gjson.GetBytes(out, "output.2.encrypted_content").String() != "" {
+	if decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || ojson.GetBytesNoCopy(out, "output.1.type").String() != "function_call" || ojson.GetBytesNoCopy(out, "output.2.summary.0.text").String() != "later thought" || ojson.GetBytesNoCopy(out, "output.2.encrypted_content").String() != "" {
 		t.Fatalf("unsigned thought stole function signature: %s", out)
 	}
 }
@@ -768,7 +1049,7 @@ func TestConvertGeminiResponseToOpenAIResponses_InterleavedThoughtAndTextPreserv
 	line := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"thought-a","thought":true,"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"answer-a"},{"text":"thought-b","thought":true,"thoughtSignature":"` + signature2 + `"},{"text":"answer-b"}]},"finishReason":"STOP"}],"responseId":"interleaved"}}`)
 	var param any
 	var doneTypes []string
-	var completed gjson.Result
+	var completed ojson.Result
 	streamEvents := ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, line, &param)
 	streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte("[DONE]"), &param)...)
 	for _, chunk := range streamEvents {
@@ -792,10 +1073,10 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_InterleavedThoughtAndTe
 	signature2 := differentResponsesGeminiThoughtSignature(t)
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"thought-a","thought":true,"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"answer-a"},{"text":"thought-b","thought":true,"thoughtSignature":"` + signature2 + `"},{"text":"answer-b"}]},"finishReason":"STOP"}],"responseId":"interleaved-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if got := gjson.GetBytes(out, "output.#").Int(); got != 4 {
+	if got := ojson.GetBytesNoCopy(out, "output.#").Int(); got != 4 {
 		t.Fatalf("interleaved non-stream output count = %d; output=%s", got, out)
 	}
-	if gjson.GetBytes(out, "output.0.type").String() != "reasoning" || gjson.GetBytes(out, "output.1.type").String() != "message" || gjson.GetBytes(out, "output.2.type").String() != "reasoning" || gjson.GetBytes(out, "output.3.type").String() != "message" {
+	if ojson.GetBytesNoCopy(out, "output.0.type").String() != "reasoning" || ojson.GetBytesNoCopy(out, "output.1.type").String() != "message" || ojson.GetBytesNoCopy(out, "output.2.type").String() != "reasoning" || ojson.GetBytesNoCopy(out, "output.3.type").String() != "message" {
 		t.Fatalf("interleaved non-stream order malformed: %s", out)
 	}
 }
@@ -808,7 +1089,7 @@ func TestConvertGeminiResponseToOpenAIResponses_LeadingEmptyAndSignedTextRoundTr
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -818,11 +1099,11 @@ func TestConvertGeminiResponseToOpenAIResponses_LeadingEmptyAndSignedTextRoundTr
 		}
 	}
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(completed.Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
 	var signatures []string
 	visibleSignature := ""
-	for _, part := range gjson.GetBytes(translated, "contents.0.parts").Array() {
+	for _, part := range ojson.GetBytesNoCopy(translated, "contents.0.parts").Array() {
 		if signature := part.Get("thoughtSignature").String(); signature != "" {
 			signatures = append(signatures, signature)
 			if part.Get("text").String() == "answer" {
@@ -843,7 +1124,7 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedTextAndTrailingSignatureRo
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -856,10 +1137,10 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedTextAndTrailingSignatureRo
 		t.Fatalf("signed text/trailing completed order malformed: %s", completed.Raw)
 	}
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(completed.Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
 	var signatures []string
-	for _, part := range gjson.GetBytes(translated, "contents.0.parts").Array() {
+	for _, part := range ojson.GetBytesNoCopy(translated, "contents.0.parts").Array() {
 		if signature := part.Get("thoughtSignature").String(); signature != "" {
 			signatures = append(signatures, signature)
 		}
@@ -873,7 +1154,7 @@ func TestConvertGeminiResponseToOpenAIResponses_PreservesMultipleLeadingEmptySig
 	signature2 := differentResponsesGeminiThoughtSignature(t)
 	line := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"","thoughtSignature":"` + signature2 + `"}]},"finishReason":"STOP"}],"responseId":"leading-empty-signatures"}}`)
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	streamEvents := ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, line, &param)
 	streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte("[DONE]"), &param)...)
 	for _, chunk := range streamEvents {
@@ -891,7 +1172,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_SignedTextAndTrailingSi
 	signature2 := differentResponsesGeminiThoughtSignature(t)
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"answer","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"","thoughtSignature":"` + signature2 + `"}]},"finishReason":"STOP"}],"responseId":"signed-text-trailing-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || gjson.GetBytes(out, "output.1.type").String() != "message" || decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.2.encrypted_content").String()) != signature2 {
+	if decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.0.encrypted_content").String()) != testResponsesGeminiThoughtSignature || ojson.GetBytesNoCopy(out, "output.1.type").String() != "message" || decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.2.encrypted_content").String()) != signature2 {
 		t.Fatalf("non-stream signed text/trailing order malformed: %s", out)
 	}
 }
@@ -906,7 +1187,7 @@ func TestConvertGeminiResponseToOpenAIResponses_DistinctSignedThoughtsUseDistinc
 	var param any
 	added := make(map[string]string)
 	done := make(map[string]string)
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -943,13 +1224,13 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_DistinctSignedThoughtsU
 	signature2 := differentResponsesGeminiThoughtSignature(t)
 	raw := []byte(`{"candidates":[{"content":{"parts":[{"text":"one","thought":true,"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"},{"text":"two","thought":true,"thoughtSignature":"` + signature2 + `"}]},"finishReason":"STOP"}],"responseId":"signed-thoughts-nonstream"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if got := gjson.GetBytes(out, "output.#").Int(); got != 2 {
+	if got := ojson.GetBytesNoCopy(out, "output.#").Int(); got != 2 {
 		t.Fatalf("reasoning output count = %d, want 2; output=%s", got, out)
 	}
-	if got := decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.0.encrypted_content").String()); got != testResponsesGeminiThoughtSignature {
+	if got := decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.0.encrypted_content").String()); got != testResponsesGeminiThoughtSignature {
 		t.Fatalf("first signature = %q; output=%s", got, out)
 	}
-	if got := decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.1.encrypted_content").String()); got != signature2 {
+	if got := decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.1.encrypted_content").String()); got != signature2 {
 		t.Fatalf("second signature = %q; output=%s", got, out)
 	}
 }
@@ -1086,13 +1367,13 @@ func TestConvertGeminiResponseToOpenAIResponses_BareDoneBeforeStartEmitsNothing(
 func TestConvertGeminiResponseToOpenAIResponsesNonStream_VisibleSignatureCompletesReasoning(t *testing.T) {
 	raw := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hidden thought","thought":true},{"text":"visible answer","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"}]},"finishReason":"STOP"}],"modelVersion":"gemini-3.6-flash","responseId":"resp_nonstream_active"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if got := gjson.GetBytes(out, "output.0.type").String(); got != "reasoning" {
+	if got := ojson.GetBytesNoCopy(out, "output.0.type").String(); got != "reasoning" {
 		t.Fatalf("output.0.type = %q, want reasoning; output=%s", got, out)
 	}
-	if got := decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.0.encrypted_content").String()); got != testResponsesGeminiThoughtSignature {
+	if got := decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.0.encrypted_content").String()); got != testResponsesGeminiThoughtSignature {
 		t.Fatalf("reasoning signature = %q, want %q; output=%s", got, testResponsesGeminiThoughtSignature, out)
 	}
-	if got := gjson.GetBytes(out, "output.1.type").String(); got != "message" {
+	if got := ojson.GetBytesNoCopy(out, "output.1.type").String(); got != "message" {
 		t.Fatalf("output.1.type = %q, want message; output=%s", got, out)
 	}
 }
@@ -1110,7 +1391,7 @@ func TestConvertGeminiResponseToOpenAIResponses_PreservesTextAroundFunction(t *t
 		out = append(out, ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param)...)
 	}
 	var doneTypes []string
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, chunk := range out {
 		event, data := parseSSEEvent(t, chunk)
 		if event == "response.output_item.done" {
@@ -1130,13 +1411,14 @@ func TestConvertGeminiResponseToOpenAIResponses_PreservesTextAroundFunction(t *t
 		t.Fatalf("completed trailing message = %q", got)
 	}
 
-	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	requestDoc := ojson.NewDocString(`{"model":"gemini-3.6-flash-high","input":[]}`)
+	_ = requestDoc.SetRawBytes("input", []byte(completed.Raw))
 	functionOutput := []byte(`{"type":"function_call_output","call_id":"","output":"ok"}`)
-	functionOutput, _ = sjson.SetBytes(functionOutput, "call_id", completed.Get("1.call_id").String())
-	request, _ = sjson.SetRawBytes(request, "input.-1", functionOutput)
+	functionOutput, _ = ojson.SetBytes(functionOutput, "call_id", completed.Get("1.call_id").String())
+	_ = requestDoc.SetRawBytes("input.-1", functionOutput)
+	request := requestDoc.Bytes()
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	contents := gjson.GetBytes(translated, "contents").Array()
+	contents := ojson.GetBytesNoCopy(translated, "contents").Array()
 	if len(contents) != 2 || contents[0].Get("role").String() != "model" || contents[1].Get("role").String() != "user" {
 		t.Fatalf("mixed turn round-trip roles malformed: %s", translated)
 	}
@@ -1156,7 +1438,7 @@ func TestConvertGeminiResponseToOpenAIResponses_PendingSignatureBeforeFunctionRo
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -1169,7 +1451,7 @@ func TestConvertGeminiResponseToOpenAIResponses_PendingSignatureBeforeFunctionRo
 		t.Fatal("stream did not emit response.completed output")
 	}
 	callID := ""
-	completed.ForEach(func(_, item gjson.Result) bool {
+	completed.ForEach(func(_, item ojson.Result) bool {
 		if item.Get("type").String() == "function_call" {
 			callID = item.Get("call_id").String()
 		}
@@ -1179,16 +1461,17 @@ func TestConvertGeminiResponseToOpenAIResponses_PendingSignatureBeforeFunctionRo
 		t.Fatalf("completed output has no function call: %s", completed.Raw)
 	}
 
-	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	requestDoc := ojson.NewDocString(`{"model":"gemini-3.6-flash-high","input":[]}`)
+	_ = requestDoc.SetRawBytes("input", []byte(completed.Raw))
 	functionOutput := []byte(`{"type":"function_call_output","call_id":"","output":"ok"}`)
-	functionOutput, _ = sjson.SetBytes(functionOutput, "call_id", callID)
-	request, _ = sjson.SetRawBytes(request, "input.-1", functionOutput)
+	functionOutput, _ = ojson.SetBytes(functionOutput, "call_id", callID)
+	_ = requestDoc.SetRawBytes("input.-1", functionOutput)
+	request := requestDoc.Bytes()
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
 
 	functionSignature := ""
 	detachedSignatures := 0
-	gjson.GetBytes(translated, "contents.0.parts").ForEach(func(_, part gjson.Result) bool {
+	ojson.GetBytesNoCopy(translated, "contents.0.parts").ForEach(func(_, part ojson.Result) bool {
 		if part.Get("functionCall").Exists() {
 			functionSignature = part.Get("thoughtSignature").String()
 		}
@@ -1216,7 +1499,7 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedTextBeforeSignedFunctionRo
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range in {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -1225,16 +1508,17 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedTextBeforeSignedFunctionRo
 			}
 		}
 	}
-	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	requestDoc := ojson.NewDocString(`{"model":"gemini-3.6-flash-high","input":[]}`)
+	_ = requestDoc.SetRawBytes("input", []byte(completed.Raw))
 	callID := completed.Get("3.call_id").String()
 	functionOutput := []byte(`{"type":"function_call_output","call_id":"","output":"ok"}`)
-	functionOutput, _ = sjson.SetBytes(functionOutput, "call_id", callID)
-	request, _ = sjson.SetRawBytes(request, "input.-1", functionOutput)
+	functionOutput, _ = ojson.SetBytes(functionOutput, "call_id", callID)
+	_ = requestDoc.SetRawBytes("input.-1", functionOutput)
+	request := requestDoc.Bytes()
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
 
 	var textSignature, functionSignature string
-	for _, content := range gjson.GetBytes(translated, "contents").Array() {
+	for _, content := range ojson.GetBytesNoCopy(translated, "contents").Array() {
 		for _, part := range content.Get("parts").Array() {
 			if part.Get("functionCall").Exists() {
 				functionSignature = part.Get("thoughtSignature").String()
@@ -1254,19 +1538,19 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedTextBeforeSignedFunctionRo
 func TestConvertGeminiResponseToOpenAIResponsesNonStream_PreservesTextAroundSignedFunction(t *testing.T) {
 	raw := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"preface"},{"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `","functionCall":{"name":"run_command","args":{"command":"true"}}},{"text":"after"}]},"finishReason":"STOP"}],"modelVersion":"gemini-3.6-flash","responseId":"resp_nonstream_order"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if got := gjson.GetBytes(out, "output.0.type").String(); got != "message" {
+	if got := ojson.GetBytesNoCopy(out, "output.0.type").String(); got != "message" {
 		t.Fatalf("output.0.type = %q, want message; output=%s", got, out)
 	}
-	if got := gjson.GetBytes(out, "output.1.type").String(); got != "reasoning" {
+	if got := ojson.GetBytesNoCopy(out, "output.1.type").String(); got != "reasoning" {
 		t.Fatalf("output.1.type = %q, want reasoning; output=%s", got, out)
 	}
-	if got := gjson.GetBytes(out, "output.2.type").String(); got != "function_call" {
+	if got := ojson.GetBytesNoCopy(out, "output.2.type").String(); got != "function_call" {
 		t.Fatalf("output.2.type = %q, want function_call; output=%s", got, out)
 	}
-	if got := gjson.GetBytes(out, "output.3.type").String(); got != "message" {
+	if got := ojson.GetBytesNoCopy(out, "output.3.type").String(); got != "message" {
 		t.Fatalf("output.3.type = %q, want trailing message; output=%s", got, out)
 	}
-	if got := gjson.GetBytes(out, "output.3.content.0.text").String(); got != "after" {
+	if got := ojson.GetBytesNoCopy(out, "output.3.content.0.text").String(); got != "after" {
 		t.Fatalf("trailing message = %q, want after; output=%s", got, out)
 	}
 }
@@ -1283,7 +1567,7 @@ func TestConvertGeminiResponseToOpenAIResponses_CachesSignatureAfterVisibleText(
 	}
 	var doneTypes []string
 	var doneSignature string
-	var completedOutput gjson.Result
+	var completedOutput ojson.Result
 	for _, chunk := range out {
 		event, data := parseSSEEvent(t, chunk)
 		switch event {
@@ -1334,13 +1618,13 @@ func TestConvertGeminiResponseToOpenAIResponses_GeminiToolSignature(t *testing.T
 func TestConvertGeminiResponseToOpenAIResponsesNonStream_DetachedSignature(t *testing.T) {
 	raw := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"visible answer"},{"text":"","thoughtSignature":"` + testResponsesGeminiThoughtSignature + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":3,"totalTokenCount":15},"modelVersion":"gemini-3.6-flash","responseId":"resp_nonstream_detached"}`)
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-3.6-flash-high", nil, nil, raw, nil)
-	if got := gjson.GetBytes(out, "output.0.type").String(); got != "reasoning" {
+	if got := ojson.GetBytesNoCopy(out, "output.0.type").String(); got != "reasoning" {
 		t.Fatalf("output.0.type = %q, want reasoning; output=%s", got, out)
 	}
-	if got := decodedResponsesCarrierSignature(t, gjson.GetBytes(out, "output.0.encrypted_content").String()); got != testResponsesGeminiThoughtSignature {
+	if got := decodedResponsesCarrierSignature(t, ojson.GetBytesNoCopy(out, "output.0.encrypted_content").String()); got != testResponsesGeminiThoughtSignature {
 		t.Fatalf("detached signature = %q, want %q; output=%s", got, testResponsesGeminiThoughtSignature, out)
 	}
-	if got := gjson.GetBytes(out, "output.1.type").String(); got != "message" {
+	if got := ojson.GetBytesNoCopy(out, "output.1.type").String(); got != "message" {
 		t.Fatalf("output.1.type = %q, want message; output=%s", got, out)
 	}
 }
@@ -1457,7 +1741,7 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionCallEventOrder(t *testin
 			if data.Get("response.output.2.name").String() != "tool2" {
 				t.Fatalf("unexpected output[2] name: %s", data.Get("response.output.2").Raw)
 			}
-			if !gjson.Valid(data.Get("response.output.2.arguments").String()) {
+			if !ojson.Valid(data.Get("response.output.2.arguments").String()) {
 				t.Fatalf("unexpected output[2] arguments: %q", data.Get("response.output.2.arguments").String())
 			}
 		}
@@ -1484,7 +1768,7 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionCallEventOrder(t *testin
 	if deltaByIndex[1] != "{}" {
 		t.Fatalf("unexpected delta for output_index 1: got %q", deltaByIndex[1])
 	}
-	if deltaByIndex[2] == "" || !gjson.Valid(deltaByIndex[2]) || gjson.Get(deltaByIndex[2], "a").Int() != 1 {
+	if deltaByIndex[2] == "" || !ojson.Valid(deltaByIndex[2]) || ojson.Get(deltaByIndex[2], "a").Int() != 1 {
 		t.Fatalf("unexpected delta for output_index 2: got %q", deltaByIndex[2])
 	}
 	if posItemDone[2] >= posCompleted {
@@ -1558,7 +1842,7 @@ func TestConvertGeminiResponseToOpenAIResponses_RestoresAdditionalNamespaceCusto
 	}
 
 	var param any
-	var added, inputDone, done, completed gjson.Result
+	var added, inputDone, done, completed ojson.Result
 	functionEvents := 0
 	for _, chunk := range chunks {
 		for _, output := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-2.5-flash", originalRequest, nil, chunk, &param) {
@@ -1590,7 +1874,7 @@ func TestConvertGeminiResponseToOpenAIResponses_RestoresAdditionalNamespaceCusto
 	}
 	for _, test := range []struct {
 		label string
-		item  gjson.Result
+		item  ojson.Result
 	}{
 		{label: "added", item: added.Get("item")},
 		{label: "done", item: done.Get("item")},
@@ -1627,7 +1911,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_RestoresAdditionalNames
 	raw := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"functions__exec","args":{"input":"pwd"}}}]}}],"modelVersion":"gemini-2.5-flash","responseId":"resp_custom_nonstream"}`)
 
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-2.5-flash", originalRequest, nil, raw, nil)
-	root := gjson.ParseBytes(out)
+	root := util.ParseGJSONBytesNoCopy(out)
 
 	if got := root.Get("output.0.type").String(); got != "custom_tool_call" {
 		t.Fatalf("non-stream output type = %q, want custom_tool_call; raw: %s", got, out)
@@ -1656,7 +1940,7 @@ func TestConvertGeminiResponseToOpenAIResponses_RestoresAdditionalNamespaceFunct
 	}
 
 	var param any
-	var added, argDone, done, completed gjson.Result
+	var added, argDone, done, completed ojson.Result
 	for _, chunk := range chunks {
 		for _, output := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-2.5-flash", originalRequest, nil, chunk, &param) {
 			event, data := parseSSEEvent(t, output)
@@ -1682,7 +1966,7 @@ func TestConvertGeminiResponseToOpenAIResponses_RestoresAdditionalNamespaceFunct
 	}
 	for _, test := range []struct {
 		label string
-		item  gjson.Result
+		item  ojson.Result
 	}{
 		{label: "added", item: added.Get("item")},
 		{label: "done", item: done.Get("item")},
@@ -1698,7 +1982,7 @@ func TestConvertGeminiResponseToOpenAIResponses_RestoresAdditionalNamespaceFunct
 	if got := completed.Get("response.output.0.type").String(); got != "function_call" {
 		t.Fatalf("completed output type = %q, want function_call", got)
 	}
-	if got := gjson.Get(completed.Get("response.output.0.arguments").String(), "value").String(); got != "PROBE" {
+	if got := ojson.Get(completed.Get("response.output.0.arguments").String(), "value").String(); got != "PROBE" {
 		t.Fatalf("completed value = %q, want PROBE", got)
 	}
 }
@@ -1713,7 +1997,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_RestoresAdditionalNames
 	raw := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"functions__continuity_probe","args":{"value":"PROBE"}}}]}}],"modelVersion":"gemini-2.5-flash","responseId":"resp_func_nonstream"}`)
 
 	out := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-2.5-flash", originalRequest, nil, raw, nil)
-	root := gjson.ParseBytes(out)
+	root := util.ParseGJSONBytesNoCopy(out)
 
 	if got := root.Get("output.0.type").String(); got != "function_call" {
 		t.Fatalf("non-stream output type = %q, want function_call; raw: %s", got, out)
@@ -1724,7 +2008,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_RestoresAdditionalNames
 	if got := root.Get("output.0.namespace").String(); got != "functions" {
 		t.Fatalf("non-stream output namespace = %q, want functions", got)
 	}
-	if got := gjson.Get(root.Get("output.0.arguments").String(), "value").String(); got != "PROBE" {
+	if got := ojson.Get(root.Get("output.0.arguments").String(), "value").String(); got != "PROBE" {
 		t.Fatalf("non-stream output value = %q, want PROBE", got)
 	}
 }
@@ -1768,7 +2052,7 @@ func TestConvertGeminiResponseToOpenAIResponsesOutputTokensIncludeThoughts(t *te
 	chunk := []byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":16,"candidatesTokenCount":5,"thoughtsTokenCount":42,"totalTokenCount":63},"modelVersion":"gemini-3.6-flash","responseId":"resp_usage"}`)
 
 	result := ConvertGeminiResponseToOpenAIResponses(context.Background(), "model", nil, nil, chunk, &param)
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, event := range result {
 		name, data := parseSSEEvent(t, event)
 		if name == "response.completed" {
@@ -1788,7 +2072,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStreamOutputTokensIncludeThoug
 	response := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":16,"thoughtsTokenCount":42,"totalTokenCount":58},"modelVersion":"gemini-3.6-flash","responseId":"resp_usage"}`)
 
 	result := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "model", nil, nil, response, nil)
-	outputTokens := gjson.GetBytes(result, "usage.output_tokens")
+	outputTokens := ojson.GetBytes(result, "usage.output_tokens")
 	if !outputTokens.Exists() || outputTokens.Int() != 42 {
 		t.Fatalf("output_tokens = %s, want present with value 42. Output: %s", outputTokens.Raw, result)
 	}
@@ -1802,7 +2086,7 @@ func TestConvertGeminiResponseToOpenAIResponses_CachedTrailingCarrierPreservesDi
 		`data: [DONE]`,
 	}
 	var param any
-	var completed gjson.Result
+	var completed ojson.Result
 	for _, line := range lines {
 		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.6-flash-high", nil, nil, []byte(line), &param) {
 			event, data := parseSSEEvent(t, chunk)
@@ -1812,9 +2096,9 @@ func TestConvertGeminiResponseToOpenAIResponses_CachedTrailingCarrierPreservesDi
 		}
 	}
 	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	request, _ = ojson.SetRawBytes(request, "input", []byte(completed.Raw))
 	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	parts := gjson.GetBytes(translated, "contents.0.parts").Array()
+	parts := ojson.GetBytes(translated, "contents.0.parts").Array()
 	if len(parts) != 2 || parts[0].Get("text").String() != "answer" || parts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature || !parts[1].Get("text").Exists() || parts[1].Get("text").String() != "" || parts[1].Get("thoughtSignature").String() != signature2 {
 		t.Fatalf("Cached trailing carrier changed direction: output=%s translated=%s", completed.Raw, translated)
 	}
@@ -1841,7 +2125,7 @@ func TestConvertGeminiResponseToOpenAIResponses_PinsRequestPerStream(t *testing.
 	}
 
 	var param any
-	var added, completed gjson.Result
+	var added, completed ojson.Result
 	for i, chunk := range chunks {
 		var requestForChunk []byte
 		if i == 0 {
@@ -1878,7 +2162,7 @@ func TestConvertGeminiResponseToOpenAIResponses_PinsRequestPerStream(t *testing.
 	firstReqNoTools := []byte(`{"model":"gemini-2.5-flash","instructions":"pinned-no-tools"}`)
 	laterReqWithTool := []byte(`{"model":"gemini-2.5-flash","instructions":"later-instructions","tools":[{"type":"function","name":"mcp/search","parameters":{"type":"object"}}]}`)
 	ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-2.5-flash", firstReqNoTools, nil, chunks[0], &nilMapParam)
-	var funcAdded, noToolsCompleted gjson.Result
+	var funcAdded, noToolsCompleted ojson.Result
 	laterChunk := []byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"mcp_search","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2},"modelVersion":"gemini-2.5-flash","responseId":"resp_pinned_nil"}`)
 	for _, output := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-2.5-flash", laterReqWithTool, nil, laterChunk, &nilMapParam) {
 		event, data := parseSSEEvent(t, output)
@@ -1930,14 +2214,268 @@ func TestConvertGeminiResponseToOpenAIResponses_NonNormalFinishReasonsMapToIncom
 		t.Run("nonstream/"+reason, func(t *testing.T) {
 			raw := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"` + reason + `"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11},"modelVersion":"gemini-4-argon","responseId":"resp_1"}`)
 			out := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-4-argon", req, nil, raw, nil)
-			if got := gjson.GetBytes(out, "status").String(); got != "incomplete" {
+			if got := ojson.GetBytesNoCopy(out, "status").String(); got != "incomplete" {
 				t.Fatalf("non-stream status = %q, want incomplete; payload=%s", got, out)
 			}
-			if got := gjson.GetBytes(out, "incomplete_details.reason").String(); got != "content_filter" {
+			if got := ojson.GetBytesNoCopy(out, "incomplete_details.reason").String(); got != "content_filter" {
 				t.Fatalf("non-stream incomplete_details.reason = %q, want content_filter; payload=%s", got, out)
 			}
 		})
 	}
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_InputBufferReuse(t *testing.T) {
+	ctx := context.Background()
+	req := []byte(`{"model":"gemini-2.5-flash","tools":[{"googleSearch":{}}]}`)
+	chunks := []string{
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"plan","thoughtSignature":"sig-thought-1"}]}}],"modelVersion":"gemini-2.5-flash","responseId":"resp_reused_buf"}`,
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"buffered search answer"}]}}],"modelVersion":"gemini-2.5-flash","responseId":"resp_reused_buf"}`,
+		`data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["go memory"]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4,"totalTokenCount":9},"modelVersion":"gemini-2.5-flash","responseId":"resp_reused_buf"}`,
+	}
+
+	var param any
+	var buf []byte
+	var all [][]byte
+	for _, chunk := range chunks {
+		buf = append(buf[:0], chunk...)
+		outs := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-2.5-flash", nil, req, buf, &param)
+		all = append(all, outs...)
+		for i := range buf {
+			buf[i] = 'X'
+		}
+	}
+
+	var completed ojson.Result
+	for _, out := range all {
+		event, data := parseSSEEvent(t, out)
+		if event == "response.completed" {
+			completed = data
+		}
+	}
+	if !completed.Exists() {
+		t.Fatalf("missing response.completed event")
+	}
+	if got := completed.Get("response.id").String(); got != "resp_reused_buf" {
+		t.Fatalf("response.id = %q, want resp_reused_buf", got)
+	}
+	if got := completed.Get("response.status").String(); got != "completed" {
+		t.Fatalf("response.status = %q, want completed", got)
+	}
+	var sawReasoningSig, sawSearchText bool
+	for _, item := range completed.Get("response.output").Array() {
+		switch item.Get("type").String() {
+		case "reasoning":
+			if item.Get("encrypted_content").String() == encodeGeminiResponsesCarrier("sig-thought-1", geminiResponsesCarrierStandalone, geminiResponsesCarrierText) {
+				sawReasoningSig = true
+			}
+		case "message":
+			if item.Get("content.0.text").String() == "buffered search answer" {
+				sawSearchText = true
+			}
+		}
+	}
+	if !sawReasoningSig {
+		t.Fatalf("reasoning signature corrupted after buffer reuse: %s", completed.Raw)
+	}
+	if !sawSearchText {
+		t.Fatalf("buffered web search text corrupted after buffer reuse: %s", completed.Raw)
+	}
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_MissingAndNullFunctionCallArgs(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "missing args",
+			raw:  `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"ping"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6},"modelVersion":"gemini-2.5-flash","responseId":"resp_missing_args"}`,
+		},
+		{
+			name: "null args",
+			raw:  `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"ping","args":null}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6},"modelVersion":"gemini-2.5-flash","responseId":"resp_null_args"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("nonstream_"+tc.name, func(t *testing.T) {
+			out := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-2.5-flash", nil, nil, []byte(tc.raw), nil)
+			root := ojson.ParseBytes(out)
+			item := root.Get("output.0")
+			if item.Get("type").String() != "function_call" {
+				t.Fatalf("output.0 type = %q, want function_call (raw=%s)", item.Get("type").String(), out)
+			}
+			if got := item.Get("arguments").String(); got != "{}" {
+				t.Fatalf("non-stream output.0.arguments = %q, want {}", got)
+			}
+		})
+
+		t.Run("stream_"+tc.name, func(t *testing.T) {
+			var param any
+			events := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-2.5-flash", nil, nil, []byte("data: "+tc.raw), &param)
+			var deltaArgs, doneArgs, itemDoneArgs, completedArgs string
+			for _, ev := range events {
+				evName, data := parseSSEEvent(t, ev)
+				switch evName {
+				case "response.function_call_arguments.delta":
+					deltaArgs = data.Get("delta").String()
+				case "response.function_call_arguments.done":
+					doneArgs = data.Get("arguments").String()
+				case "response.output_item.done":
+					if data.Get("item.type").String() == "function_call" {
+						itemDoneArgs = data.Get("item.arguments").String()
+					}
+				case "response.completed":
+					completedArgs = data.Get("response.output.0.arguments").String()
+				}
+			}
+			if deltaArgs != "{}" || doneArgs != "{}" || itemDoneArgs != "{}" || completedArgs != "{}" {
+				t.Fatalf("stream args mismatch: delta=%q done=%q itemDone=%q completed=%q, want all {}", deltaArgs, doneArgs, itemDoneArgs, completedArgs)
+			}
+		})
+	}
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_NullEchoedRequestFieldsNotCoerced(t *testing.T) {
+	ctx := context.Background()
+	nullReq := []byte(`{
+		"model": null,
+		"instructions": null,
+		"max_output_tokens": null,
+		"max_tool_calls": null,
+		"parallel_tool_calls": null,
+		"previous_response_id": null,
+		"prompt_cache_key": null,
+		"reasoning": null,
+		"safety_identifier": null,
+		"service_tier": null,
+		"store": null,
+		"temperature": null,
+		"text": null,
+		"tool_choice": null,
+		"tools": null,
+		"top_logprobs": null,
+		"top_p": null,
+		"truncation": null,
+		"user": null,
+		"metadata": null,
+		"input": "hello"
+	}`)
+	rawResp := `{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-2.5-flash","responseId":"resp_null_echo"}`
+
+	omittedWhenNull := []string{
+		"instructions",
+		"max_output_tokens",
+		"max_tool_calls",
+		"parallel_tool_calls",
+		"previous_response_id",
+		"prompt_cache_key",
+		"reasoning",
+		"safety_identifier",
+		"service_tier",
+		"store",
+		"temperature",
+		"text",
+		"tool_choice",
+		"tools",
+		"top_logprobs",
+		"top_p",
+		"truncation",
+		"user",
+		"metadata",
+	}
+
+	t.Run("nonstream_null_fields", func(t *testing.T) {
+		out := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-2.5-flash", nullReq, nil, []byte(rawResp), nil)
+		root := ojson.ParseBytes(out)
+		for _, field := range omittedWhenNull {
+			if v := root.Get(field); v.Exists() {
+				t.Fatalf("non-stream field %q unexpectedly present with value %s", field, v.Raw)
+			}
+		}
+		if got := root.Get("model").String(); got != "gemini-2.5-flash" {
+			t.Fatalf("non-stream model = %q, want fallback gemini-2.5-flash", got)
+		}
+	})
+
+	t.Run("stream_null_fields", func(t *testing.T) {
+		var param any
+		events := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-2.5-flash", nullReq, nil, []byte("data: "+rawResp), &param)
+		var completed ojson.Result
+		for _, ev := range events {
+			evName, data := parseSSEEvent(t, ev)
+			if evName == "response.completed" {
+				completed = data.Get("response")
+			}
+		}
+		if !completed.Exists() {
+			t.Fatalf("missing response.completed event")
+		}
+		for _, field := range omittedWhenNull {
+			if v := completed.Get(field); v.Exists() {
+				t.Fatalf("stream response.completed field %q unexpectedly present with value %s", field, v.Raw)
+			}
+		}
+		if got := completed.Get("model").String(); got != "gemini-2.5-flash" {
+			t.Fatalf("stream model = %q, want gemini-2.5-flash", got)
+		}
+	})
+
+	t.Run("explicit_zero_typed_values_preserved", func(t *testing.T) {
+		typedReq := []byte(`{
+			"model": "gpt-5",
+			"instructions": "",
+			"max_output_tokens": 0,
+			"max_tool_calls": 0,
+			"parallel_tool_calls": false,
+			"store": false,
+			"temperature": 0,
+			"top_logprobs": 0,
+			"top_p": 0
+		}`)
+
+		nonStreamOut := ojson.ParseBytes(ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-2.5-flash", typedReq, nil, []byte(rawResp), nil))
+		var param any
+		var streamCompleted ojson.Result
+		for _, ev := range ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-2.5-flash", typedReq, nil, []byte("data: "+rawResp), &param) {
+			evName, data := parseSSEEvent(t, ev)
+			if evName == "response.completed" {
+				streamCompleted = data.Get("response")
+			}
+		}
+
+		for label, doc := range map[string]ojson.Result{"nonstream": nonStreamOut, "stream": streamCompleted} {
+			if v := doc.Get("model"); !v.Exists() || v.String() != "gemini-2.5-flash" {
+				t.Fatalf("%s model = %s, want gemini-2.5-flash", label, v.Raw)
+			}
+			if v := doc.Get("instructions"); !v.Exists() || v.Type != ojson.String || v.String() != "" {
+				t.Fatalf("%s instructions = %s, want empty string", label, v.Raw)
+			}
+			if v := doc.Get("max_output_tokens"); !v.Exists() || v.Type != ojson.Number || v.Int() != 0 {
+				t.Fatalf("%s max_output_tokens = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("max_tool_calls"); !v.Exists() || v.Type != ojson.Number || v.Int() != 0 {
+				t.Fatalf("%s max_tool_calls = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("parallel_tool_calls"); !v.Exists() || v.Type != ojson.False {
+				t.Fatalf("%s parallel_tool_calls = %s, want false", label, v.Raw)
+			}
+			if v := doc.Get("store"); !v.Exists() || v.Type != ojson.False {
+				t.Fatalf("%s store = %s, want false", label, v.Raw)
+			}
+			if v := doc.Get("temperature"); !v.Exists() || v.Type != ojson.Number || v.Float() != 0 {
+				t.Fatalf("%s temperature = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("top_logprobs"); !v.Exists() || v.Type != ojson.Number || v.Int() != 0 {
+				t.Fatalf("%s top_logprobs = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("top_p"); !v.Exists() || v.Type != ojson.Number || v.Float() != 0 {
+				t.Fatalf("%s top_p = %s, want 0", label, v.Raw)
+			}
+		}
+	})
 }
 
 func BenchmarkConvertGeminiResponseToOpenAIResponses_TextDelta(b *testing.B) {
@@ -2008,4 +2546,256 @@ func TestConvertGeminiResponseToOpenAIResponses_PartialArgsIDAliasConflict(t *te
 			}
 		})
 	}
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_PreservesUpstreamFunctionCallID(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("regular parallel function calls preserve upstream IDs and roundtrip", func(t *testing.T) {
+		requestJSON := []byte(`{"model":"gemini-3-pro","tools":[{"type":"function","name":"read"}]}`)
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call_upstream_abc123", "name": "read", "args": {"path": "README.md"}}},
+						{"functionCall": {"id": "  call_upstream_def456  ", "name": "read", "args": {"path": "AGENTS.md"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"modelVersion": "gemini-3-pro",
+			"responseId": "resp_fc_ids"
+		}`)
+
+		wantIDs := []string{"call_upstream_abc123", "call_upstream_def456"}
+
+		// Non-streaming
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, nil)
+		nonStreamRoot := util.ParseGJSONBytesNoCopy(nonStream)
+		outputs := nonStreamRoot.Get("output").Array()
+		if len(outputs) != 2 {
+			t.Fatalf("non-stream output count = %d, want 2; raw=%s", len(outputs), nonStream)
+		}
+		for i, wantID := range wantIDs {
+			if got := outputs[i].Get("call_id").String(); got != wantID {
+				t.Fatalf("non-stream output[%d].call_id = %q, want %q; raw=%s", i, got, wantID, nonStream)
+			}
+			if got := outputs[i].Get("id").String(); got != "fc_"+wantID {
+				t.Fatalf("non-stream output[%d].id = %q, want %q; raw=%s", i, got, "fc_"+wantID, nonStream)
+			}
+		}
+
+		// Streaming
+		var param any
+		var streamEvents [][]byte
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, &param)...)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, []byte("[DONE]"), &param)...)
+
+		var addedIDs, deltaItemIDs, argsDoneItemIDs, itemDoneIDs []string
+		var completed ojson.Result
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			switch evName {
+			case "response.output_item.added":
+				if data.Get("item.type").String() == "function_call" {
+					addedIDs = append(addedIDs, data.Get("item.call_id").String())
+					if got, want := data.Get("item.id").String(), "fc_"+data.Get("item.call_id").String(); got != want {
+						t.Fatalf("added item.id = %q, want %q", got, want)
+					}
+				}
+			case "response.function_call_arguments.delta":
+				deltaItemIDs = append(deltaItemIDs, data.Get("item_id").String())
+			case "response.function_call_arguments.done":
+				argsDoneItemIDs = append(argsDoneItemIDs, data.Get("item_id").String())
+			case "response.output_item.done":
+				if data.Get("item.type").String() == "function_call" {
+					itemDoneIDs = append(itemDoneIDs, data.Get("item.call_id").String())
+					if got, want := data.Get("item.id").String(), "fc_"+data.Get("item.call_id").String(); got != want {
+						t.Fatalf("done item.id = %q, want %q", got, want)
+					}
+				}
+			case "response.completed":
+				completed = data.Get("response")
+			}
+		}
+		for i, wantID := range wantIDs {
+			if len(addedIDs) != 2 || addedIDs[i] != wantID {
+				t.Fatalf("stream added call_ids = %v, want %v", addedIDs, wantIDs)
+			}
+			if len(itemDoneIDs) != 2 || itemDoneIDs[i] != wantID {
+				t.Fatalf("stream done call_ids = %v, want %v", itemDoneIDs, wantIDs)
+			}
+			if len(deltaItemIDs) != 2 || deltaItemIDs[i] != "fc_"+wantID {
+				t.Fatalf("stream delta item_ids = %v, want fc_ prefixed %v", deltaItemIDs, wantIDs)
+			}
+			if len(argsDoneItemIDs) != 2 || argsDoneItemIDs[i] != "fc_"+wantID {
+				t.Fatalf("stream args.done item_ids = %v, want fc_ prefixed %v", argsDoneItemIDs, wantIDs)
+			}
+			if got := completed.Get(fmt.Sprintf("output.%d.call_id", i)).String(); got != wantID {
+				t.Fatalf("completed output[%d].call_id = %q, want %q", i, got, wantID)
+			}
+		}
+
+		// Round-trip turn 2 request back to Gemini
+		turn2Doc := ojson.NewDocString(`{"model":"gemini-3-pro","input":[{"type":"message","role":"user","content":"read files"}]}`)
+		_ = turn2Doc.SetRaw("input.-1", outputs[0].Raw)
+		_ = turn2Doc.SetRaw("input.-1", outputs[1].Raw)
+		_ = turn2Doc.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_upstream_def456","output":"agents"}`)
+		_ = turn2Doc.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_upstream_abc123","output":"readme"}`)
+		geminiTurn2, errTurn2 := ConvertOpenAIResponsesRequestToGemini("gemini-3-pro", turn2Doc.Bytes(), false)
+		if errTurn2 != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToGemini error: %v", errTurn2)
+		}
+		for i, wantID := range wantIDs {
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.1.parts.%d.functionCall.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionCall[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.2.parts.%d.functionResponse.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionResponse[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+		}
+	})
+
+	t.Run("custom non-patch tool call preserves upstream ID", func(t *testing.T) {
+		requestJSON := []byte(`{"model":"gemini-3-pro","tools":[{"type":"custom","name":"sql_runner"}]}`)
+		rawResponse := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_custom_789","name":"sql_runner","args":{"input":"SELECT 1"}}}]},"finishReason":"STOP"}],"responseId":"resp_custom_id"}`)
+
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, nil)
+		if got := ojson.GetBytesNoCopy(nonStream, "output.0.call_id").String(); got != "call_custom_789" {
+			t.Fatalf("non-stream custom call_id = %q, want call_custom_789; raw=%s", got, nonStream)
+		}
+		if got := ojson.GetBytesNoCopy(nonStream, "output.0.id").String(); got != "ctc_call_custom_789" {
+			t.Fatalf("non-stream custom id = %q, want ctc_call_custom_789; raw=%s", got, nonStream)
+		}
+
+		var param any
+		streamEvents := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, &param)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, []byte("[DONE]"), &param)...)
+		var sawCompleted bool
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			switch evName {
+			case "response.output_item.added", "response.output_item.done":
+				if data.Get("item.type").String() == "custom_tool_call" {
+					if got := data.Get("item.call_id").String(); got != "call_custom_789" {
+						t.Fatalf("%s call_id = %q, want call_custom_789", evName, got)
+					}
+					if got := data.Get("item.id").String(); got != "ctc_call_custom_789" {
+						t.Fatalf("%s id = %q, want ctc_call_custom_789", evName, got)
+					}
+				}
+			case "response.custom_tool_call_input.done":
+				if got := data.Get("item_id").String(); got != "ctc_call_custom_789" {
+					t.Fatalf("custom_tool_call_input.done item_id = %q, want ctc_call_custom_789", got)
+				}
+			case "response.completed":
+				sawCompleted = true
+				if got := data.Get("response.output.0.call_id").String(); got != "call_custom_789" {
+					t.Fatalf("completed custom call_id = %q, want call_custom_789", got)
+				}
+			}
+		}
+		if !sawCompleted {
+			t.Fatal("expected response.completed")
+		}
+	})
+
+	t.Run("synthesizes fallback call_id when upstream omits or blanks id", func(t *testing.T) {
+		rawResponse := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"id":"   ","name":"read","args":{"path":"b"}}}]},"finishReason":"STOP"}],"responseId":"resp_fallback_id"}`)
+
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", nil, nil, rawResponse, nil)
+		ns0 := ojson.GetBytesNoCopy(nonStream, "output.0.call_id").String()
+		ns1 := ojson.GetBytesNoCopy(nonStream, "output.1.call_id").String()
+		if !strings.HasPrefix(ns0, "call_") || !strings.HasPrefix(ns1, "call_") || ns0 == ns1 {
+			t.Fatalf("non-stream fallback call_ids = (%q, %q), want distinct call_ IDs", ns0, ns1)
+		}
+
+		var param any
+		streamEvents := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", nil, nil, rawResponse, &param)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", nil, nil, []byte("[DONE]"), &param)...)
+		var streamIDs []string
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			if evName == "response.output_item.done" && data.Get("item.type").String() == "function_call" {
+				streamIDs = append(streamIDs, data.Get("item.call_id").String())
+			}
+		}
+		if len(streamIDs) != 2 || !strings.HasPrefix(streamIDs[0], "call_") || !strings.HasPrefix(streamIDs[1], "call_") || streamIDs[0] == streamIDs[1] {
+			t.Fatalf("stream fallback call_ids = %v, want 2 distinct call_ IDs", streamIDs)
+		}
+	})
+
+	t.Run("disambiguates duplicate upstream IDs across parallel calls without losing turn 2 results", func(t *testing.T) {
+		requestJSON := []byte(`{"model":"gemini-3-pro","tools":[{"type":"function","name":"read"},{"type":"function","name":"write"}]}`)
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call_dup", "name": "read", "args": {"path": "a.md"}}},
+						{"functionCall": {"id": "  call_dup  ", "name": "write", "args": {"path": "b.md"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"responseId": "resp_dup_ids"
+		}`)
+
+		// Non-stream
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, nil)
+		nsOutputs := ojson.GetBytesNoCopy(nonStream, "output").Array()
+		if len(nsOutputs) != 2 {
+			t.Fatalf("non-stream output count = %d, want 2; raw=%s", len(nsOutputs), nonStream)
+		}
+		nsID0, nsID1 := nsOutputs[0].Get("call_id").String(), nsOutputs[1].Get("call_id").String()
+		if nsID0 != "call_dup" || !strings.HasPrefix(nsID1, "call_") || nsID1 == nsID0 {
+			t.Fatalf("non-stream duplicate call_ids = (%q, %q), want (call_dup, distinct call_*)", nsID0, nsID1)
+		}
+		if nsOutputs[0].Get("id").String() == nsOutputs[1].Get("id").String() {
+			t.Fatalf("non-stream item IDs collided: %q", nsOutputs[0].Get("id").String())
+		}
+
+		// Turn 2 round-trip must preserve both distinct tool names and both tool outputs
+		turn2Doc := ojson.NewDocString(`{"model":"gemini-3-pro","input":[{"type":"message","role":"user","content":"go"}]}`)
+		_ = turn2Doc.SetRaw("input.-1", nsOutputs[0].Raw)
+		_ = turn2Doc.SetRaw("input.-1", nsOutputs[1].Raw)
+		out0Doc := ojson.NewDocString(`{"type":"function_call_output","call_id":"","output":"read_ok"}`)
+		_ = out0Doc.Set("call_id", nsID0)
+		out1Doc := ojson.NewDocString(`{"type":"function_call_output","call_id":"","output":"write_ok"}`)
+		_ = out1Doc.Set("call_id", nsID1)
+		_ = turn2Doc.SetRawBytes("input.-1", out0Doc.Bytes())
+		_ = turn2Doc.SetRawBytes("input.-1", out1Doc.Bytes())
+
+		geminiTurn2, errTurn2 := ConvertOpenAIResponsesRequestToGemini("gemini-3-pro", turn2Doc.Bytes(), false)
+		if errTurn2 != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToGemini error: %v", errTurn2)
+		}
+		respParts := ojson.GetBytesNoCopy(geminiTurn2, "contents.2.parts").Array()
+		if len(respParts) != 2 {
+			t.Fatalf("turn2 functionResponse count = %d, want 2; raw=%s", len(respParts), geminiTurn2)
+		}
+		if respParts[0].Get("functionResponse.name").String() != "read" || respParts[0].Get("functionResponse.response.result").String() != "read_ok" {
+			t.Fatalf("turn2 functionResponse[0] = %s, want read/read_ok", respParts[0].Raw)
+		}
+		if respParts[1].Get("functionResponse.name").String() != "write" || respParts[1].Get("functionResponse.response.result").String() != "write_ok" {
+			t.Fatalf("turn2 functionResponse[1] = %s, want write/write_ok", respParts[1].Raw)
+		}
+
+		// Stream
+		var param any
+		streamEvents := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, &param)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, []byte("[DONE]"), &param)...)
+		var sCallIDs, sItemIDs []string
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			if evName == "response.output_item.done" && data.Get("item.type").String() == "function_call" {
+				sCallIDs = append(sCallIDs, data.Get("item.call_id").String())
+				sItemIDs = append(sItemIDs, data.Get("item.id").String())
+			}
+		}
+		if len(sCallIDs) != 2 || sCallIDs[0] != "call_dup" || !strings.HasPrefix(sCallIDs[1], "call_") || sCallIDs[0] == sCallIDs[1] || sItemIDs[0] == sItemIDs[1] {
+			t.Fatalf("stream duplicate call_ids=%v item_ids=%v, want distinct second IDs", sCallIDs, sItemIDs)
+		}
+	})
 }

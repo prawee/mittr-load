@@ -1,3 +1,13 @@
+/**
+ * @brief 当前复制草稿的源渠道，仅在保存时由服务端读取其已验证会话。
+ */
+let copyingChannelId = null;
+
+/**
+ * @brief 当前编辑表单读取时的 ETag，用于保护同一份渠道草稿。
+ */
+let channelEditorETag = null;
+
 function setChannelModalTitle(i18nKey) {
   const titleEl = document.getElementById('modalTitle');
   if (!titleEl) return;
@@ -423,6 +433,7 @@ function initChannelEditorActions() {
         'close-quick-add-channel': () => closeQuickAddChannelModal(),
         'add-inline-url': () => invokeChannelEditorAction('addInlineURL'),
         'batch-delete-urls': () => invokeChannelEditorAction('batchDeleteSelectedURLs'),
+        'add-inline-key': () => invokeChannelEditorAction('addInlineKey'),
         'open-key-import-modal': () => invokeChannelEditorAction('openKeyImportModal'),
         'open-key-export-modal': () => invokeChannelEditorAction('openKeyExportModal'),
         'open-key-sort-modal': () => invokeChannelEditorAction('openKeySortModal'),
@@ -460,6 +471,7 @@ function initChannelEditorActions() {
         'channel-editor-nav': (actionTarget) => revealChannelEditorSection(actionTarget?.dataset?.editorSectionTarget || ''),
         'probe-channel-websocket': (actionTarget) => detectChannelWebsocketSupport(actionTarget),
         'login-channel-management': () => invokeChannelEditorAction('loginManagementAccount'),
+        'preview-channel-management-balance': () => invokeChannelEditorAction('previewManagementBalance'),
         'add-custom-rule': (actionTarget) => invokeChannelEditorAction('addCustomRule', actionTarget?.dataset?.customRulesTarget || ''),
         'remove-custom-rule': (actionTarget) => invokeChannelEditorAction('removeCustomRule', actionTarget?.dataset?.customRulesTarget || '', Number(actionTarget?.dataset?.customRulesIndex || '-1')),
         'close-custom-rules-help': () => invokeChannelEditorAction('closeCustomRulesHelp'),
@@ -567,10 +579,74 @@ async function continueOpenCodeChannel(event) {
   await fetchModelsFromAPI({ markDirty: false });
 }
 
-// 认证方式由新建入口决定（API Key / System One），创建后不可改；OAuth 渠道由登录或导入创建。
-async function showAddModal(authType = 'api_key', channelPreset = '') {
-  const preset = openCodeChannelPresets[channelPreset];
+/**
+ * @brief 决策渠道预设：URL 与 decision-auto 的目标模型，模型前缀决定后端决策协议与端点
+ * @details custom 不预填 URL 和目标模型，仍保留 decision-auto 行供用户补全。
+ */
+const decisionChannelPresets = {
+  typesafe: { name: 'TypeSafe', url: 'https://api.typesafe.ai', model: 'jev-1.14.0' },
+  gemini: { name: 'Gemini-Decision', url: 'https://generativelanguage.googleapis.com', model: 'gemini-decision-1' },
+  openai: { name: 'OpenAI-Decision', url: 'https://api.openai.com', model: 'gpt-6-luna' },
+  aliyun: { name: 'Aliyun-Decision', url: 'https://dashscope.aliyuncs.com', model: 'decision-model' },
+  vllm_sr: { name: 'vllm-sr', url: 'https://app.vllm-sr.ai', model: 'vllm-sr/d3-ultra' },
+  custom: { name: '', url: '', model: '' }
+};
+
+/**
+ * @brief 打开决策渠道预设对话框，每次打开重置为 TypeSafe 并清空 Key
+ */
+function openDecisionChannelDialog() {
+  const dialog = document.getElementById('decisionChannelDialog');
+  const form = document.getElementById('decisionChannelForm');
+  if (!dialog.dataset.bound) {
+    form.addEventListener('submit', continueDecisionChannel);
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) closeDecisionChannelDialog();
+    });
+    dialog.dataset.bound = '1';
+  }
+  document.getElementById('decisionChannelPreset').value = 'typesafe';
+  document.getElementById('decisionChannelKey').value = '';
+  if (!dialog.open) dialog.showModal();
+}
+
+/**
+ * @brief 关闭决策渠道预设对话框，不改动渠道编辑器
+ */
+function closeDecisionChannelDialog() {
+  const dialog = document.getElementById('decisionChannelDialog');
+  if (dialog.open) dialog.close();
+}
+
+/**
+ * @brief 确认决策预设：打开 system_one 渠道编辑器并预填 URL、Key 与 decision-auto 映射
+ * @param event 表单提交事件
+ * @return 编辑器初始化完成的 Promise；对话框已关闭或预设未知时不做任何事
+ * @note 预填内容属于初始状态，不标记为未保存修改。
+ */
+async function continueDecisionChannel(event) {
+  event.preventDefault();
+  const dialog = document.getElementById('decisionChannelDialog');
+  const presetName = document.getElementById('decisionChannelPreset').value;
+  const apiKey = document.getElementById('decisionChannelKey').value.trim();
+  if (!dialog.open || !Object.hasOwn(decisionChannelPresets, presetName)) return;
+  closeDecisionChannelDialog();
+  await showAddModal('system_one', presetName, apiKey);
+}
+
+/**
+ * @brief 打开新建渠道表单；OAuth 渠道通过登录或导入创建。
+ * @param authType 新建入口指定的认证方式，创建后不可改。
+ * @param channelPreset 可选的渠道预设名称；system_one 查决策预设，其余查 OpenCode 预设。
+ * @param apiKey 可选的首个 API Key。
+ * @return 表单初始化完成的 Promise。
+ */
+async function showAddModal(authType = 'api_key', channelPreset = '', apiKey = '') {
+  channelEditorLoadVersion++;
+  const preset = (authType === 'system_one' ? decisionChannelPresets : openCodeChannelPresets)[channelPreset];
+  copyingChannelId = null;
   editingChannelId = null;
+  channelEditorETag = null;
   editingChannelAuthType = authType === 'system_one' ? 'system_one' : 'api_key';
   currentChannelKeyCooldowns = [];
   resetModalKeyStatusFilter();
@@ -591,9 +667,10 @@ async function showAddModal(authType = 'api_key', channelPreset = '') {
   document.getElementById('channelScheduledCheckModel').value = '';
   document.getElementById('channelScheduledCheckIntervalMinutes').value = '300';
   document.getElementById('channelScheduledCheckStartTime').value = '00:00';
+  setChannelReachabilityFields();
 	await ensureProtocolTransformModeCombobox('auto');
 
-  redirectTableData = [];
+  redirectTableData = editingChannelAuthType === 'system_one' && preset ? [{ model: 'decision-auto', redirect_model: preset.model }] : [];
   selectedModelIndices.clear();
   currentModelFilter = '';
   const modelFilterInput = document.getElementById('modelFilterInput');
@@ -608,7 +685,7 @@ async function showAddModal(authType = 'api_key', channelPreset = '') {
   renderInlineURLTable();
   clearChannelDuplicateHint();
 
-  inlineKeyTableData = [makeInlineKeyRow()];
+  inlineKeyTableData = [makeInlineKeyRow(apiKey)];
   inlineKeyVisible = true;
   document.getElementById('inlineEyeIcon').style.display = 'none';
   document.getElementById('inlineEyeOffIcon').style.display = 'block';
@@ -624,20 +701,35 @@ async function showAddModal(authType = 'api_key', channelPreset = '') {
   scheduleChannelEditorTableSizingSync();
 }
 
-async function editChannel(id) {
+/**
+ * @brief 从专用编辑接口加载一致的渠道配置与可见凭证。
+ * @param id 要编辑的持久化渠道 ID。
+ * @param options copy 为 true 时将源配置填入 Loomy 复制草稿，保存时创建新渠道。
+ * @return Promise<void>：完成编辑器数据填充或显示加载错误。
+ * @throw Error 后续下拉或编辑器依赖初始化失败且未被本函数捕获时。
+ * @note 打开并更新编辑弹窗；凭证模式使用公共能力判断。
+ */
+async function editChannel(id, { copy = false } = {}) {
+  const loadVersion = ++channelEditorLoadVersion;
   let editorData;
   try {
-    editorData = await fetchDataWithAuth(`/admin/channels/${id}/editor`);
+    const { payload } = await fetchAPIWithAuthRaw(`/admin/channels/${id}/editor`);
+    if (!payload.success) throw new Error(payload.error || window.t('channels.loadChannelsFailed'));
+    editorData = payload.data;
   } catch (error) {
+    if (loadVersion !== channelEditorLoadVersion) return;
     console.error('Failed to fetch channel editor data', error);
     if (window.showError) window.showError(window.t('channels.loadChannelsFailed'));
     return;
   }
+  if (loadVersion !== channelEditorLoadVersion) return;
 
   const channel = editorData && editorData.channel;
   const apiKeys = editorData && Array.isArray(editorData.keys) ? editorData.keys : null;
-  if (!channel || apiKeys === null) {
-    console.error('Invalid channel editor data', editorData);
+  // 版本取自响应体：反向代理压缩时会把 ETag 头弱化为 W/"..."，无法通过强比较。
+  const etag = editorData && editorData.version ? `"${editorData.version}"` : null;
+  if (!channel || apiKeys === null || (!copy && !etag)) {
+    console.error('Incomplete channel editor snapshot');
     if (window.showError) window.showError(window.t('channels.loadChannelsFailed'));
     return;
   }
@@ -646,25 +738,23 @@ async function editChannel(id) {
     ? editorData.url_stats.items
     : [];
 
+  await ensureProtocolTransformModeCombobox(channel.protocol_transform_mode);
+  if (loadVersion !== channelEditorLoadVersion) return;
+
   resetModalKeyStatusFilter();
-
-  const protocolModeRenderPromise = ensureProtocolTransformModeCombobox(channel.protocol_transform_mode);
-
-  editingChannelId = id;
-  editingChannelAuthType = ['system_one', 'codebuddy_oauth', 'codex_oauth', 'antigravity_oauth', 'xai_oauth', 'anthropic_oauth', 'zai_oauth', 'cursor_oauth', 'zed_oauth', 'vertex_oauth'].includes(channel.auth_type)
+  editingChannelId = copy ? null : id;
+  channelEditorETag = copy ? null : etag;
+  copyingChannelId = copy ? id : null;
+  editingChannelAuthType = channel.auth_type === 'system_one' || isCredentialChannelAuthType(channel.auth_type)
     ? channel.auth_type
     : 'api_key';
   clearChannelDuplicateHint();
 
-  setChannelModalTitle('channels.editChannel');
-  renderChannelDrawerIdentity(channel);
-  document.getElementById('channelName').value = channel.name;
+  setChannelModalTitle(copy ? 'channels.copyChannel' : 'channels.editChannel');
+  if (!copy) renderChannelDrawerIdentity(channel);
+  document.getElementById('channelName').value = copy ? generateCopyName(channel.name) : channel.name;
   setInlineURLTableData(channel.urls);
   applyURLStats(urlStats);
-
-  await Promise.all([
-    protocolModeRenderPromise
-  ]);
 
   const now = Date.now();
   currentChannelKeyCooldowns = apiKeys.map((apiKey, index) => {
@@ -696,15 +786,16 @@ async function editChannel(id) {
     applyChannelAuthEditorMode(
       editingChannelAuthType,
       editorData.oauth_credential || null,
-      channel,
+      copy ? { ...channel, id: null } : channel,
       editorData.oauth_credential_info || null
     );
   }
   document.getElementById('channelPriority').value = channel.priority;
+  document.getElementById('channelWeight').value = channel.weight > 0 ? String(channel.weight) : '';
   document.getElementById('channelRPMLimit').value = channel.rpm_limit || 0;
   document.getElementById('channelMaxConcurrency').value = String(channel.max_concurrency || 0);
   document.getElementById('channelDailyCostLimit').value = channel.daily_cost_limit || 0;
-  document.getElementById('channelEnabled').checked = channel.enabled;
+  document.getElementById('channelEnabled').checked = copy || channel.enabled;
   const websocketCheckbox = document.getElementById('channelWebsockets');
   if (websocketCheckbox) websocketCheckbox.checked = !!channel.websockets;
   const quotaPassthroughCheckbox = document.getElementById('channelOAuthQuotaPassthrough');
@@ -713,6 +804,7 @@ async function editChannel(id) {
   document.getElementById('channelScheduledCheckModel').value = channel.scheduled_check_model || '';
   document.getElementById('channelScheduledCheckIntervalMinutes').value = channel.scheduled_check_interval_minutes ?? 300;
   document.getElementById('channelScheduledCheckStartTime').value = channel.scheduled_check_start_time ?? '00:00';
+  setChannelReachabilityFields(channel);
   const retryOtherKeysCheckbox = document.getElementById('channelRetryOtherKeysOnFailure');
   if (retryOtherKeysCheckbox) retryOtherKeysCheckbox.checked = !!channel.retry_other_keys_on_failure;
   const sameChannelRetriesInput = document.getElementById('channelSameChannelRetries');
@@ -761,10 +853,13 @@ async function editChannel(id) {
 
 // 抽屉每次打开或关闭都递增；异步结果据此丢弃已离开的编辑会话。
 let channelEditorSession = 0;
+// 加载阶段独立计数，读取失败不会使当前显示的表单会话失效。
+let channelEditorLoadVersion = 0;
 
 // 抽屉打开时高级分区进入草稿态，导航回到第一个分区。
 function showChannelEditorDrawer() {
   channelEditorSession++;
+  setChannelSavePending(false);
   invokeChannelEditorAction('beginAdvancedSettingsDraft');
   document.getElementById('channelModal').classList.add('show');
   const main = document.getElementById('channelEditorMain');
@@ -822,16 +917,24 @@ function bindChannelEditorScrollSpy(main) {
   }, { passive: true });
 }
 
-// 无未保存更改时同步关闭（async 函数在首个 await 前同步执行），保存成功后的关闭不受影响
+/**
+ * @brief 关闭渠道编辑窗口，有未保存修改时先确认。
+ * @return 关闭或取消关闭后完成的 Promise。
+ * @note 无未保存修改时同步关闭；关闭会使旧编辑会话失效。
+ */
 async function closeModal() {
   if (channelFormDirty && !await window.showConfirm({ message: window.t('channels.unsavedChanges'), danger: true })) {
     return;
   }
   channelEditorSession++;
+  channelEditorLoadVersion++;
   document.getElementById('channelModal').classList.remove('show');
   clearChannelRequiredFieldMarks();
   invokeChannelEditorAction('discardAdvancedSettingsDraft');
+  invokeChannelEditorAction('clearManagementBalancePreview');
   editingChannelId = null;
+  channelEditorETag = null;
+  copyingChannelId = null;
   clearChannelDuplicateHint();
   resetChannelFormDirty();
 }
@@ -1017,6 +1120,48 @@ function validateChannelScheduledCheckSchedule() {
   return true;
 }
 
+/**
+ * @brief 回填当前渠道的连通性检测设置，旧渠道采用新建默认值。
+ * @param channel 编辑或复制时的源渠道，新建时为空。
+ */
+function setChannelReachabilityFields(channel) {
+  const supported = editingChannelAuthType === 'api_key';
+  document.getElementById('channelReachabilityGroup').hidden = !supported;
+  document.getElementById('channelReachabilityHelp').hidden = !supported;
+  document.getElementById('channelReachabilityEnabled').checked = supported && channel?.reachability_enabled === true;
+  const interval = document.getElementById('channelReachabilityIntervalMinutes');
+  interval.disabled = !supported;
+  interval.value = channel?.reachability_interval_minutes ?? 15;
+  interval.removeAttribute('aria-invalid');
+  document.getElementById('channelReachabilityIntervalMinutesError').hidden = true;
+}
+
+/**
+ * @brief 读取并校验 API Key 渠道的连通性检测字段。
+ * @return 保存字段对象。其他认证类型省略字段，校验失败时返回 null 并显示错误。
+ */
+function collectChannelReachabilitySettings() {
+  if (editingChannelAuthType !== 'api_key') return {};
+
+  const interval = document.getElementById('channelReachabilityIntervalMinutes');
+  const minutes = Number(interval.value);
+  const valid = Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440;
+  const error = document.getElementById('channelReachabilityIntervalMinutesError');
+  error.hidden = valid;
+  if (!valid) {
+    error.textContent = window.t('channels.scheduledCheckIntervalInvalid');
+    revealChannelEditorSection('schedule');
+    interval.setAttribute('aria-invalid', 'true');
+    interval.focus();
+    return null;
+  }
+  interval.removeAttribute('aria-invalid');
+  return {
+    reachability_enabled: document.getElementById('channelReachabilityEnabled').checked,
+    reachability_interval_minutes: minutes
+  };
+}
+
 // 必填项按编辑器分区顺序排列；标签复用分区可见文案（去掉末尾的必填星号）
 const CHANNEL_REQUIRED_FIELDS = [
   { field: 'name', section: 'basic', labelKey: 'channels.channelName', element: () => document.getElementById('channelName') },
@@ -1070,9 +1215,32 @@ function validateChannelRequiredFields(missingByField) {
   return false;
 }
 
+/**
+ * @brief 判断渠道或 Key 权重是否合法
+ * @param value 已转为数字的权重
+ * @return 0..10000 的整数返回 true；0 表示自动权重
+ */
+function isValidRoutingWeight(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 10000;
+}
+
+/**
+ * @brief 校验编辑器并创建或更新渠道。
+ * @param event 可选的表单提交事件，用于阻止默认提交。
+ * @return Promise<void>：保存及列表刷新完成，或已反馈校验与接口错误。
+ * @note 写入渠道并刷新页面；凭证渠道不得将展示用掩码 Key 回传为真实凭证。
+ */
 async function saveChannel(event) {
   event.preventDefault();
+  const channelId = editingChannelId;
+  const etag = channelEditorETag;
+  if (channelId && !etag) {
+    if (window.showError) window.showError(window.t('channels.editorSaveConflict'));
+    return;
+  }
   if (!validateChannelScheduledCheckSchedule()) return;
+  const reachability = collectChannelReachabilitySettings();
+  if (!reachability) return;
   if (invokeChannelEditorAction('commitAdvancedSettingsDraft') === false) return;
 
   const cooldownRuleErrors = invokeChannelEditorAction('validateCooldownDetectionRulesForSubmit');
@@ -1083,10 +1251,20 @@ async function saveChannel(event) {
   }
 
   const validURLConfigs = getValidInlineURLConfigs();
-  const isOAuth = ['codebuddy_oauth', 'codex_oauth', 'antigravity_oauth', 'xai_oauth', 'anthropic_oauth', 'zai_oauth', 'cursor_oauth', 'zed_oauth', 'vertex_oauth'].includes(editingChannelAuthType);
+  const isOAuth = isCredentialChannelAuthType(editingChannelAuthType);
   const validKeyRows = isOAuth ? [] : getValidInlineKeyRows();
   if (validKeyRows.some(row => !Number.isInteger(row.priority) || row.priority < -99999 || row.priority > 9999999)) {
     if (window.showError) window.showError(window.t('channels.keyPriorityInvalid'));
+    return;
+  }
+  if (validKeyRows.some(row => !isValidRoutingWeight(row.weight))) {
+    if (window.showError) window.showError(window.t('channels.keyWeightInvalid'));
+    return;
+  }
+  const weightRaw = document.getElementById('channelWeight').value.trim();
+  const channelWeight = weightRaw === '' ? 0 : Number(weightRaw);
+  if (!isValidRoutingWeight(channelWeight)) {
+    if (window.showError) window.showError(window.t('channels.weightInvalid'));
     return;
   }
   const validKeys = validKeyRows.map(row => row.api_key);
@@ -1111,10 +1289,12 @@ async function saveChannel(event) {
       model_scope_empty: row.model_scope_empty === true,
       model_scope_auto: row.model_scope_auto === true,
       cost_multiplier: row.cost_multiplier,
-      priority: row.priority
+      priority: row.priority,
+      weight: row.weight
     })),
     protocol_transform_mode: getProtocolTransformMode(),
     priority: parseInt(document.getElementById('channelPriority').value) || 0,
+    weight: channelWeight,
     rpm_limit: parseInt(document.getElementById('channelRPMLimit').value) || 0,
     max_concurrency: parseInt(document.getElementById('channelMaxConcurrency').value) || 0,
     daily_cost_limit: parseFloat(document.getElementById('channelDailyCostLimit').value) || 0,
@@ -1126,6 +1306,7 @@ async function saveChannel(event) {
     scheduled_check_model: document.getElementById('channelScheduledCheckModel').value.trim(),
     scheduled_check_interval_minutes: Number(document.getElementById('channelScheduledCheckIntervalMinutes').value),
     scheduled_check_start_time: document.getElementById('channelScheduledCheckStartTime').value.trim(),
+    ...reachability,
     custom_request_rules: invokeChannelEditorAction('collectCustomRulesForSubmit') || null,
     cooldown_detection_rules: invokeChannelEditorAction('collectCooldownDetectionRulesForSubmit') || null,
     proxy_url: (document.getElementById('channelProxyURL')?.value || '').trim(),
@@ -1150,43 +1331,56 @@ async function saveChannel(event) {
     name: !formData.name,
     urls: formData.urls.length === 0,
     keys: !isOAuth && !formData.api_key,
-    models: formData.models.length === 0
+    // ZAI 已授权账号可能尚无套餐模型，仍需允许编辑名称、代理等配置。
+    models: formData.models.length === 0 && editingChannelAuthType !== 'zai_oauth'
   })) return;
 
+  const session = channelEditorSession;
+  const copySourceID = copyingChannelId;
   setChannelSavePending(true);
   try {
-    if (!editingChannelId) {
+    if (!channelId && !copySourceID) {
       const dupes = await checkChannelDuplicate(validURLConfigs);
       if (dupes.length > 0 && !await confirmDuplicateChannel(dupes)) return;
+      if (session !== channelEditorSession) return;
     }
 
-    const resp = editingChannelId
-      ? await fetchAPIWithAuth(`/admin/channels/${editingChannelId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(formData)
-        })
-      : await fetchAPIWithAuth('/admin/channels', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(formData)
-        });
+    const headers = { 'Content-Type': 'application/json' };
+    const body = JSON.stringify(formData);
+    let resp;
+    if (channelId) {
+      const { res, payload } = await fetchAPIWithAuthRaw(`/admin/channels/${channelId}`, {
+        method: 'PUT', headers: { ...headers, 'If-Match': etag }, body
+      });
+      if (session !== channelEditorSession) return;
+      if (res.status === 412) {
+        channelEditorETag = null;
+        markChannelFormDirty();
+        if (window.showError) window.showError(window.t('channels.editorSaveConflict'));
+        return;
+      }
+      resp = payload;
+    } else {
+      const url = copySourceID ? `/admin/channels/${copySourceID}/loomy-copy` : '/admin/channels';
+      resp = await fetchAPIWithAuth(url, { method: 'POST', headers, body });
+      if (session !== channelEditorSession) return;
+    }
 
     if (!resp.success) throw new Error(resp.error || window.t('channels.msg.saveFailed'));
 
-    const isNewChannel = !editingChannelId;
-    const savedChannelId = editingChannelId;
+    const isNewChannel = !channelId;
 
     invokeChannelEditorAction('completeManagementAccountSave');
     resetChannelFormDirty(); // 保存成功，重置dirty状态（避免closeModal弹确认框）
+    setChannelSavePending(false);
     closeModal();
-    await handleChannelUpdateSuccess({ isNewChannel, savedChannelId, response: resp });
+    await handleChannelUpdateSuccess({ isNewChannel, savedChannelId: channelId, response: resp });
     if (window.showSuccess) window.showSuccess(isNewChannel ? window.t('channels.channelAdded') : window.t('channels.channelUpdated'));
   } catch (e) {
     console.error('Save channel failed', e);
     if (window.showError) window.showError(window.t('channels.saveFailed', { error: e.message }));
   } finally {
-    setChannelSavePending(false);
+    if (session === channelEditorSession) setChannelSavePending(false);
   }
 }
 
@@ -1461,6 +1655,7 @@ function updateBatchChannelSelectionUI() {
     'batchRefreshReplaceBtn',
     'batchApplyProtocolBtn',
     'batchApplyPriorityBtn',
+    'batchApplyWeightBtn',
     'batchApplyCostMultiplierBtn',
     'batchApplyRPMLimitBtn',
     'batchApplyMaxConcurrencyBtn',
@@ -1475,7 +1670,7 @@ function updateBatchChannelSelectionUI() {
 
   const protocolMode = document.getElementById('batchProtocolTransformMode');
   if (protocolMode) protocolMode.disabled = selectedCount === 0 || batchBusy;
-  ['batchPriority', 'batchCostMultiplier', 'batchRPMLimit', 'batchMaxConcurrency', 'batchDailyCostLimit'].forEach((id) => {
+  ['batchPriority', 'batchWeight', 'batchCostMultiplier', 'batchRPMLimit', 'batchMaxConcurrency', 'batchDailyCostLimit'].forEach((id) => {
     const input = document.getElementById(id);
     if (input) input.disabled = selectedCount === 0 || batchBusy;
   });
@@ -1692,6 +1887,17 @@ const batchNumericSettingConfigs = {
     min: -99999,
     max: 9999999
   },
+  weight: {
+    inputID: 'batchWeight',
+    buttonID: 'batchApplyWeightBtn',
+    errorID: 'batchWeightError',
+    invalidKey: 'channels.batchWeightInvalid',
+    summaryKey: 'channels.batchWeightSummary',
+    summaryValueName: 'value',
+    integer: true,
+    min: 0,
+    max: 10000
+  },
   cost_multiplier: {
     inputID: 'batchCostMultiplier',
     buttonID: 'batchApplyCostMultiplierBtn',
@@ -1795,6 +2001,14 @@ async function batchSetSelectedChannelsCostMultiplier() {
 
 async function batchSetSelectedChannelsPriority() {
   return batchSetSelectedChannelsNumericSetting('priority');
+}
+
+/**
+ * @brief 批量设置所选渠道的权重
+ * @return Promise<void>：提交完成或已反馈校验与接口错误
+ */
+async function batchSetSelectedChannelsWeight() {
+  return batchSetSelectedChannelsNumericSetting('weight');
 }
 
 async function batchSetSelectedChannelsRPMLimit() {
@@ -2161,13 +2375,25 @@ function batchRefreshSelectedChannelsReplace() {
   return batchRefreshSelectedChannels('replace');
 }
 
+/**
+ * @brief 为可克隆类型加载源配置并准备新渠道编辑表单。
+ * @param id 源渠道 ID。
+ * @param name 源渠道名称，用于生成克隆名称。
+ * @return Promise<void>：完成克隆表单准备；源不存在或加载失败时不创建。
+ * @throw Error 后续下拉或表单依赖初始化失败且未被捕获时。
+ * @note Loomy 复用会话编辑器并引用已验证源渠道，保存时不将会话降级为 API Key。
+ */
 async function copyChannel(id, name) {
-  const channel = channels.find(c => c.id === id);
+  const channel = channels.find(c => Number(c.id) === Number(id));
   if (!channel) return;
+  if (channel.auth_type === 'loomy_session') return editChannel(channel.id, { copy: true });
 
+  channelEditorLoadVersion++;
   const copiedName = generateCopyName(name);
 
+  copyingChannelId = null;
   editingChannelId = null;
+  channelEditorETag = null;
   editingChannelAuthType = channel.auth_type === 'system_one' ? 'system_one' : 'api_key';
   clearChannelDuplicateHint();
   currentChannelKeyCooldowns = [];
@@ -2195,6 +2421,7 @@ async function copyChannel(id, name) {
   await ensureProtocolTransformModeCombobox(channel.protocol_transform_mode);
   scheduleChannelDuplicateHintCheck();
   document.getElementById('channelPriority').value = channel.priority;
+  document.getElementById('channelWeight').value = channel.weight > 0 ? String(channel.weight) : '';
   document.getElementById('channelRPMLimit').value = channel.rpm_limit || 0;
   document.getElementById('channelMaxConcurrency').value = String(channel.max_concurrency || 0);
   document.getElementById('channelDailyCostLimit').value = channel.daily_cost_limit || 0;
@@ -2207,6 +2434,7 @@ async function copyChannel(id, name) {
   document.getElementById('channelScheduledCheckModel').value = channel.scheduled_check_model || '';
   document.getElementById('channelScheduledCheckIntervalMinutes').value = channel.scheduled_check_interval_minutes ?? 300;
   document.getElementById('channelScheduledCheckStartTime').value = channel.scheduled_check_start_time ?? '00:00';
+  setChannelReachabilityFields(channel);
   const proxyUrlInput = document.getElementById('channelProxyURL');
   if (proxyUrlInput) proxyUrlInput.value = channel.proxy_url || '';
   const availableTimeStart = document.getElementById('channelAvailableTimeStart');
@@ -2688,6 +2916,7 @@ async function testRedirectModel(index, button) {
     const opened = await testChannel({
       id: editingChannelId,
       name: document.getElementById('channelName').value,
+      urls: getValidInlineURLConfigs(),
       models: redirectTableData
     }, modelName, String(redirect.redirect_model || modelName).trim());
     return !!opened;
@@ -3738,12 +3967,18 @@ async function fetchedKeyModelApplyAccepted(changedCount, isSingleKeyChannel) {
   return window.showConfirm(window.t('channels.applyFetchedKeyModelsConfirm', { count: changedCount }));
 }
 
+/**
+ * @brief 根据当前渠道认证能力发现模型并更新模型编辑区。
+ * @param markDirty 解构选项：是否将模型变化标记为未保存，默认 true。
+ * @return Promise<void>：模型已更新或错误已在界面反馈。
+ * @note 普通 Key 渠道携带当前未保存的请求改写规则；已有凭证渠道通过后端发现模型，不从合成 Key 读取认证材料。
+ */
 async function fetchModelsFromAPI({ markDirty = true } = {}) {
   let endpoint;
   let fetchOptions;
   let modelFetchEntries = [];
   let skippedKeyCount = 0;
-  if (['codebuddy_oauth', 'antigravity_oauth', 'codex_oauth', 'xai_oauth', 'anthropic_oauth', 'zai_oauth', 'cursor_oauth', 'zed_oauth', 'vertex_oauth'].includes(editingChannelAuthType)) {
+  if (isCredentialChannelAuthType(editingChannelAuthType)) {
     if (!editingChannelId) {
       window.showError(window.t('channels.saveBeforeModelTest'));
       return;
@@ -3784,6 +4019,7 @@ async function fetchModelsFromAPI({ markDirty = true } = {}) {
         api_keys: availableKeys,
         per_key: true,
         auth_type: editingChannelAuthType,
+        custom_request_rules: invokeChannelEditorAction('collectCustomRulesForSubmit') || null,
         ...(proxyURL ? { proxy_url: proxyURL } : {})
       })
     };
@@ -3969,12 +4205,17 @@ const COMMON_MODELS = {
     'claude-opus-4-8',
     'claude-opus-5',
     'claude-opus-5-5',
+    'claude-opus-5-6',
     'claude-fable-5-1',
+    'claude-sonnet-5-6',
     'claude-sonnet-5-5',
     'claude-sonnet-5',
     'claude-sonnet-4-6',
   ],
   codex: [
+    'gpt-6.3-astra',
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
     'gpt-6.1-sol',
     'gpt-6-astra',
     'gpt-6-luna',
@@ -4137,6 +4378,7 @@ if (typeof module !== 'undefined' && module.exports) {
     batchClearSelectedChannelCooldowns,
     batchRefreshSelectedChannelsMerge,
     batchSetSelectedChannelsPriority,
+    batchSetSelectedChannelsWeight,
     batchSetSelectedChannelsDailyCostLimit,
     batchSetSelectedChannelsCostMultiplier,
     batchSetSelectedChannelsMaxConcurrency,
@@ -4148,6 +4390,7 @@ if (typeof module !== 'undefined' && module.exports) {
     deleteRedirectModelsAtIndices,
     discoverQuickAddChannelSetup,
     editChannel,
+    copyChannel,
     exportChannelModels,
     fetchModelsFromAPI,
     fetchKeyRate,
@@ -4167,6 +4410,9 @@ if (typeof module !== 'undefined' && module.exports) {
     openOpenCodeChannelDialog,
     closeOpenCodeChannelDialog,
     continueOpenCodeChannel,
+    openDecisionChannelDialog,
+    closeDecisionChannelDialog,
+    continueDecisionChannel,
     testRedirectModel,
     toggleModelDisabledState
   };

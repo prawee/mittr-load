@@ -11,13 +11,14 @@ import (
 //go:embed models/models.json
 var modelsJSON []byte
 
-// ThinkingSupport describes a model's supported thinking budget or levels.
+// ThinkingSupport describes a model's supported thinking budget, levels, or modes.
 type ThinkingSupport struct {
 	Min            int      `json:"min,omitempty"`
 	Max            int      `json:"max,omitempty"`
 	ZeroAllowed    bool     `json:"zero_allowed,omitempty"`
 	DynamicAllowed bool     `json:"dynamic_allowed,omitempty"`
 	Levels         []string `json:"levels,omitempty"`
+	Modes          []string `json:"modes,omitempty"`
 }
 
 // NativeCapabilities describes static provider capabilities.
@@ -33,6 +34,10 @@ type ModelInfo struct {
 	ContextLength       int                 `json:"context_length,omitempty"`
 	InputModalities     []string            `json:"supportedInputModalities,omitempty"`
 	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+
+	SupportedOutputModalities  []string `json:"supportedOutputModalities,omitempty"`
+	SupportedGenerationMethods []string `json:"supportedGenerationMethods,omitempty"`
+
 	// Gemini-family catalog entries record limits under the Gemini field names
 	// instead of ContextLength/MaxCompletionTokens.
 	InputTokenLimit  int              `json:"inputTokenLimit,omitempty"`
@@ -107,6 +112,22 @@ func LookupModelInfo(modelID string, provider ...string) *ModelInfo {
 	return nil
 }
 
+// LookupStaticModelInfoByChannel returns model capability data from one top-level
+// models.json catalog. It never falls back across catalogs, so callers keep the
+// capability's provider provenance.
+func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return nil
+	}
+	for _, model := range catalogsByKey[strings.ToLower(strings.TrimSpace(channel))] {
+		if model != nil && (model.ID == modelID || model.Name == modelID) {
+			return cloneModelInfo(model)
+		}
+	}
+	return nil
+}
+
 // LookupThinkingLevels returns the longest level list any catalog in models.json
 // gives the model; earlier catalog keys win ties. Unlike Lookup it also reads
 // catalogs of providers ccLoad has no executor for.
@@ -124,6 +145,23 @@ func LookupThinkingLevels(modelID string) []string {
 		return nil
 	}
 	return slices.Clone(levels)
+}
+
+// LookupCodexModes returns the first mode list declared for a model across the
+// Codex catalogs. A catalog that leaves out modes does not mask a declaration.
+func LookupCodexModes(modelID string) []string {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return nil
+	}
+	for _, models := range modelsForProvider("codex") {
+		for _, model := range models {
+			if model != nil && (model.ID == modelID || model.Name == modelID) && model.Thinking != nil && len(model.Thinking.Modes) > 0 {
+				return slices.Clone(model.Thinking.Modes)
+			}
+		}
+	}
+	return nil
 }
 
 func modelsForProvider(provider string) [][]*ModelInfo {
@@ -145,7 +183,9 @@ func modelsForProvider(provider string) [][]*ModelInfo {
 
 func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	clone := *model
-	clone.InputModalities = append([]string(nil), model.InputModalities...)
+	clone.InputModalities = slices.Clone(model.InputModalities)
+	clone.SupportedOutputModalities = slices.Clone(model.SupportedOutputModalities)
+	clone.SupportedGenerationMethods = slices.Clone(model.SupportedGenerationMethods)
 	if model.NativeCapabilities != nil {
 		capabilities := *model.NativeCapabilities
 		if capabilities.WebSearch != nil {
@@ -157,6 +197,7 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	if model.Thinking != nil {
 		thinking := *model.Thinking
 		thinking.Levels = append([]string(nil), model.Thinking.Levels...)
+		thinking.Modes = slices.Clone(model.Thinking.Modes)
 		clone.Thinking = &thinking
 	}
 	return &clone

@@ -18,9 +18,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"ccLoad/internal/cursorauth"
 	"ccLoad/internal/model"
+	"ccLoad/internal/protocol"
 	"ccLoad/internal/util"
-	"ccLoad/internal/zedauth"
 
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
@@ -205,6 +206,14 @@ func reasoningAutoCompletedEvent(id, text string) map[string]any {
 	}
 }
 
+/**
+ * @brief 建立按判断模型路由的代理测试环境
+ * @param t 测试生命周期
+ * @param judgeURL System One 判断服务地址
+ * @param channels 业务渠道配置
+ * @param urls 与业务渠道一一对应的上游地址
+ * @return 已启用动态思考并关闭全冷却兜底的测试环境
+ */
 func setupReasoningAutoTestEnv(t testing.TB, judgeURL string, channels []testChannel, urls []string) *proxyTestEnv {
 	t.Helper()
 	if len(channels) != len(urls) {
@@ -218,8 +227,8 @@ func setupReasoningAutoTestEnv(t testing.TB, judgeURL string, channels []testCha
 		upstreamURLs[i+1] = url
 	}
 	policy, err := json.Marshal(model.ReasoningAutoConfig{
-		Enabled: true, DecisionChannelID: 1, DecisionModel: "judge",
-		BusinessModels: []string{"gpt-5.6-sol", "gpt-5.6-luna", "kimi-k3", "grok-4.7"}, TimeoutMS: 2000,
+		Enabled: true, DecisionModel: "judge",
+		BusinessModels: []string{"gpt-5.6-sol", "gpt-5.6-luna", "gpt-6-chat-thinking", "gpt-6.3-astra", "kimi-k3", "grok-4.7", "Moonshotai/Kimi-K3", "private-chat", "claude-opus-5-6"}, TimeoutMS: 2000,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +282,7 @@ func assertReasoningAutoEfforts(t testing.TB, requests [][]byte, want ...string)
 
 func TestReasoningAutoUpgradeAndConfirmedDowngrade(t *testing.T) {
 	t.Parallel()
-	judge := newReasoningAutoJudge(t, "low", "xhigh", "low", "medium")
+	judge := newReasoningAutoJudge(t, "low", "xhigh", "low:0.4", "medium:0.4")
 	business := newReasoningAutoBusiness(t)
 	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 		name: "business", upstreamProtocol: "openai", models: "gpt-5.6-sol",
@@ -299,9 +308,74 @@ func TestReasoningAutoUpgradeAndConfirmedDowngrade(t *testing.T) {
 	}
 }
 
-// The judge chooses among the business model's own catalog levels, listed in
-// ascending order, so a model with max can be sent max. Catalogs ccLoad has no
-// executor for (kimi, xai) still supply levels for generic channels.
+/**
+ * @brief 只有报了低于门槛置信度的降级需要确认；达到门槛或不报置信度的降级立即生效
+ * @param t 测试上下文
+ */
+func TestReasoningAutoDowngradeConfirmsOnlyUnsureScores(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "xhigh", "medium:0.45", "low:0.6", "xhigh", "medium")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "business", upstreamProtocol: "openai", models: "gpt-5.6-sol",
+	}}, []string{business.server.URL})
+	headers := map[string]string{"Session-Id": "confident-downgrade"}
+	messages := []any{map[string]any{"role": "user", "content": "Design a lock-free migration with rollback and concurrent writers."}}
+	for _, next := range []string{"", "The design is settled; apply it.", "Now just report the test result.",
+		"A concurrent writer corrupted the ledger; find out why.", "Found it; rename the variable."} {
+		if next != "" {
+			messages = append(messages, map[string]any{"role": "user", "content": next})
+		}
+		reasoningAutoRequest(t, env, "/v1/chat/completions", map[string]any{"model": "gpt-5.6-sol", "messages": messages}, headers)
+	}
+	assertReasoningAutoEfforts(t, business.snapshot(), "xhigh", "xhigh", "low", "xhigh", "medium")
+}
+
+/**
+ * @brief 保存按模型判断的配置后立即更新后续请求，不重启服务
+ * @param t 测试上下文
+ */
+func TestReasoningAutoSettingAppliesWithoutRestart(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "high")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "business", upstreamProtocol: "openai", models: "gpt-5.6-sol",
+	}}, []string{business.server.URL})
+	restarted := make(chan struct{}, 2)
+	env.server.SetRestartFunc(func() { restarted <- struct{}{} })
+	save := func(cfg model.ReasoningAutoConfig) {
+		t.Helper()
+		policy, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := batchUpdateSetting(t, env.server, reasoningAutoSettingKey, string(policy))
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "重启") {
+			t.Fatalf("save status=%d body=%s", w.Code, w.Body.String())
+		}
+	}
+	policy := model.ReasoningAutoConfig{Enabled: false, DecisionModel: "judge",
+		BusinessModels: []string{"gpt-5.6-sol"}, TimeoutMS: 2000}
+	headers := map[string]string{"Session-Id": "hot-reload"}
+
+	save(policy)
+	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("Prove the scheduler never deadlocks."), headers)
+	policy.Enabled = true
+	save(policy)
+	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("Prove the scheduler never deadlocks."), headers)
+
+	assertReasoningAutoEfforts(t, business.snapshot(), "", "high")
+	if calls := len(judge.snapshot()); calls != 1 {
+		t.Fatalf("decision calls=%d, want 1", calls)
+	}
+	assertNoRestart(t, restarted)
+}
+
+/**
+ * @brief 验证动态判断使用完整模型目录等级并按上游协议发送有效思考档位
+ * @param t 测试生命周期
+ */
 func TestReasoningAutoDecisionOffersCatalogLevels(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -309,8 +383,11 @@ func TestReasoningAutoDecisionOffersCatalogLevels(t *testing.T) {
 		levels        []string
 	}{
 		{"gpt-5.6-sol", "max", []string{"low", "medium", "high", "xhigh", "max"}},
+		{"gpt-6-chat-thinking", "max", []string{"low", "medium", "high", "xhigh", "max"}},
 		{"kimi-k3", "max", []string{"low", "high", "max"}},
 		{"grok-4.7", "xhigh", []string{"low", "medium", "high", "xhigh"}},
+		// Vendor prefix and case do not hide the catalog entry.
+		{"Moonshotai/Kimi-K3", "max", []string{"low", "high", "max"}},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			t.Parallel()
@@ -328,6 +405,113 @@ func TestReasoningAutoDecisionOffersCatalogLevels(t *testing.T) {
 				t.Fatalf("decision levels=%v, want the %s catalog in ascending order", decisions, tc.model)
 			}
 		})
+	}
+}
+
+/**
+ * @brief 等级目录未收录的业务模型不调用判断模型，请求体保持客户端原值
+ * @param t 测试生命周期
+ */
+func TestReasoningAutoSkipsModelWithoutKnownLevels(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "low")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "business", upstreamProtocol: "openai", models: "private-chat",
+	}}, []string{business.server.URL})
+	headers := map[string]string{"Session-Id": "unknown-levels"}
+	for range 2 {
+		body := reasoningAutoChatBody("Prove the scheduler never deadlocks under any interleaving.")
+		body["model"], body["reasoning_effort"] = "private-chat", "high"
+		reasoningAutoRequest(t, env, "/v1/chat/completions", body, headers)
+	}
+	assertReasoningAutoEfforts(t, business.snapshot(), "high", "high")
+	if got := len(judge.snapshot()); got != 0 {
+		t.Fatalf("decision calls=%d, want none for a model without known levels", got)
+	}
+	entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
+		return entry.ClientProtocol != util.ProtocolSystemOne && entry.ReasoningDecision != nil
+	})
+	if decision := entry.ReasoningDecision; decision.Status != "skipped" || decision.Reason != "unknown_model_capability" {
+		t.Fatalf("reasoning decision=%+v, want skipped unknown_model_capability", decision)
+	}
+}
+
+/**
+ * @brief 验证动态思考使用可见 Cursor 目标的等级，并按账号能力写入 SDK 请求。
+ * @param t 测试生命周期。
+ */
+func TestReasoningAutoCursorCatalogUsesVisibleRedirects(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "xhigh")
+	const target = "cursor-reasoning@1m-fast"
+	credential, err := (&cursorauth.Credential{AccessToken: "session", APIKey: "cursor-key", EffortLevels: map[string][]string{
+		target: {"low", "xhigh"}, "cursor-disabled-row": {"low"}, "cursor-without-effort": {},
+	}}).JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{
+		{name: "cursor", authType: model.AuthTypeCursorOAuth, oauthCredential: credential, upstreamProtocol: "openai", priority: 100,
+			modelEntries: []model.ModelEntry{
+				{Model: "private-chat", RedirectModel: target},
+				{Model: "private-chat", RedirectModel: "cursor-disabled-row", Disabled: true},
+				{Model: "gpt-5.6-sol", RedirectModel: "cursor-without-effort"},
+			}},
+		{name: "static", upstreamProtocol: "openai", models: "private-chat"},
+	}, []string{"https://unused.invalid", "https://unused.invalid"})
+	runner := &fakeCursorRunner{text: "answer"}
+	env.server.cursorRunner = runner
+
+	body := map[string]any{"model": "private-chat", "thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "low"},
+		"messages": []map[string]string{{"role": "user", "content": "Prove that all interleavings are safe."}}}
+	headers := map[string]string{"anthropic-version": "2023-06-01"}
+	reasoningAutoRequest(t, env, "/v1/messages", body, headers)
+	if len(judge.snapshot()) != 0 || runner.model != target || runner.request.Effort != "low" {
+		t.Fatalf("mixed routes sent model=%q effort=%q and %d judgments", runner.model, runner.request.Effort, len(judge.snapshot()))
+	}
+	headers["X-Ccload-Channel"] = "cursor"
+	reasoningAutoRequest(t, env, "/v1/messages", body, headers)
+	if decisions := judge.snapshot(); len(decisions) != 1 || !slices.Equal(decisions[0].Levels, []string{"low", "xhigh"}) {
+		t.Fatalf("decision request = %+v, want low and xhigh", decisions)
+	}
+	if runner.model != target || runner.request.Effort != "xhigh" {
+		t.Fatalf("SDK received model=%q effort=%q, want %q xhigh", runner.model, runner.request.Effort, target)
+	}
+	body["model"] = "gpt-5.6-sol"
+	reasoningAutoRequest(t, env, "/v1/messages", body, headers)
+	if len(judge.snapshot()) != 1 || runner.model != "cursor-without-effort" || runner.request.Effort != "low" {
+		t.Fatalf("model without effort sent model=%q effort=%q and %d judgments", runner.model, runner.request.Effort, len(judge.snapshot()))
+	}
+}
+
+/**
+ * @brief 会话换用较窄的 Cursor 候选集合时，复用等级也受共同档位限制。
+ * @param t 测试生命周期。
+ */
+func TestReasoningAutoCursorCatalogClampsReusedEffort(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "xhigh")
+	const wide = `{"type":"cursor","access_token":"session-wide","api_key":"key-wide","effort_levels":{"gpt-5.6-sol":["low","high","xhigh"]}}`
+	const narrow = `{"type":"cursor","access_token":"session-narrow","api_key":"key-narrow","effort_levels":{"gpt-5.6-sol":["low","high"]}}`
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{
+		{name: "wide", authType: model.AuthTypeCursorOAuth, oauthCredential: wide, upstreamProtocol: "openai", models: "gpt-5.6-sol", priority: 100},
+		{name: "narrow", authType: model.AuthTypeCursorOAuth, oauthCredential: narrow, upstreamProtocol: "openai", models: "gpt-5.6-sol"},
+	}, []string{"https://unused.invalid", "https://unused.invalid"})
+	var efforts []string
+	env.server.cursorRunner = cursorRunnerFunc(func(_ context.Context, credential *cursorauth.Credential, request cursorauth.Request) (<-chan cursorauth.Event, error) {
+		if credential.APIKey != "key-wide" {
+			t.Fatalf("selected Cursor credential %q, want wide channel", credential.APIKey)
+		}
+		efforts = append(efforts, request.Effort)
+		return cursorUsageEventsRunner{{SentEffort: &request.Effort}, {Text: "answer", Done: true}}.Run(t.Context(), credential, request)
+	})
+	headers := map[string]string{"Session-Id": "cursor-limits-reused", "X-Ccload-Channel": "wide"}
+	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("Check every writer."), headers)
+	delete(headers, "X-Ccload-Channel")
+	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoToolBody("All writers enumerated."), headers)
+	if len(judge.snapshot()) != 1 || !slices.Equal(efforts, []string{"xhigh", "high"}) {
+		t.Fatalf("received efforts %v and %d judgment requests; want xhigh then reused high", efforts, len(judge.snapshot()))
 	}
 }
 
@@ -359,7 +543,7 @@ func TestReasoningAutoActiveRequestShowsSentEffort(t *testing.T) {
 // the session's established level stands, and the next turn asks again.
 func TestReasoningAutoLowConfidenceKeepsLevel(t *testing.T) {
 	t.Parallel()
-	judge := newReasoningAutoJudge(t, "medium:0.1", "high:0.9", "low:0.2", "low:0.8")
+	judge := newReasoningAutoJudge(t, "medium:0.1", "high:0.9", "low:0.2", "low:0.4")
 	business := newReasoningAutoBusiness(t)
 	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 		name: "business", upstreamProtocol: "openai", models: "gpt-5.6-sol",
@@ -390,9 +574,51 @@ func TestReasoningAutoLowConfidenceKeepsLevel(t *testing.T) {
 	}
 }
 
+/**
+ * @brief SubQ 各档使用同一置信度门槛，复用判定时沿用原模型的门槛
+ * @param t 测试上下文
+ */
+func TestReasoningAutoSubQConfidence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		modelName, effort, want string
+		confidence              float64
+	}{
+		{"subq-snap-1.3", "high", "high", 0.275},
+		{"subq-snap-1.3", "high", "low", 0.274},
+		{"subq-snap-1.3", "medium", "medium", 0.29},
+		{"subq-snap-1.3", "xhigh", "xhigh", 0.29},
+		{"jev-latest", "high", "low", 0.29},
+		{"vllm-sr/d3-ultra", "high", "low", 0.29},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/%g", tc.modelName, tc.effort, tc.confidence), func(t *testing.T) {
+			var calls atomic.Int32
+			judge := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = fmt.Fprintf(w, `{"answers":{"effort":{"type":"choice","choice":%q,"confidence":%g}}}`, tc.effort, tc.confidence)
+			}))
+			t.Cleanup(judge.Close)
+			business := newReasoningAutoBusiness(t)
+			env := setupReasoningAutoTestEnv(t, judge.URL, []testChannel{{name: "business", upstreamProtocol: "openai", models: "gpt-5.6-sol"}}, []string{business.server.URL})
+			updateReasoningTestChannel(t, env, 1, func(cfg *model.Config) {
+				cfg.ModelEntries[0].RedirectModel = tc.modelName
+			})
+			body := reasoningAutoChatBody("Review the proposed migration.")
+			body["reasoning_effort"] = "low"
+			for range 2 {
+				reasoningAutoRequest(t, env, "/v1/chat/completions", body, nil)
+			}
+			assertReasoningAutoEfforts(t, business.snapshot(), tc.want, tc.want)
+			if calls.Load() != 1 {
+				t.Fatalf("decision calls=%d, want 1", calls.Load())
+			}
+		})
+	}
+}
+
 func TestReasoningAutoToolContinuationAndParallelFailure(t *testing.T) {
 	t.Parallel()
-	judge := newReasoningAutoJudge(t, "high", "xhigh", "high", "xhigh")
+	judge := newReasoningAutoJudge(t, "high", "xhigh", "high:0.4", "xhigh")
 	business := newReasoningAutoBusiness(t)
 	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 		name: "tools", upstreamProtocol: "openai", models: "gpt-5.6-sol",
@@ -472,6 +698,10 @@ func TestReasoningAutoArrayToolContentUsesFirstLine(t *testing.T) {
 	assertReasoningAutoEfforts(t, business.snapshot(), "low", "low", "high", "xhigh")
 }
 
+/**
+ * @brief Identify the real task even when injected context precedes it in the retained conversation.
+ * @param t Test case.
+ */
 func TestReasoningAutoCodexOriginalTaskSkipsInjectedContext(t *testing.T) {
 	t.Parallel()
 	judge := newReasoningAutoJudge(t, "high")
@@ -490,7 +720,7 @@ func TestReasoningAutoCodexOriginalTaskSkipsInjectedContext(t *testing.T) {
 		message("user", "input_text", "continue"),
 	}}, map[string]string{"Session-Id": "codex-injected"})
 	decisions := judge.snapshot()
-	if len(decisions) != 1 || !strings.HasPrefix(decisions[0].Conversation, "original task: Migrate the billing ledger") {
+	if len(decisions) != 1 || !strings.Contains(decisions[0].Conversation, "original task: Migrate the billing ledger") {
 		t.Fatalf("truncated decision lost the real original task: %+v", decisions)
 	}
 }
@@ -531,6 +761,116 @@ func TestReasoningAutoCodexMetadataItems(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 HTTP Responses 识别实际模型支持的 Persistent、续接配置更新及主动切回普通档位。
+ * @param t 测试生命周期。
+ */
+func TestReasoningAutoCodexPersistentHTTP(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "xhigh", "high", "low")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "codex", upstreamProtocol: "codex", modelEntries: []model.ModelEntry{
+			{Model: "gpt-6.3-astra"}, {Model: "gpt-5.6-sol", RedirectModel: "gpt-6.3-astra"}, {Model: "gpt-5.6-luna"},
+		},
+	}}, []string{business.server.URL})
+	const disabled = `{"effort":"disabled"}`
+	const persistent = `{"experimental":{"persistent":{"deadline":"24h"}}}`
+	const enable = `{"type":"configuration_update","reasoning":{"effort":"disabled"}}`
+	const invalid = `{"type":"configuration_update","reasoning":{"effort":42}}`
+	const ordinary = `{"type":"configuration_update","reasoning":{"effort":"medium"}}`
+	steps := []struct {
+		name, model, reasoning, previousID string
+		updates                            []string
+		wantEffort                         string
+		wantCalls                          int
+	}{
+		{name: "baseline", model: "gpt-6.3-astra", reasoning: disabled, wantEffort: "disabled"},
+		{name: "experimental", model: "gpt-6.3-astra", reasoning: persistent},
+		{name: "alias update", model: "gpt-5.6-sol", updates: []string{enable, invalid}},
+		{name: "inherits update", model: "gpt-5.6-sol", previousID: "resp-auto-3"},
+		{name: "ordinary update cancels Persistent", model: "gpt-5.6-sol", previousID: "resp-auto-4", updates: []string{ordinary}, wantEffort: "xhigh", wantCalls: 1},
+		{name: "unsupported model", model: "gpt-5.6-luna", reasoning: disabled, wantEffort: "high", wantCalls: 2},
+		{name: "auto suffix clears baseline", model: "gpt-6.3-astra(auto)", reasoning: disabled, wantEffort: "low", wantCalls: 3},
+	}
+	for i, step := range steps {
+		input := []any{map[string]any{"type": "message", "role": "user", "content": fmt.Sprintf("Continue the migration, step %d.", i+1)}}
+		for _, update := range step.updates {
+			input = append(input, json.RawMessage(update))
+		}
+		body := map[string]any{"model": step.model, "stream": true, "input": input}
+		if step.reasoning != "" {
+			body["reasoning"] = json.RawMessage(step.reasoning)
+		}
+		if step.reasoning == persistent {
+			body["tools"] = []any{map[string]any{"type": "clock"}}
+		}
+		if step.previousID != "" {
+			body["previous_response_id"] = step.previousID
+		}
+		reasoningAutoRequest(t, env, "/v1/responses", body, map[string]string{"Session-Id": "persistent-http"})
+		if got := len(judge.snapshot()); got != step.wantCalls {
+			t.Fatalf("%s: decisions=%d, want %d", step.name, got, step.wantCalls)
+		}
+		sent := business.snapshot()
+		if len(sent) != i+1 {
+			t.Fatalf("%s: business requests=%d, want %d", step.name, len(sent), i+1)
+		}
+		actual := gjson.ParseBytes(sent[i])
+		if got := actual.Get("reasoning.effort").Str; got != step.wantEffort {
+			t.Fatalf("%s: sent effort=%q, want %q; body=%s", step.name, got, step.wantEffort, sent[i])
+		}
+		if step.reasoning == persistent && (actual.Get("reasoning.experimental.persistent.deadline").Str != "24h" || actual.Get("tools.0.type").Str != "clock") {
+			t.Fatalf("experimental Persistent object or clock tool changed: %s", sent[i])
+		}
+		if step.model == "gpt-5.6-sol" && actual.Get("model").Str != "gpt-6.3-astra" {
+			t.Fatalf("alias did not route to the Persistent-capable model: %s", sent[i])
+		}
+		if len(step.updates) > 0 {
+			for j, update := range step.updates {
+				field := fmt.Sprintf("input.%d.reasoning.effort", j+1)
+				if got, want := actual.Get(field).Value(), gjson.Get(update, "reasoning.effort").Value(); got != want {
+					t.Fatalf("%s: %s=%v, want %v; body=%s", step.name, field, got, want, sent[i])
+				}
+			}
+		}
+	}
+	entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
+		return entry.ReasoningDecision != nil && entry.ReasoningDecision.Reason == "configuration_update"
+	})
+	if entry == nil || entry.ThinkingEffort != "medium" || entry.ReasoningDecision.AppliedEffort != "medium" {
+		t.Fatalf("ordinary update did not take precedence over the automatic baseline: %+v", entry)
+	}
+}
+
+/**
+ * @brief 手动禁用原生 URL 后，仅剩的 Chat 路由应继续正常判档。
+ * @param t 测试生命周期。
+ */
+func TestReasoningAutoCodexPersistentDisabledURL(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "high")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "mixed", upstreamProtocol: "openai", models: "gpt-6.3-astra",
+	}}, []string{business.server.URL})
+	ctx := context.Background()
+	cfg, err := env.store.GetConfig(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const native = "https://disabled.example.com"
+	cfg.URLs = append(cfg.URLs, model.ChannelURL{URL: native, Protocols: []string{"codex"}})
+	env.server.urlSelector.DisableURL(cfg.ID, native)
+	if _, err := env.store.UpdateConfig(ctx, cfg.ID, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reasoningAutoRequest(t, env, "/v1/responses", map[string]any{
+		"model": "gpt-6.3-astra", "input": "Review the migration.", "reasoning": map[string]string{"effort": "disabled"},
+	}, nil)
+	assertReasoningAutoEfforts(t, business.snapshot(), "high")
+}
+
 // Codex multi-agent v2 delivers tasks and reports as agent_message items whose
 // payload may be encrypted; they are conversation, not unknown items.
 func TestReasoningAutoCodexAgentMessages(t *testing.T) {
@@ -569,8 +909,10 @@ func TestReasoningAutoCodexAgentMessages(t *testing.T) {
 	}
 }
 
-// A subagent thread's only user messages are injected context; its task is the
-// parent's NEW_TASK and must survive truncation as the task digest.
+/**
+ * @brief Preserve a parent task when the subagent has only injected user messages.
+ * @param t Test case.
+ */
 func TestReasoningAutoCodexSubagentTaskSurvivesTruncation(t *testing.T) {
 	t.Parallel()
 	judge := newReasoningAutoJudge(t, "high")
@@ -599,10 +941,10 @@ func TestReasoningAutoCodexSubagentTaskSurvivesTruncation(t *testing.T) {
 		t.Fatalf("decision requests=%d, want 1", len(decisions))
 	}
 	conversation := decisions[0].Conversation
-	head, _, _ := strings.Cut(conversation, "[context truncated")
-	if !strings.Contains(head, "original task: Message Type: NEW_TASK\nTask name: /root/storage_review") ||
-		!strings.Contains(head, "latest user request: Message Type: MESSAGE\nTask name: /root/storage_review\nSender: /root\n") {
-		t.Fatalf("subagent task digest missing: %s", head)
+	if !strings.Contains(conversation, "original task: Message Type: NEW_TASK\nTask name: /root/storage_review") ||
+		!strings.Contains(conversation, "latest user request: Message Type: MESSAGE\nTask name: /root/storage_review\nSender: /root\n") ||
+		strings.Count(conversation, "Message Type: NEW_TASK") != 1 {
+		t.Fatal("subagent context lost or duplicated the parent task or mislabeled the follow-up")
 	}
 }
 
@@ -668,6 +1010,152 @@ func TestReasoningAutoCodexGuardianSkipsDecision(t *testing.T) {
 	}
 }
 
+// Claude Code forks the session for background requests (next-prompt
+// suggestion, away recap, ...) and replays it with the session's parameters to
+// share the prompt cache. They reuse the session's level without judging and
+// must neither move it nor count toward its downgrade.
+func TestReasoningAutoClaudeCodeAuxiliaryRequestsLeaveSessionState(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "high", "low:0.4")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "claude-code-auxiliary", upstreamProtocol: "anthropic", models: "gpt-5.6-sol",
+	}}, []string{business.server.URL})
+	session := func(id string) map[string]string { return map[string]string{"X-Claude-Code-Session-Id": id} }
+	main := session("0b6f6a4e-3f0e-4a59-9a0d-6f2b8c1d2e31")
+	text := func(value string) map[string]any { return map[string]any{"type": "text", "text": value} }
+	request := func(headers map[string]string, messages ...any) {
+		reasoningAutoRequest(t, env, "/v1/messages", map[string]any{"model": "gpt-5.6-sol", "max_tokens": 1024, "messages": messages}, headers)
+	}
+	task := map[string]any{"role": "user", "content": []any{text("Make the ledger migration safe under concurrent writers.")}}
+	answer := map[string]any{"role": "assistant", "content": []any{text("Added row versioning; the migration tests pass.")}}
+	// With an advisor configured, the fork appends a meta note to its prompt.
+	recap := map[string]any{"role": "user", "content": []any{
+		text("The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown."),
+		text("Never consult the advisor tool.")}}
+	request(main, task)
+	request(main, task, answer, map[string]any{"role": "user",
+		"content": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\n\nFIRST: Look at the user's recent messages and original request."})
+	request(main, task, answer, recap)
+	request(main, task, answer, map[string]any{"role": "user", "content": []any{text("Now add a rollback path.")}})
+	// Without an established session level the client's own setting stays.
+	request(session("5d2c9e17-8a43-4f6b-b0e2-7c1a9f3d4b58"), task, answer, recap)
+	assertReasoningAutoEfforts(t, business.snapshot(), "high", "high", "high", "high", "")
+	if previous := reasoningAutoJudgedPreviousEfforts(t, env, 2); !slices.Equal(previous, []string{"", "high"}) {
+		t.Fatalf("judged previous efforts=%v, want only the session's own turns judged", previous)
+	}
+	entry := waitForProxyLogMatching(t, env, func(e *model.LogEntry) bool {
+		return e.ReasoningDecision != nil && e.ReasoningDecision.Reason == "downgrade_confirmation"
+	})
+	if d := entry.ReasoningDecision; d.Trigger != "user_input" || d.SuggestedEffort != "low" || d.AppliedEffort != "high" {
+		t.Fatalf("real input after background requests=%+v, want the first downgrade confirmation", d)
+	}
+	for status, applied := range map[string]string{"reused": "high", "skipped": ""} {
+		entry = waitForProxyLogMatching(t, env, func(e *model.LogEntry) bool {
+			return e.ReasoningDecision != nil && e.ReasoningDecision.Trigger == "auxiliary" && e.ReasoningDecision.Status == status
+		})
+		if d := entry.ReasoningDecision; d.SuggestedEffort != "" || d.AppliedEffort != applied {
+			t.Fatalf("%s background request log metadata=%+v", status, d)
+		}
+	}
+}
+
+/**
+ * @brief 验证 Claude 上游切档保持顶层等级不变，并在原位重放消息级指令
+ * @param t 测试生命周期
+ */
+func TestReasoningAutoClaudePerTurnEffort(t *testing.T) {
+	t.Parallel()
+	const beta = "mid-conversation-system-2026-04-07,per-turn-control-2026-07-01"
+	message := func(role string, blocks ...any) map[string]any {
+		return map[string]any{"role": role, "content": blocks}
+	}
+	text := func(value string) map[string]any { return map[string]any{"type": "text", "text": value} }
+	toolUse := message("assistant", map[string]any{"type": "tool_use", "id": "toolu_1", "name": "run", "input": map[string]any{}})
+	toolFailed := message("user", map[string]any{"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": "exit status 1"})
+	reminder := map[string]any{"role": "system", "content": "The working directory is unchanged."}
+	clientSwitch := map[string]any{"role": "system", "content": []any{}, "output_config": map[string]any{"effort": "max"}}
+	task, answer := message("user", text("Migrate the ledger.")), message("assistant", text("Migrated."))
+	followUp, done := message("user", text("Rename the column.")), message("assistant", text("Renamed."))
+	cached := message("user", map[string]any{"type": "text", "text": "Rename the column.", "cache_control": map[string]any{"type": "ephemeral"}})
+	type turn struct {
+		messages []any
+		betas    string
+		want     string ///< 顶层等级，随后是各条消息的角色首字母；s:等级 为消息级指令
+	}
+	for _, tc := range []struct {
+		name  string
+		judge []string
+		turns []turn
+	}{
+		{"replays switches in place and holds the level in tool loops", []string{"high", "low", "high"}, []turn{
+			{[]any{task}, beta, "high u"},
+			{[]any{task, answer, cached, reminder}, beta, "high u a u s:low s"},
+			{[]any{task, answer, followUp, reminder, toolUse, toolFailed}, beta, "high u a u s:low s a u"},
+			{[]any{task, answer, map[string]any{"role": "user", "content": "Rename the column."}, reminder, toolUse, toolFailed, done, message("user", text("Prove it is safe."))},
+				beta, "high u a u s:low s a u a u s:high"},
+		}},
+		{"replaces client switches", []string{"high", "low"}, []turn{
+			{[]any{task, clientSwitch}, beta, "high u"},
+			{[]any{task, clientSwitch, answer, followUp}, beta, "high u a u s:low"},
+		}},
+		{"drops switches whose message was rewritten", []string{"high", "low", "low", "low"}, []turn{
+			{[]any{task}, beta, "high u"},
+			{[]any{task, answer, followUp}, beta, "high u a u s:low"},
+			{[]any{task, answer, message("user", text("Drop the column."))}, beta, "high u a u s:low"},
+			{[]any{message("user", text("Summary of the earlier conversation."))}, beta, "low u"},
+		}},
+		{"judges a resent turn again", []string{"high", "low", "high"}, []turn{
+			{[]any{task}, beta, "high u"},
+			{[]any{task, answer, followUp}, beta, "high u a u s:low"},
+			{[]any{task, answer, followUp, reminder}, beta, "high u a u s"},
+		}},
+		{"keeps parallel conversations of one session apart", []string{"high", "low", "medium", "low"}, []turn{
+			{[]any{task}, beta, "high u"},
+			{[]any{task, answer, followUp}, beta, "high u a u s:low"},
+			{[]any{message("user", text("Subagent: list the callers."))}, beta, "medium u"},
+			{[]any{task, answer, followUp, toolUse, toolFailed}, beta, "high u a u s:low a u"},
+			{[]any{task, answer, followUp, done, message("user", text("Commit it."))}, beta, "high u a u s:low a u"},
+		}},
+		{"writes the top level for clients without the beta", []string{"high", "low", "high"}, []turn{
+			{[]any{task}, "", "high u"},
+			{[]any{task, answer, followUp}, "", "low u a u"},
+			{[]any{task, answer, followUp, toolUse, toolFailed}, "", "high u a u a u"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			judge := newReasoningAutoJudge(t, tc.judge...)
+			business := newReasoningAutoBusiness(t)
+			env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+				name: "claude", upstreamProtocol: "anthropic", models: "claude-opus-5-6",
+			}}, []string{business.server.URL})
+			for _, turn := range tc.turns {
+				headers := map[string]string{"X-Claude-Code-Session-Id": "0b6f6a4e-3f0e-4a59-9a0d-6f2b8c1d2e31"}
+				if turn.betas != "" {
+					headers["Anthropic-Beta"] = turn.betas
+				}
+				reasoningAutoRequest(t, env, "/v1/messages", map[string]any{"model": "claude-opus-5-6", "max_tokens": 1024, "messages": turn.messages}, headers)
+			}
+			for i, request := range business.snapshot() {
+				got := gjson.GetBytes(request, "output_config.effort").Str
+				for _, sent := range gjson.GetBytes(request, "messages").Array() {
+					got += " " + sent.Get("role").Str[:1]
+					if effort := sent.Get("output_config.effort"); effort.Exists() {
+						got += ":" + effort.Str
+					}
+				}
+				if got != tc.turns[i].want {
+					t.Errorf("turn %d sent %q, want %q", i+1, got, tc.turns[i].want)
+				}
+			}
+			if judged := len(judge.snapshot()); judged != len(tc.judge) {
+				t.Errorf("decisions=%d, want %d", judged, len(tc.judge))
+			}
+		})
+	}
+}
+
 // Encrypted payloads in tool calls and their outputs are unreadable noise; the
 // judge sees a placeholder while the readable arguments stay.
 func TestReasoningAutoDropsEncryptedPayloads(t *testing.T) {
@@ -697,8 +1185,10 @@ func TestReasoningAutoDropsEncryptedPayloads(t *testing.T) {
 	}
 }
 
-// The decision belongs to the business model: Claude Code and Gemini clients are
-// judged from their own wire format, and the level reaches any upstream protocol.
+/**
+ * @brief Judge Claude Code and Gemini requests in their own wire format before upstream conversion.
+ * @param t Test case.
+ */
 func TestReasoningAutoAnthropicAndGeminiClients(t *testing.T) {
 	t.Parallel()
 	text := func(value string) map[string]any { return map[string]any{"type": "text", "text": value} }
@@ -713,7 +1203,7 @@ func TestReasoningAutoAnthropicAndGeminiClients(t *testing.T) {
 				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "thinking", "thinking": "private", "signature": "sig"},
 					map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"command": "go test ./..."}}}},
 				map[string]any{"role": "user", "content": blocks},
-				map[string]any{"role": "system", "content": "SessionStart hook additional context"},
+				map[string]any{"role": "system", "content": "SessionStart hook additional context", "output_config": map[string]any{"effort": "low"}},
 			}}
 	}
 	for _, upstream := range []string{"codex", "anthropic"} {
@@ -782,9 +1272,9 @@ func TestReasoningAutoAnthropicAndGeminiClients(t *testing.T) {
 		if !strings.Contains(decisions[0].Conversation, "latest user request: Draw a pelican riding a bicycle in SVG.") {
 			t.Fatalf("truncated context lost the task behind reminders: %.300s", decisions[0].Conversation)
 		}
-		// Injected instructions only get the bounded digest, not the tail as well.
-		if got := strings.Count(decisions[0].Conversation, "CLAUDE.md rule"); got > 4096/len("CLAUDE.md rule\n") {
-			t.Fatalf("instruction text repeated in truncated tail: %d copies", got)
+		head, tail, ok := strings.Cut(decisions[0].Conversation, "[context truncated")
+		if !ok || !strings.Contains(head, "CLAUDE.md rule") || strings.Contains(tail, "CLAUDE.md rule") {
+			t.Fatal("injected instructions must occur only in the digest")
 		}
 	})
 	t.Run("gemini", func(t *testing.T) {
@@ -794,11 +1284,24 @@ func TestReasoningAutoAnthropicAndGeminiClients(t *testing.T) {
 		env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 			name: "gemini-client", upstreamProtocol: "codex", models: "gpt-5.6-sol",
 		}}, []string{business.server.URL})
-		reasoningAutoRequest(t, env, "/v1beta/models/gpt-5.6-sol:streamGenerateContent?alt=sse", map[string]any{
+		body := map[string]any{
 			"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": "Be brief."}}},
 			"contents":          []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "What does HTTP 503 mean?"}}}},
-		}, nil)
-		assertReasoningAutoEfforts(t, business.snapshot(), "low")
+			"generation_config": map[string]any{
+				"max_output_tokens": 370,
+				"thinking_level":    "medium",
+				"thinking_config":   map[string]any{"thinking_level": "medium"},
+			},
+		}
+		reasoningAutoRequest(t, env, "/v1beta/models/gpt-5.6-sol:streamGenerateContent?alt=sse", body, nil)
+		reasoningAutoRequest(t, env, "/v1beta/models/gpt-5.6-sol(high):streamGenerateContent?alt=sse", body, nil)
+		sent := business.snapshot()
+		assertReasoningAutoEfforts(t, sent, "low", "high")
+		for _, request := range sent {
+			if cap := gjson.GetBytes(request, "max_output_tokens"); cap.Type != gjson.Number || cap.Int() != 370 {
+				t.Errorf("max_output_tokens=%s, want 370. body=%s", cap.Raw, request)
+			}
+		}
 		if decisions := judge.snapshot(); len(decisions) != 1 || !strings.Contains(decisions[0].Conversation, "HTTP 503") {
 			t.Fatalf("gemini decision requests=%+v", decisions)
 		}
@@ -827,7 +1330,8 @@ func TestReasoningAutoResponsesSummaryDoesNotSpecifyEffort(t *testing.T) {
 				if explicit {
 					reasoning["effort"] = "low"
 				}
-				body := map[string]any{"model": "gpt-5.6-sol", "input": []any{map[string]any{"role": "user", "content": "Design a concurrent migration."}}, "reasoning": reasoning}
+				// Distinct content keeps the second turn from reusing the first decision.
+				body := map[string]any{"model": "gpt-5.6-sol", "input": []any{map[string]any{"role": "user", "content": fmt.Sprintf("Design a concurrent migration (explicit=%v).", explicit)}}, "reasoning": reasoning}
 				if conn != nil {
 					body["type"] = "response.create"
 					if err := conn.WriteJSON(body); err != nil {
@@ -934,7 +1438,7 @@ func TestReasoningAutoExplicitSettingsRequireFreshDecision(t *testing.T) {
 	} {
 		t.Run(explicit.name, func(t *testing.T) {
 			t.Parallel()
-			judge := newReasoningAutoJudge(t, "xhigh", "low", "medium")
+			judge := newReasoningAutoJudge(t, "xhigh", "low:0.4", "medium:0.4")
 			business := newReasoningAutoBusiness(t)
 			env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 				name: "explicit", upstreamProtocol: "openai", models: "gpt-5.6-sol",
@@ -967,15 +1471,15 @@ func TestReasoningAutoFallbackBreaksDowngradeSequence(t *testing.T) {
 		t.Run(fallback, func(t *testing.T) {
 			t.Parallel()
 			responsesContext := fallback == "incomplete_history" || fallback == "incomplete_tool_history"
-			efforts := []string{"high", "low", "low", "low", "medium"}
+			efforts := []string{"high", "low:0.4", "low:0.4", "low:0.4", "medium:0.4"}
 			if fallback == "invalid_answer" {
 				efforts[2] = "not-an-effort"
 			}
 			if responsesContext || fallback == "multimodal" {
-				efforts = []string{"high", "low", "low", "medium"}
+				efforts = []string{"high", "low:0.4", "low:0.4", "medium:0.4"}
 			}
 			if fallback == "incomplete_tool_history" {
-				efforts[3] = "low"
+				efforts[3] = "low:0.4"
 			}
 			judge := newReasoningAutoJudge(t, efforts...)
 			business := newReasoningAutoBusiness(t)
@@ -1163,6 +1667,342 @@ func TestReasoningAutoTruncatedContextKeepsInstructions(t *testing.T) {
 	}
 }
 
+/**
+ * @brief Capture one decision at the System One boundary and check its byte budget.
+ * @param t Test case.
+ * @param upstream Business protocol.
+ * @param endpoint Client request path.
+ * @param body Business request.
+ * @return Decoded conversation received by the decision service.
+ */
+func reasoningAutoDecisionText(t *testing.T, upstream, endpoint string, body map[string]any) string {
+	t.Helper()
+	judge := newReasoningAutoJudge(t, "high")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "budget", upstreamProtocol: upstream, models: "gpt-5.6-sol",
+	}}, []string{business.server.URL})
+	reasoningAutoRequest(t, env, endpoint, body, nil)
+	decisions := judge.snapshot()
+	if len(decisions) != 1 {
+		t.Fatalf("decision requests=%d, want 1", len(decisions))
+	}
+	got := decisions[0].Conversation
+	if len(got) > 24*1024 {
+		t.Fatalf("oversized decision (%d bytes)", len(got))
+	}
+	return got
+}
+
+/**
+ * @brief Preserve parallel call identities, failure facts and the latest user input.
+ * @param t Test case.
+ */
+func TestReasoningAutoTruncatedToolBatch(t *testing.T) {
+	t.Parallel()
+	outputs := []string{"Exit code: 1\n" + strings.Repeat("失败🧪", 6000) + "conflict in ledger"}
+	for i := 1; i <= 5; i++ {
+		outputs = append(outputs, "verified "+strings.Repeat("日志", 1000))
+	}
+	body := reasoningAutoToolBody(outputs...)
+	body["messages"] = append(body["messages"].([]any), map[string]any{"role": "user", "content": "Continue."})
+	got := reasoningAutoDecisionText(t, "openai", "/v1/chat/completions", body)
+	_, tail, ok := strings.Cut(got, "conversation tail follows]\n")
+	if !ok || !strings.HasSuffix(tail, "latest user request: Continue.") || strings.Count(got, "Continue.") != 1 {
+		t.Fatal("decision lost tool batch boundary or follow-up")
+	}
+	for _, want := range []string{"migration_step", "[error]", "tool: Exit code: 1", "[... omitted ...]", "conflict in ledger", "tool: verified"} {
+		if !strings.Contains(tail, want) {
+			t.Errorf("decision omitted %q", want)
+		}
+	}
+	for i := range outputs {
+		id := fmt.Sprintf("call-%d", i)
+		if strings.Count(tail, id) != 2 {
+			t.Errorf("missing call or result for %s", id)
+		}
+	}
+}
+
+/**
+ * @brief Build a conversation with all calls in one message and all results in the next.
+ * @param t Test case.
+ * @param client Incoming protocol.
+ * @param outputs Tool result text in call order.
+ * @param failed Reports which calls failed.
+ * @return Encoded request.
+ */
+func reasoningAutoGroupedToolBody(t *testing.T, client protocol.Protocol, outputs []string, failed func(int) bool) []byte {
+	t.Helper()
+	calls := make([]any, 0, len(outputs))
+	results := make([]any, 0, len(outputs))
+	for i, output := range outputs {
+		id := fmt.Sprintf("tool-id-%04d", i)
+		if client == protocol.Anthropic {
+			calls = append(calls, map[string]any{"type": "tool_use", "id": id, "name": "check", "input": map[string]any{}})
+			results = append(results, map[string]any{"type": "tool_result", "tool_use_id": id, "is_error": failed(i), "content": output})
+			continue
+		}
+		calls = append(calls, map[string]any{"functionCall": map[string]any{"id": id, "name": "check", "args": map[string]any{}}})
+		field := "output"
+		if failed(i) {
+			field = "error"
+		}
+		results = append(results, map[string]any{"functionResponse": map[string]any{"id": id, "name": "check", "response": map[string]string{field: output}}})
+	}
+	body := map[string]any{"messages": []any{
+		map[string]any{"role": "user", "content": "Check the ledger."},
+		map[string]any{"role": "assistant", "content": calls},
+		map[string]any{"role": "user", "content": results},
+	}}
+	if client == protocol.Gemini {
+		body = map[string]any{"contents": []any{
+			map[string]any{"role": "user", "parts": []any{map[string]string{"text": "Check the ledger."}}},
+			map[string]any{"role": "model", "parts": calls},
+			map[string]any{"role": "user", "parts": results},
+		}}
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+/**
+ * @brief Keep complete tool batches byte-for-byte compatible and retain each small batch member on truncation.
+ * @param t Test case.
+ */
+func TestReasoningAutoGroupedToolProjection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		client protocol.Protocol
+		want   string
+	}{
+		{protocol.Anthropic, "user: Check the ledger.\n\nassistant: tool_use: check {}\ntool_use: check {}\ntool_use: check {}\n\n\ntool: first success\nis_error: true\nledger conflict\nlast success\n"},
+		{protocol.Gemini, "user: Check the ledger.\n\n\nassistant: function_call: check {}\nfunction_call: check {}\nfunction_call: check {}\n\n\ntool: check: {\"output\":\"first success\"}\ncheck: {\"error\":\"ledger conflict\"}\ncheck: {\"output\":\"last success\"}\n"},
+	} {
+		t.Run(string(tc.client), func(t *testing.T) {
+			t.Parallel()
+			outputs := []string{"first success", "ledger conflict", "last success"}
+			failed := func(i int) bool { return i == 1 }
+			body := reasoningAutoGroupedToolBody(t, tc.client, outputs, failed)
+			got := projectReasoningContext(body, tc.client, true).text
+			if got != tc.want {
+				t.Errorf("short projection = %q, want %q", got, tc.want)
+			}
+
+			large := strings.Repeat("记录🧪", 4000)
+			outputs[0] += large
+			outputs[2] = large + outputs[2]
+			body = reasoningAutoGroupedToolBody(t, tc.client, outputs, failed)
+			got = projectReasoningContext(body, tc.client, true).text
+			if len(got) > 24*1024 || !utf8.ValidString(got) {
+				t.Fatalf("invalid truncated context: bytes=%d UTF-8=%v", len(got), utf8.ValidString(got))
+			}
+			for i := range outputs {
+				id := fmt.Sprintf("tool-id-%04d", i)
+				if count := strings.Count(got, id); count != 2 {
+					t.Errorf("%q occurred %d times, want a call and a result", id, count)
+				}
+			}
+			for _, want := range []string{"first success", "error", "ledger conflict", "last success"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("truncated projection omitted %q", want)
+				}
+			}
+		})
+	}
+}
+
+/**
+ * @brief Count omitted entries and failures when all tool IDs cannot fit.
+ * @param t Test case.
+ */
+func TestReasoningAutoGroupedToolOmission(t *testing.T) {
+	t.Parallel()
+	for _, client := range []protocol.Protocol{protocol.Anthropic, protocol.Gemini} {
+		t.Run(string(client), func(t *testing.T) {
+			t.Parallel()
+			outputs := make([]string, 1000)
+			for i := range len(outputs) - 1 {
+				outputs[i] = "ledger conflict"
+			}
+			outputs[len(outputs)-1] = "last success"
+			body := reasoningAutoGroupedToolBody(t, client, outputs, func(i int) bool { return i < len(outputs)-1 })
+			got := projectReasoningContext(body, client, true).text
+			if len(got) > 24*1024 || !strings.Contains(got, "last success") {
+				t.Errorf("oversized tool batch lost the latest result or exceeded the budget (%d bytes)", len(got))
+			}
+			_, summary, ok := strings.Cut(got, "[omitted ")
+			if !ok {
+				t.Fatal("oversized tool batch omitted its summary")
+			}
+			var omitted, failed int
+			if _, err := fmt.Sscanf(summary, "%d entries, %d failed]", &omitted, &failed); err != nil {
+				t.Fatal(err)
+			}
+			if omitted != len(outputs)*2-strings.Count(got, "tool-id-") || failed != len(outputs)-1-strings.Count(got, "ledger conflict") {
+				t.Errorf("invalid omission counts: omitted=%d failed=%d", omitted, failed)
+			}
+		})
+	}
+}
+
+/**
+ * @brief Keep the newest exchange separate from the preceding batch of parallel tools.
+ * @param t Test case.
+ */
+func TestReasoningAutoConsecutiveToolBatches(t *testing.T) {
+	t.Parallel()
+	large := strings.Repeat("x", 30000)
+	body := fmt.Sprintf(`{"messages":[
+		{"role":"user","content":"Review the change."},
+		{"role":"assistant","content":[{"type":"tool_use","id":"early-a"},{"type":"tool_use","id":"early-b"}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"early-a","content":"%s"},{"type":"tool_result","tool_use_id":"early-b","content":"%s"}]},
+		{"role":"assistant","content":[{"type":"tool_use","id":"recent"}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"recent","content":"new requirement: keep compatibility\n%s"}]}
+	]}`, large, large, large)
+	got := projectReasoningContext([]byte(body), protocol.Anthropic, true).text
+	if strings.Contains(got, "early-") || strings.Count(got, "recent") != 2 {
+		t.Error("the preceding batch displaced part of the latest exchange")
+	}
+	if strings.Contains(got, "[error]") || !strings.Contains(got, "new requirement") {
+		t.Error("a new requirement triggers reevaluation without reporting failure")
+	}
+}
+
+/**
+ * @brief Keep a single copy of both ends of a long task alongside the latest tool exchange.
+ * @param t Test case.
+ */
+func TestReasoningAutoTruncatedLongTask(t *testing.T) {
+	t.Parallel()
+	body := map[string]any{"model": "gpt-5.6-sol", "stream": true, "input": []any{
+		map[string]any{"role": "user", "content": "Migrate ledger." + strings.Repeat("细节🧪", 4000) + "Never delete rows."},
+		map[string]any{"type": "function_call", "call_id": "check", "name": "verify", "arguments": "{}"},
+		map[string]any{"type": "function_call_output", "call_id": "check", "output": "begin report" + strings.Repeat("记录", 6000) + "end report"},
+	}}
+	got := reasoningAutoDecisionText(t, "codex", "/v1/responses", body)
+	_, tail, ok := strings.Cut(got, "[context truncated")
+	if !ok || !strings.Contains(got, "latest user request: Migrate ledger.") || strings.Count(got, "Migrate ledger.") != 1 || strings.Count(got, "Never delete rows.") != 1 {
+		t.Fatal("decision lost task constraints")
+	}
+	if !strings.Contains(tail, "name: verify") || !strings.Contains(tail, "output: begin report") || !strings.HasSuffix(tail, "end report") {
+		t.Fatal("decision lost call, output header or final status")
+	}
+}
+
+/**
+ * @brief Keep the exact limit unchanged and reclaim the space reserved for duplicate anchors.
+ * @param t Test case.
+ */
+func TestReasoningAutoDecisionTextBudget(t *testing.T) {
+	t.Parallel()
+	exact := strings.Repeat("a", 24*1024-len("user: "))
+	got := reasoningAutoDecisionText(t, "openai", "/v1/chat/completions", reasoningAutoChatBody(exact))
+	if got != "user: "+exact {
+		t.Fatal("decision at the exact byte limit was changed")
+	}
+	for _, role := range []string{"user", "system"} {
+		overhead := len(role + ": BEGINEND\n\nassistant: OK\n\nuser: Q")
+		task := "BEGIN" + strings.Repeat("a", 24577-overhead) + "END"
+		body := fmt.Sprintf(`{"messages":[{"role":"%s","content":"%s"},{"role":"assistant","content":"OK"},{"role":"user","content":"Q"}]}`, role, task)
+		got := projectReasoningContext([]byte(body), protocol.OpenAI, true).text
+		if len(got) != 24576 || strings.Count(got, "BEGIN") != 1 || !strings.Contains(got, "latest user request: Q") {
+			t.Errorf("%s one byte over budget: length=%d task copies=%d", role, len(got), strings.Count(got, "BEGIN"))
+		}
+	}
+	outputs := make([]string, 1000)
+	for i := range outputs {
+		outputs[i] = fmt.Sprintf("result-%d %s", i, strings.Repeat("消息", 20))
+	}
+	outputs[0] = "Exit code: 1"
+	batch := reasoningAutoToolBody(outputs...)
+	followup := map[string]string{"role": "user"}
+	batch["messages"] = append(batch["messages"].([]any), followup)
+	for _, prompt := range []string{"Continue.", "Continue." + strings.Repeat("Details.", 4000)} {
+		followup["content"] = prompt
+		got = reasoningAutoDecisionText(t, "openai", "/v1/chat/completions", batch)
+		if !strings.Contains(got, "tool: result-999") || !strings.Contains(got, "entries, 1 failed]") || !strings.Contains(got, "latest user request: Continue.") {
+			t.Errorf("oversized parallel batch lost the failure, latest result or %d-byte follow-up", len(prompt))
+		}
+	}
+}
+
+/**
+ * @brief Protect a recent rule during tool execution without allowing repeated updates to crowd out the task.
+ * @param t Test case.
+ */
+func TestReasoningAutoMidTurnInstructions(t *testing.T) {
+	t.Parallel()
+	id := "verify-" + strings.Repeat("标识", 60)
+	items := []any{
+		map[string]string{"role": "user", "content": "Reconcile."},
+		map[string]string{"type": "function_call", "name": "check", "arguments": "{}", "call_id": id},
+	}
+	for i := range 100 {
+		items = append(items, map[string]string{"role": "developer", "content": fmt.Sprintf("Earlier reminder %d", i)})
+	}
+	rule := strings.Repeat("a", 120) + "NO-WRITE"
+	items = append(items,
+		map[string]string{"role": "developer", "content": rule + strings.Repeat("更新", 1000)},
+		map[string]string{"type": "function_call_output", "call_id": id, "output": "Exit code: 1\n" + strings.Repeat("错误", 5000) + "verify failed"},
+	)
+	body := map[string]any{"model": "gpt-5.6-sol", "stream": true, "instructions": strings.Repeat("P", 30000), "input": items}
+	got := reasoningAutoDecisionText(t, "codex", "/v1/responses", body)
+	if !strings.Contains(got, rule) || !strings.Contains(got, strings.Repeat("P", 3800)) || strings.Contains(got, "Earlier reminder") {
+		t.Fatal("late updates lost the latest rule or crowded out the preamble")
+	}
+	if strings.Count(got, "verify-") != 2 || !strings.Contains(got, "[error]") || !strings.HasSuffix(got, "verify failed") || !utf8.ValidString(got) {
+		t.Fatal("interleaved instructions broke the tool exchange or hid its failure")
+	}
+	delete(body, "instructions")
+	body["input"] = []any{items[0], items[1], items[len(items)-2], items[len(items)-1]}
+	got = reasoningAutoDecisionText(t, "codex", "/v1/responses", body)
+	if !strings.Contains(got, strings.Repeat("更新", 600)) {
+		t.Fatal("unused preamble allowance was lost to the latest tool result")
+	}
+}
+
+/**
+ * @brief Preserve a readable preamble and distinguish identical user text from separate turns.
+ * @param t Test case.
+ */
+func TestReasoningAutoManyInstructions(t *testing.T) {
+	t.Parallel()
+	var messages []map[string]string
+	for i := range 33 {
+		messages = append(messages, map[string]string{"role": "system", "content": fmt.Sprintf("rule-%02d %s", i, strings.Repeat("规则", 1000))})
+	}
+	messages = append(messages,
+		map[string]string{"role": "user", "content": "Continue."},
+		map[string]string{"role": "assistant", "content": strings.Repeat("progress ", 4000)},
+		map[string]string{"role": "user", "content": "Continue."},
+	)
+	got := reasoningAutoDecisionText(t, "openai", "/v1/chat/completions", map[string]any{"model": "gpt-5.6-sol", "messages": messages})
+	if !strings.Contains(got, "rule-00 "+strings.Repeat("规则", 20)) || strings.Contains(got, "rule-32") {
+		t.Fatal("too many long rules should retain a readable prefix of the preamble")
+	}
+	if strings.Count(got, "Continue.") != 2 || !strings.Contains(got, "original task: Continue.") || !strings.HasSuffix(got, "latest user request: Continue.") {
+		t.Fatal("two identical requests from separate turns must retain their distinct roles")
+	}
+
+	messages = messages[:0]
+	for i := range 100 {
+		size := 236
+		if i == 99 {
+			size = 206 // All roles and separators bring this projection to 24,577 bytes.
+		}
+		messages = append(messages, map[string]string{"role": "system", "content": fmt.Sprintf("rule-%02d %s", i, strings.Repeat("x", size-8))})
+	}
+	messages = append(messages, map[string]string{"role": "user", "content": "Q"})
+	got = reasoningAutoDecisionText(t, "openai", "/v1/chat/completions", map[string]any{"model": "gpt-5.6-sol", "messages": messages})
+	if !strings.Contains(got, "rule-99") || len(got) < 24*1024-100 {
+		t.Errorf("unused budget did not restore the remaining rules (%d bytes)", len(got))
+	}
+}
+
 func TestReasoningAutoToolMultimodalOutputBreaksDowngrade(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"function_call_output", "custom_tool_call_output"} {
@@ -1171,7 +2011,7 @@ func TestReasoningAutoToolMultimodalOutputBreaksDowngrade(t *testing.T) {
 				for _, reuse := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/%s/encoded=%v/reuse=%v", kind, contentType, encoded, reuse), func(t *testing.T) {
 						t.Parallel()
-						judge := newReasoningAutoJudge(t, "high", "low", "low", "low")
+						judge := newReasoningAutoJudge(t, "high", "low:0.4", "low:0.4", "low:0.4")
 						business := newReasoningAutoBusiness(t)
 						env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 							name: "tool-output", upstreamProtocol: "codex", models: "gpt-5.6-sol",
@@ -1269,7 +2109,7 @@ func TestReasoningAutoTextToolOutputRemainsComplete(t *testing.T) {
 
 func TestReasoningAutoTruncatedContextCountsTowardDowngrade(t *testing.T) {
 	t.Parallel()
-	judge := newReasoningAutoJudge(t, "high", "low", "low")
+	judge := newReasoningAutoJudge(t, "high", "low:0.4", "low:0.4")
 	business := newReasoningAutoBusiness(t)
 	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 		name: "truncated", upstreamProtocol: "openai", models: "gpt-5.6-sol",
@@ -1425,61 +2265,48 @@ func TestReasoningAutoStateExpiresWithExecutionSessionTTL(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证第 1024 个会话仍可续用，超出容量的同一身份每次独立判档。
+ * @param t 测试上下文。
+ */
 func TestReasoningAutoStateCapacityKeepsExistingSessionsAndIndependentOverflow(t *testing.T) {
 	t.Parallel()
-	const retainedSessions = 1024
-	efforts := make([]string, retainedSessions+2)
-	for i := range efforts {
-		efforts[i] = "high"
-	}
-	efforts[len(efforts)-1] = "low"
-	judge := newReasoningAutoJudge(t, efforts...)
+	judge := newReasoningAutoJudge(t, "medium", "high", "low")
 	business := newReasoningAutoBusiness(t)
 	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 		name: "bounded-state", upstreamProtocol: "openai", models: "gpt-5.6-sol",
 	}}, []string{business.server.URL})
-	// Under race/load this loop can outlast the auth cache reload interval.
-	// Keep its token in the store so reloading cannot remove a memory-only fixture.
-	if err := env.store.CreateAuthToken(t.Context(), &model.AuthToken{
-		Token: model.HashToken("test-api-key"), CreatedAt: time.Now(), IsActive: true,
-	}); err != nil {
-		t.Fatal(err)
+
+	const retainedSessions = 1024
+	now, ttl := time.Now(), env.server.responsesExecutionSessions.sessionTTL()
+	for session := range retainedSessions - 1 {
+		env.server.reasoningStates.get(fmt.Sprintf("prefill-%d", session), now, ttl)
 	}
-	if err := env.server.authService.ReloadAuthTokens(); err != nil {
-		t.Fatal(err)
-	}
-	started := time.Now()
-	for session := range retainedSessions {
-		reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("Complex task."), map[string]string{
-			"Session-Id": fmt.Sprintf("retained-session-%d", session),
-		})
-	}
+
+	retainedHeaders := map[string]string{"Session-Id": "last-retained-session"}
 	overflowHeaders := map[string]string{"Session-Id": "overflow-session"}
+	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("Retained task."), retainedHeaders)
 	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("New complex task."), overflowHeaders)
 	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("New mechanical task."), overflowHeaders)
-	// Reuse the last admitted identity to verify the boundary accepts all 1024 sessions.
-	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoToolBody("completed"), map[string]string{
-		"Session-Id": fmt.Sprintf("retained-session-%d", retainedSessions-1),
-	})
-	decisions := judge.snapshot()
-	if len(decisions) != retainedSessions+2 {
-		t.Fatalf("decision count=%d, want %d", len(decisions), retainedSessions+2)
+	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoToolBody("completed"), retainedHeaders)
+
+	if got := len(judge.snapshot()); got != 3 {
+		t.Fatalf("decision count=%d, want 3", got)
 	}
-	if previous := reasoningAutoJudgedPreviousEfforts(t, env, retainedSessions+2); previous[retainedSessions] != "" || previous[retainedSessions+1] != "" {
-		t.Fatalf("overflow retained state or displaced an existing session: previous=%v", previous[retainedSessions:])
+	if previous := reasoningAutoJudgedPreviousEfforts(t, env, 3); !slices.Equal(previous, []string{"", "", ""}) {
+		t.Fatalf("expected independent decisions, previous efforts=%v", previous)
 	}
-	requests := business.snapshot()
-	if len(requests) != retainedSessions+3 {
-		t.Fatalf("capacity limit rejected business requests: sends=%d", len(requests))
-	}
-	assertReasoningAutoEfforts(t, requests[retainedSessions:], "high", "low", "high")
-	t.Logf("%d retained sessions, %d successful business sends, %d decision calls completed in %s", retainedSessions, len(requests), len(decisions), time.Since(started))
+	assertReasoningAutoEfforts(t, business.snapshot(), "medium", "high", "low", "medium")
 }
 
 func TestReasoningAutoFailoverReusesSuggestionAndCommitsSupportedTarget(t *testing.T) {
 	t.Parallel()
 	for _, target := range []struct{ name, model, effort string }{
-		{name: "unknown", model: "private-unknown-model"},
+		// An uncatalogued redirect target still serves the logical model, so the
+		// suggestion is clamped to the logical model's levels.
+		{name: "unknown", model: "private-unknown-model", effort: "xhigh"},
+		// A catalogued budget-only target rejects effort levels, so nothing is injected.
+		{name: "budget only", model: "gemini-2.5-pro", effort: ""},
 		{name: "supported", model: "gpt-5.5", effort: "xhigh"},
 	} {
 		t.Run(target.name, func(t *testing.T) {
@@ -1502,7 +2329,7 @@ func TestReasoningAutoFailoverReusesSuggestionAndCommitsSupportedTarget(t *testi
 			headers := map[string]string{"Session-Id": "retry-turn"}
 			reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("Complex migration."), headers)
 			assertReasoningAutoEfforts(t, [][]byte{<-firstRequests}, target.effort)
-			// The unsupported first target must not consume the supported target's commit.
+			// The failed first attempt must not consume the successful target's commit.
 			reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoToolBody("mechanical step completed"), headers)
 			assertReasoningAutoEfforts(t, business.snapshot(), "xhigh", "xhigh")
 			if got := len(judge.snapshot()); got != 1 {
@@ -1552,6 +2379,69 @@ func TestReasoningAutoFailoverReusesSuggestionAndCommitsSupportedTarget(t *testi
 			t.Fatalf("same-channel key retry repeated decision: calls=%d", got)
 		}
 	})
+}
+
+/**
+ * @brief 验证 Gemini 动态建议在重定向到 Claude 后服从实际模型能力。
+ * @param t 测试上下文。
+ */
+func TestReasoningAutoGeminiRedirectUsesClaudeCapabilities(t *testing.T) {
+	const logicalModel = "gpt-5.6-sol"
+	for _, target := range []struct {
+		model, mode, effort string
+		budget              int64
+	}{
+		{model: "claude-sonnet-4-5", mode: "enabled", budget: 2048},
+		{model: "claude-opus-4-7", mode: "adaptive", effort: "xhigh"},
+	} {
+		t.Run(target.model, func(t *testing.T) {
+			judge := newReasoningAutoJudge(t, "xhigh")
+			requests := make(chan []byte, 1)
+			upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				requests <- body
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"message","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`)
+			}))
+			env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+				name: "business", upstreamProtocol: "anthropic",
+				modelEntries: []model.ModelEntry{{Model: logicalModel, RedirectModel: target.model}},
+			}}, []string{upstream.URL})
+			request := json.RawMessage(`{"contents":[{"role":"user","parts":[{"text":"Plan a complex migration."}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":2048}}}`)
+			reasoningAutoRequest(t, env, "/v1beta/models/"+logicalModel+":generateContent", request, nil)
+			wire := gjson.ParseBytes(<-requests)
+			if len(judge.snapshot()) != 1 || wire.Get("thinking.type").Str != target.mode ||
+				wire.Get("output_config.effort").Str != target.effort || wire.Get("thinking.budget_tokens").Int() != target.budget {
+				t.Fatalf("wrong target thinking configuration: %s", wire.Raw)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证只有价格信息的重定向目标仍沿用逻辑模型的思考等级。
+ * @param t 测试上下文。
+ */
+func TestReasoningAutoRedirectKeepsEffortForPriceOnlyTarget(t *testing.T) {
+	const target = "private-priced-model"
+	judge := newReasoningAutoJudge(t, "xhigh")
+	business := newReasoningAutoBusiness(t)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "priced", upstreamProtocol: "openai", modelEntries: []model.ModelEntry{{Model: "gpt-5.6-sol", RedirectModel: target}},
+	}}, []string{business.server.URL})
+	if err := util.InstallCustomModelPricing(map[string]util.ModelPricing{target: {InputPrice: 1, OutputPrice: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = util.InstallCustomModelPricing(nil) })
+	reasoningAutoRequest(t, env, "/v1/chat/completions", reasoningAutoChatBody("Complex migration."), nil)
+	requests := business.snapshot()
+	assertReasoningAutoEfforts(t, requests, "xhigh")
+	if modelName := gjson.GetBytes(requests[0], "model").String(); modelName != target {
+		t.Fatalf("upstream model = %q, want %q", modelName, target)
+	}
 }
 
 func TestReasoningAutoOverriddenRetryKeepsCommittedState(t *testing.T) {
@@ -1775,9 +2665,118 @@ func TestReasoningAutoWebsocketIncrementalAndReplayShareDecision(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 Persistent 更新在原生 WebSocket 增量及重连时生效，并保留先前待确认的自动降级。
+ * @param t 测试生命周期。
+ */
+func TestReasoningAutoWebsocketPersistentUpdateSurvivesReplay(t *testing.T) {
+	t.Parallel()
+	judge := newReasoningAutoJudge(t, "high", "low:0.4", "low:0.4")
+	const attempts = 6
+	requests := make(chan []byte, attempts)
+	var sent atomic.Int32
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade Persistent websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			_, request, err := conn.ReadMessage()
+			if err != nil {
+				t.Errorf("read Persistent websocket request: %v", err)
+				return
+			}
+			requestNumber := sent.Add(1)
+			requests <- request
+			if requestNumber == 4 {
+				err = conn.WriteJSON(map[string]any{
+					"type": "error", "status": http.StatusBadRequest,
+					"error": map[string]any{"code": "previous_response_not_found", "message": "No response found for previous_response_id resp-persistent-3"},
+				})
+			} else {
+				turn := requestNumber
+				if requestNumber > 4 {
+					turn--
+				}
+				err = conn.WriteJSON(reasoningAutoCompletedEvent(fmt.Sprintf("resp-persistent-%d", turn), "business answer"))
+			}
+			if err != nil {
+				t.Errorf("write Persistent websocket response: %v", err)
+				return
+			}
+			if requestNumber == 4 || requestNumber == attempts {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
+		name: "native", upstreamProtocol: "codex", websockets: true, models: "gpt-6.3-astra",
+	}}, []string{upstream.URL})
+	conn := dialResponsesWebsocketWithSessionID(t, env.engine, "persistent-ws")
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for i, update := range []string{"", "", "disabled", "", "medium"} {
+		input := []any{map[string]any{"role": "user", "content": fmt.Sprintf("Continue the migration, step %d.", i+1)}}
+		if i == 3 {
+			input = []any{
+				map[string]any{"type": "function_call", "name": "verify_migration", "call_id": "call-verify", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "call-verify", "output": "Verification passed."},
+			}
+		}
+		if update != "" {
+			input = append(input, map[string]any{"type": "configuration_update", "reasoning": map[string]any{"effort": update}})
+		}
+		body := map[string]any{"type": "response.create", "input": input}
+		if i == 0 {
+			body["model"] = "gpt-6.3-astra"
+		} else {
+			body["previous_response_id"] = fmt.Sprintf("resp-persistent-%d", i)
+		}
+		if err := conn.WriteJSON(body); err != nil {
+			t.Fatal(err)
+		}
+		readWebsocketUntilType(t, conn, "response.completed")
+		if want := []int{1, 2, 2, 2, 3}[i]; len(judge.snapshot()) != want {
+			t.Fatalf("Persistent websocket turn %d: decisions=%d, want %d", i+1, len(judge.snapshot()), want)
+		}
+	}
+	if got := len(requests); got != attempts {
+		t.Fatalf("Persistent websocket requests=%d, want %d", got, attempts)
+	}
+	var bodies [][]byte
+	for range attempts {
+		bodies = append(bodies, <-requests)
+	}
+	assertReasoningAutoEfforts(t, bodies, "high", "high", "", "", "", "low")
+	const updateEffort = `input.#(type=="configuration_update").reasoning.effort`
+	if got := gjson.GetBytes(bodies[2], updateEffort).Str; got != "disabled" {
+		t.Fatalf("turn did not send the original Persistent update: %s", bodies[2])
+	}
+	if got := gjson.GetBytes(bodies[3], "previous_response_id").Str; got != "resp-persistent-3" {
+		t.Fatalf("expected incremental continuation before replay: %s", bodies[3])
+	}
+	if replay := gjson.ParseBytes(bodies[4]); replay.Get("previous_response_id").Exists() || replay.Get(updateEffort).Str != "disabled" {
+		t.Fatalf("replayed turn lost Persistent configuration: %s", bodies[4])
+	}
+	if got := gjson.GetBytes(bodies[5], updateEffort).Str; got != "medium" {
+		t.Fatalf("turn did not send the original ordinary update: %s", bodies[5])
+	}
+	entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
+		return entry.ReasoningDecision != nil && entry.ReasoningDecision.Reason == "configuration_update"
+	})
+	if entry == nil || entry.ThinkingEffort != "medium" || entry.ReasoningDecision.AppliedEffort != "medium" {
+		t.Fatalf("ordinary websocket update and applied effort disagree: %+v", entry)
+	}
+}
+
 func TestReasoningAutoHTTPAndWebsocketShareState(t *testing.T) {
 	t.Parallel()
-	judge := newReasoningAutoJudge(t, "high", "low", "medium")
+	judge := newReasoningAutoJudge(t, "high", "low:0.4", "medium:0.4")
 	business := newReasoningAutoBusiness(t)
 	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 		name: "shared-transports", upstreamProtocol: "codex", models: "gpt-5.6-sol",
@@ -1823,88 +2822,9 @@ func TestReasoningAutoHTTPAndWebsocketShareState(t *testing.T) {
 	}
 }
 
-func TestReasoningAutoZedProviderEnvelopeCommitsEffort(t *testing.T) {
-	t.Parallel()
-	judge := newReasoningAutoJudge(t, "high", "low", "low")
-	credential, err := (&zedauth.Credential{
-		UserID: "business-user", NativeCredential: json.RawMessage(`{"token":"native"}`),
-		AccessToken: "business-access", ExpiresAt: time.Now().Add(time.Hour).Unix(),
-	}).JSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	requests := make(chan []byte, 4)
-	var turn atomic.Int32
-	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil || !json.Valid(body) {
-			t.Errorf("invalid Zed business request: body=%s error=%v", body, err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer business-access" || gjson.GetBytes(body, "provider").String() != zedauth.ProviderOpenAI {
-			t.Errorf("unexpected Zed business wire: path=%q authorization=%q body=%s", r.URL.Path, r.Header.Get("Authorization"), body)
-		}
-		requests <- body
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = io.WriteString(w, "{\"status\":\"started\"}\n")
-		_ = json.NewEncoder(w).Encode(map[string]any{"event": map[string]any{"type": "response.output_text.delta", "delta": "business answer"}})
-		_ = json.NewEncoder(w).Encode(map[string]any{"event": reasoningAutoCompletedEvent(fmt.Sprintf("resp-zed-auto-%d", turn.Add(1)), "business answer")})
-		_, _ = io.WriteString(w, "{\"status\":\"stream_ended\"}\n")
-	}))
-	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
-		name: "zed-business", upstreamProtocol: "codex", authType: model.AuthTypeZedOAuth,
-		oauthCredential: credential, models: "gpt-5.6-sol",
-	}}, []string{upstream.URL})
-	headers := map[string]string{"Session-Id": "zed-state"}
-	for _, text := range []string{"Analyze the difficult migration.", "The plan is settled.", "Finish the mechanical work."} {
-		reasoningAutoRequest(t, env, "/v1/responses", map[string]any{
-			"model": "gpt-5.6-sol", "input": []any{map[string]any{"role": "user", "content": text}},
-		}, headers)
-	}
-	reasoningAutoRequest(t, env, "/v1/responses", map[string]any{
-		"model": "gpt-5.6-sol", "input": []any{
-			map[string]any{"role": "user", "content": "Finish the settled migration."},
-			map[string]any{"type": "function_call", "id": "fc-migration", "call_id": "call-migration", "name": "migration_step", "arguments": "{}"},
-			map[string]any{"type": "function_call_output", "call_id": "call-migration", "output": "step completed"},
-		},
-	}, headers)
-	got := make([]string, 4)
-	for i := range got {
-		got[i] = gjson.GetBytes(<-requests, "provider_request.reasoning.effort").String()
-	}
-	if !slices.Equal(got, []string{"high", "high", "low", "low"}) || len(judge.snapshot()) != 3 {
-		t.Fatalf("Zed did not commit actual envelope effort: efforts=%v decisions=%d", got, len(judge.snapshot()))
-	}
-	entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool {
-		return entry.ReasoningDecision != nil && entry.ReasoningDecision.Status == "reused"
-	})
-	if entry == nil || entry.ThinkingEffort != "low" || entry.ReasoningDecision.AppliedEffort != "low" {
-		t.Fatalf("Zed reuse log lost actual provider effort: %+v", entry)
-	}
-	logs, err := env.store.ListLogs(context.Background(), time.Now().Add(-time.Minute), 10, 0, &model.LogFilter{LogSource: model.LogSourceProxy})
-	if err != nil {
-		t.Fatal(err)
-	}
-	counts, businessLogs := map[string]int{}, 0
-	for _, entry := range logs {
-		if entry.ClientProtocol == util.ProtocolSystemOne {
-			continue // 决策调用同属代理流量
-		}
-		if entry.ReasoningDecision == nil || entry.ReasoningDecision.AppliedEffort != entry.ThinkingEffort {
-			t.Fatalf("Zed business log disagrees with actual effort: %+v", entry)
-		}
-		counts[entry.ThinkingEffort]++
-		businessLogs++
-	}
-	if businessLogs != 4 || counts["high"] != 2 || counts["low"] != 2 {
-		t.Fatalf("Zed business log efforts=%v, log count=%d", counts, businessLogs)
-	}
-}
-
 func TestReasoningAutoWebsocketInheritedEffortIsNotClientExplicit(t *testing.T) {
 	t.Parallel()
-	judge := newReasoningAutoJudge(t, "xhigh", "low", "medium", "high")
+	judge := newReasoningAutoJudge(t, "xhigh", "low:0.4", "medium:0.4", "high")
 	business := newReasoningAutoBusiness(t)
 	env := setupReasoningAutoTestEnv(t, judge.server.URL, []testChannel{{
 		name: "ws-explicit", upstreamProtocol: "codex", models: "gpt-5.6-sol",
@@ -1944,9 +2864,7 @@ func TestReasoningAutoDecisionLogDoesNotChargeClient(t *testing.T) {
 	}}, []string{business.server.URL})
 	ctx := context.Background()
 	for _, channelID := range []int64{1, 2} {
-		if err := env.store.UpdateAPIKeyCostMultipliers(ctx, channelID, map[int]float64{0: 1}); err != nil {
-			t.Fatal(err)
-		}
+		env.editAPIKeys(t, channelID, func(key *model.APIKey) { key.CostMultiplier = 1 })
 	}
 	channel, err := env.store.GetConfig(ctx, 1)
 	if err != nil {

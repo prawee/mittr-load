@@ -58,11 +58,12 @@ com.ccload.service.plist
 .gomodcache
 .codegraph/
 .cloudflare/
-AGENTS.md
 dist
 *.bak
 docs/*
 !docs/guide/
+!docs/agents/
+!docs/adr/
 .worktrees/
 # 步骤1：忽略所有目录下的 claude.md
 **/claude.md
@@ -73,3 +74,5 @@ docs/*
 /superpowers/
 .omc
 .qoder
+.scratch
+__pycache__/

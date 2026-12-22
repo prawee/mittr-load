@@ -63,10 +63,10 @@ func (m *xaiCredentialManager) credentialForRejectedAccessToken(
 	forceRefresh bool,
 	rejectedAccessToken string,
 ) (*xaiauth.Credential, error) {
-	if m == nil || m.store == nil || cfg == nil || !cfg.UsesXAIOAuth() {
+	if !cfg.UsesXAIOAuth() {
 		return nil, errors.New("xAI credential manager is unavailable")
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	credential, err := m.cachedOrParse(cfg)
@@ -86,7 +86,7 @@ func (m *xaiCredentialManager) credentialForRejectedAccessToken(
 	}
 
 	resultCh := m.refreshes.DoChan(oauthCredentialRefreshSingleflightKey(cfg.ID, forcedAccessToken, true), func() (any, error) {
-		refreshCtx := context.Background()
+		var refreshCtx context.Context
 		if m.refreshTracker != nil {
 			trackedCtx, done, beginErr := m.refreshTracker.begin()
 			if beginErr != nil {
@@ -94,7 +94,7 @@ func (m *xaiCredentialManager) credentialForRejectedAccessToken(
 			}
 			defer done()
 			refreshCtx = trackedCtx
-		} else if ctx != nil {
+		} else {
 			refreshCtx = context.WithoutCancel(ctx)
 		}
 		currentCfg, getErr := m.store.GetConfig(refreshCtx, cfg.ID)
@@ -118,6 +118,9 @@ func (m *xaiCredentialManager) credentialForRejectedAccessToken(
 		refreshed, refreshErr := xaiauth.NewService(client).Refresh(refreshCtx, current)
 		if refreshErr != nil {
 			winnerCfg, winnerErr := m.store.GetConfig(refreshCtx, currentCfg.ID)
+			if errors.Is(winnerErr, model.ErrChannelNotFound) {
+				return nil, winnerErr
+			}
 			if winnerErr == nil && winnerCfg.OAuthCredential != currentCfg.OAuthCredential && winnerCfg.UsesXAIOAuth() {
 				winner, parseWinnerErr := xaiauth.ParseCredential([]byte(winnerCfg.OAuthCredential))
 				if parseWinnerErr == nil &&
@@ -126,19 +129,15 @@ func (m *xaiCredentialManager) credentialForRejectedAccessToken(
 					return cloneXAICredential(winner), nil
 				}
 			}
-			return nil, fmt.Errorf("refresh xAI credential for channel %d: %w", currentCfg.ID, refreshErr)
+			return nil, newCodexCredentialRefreshError(currentCfg, fmt.Errorf("refresh xAI credential for channel %d: %w", currentCfg.ID, refreshErr))
 		}
 		return m.persistRefreshResult(refreshCtx, currentCfg, current, refreshed)
 	})
 	var result singleflight.Result
-	if ctx == nil {
-		result = <-resultCh
-	} else {
-		select {
-		case result = <-resultCh:
-		case <-ctx.Done():
-			return cloneXAICredential(credential), ctx.Err()
-		}
+	select {
+	case result = <-resultCh:
+	case <-ctx.Done():
+		return cloneXAICredential(credential), ctx.Err()
 	}
 	if result.Err != nil {
 		return cloneXAICredential(credential), result.Err
@@ -232,9 +231,6 @@ func (m *xaiCredentialManager) cachedOrParse(cfg *model.Config) (*xaiauth.Creden
 }
 
 func (m *xaiCredentialManager) invalidate(channelID int64) {
-	if m == nil {
-		return
-	}
 	m.mu.Lock()
 	delete(m.entries, channelID)
 	m.mu.Unlock()

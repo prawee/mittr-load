@@ -51,6 +51,12 @@ func TestParseResetTimeFrom1308Error(t *testing.T) {
 			expectTime:    "2026-04-20 15:24:20",
 		},
 		{
+			name:          "时间前另有“将在”",
+			responseBody:  `{"type":"error","error":{"type":"1308","message":"您之前将在某时，现在的限额将在 2025-12-09 18:08:11 重置。"},"request_id":"xxx"}`,
+			expectSuccess: true,
+			expectTime:    "2025-12-09 18:08:11",
+		},
+		{
 			name:          "1310错误无时间",
 			responseBody:  `{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted"}}`,
 			expectSuccess: false,
@@ -94,22 +100,6 @@ func TestParseResetTimeFrom1308Error_Timezone(t *testing.T) {
 	// 验证使用的是本地时区
 	if resetTime.Location() != time.Local {
 		t.Errorf("时区不是Local: %v", resetTime.Location())
-	}
-}
-
-// 测试边界情况: message中包含多个"将在"
-func TestParseResetTimeFrom1308Error_MultipleOccurrences(t *testing.T) {
-	responseBody := `{"type":"error","error":{"type":"1308","message":"您之前将在某时，现在的限额将在 2025-12-09 18:08:11 重置。"},"request_id":"xxx"}`
-
-	resetTime, ok := ParseResetTimeFrom1308Error([]byte(responseBody))
-	if !ok {
-		t.Fatal("解析失败")
-	}
-
-	// 应该匹配第一个"将在"
-	expectedTime, _ := time.ParseInLocation("2006-01-02 15:04:05", "2025-12-09 18:08:11", time.Local)
-	if !resetTime.Equal(expectedTime) {
-		t.Errorf("时间匹配错误: got %v, want %v", resetTime, expectedTime)
 	}
 }
 
@@ -187,6 +177,20 @@ func TestClassifyHTTPResponseWithMeta_GeminiResourceExhaustedUsesRetryIn(t *test
 	}
 }
 
+func TestClassifyHTTPResponseWithMeta_GeminiResourceExhaustedUsesRetryInfo(t *testing.T) {
+	now := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
+	body := []byte(`{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.Help","links":[{"url":"https://ai.google.dev/gemini-api/docs/rate-limits"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"37s"}]}}`)
+
+	got := classifyHTTPResponseWithMetaAt(429, nil, body, now)
+
+	if got.Level != ErrorLevelKey || !got.HasKeyCooldownUntil || got.KeyCooldownReason != "RESOURCE_EXHAUSTED" {
+		t.Fatalf("classification=%+v, want RESOURCE_EXHAUSTED key cooldown", got)
+	}
+	if want := now.Add(37 * time.Second); !got.KeyCooldownUntil.Equal(want) {
+		t.Fatalf("KeyCooldownUntil=%s, want %s", got.KeyCooldownUntil.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+}
+
 func TestClassifyHTTPResponseWithMeta_GlobalFixedWindowQuotaCoolsModelUntilRetryClock(t *testing.T) {
 	loc := time.FixedZone("Asia/Shanghai", 8*60*60)
 	now := time.Date(2026, 6, 17, 11, 30, 0, 0, loc)
@@ -244,8 +248,8 @@ func TestClassifyHTTPResponseWithMeta_CodexUsageFrequencyLimitUsesMsgResetTime(t
 			if !got.ModelScoped || !got.HasModelCooldownUntil {
 				t.Fatalf("classification=%+v, want fixed model cooldown", got)
 			}
-			if got.ModelCooldownReason != codexUsageFrequencyLimitReason {
-				t.Fatalf("ModelCooldownReason=%q, want %q", got.ModelCooldownReason, codexUsageFrequencyLimitReason)
+			if got.ModelCooldownReason != CodexUsageFrequencyLimitReason {
+				t.Fatalf("ModelCooldownReason=%q, want %q", got.ModelCooldownReason, CodexUsageFrequencyLimitReason)
 			}
 			if !got.ModelCooldownUntil.Equal(tt.want) {
 				t.Fatalf("ModelCooldownUntil=%s, want %s", got.ModelCooldownUntil, tt.want)

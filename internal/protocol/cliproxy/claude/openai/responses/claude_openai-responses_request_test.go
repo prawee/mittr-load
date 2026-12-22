@@ -3,13 +3,15 @@ package responses
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"ccLoad/internal/protocol/cliproxy/common"
 	sigcompat "ccLoad/internal/protocol/cliproxy/signature"
 )
 
@@ -32,7 +34,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SanitizesToolCallIDsForClaude(t *
 	}`
 
 	result, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-5", []byte(inputJSON), false)
-	resultJSON := gjson.ParseBytes(result)
+	resultJSON := ojson.ParseBytes(result)
 	toolUseID := resultJSON.Get("messages.0.content.0.id").String()
 	toolResultID := resultJSON.Get("messages.1.content.0.tool_use_id").String()
 
@@ -42,6 +44,44 @@ func TestConvertOpenAIResponsesRequestToClaude_SanitizesToolCallIDsForClaude(t *
 	if toolResultID != toolUseID {
 		t.Fatalf("tool_result tool_use_id = %q, want same sanitized id %q", toolResultID, toolUseID)
 	}
+
+	t.Run("disambiguates colliding sanitized tool call IDs while preserving pairing", func(t *testing.T) {
+		collisionJSON := `{
+			"model": "claude-sonnet-4-5",
+			"input": [
+				{"type": "function_call", "call_id": "call:a", "name": "Read", "arguments": "{\"path\":\"1.go\"}"},
+				{"type": "function_call", "call_id": "call_a", "name": "Read", "arguments": "{\"path\":\"2.go\"}"},
+				{"type": "custom_tool_call", "call_id": "call/a", "name": "Write", "input": "3.go"},
+				{"type": "custom_tool_call_output", "call_id": "call/a", "output": "res3"},
+				{"type": "function_call_output", "call_id": "call:a", "output": "res1"},
+				{"type": "function_call_output", "call_id": "call_a", "output": "res2"}
+			]
+		}`
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-5", []byte(collisionJSON), false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToClaude error: %v", err)
+		}
+		parsed := ojson.ParseBytes(out)
+		uses := parsed.Get("messages.0.content").Array()
+		results := parsed.Get("messages.1.content").Array()
+		if len(uses) != 3 || len(results) != 3 {
+			t.Fatalf("uses=%d results=%d, want 3/3; out=%s", len(uses), len(results), out)
+		}
+		idColon, idValid, idSlash := uses[0].Get("id").String(), uses[1].Get("id").String(), uses[2].Get("id").String()
+		if idValid != "call_a" {
+			t.Fatalf("valid call_a was overwritten: %q", idValid)
+		}
+		if idColon == idValid || idSlash == idValid || idColon == idSlash {
+			t.Fatalf("tool_use IDs collided: colon=%q valid=%q slash=%q", idColon, idValid, idSlash)
+		}
+		gotByID := map[string]string{}
+		for _, r := range results {
+			gotByID[r.Get("tool_use_id").String()] = r.Get("content").String()
+		}
+		if gotByID[idColon] != "res1" || gotByID[idValid] != "res2" || gotByID[idSlash] != "res3" {
+			t.Fatalf("tool_result pairing mismatch: uses=(%q,%q,%q) results=%v", idColon, idValid, idSlash, gotByID)
+		}
+	})
 }
 
 func TestConvertOpenAIResponsesRequestToClaude_FableMaxTokens(t *testing.T) {
@@ -51,7 +91,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FableMaxTokens(t *testing.T) {
 			[]byte(`{"model":"claude-fable-5-1","input":"hello"}`),
 			true,
 		)
-		if got := gjson.GetBytes(out, "max_tokens").Int(); got != 64000 {
+		if got := ojson.GetBytes(out, "max_tokens").Int(); got != 64000 {
 			t.Fatalf("max_tokens = %d, want %d; output=%s", got, 64000, out)
 		}
 	})
@@ -62,7 +102,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FableMaxTokens(t *testing.T) {
 			[]byte(`{"model":"claude-fable-5-1","max_output_tokens":128000,"input":"hello"}`),
 			true,
 		)
-		if got := gjson.GetBytes(out, "max_tokens").Int(); got != 128000 {
+		if got := ojson.GetBytes(out, "max_tokens").Int(); got != 128000 {
 			t.Fatalf("max_tokens = %d, want 128000; output=%s", got, out)
 		}
 	})
@@ -73,7 +113,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FableMaxTokens(t *testing.T) {
 			[]byte(`{"model":"claude-3-5-haiku-20241022","input":"hello"}`),
 			true,
 		)
-		if got := gjson.GetBytes(out, "max_tokens").Int(); got != 8192 {
+		if got := ojson.GetBytes(out, "max_tokens").Int(); got != 8192 {
 			t.Fatalf("max_tokens = %d, want 8192; output=%s", got, out)
 		}
 	})
@@ -84,7 +124,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FableMaxTokens(t *testing.T) {
 			[]byte(`{"model":"claude-3-5-haiku-20241022","max_output_tokens":128000,"input":"hello"}`),
 			true,
 		)
-		if got := gjson.GetBytes(out, "max_tokens").Int(); got != 8192 {
+		if got := ojson.GetBytes(out, "max_tokens").Int(); got != 8192 {
 			t.Fatalf("max_tokens = %d, want 8192; output=%s", got, out)
 		}
 	})
@@ -95,7 +135,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FableMaxTokens(t *testing.T) {
 			[]byte(`{"model":"claude-fable-5-1","max_output_tokens":null,"input":"hello"}`),
 			true,
 		)
-		if got := gjson.GetBytes(out, "max_tokens").Int(); got != 64000 {
+		if got := ojson.GetBytes(out, "max_tokens").Int(); got != 64000 {
 			t.Fatalf("max_tokens = %d, want 64000; output=%s", got, out)
 		}
 	})
@@ -134,7 +174,7 @@ func TestConvertOpenAIResponsesRequestToClaude_OmittedMaxOutputTokensUsesRegistr
 			if errConvert != nil {
 				t.Fatalf("convert: %v", errConvert)
 			}
-			if got := gjson.GetBytes(out, "max_tokens").Int(); got != tc.wantLimit {
+			if got := ojson.GetBytes(out, "max_tokens").Int(); got != tc.wantLimit {
 				t.Fatalf("max_tokens = %d, want %d; output=%s", got, tc.wantLimit, out)
 			}
 		})
@@ -165,7 +205,7 @@ func TestConvertOpenAIResponsesRequestToClaude_ReasoningItemToThinkingBlock(t *t
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	assistant := root.Get("messages.0")
 	if got := assistant.Get("role").String(); got != "assistant" {
@@ -215,7 +255,7 @@ func TestConvertOpenAIResponsesRequestToClaude_RedactedReasoningItemRestoresReda
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	block := root.Get("messages.0.content.0")
 	if got := block.Get("type").String(); got != "redacted_thinking" {
@@ -250,7 +290,7 @@ func TestConvertOpenAIResponsesRequestToClaude_EmptyRedactedReasoningItemIsDropp
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	if got := root.Get("messages.#").Int(); got != 1 {
 		t.Fatalf("message count = %d, want only the user turn. Output: %s", got, string(out))
@@ -280,7 +320,7 @@ func TestConvertOpenAIResponsesRequestToClaude_ReasoningContentTextRebuildsThink
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	thinking := root.Get("messages.0.content.0")
 	if got := thinking.Get("thinking").String(); got != "restored from content" {
@@ -311,7 +351,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SummaryWinsOverDuplicatedReasonin
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	if got := gjson.ParseBytes(out).Get("messages.0.content.0.thinking").String(); got != "chain of thought" {
+	if got := ojson.ParseBytes(out).Get("messages.0.content.0.thinking").String(); got != "chain of thought" {
 		t.Fatalf("thinking text = %q, want the summary text exactly once. Output: %s", got, string(out))
 	}
 }
@@ -335,7 +375,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SignatureOnlyReasoningFlushesBefo
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	thinking := root.Get("messages.0.content.0")
 	if got := thinking.Get("type").String(); got != "thinking" {
@@ -371,13 +411,13 @@ func TestConvertOpenAIResponsesRequestToClaude_DropsIncompatibleReasoningSignatu
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
 
-	if gjson.GetBytes(out, "messages.0.content.0.type").String() == "thinking" {
+	if ojson.GetBytes(out, "messages.0.content.0.type").String() == "thinking" {
 		t.Fatalf("GPT encrypted_content should not become Claude thinking. Output: %s", string(out))
 	}
-	if gjson.GetBytes(out, "messages.0.content.0.signature").Exists() {
+	if ojson.GetBytes(out, "messages.0.content.0.signature").Exists() {
 		t.Fatalf("incompatible signature should not be forwarded. Output: %s", string(out))
 	}
-	if got := gjson.GetBytes(out, "messages.0.role").String(); got != "user" {
+	if got := ojson.GetBytes(out, "messages.0.role").String(); got != "user" {
 		t.Fatalf("first message role = %q, want user. Output: %s", got, string(out))
 	}
 }
@@ -423,7 +463,7 @@ func TestConvertOpenAIResponsesRequestToClaude_GroupsAssistantAndToolResultTurns
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 	if got := root.Get("messages.#").Int(); got != 2 {
 		t.Fatalf("message count = %d, want 2. Output: %s", got, string(out))
 	}
@@ -489,7 +529,7 @@ func TestConvertOpenAIResponsesRequestToClaude_MergesConsecutiveUserMessagesAndP
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 	if got := root.Get("messages.#").Int(); got != 1 {
 		t.Fatalf("message count = %d, want 1. Output: %s", got, string(out))
 	}
@@ -522,7 +562,7 @@ func TestConvertOpenAIResponsesRequestToClaude_DoesNotMergeAcrossRoleChanges(t *
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 	messages := root.Get("messages").Array()
 	if len(messages) != 3 {
 		t.Fatalf("message count = %d, want 3. Output: %s", len(messages), string(out))
@@ -545,7 +585,7 @@ func TestConvertOpenAIResponsesRequestToClaude_EmptyStringContentDoesNotBreakAss
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 	messages := root.Get("messages").Array()
 	if len(messages) != 1 {
 		t.Fatalf("message count = %d, want 1. Output: %s", len(messages), string(out))
@@ -594,7 +634,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FunctionCallOutputPreservesInputI
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	toolResult := root.Get("messages.1.content.0")
 	if got := toolResult.Get("type").String(); got != "tool_result" {
@@ -636,10 +676,10 @@ func TestConvertOpenAIResponsesRequestToClaude_StandaloneToolOutputBecomesUserTe
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
-	root.Get("messages").ForEach(func(_, msg gjson.Result) bool {
-		msg.Get("content").ForEach(func(_, block gjson.Result) bool {
+	root.Get("messages").ForEach(func(_, msg ojson.Result) bool {
+		msg.Get("content").ForEach(func(_, block ojson.Result) bool {
 			if block.Get("type").String() == "tool_result" {
 				t.Fatalf("unexpected tool_result for standalone output. Output: %s", string(out))
 			}
@@ -672,7 +712,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SynthesizesResultForDanglingToolU
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	if got := root.Get("messages.#").Int(); got != 3 {
 		t.Fatalf("message count = %d, want 3. Output: %s", got, string(out))
@@ -704,7 +744,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SynthesizesResultForTrailingToolU
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	if got := root.Get("messages.#").Int(); got != 3 {
 		t.Fatalf("message count = %d, want 3. Output: %s", got, string(out))
@@ -735,7 +775,7 @@ func TestConvertOpenAIResponsesRequestToClaude_MovesToolResultsAheadOfInjectedTe
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	if got := root.Get("messages.#").Int(); got != 3 {
 		t.Fatalf("message count = %d, want 3. Output: %s", got, string(out))
@@ -771,7 +811,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SynthesizesResultForTrailingToolU
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-fable-5-1", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	if got := root.Get("messages.#").Int(); got != 3 {
 		t.Fatalf("message count = %d, want 3. Output: %s", got, string(out))
@@ -790,6 +830,80 @@ func TestConvertOpenAIResponsesRequestToClaude_SynthesizesResultForTrailingToolU
 	}
 }
 
+func TestConvertOpenAIResponsesRequestToClaude_HoistsToolOutputCacheControl(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		output   string
+		wantTTL  string
+		wantText string
+	}{
+		{"item marker", `"a.txt"`, "1h", "a.txt"},
+		{"last valid part marker", `[
+			{"type":"input_text","text":"a.txt","cache_control":{"type":"ephemeral","ttl":"1h"}},
+			{"type":"input_text","text":"b.txt","cache_control":{"type":"ephemeral","ttl":"5m"}},
+			{"type":"input_text","text":"c.txt","cache_control":{"type":"invalid"}}
+		]`, "5m", ""},
+		{"invalid part falls back", `{"type":"input_text","text":"a.txt","cache_control":{"type":"invalid"}}`, "1h", "a.txt"},
+		{"arbitrary JSON stays text", `{"cache_control":{"type":"ephemeral","ttl":"5m"},"result":"a.txt"}`, "1h", `{"cache_control":{"type":"ephemeral","ttl":"5m"},"result":"a.txt"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := responsesRequestFromItems(
+				responsesFunctionCallItem("call_a", "read"),
+				`{"type":"function_call_output","call_id":"call_a","cache_control":{"type":"ephemeral","ttl":"1h"},"output":`+tt.output+`}`,
+			)
+			out, err := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := ojson.GetBytes(out, "messages.1.content.0")
+			if result.Get("type").String() != "tool_result" || result.Get("cache_control.type").String() != "ephemeral" || result.Get("cache_control.ttl").String() != tt.wantTTL {
+				t.Fatalf("unexpected tool_result: %s", out)
+			}
+			content := result.Get("content")
+			if tt.wantText != "" {
+				if content.Type != ojson.String || content.String() != tt.wantText {
+					t.Fatalf("unexpected tool_result text: %s", content.Raw)
+				}
+				return
+			}
+			parts := content.Array()
+			if len(parts) != 3 {
+				t.Fatalf("unexpected tool_result parts: %s", content.Raw)
+			}
+			for i, want := range []string{"a.txt", "b.txt", "c.txt"} {
+				if parts[i].Get("text").String() != want || parts[i].Get("cache_control").Exists() {
+					t.Fatalf("unexpected tool_result part: %s", parts[i].Raw)
+				}
+			}
+		})
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_StandaloneToolOutputCacheControl(t *testing.T) {
+	raw := responsesRequestFromItems(`{
+		"type":"custom_tool_call_output",
+		"output":[
+			{"type":"input_text","text":"a.txt"},
+			{"type":"input_text","text":"","cache_control":{"type":"ephemeral","ttl":"1h"}},
+			{"type":"input_text","text":"b.txt"}
+		],
+		"cache_control":{"type":"ephemeral","ttl":"5m"}
+	}`)
+	out, err := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := ojson.GetBytes(out, "messages.0.content").Array()
+	if len(parts) != 2 {
+		t.Fatalf("unexpected content: %s", out)
+	}
+	for i, want := range []struct{ text, ttl string }{{"a.txt", "1h"}, {"b.txt", "5m"}} {
+		if part := parts[i]; part.Get("type").String() != "text" || part.Get("text").String() != want.text || part.Get("cache_control.ttl").String() != want.ttl {
+			t.Fatalf("unexpected text block: %s", part.Raw)
+		}
+	}
+}
+
 func TestConvertOpenAIResponsesRequestToClaude_LateOrphanToolResultFoldsToText(t *testing.T) {
 	// An output can pass the emittedToolUses gate but still land after an
 	// intervening assistant message, where its tool_result no longer answers
@@ -802,12 +916,12 @@ func TestConvertOpenAIResponsesRequestToClaude_LateOrphanToolResultFoldsToText(t
 			{"type":"function_call","call_id":"call_a","name":"exec","arguments":"{}"},
 			{"type":"message","role":"user","content":[{"type":"input_text","text":"wait"}]},
 			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"interlude"}]},
-			{"type":"function_call_output","call_id":"call_a","output":"a.txt"}
+			{"type":"function_call_output","call_id":"call_a","output":"a.txt","cache_control":{"type":"ephemeral","ttl":"1h"}}
 		]
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	// messages: user | assistant(tool_use call_a) | user | assistant(text) | user
 	if got := root.Get("messages.#").Int(); got != 5 {
@@ -830,7 +944,7 @@ func TestConvertOpenAIResponsesRequestToClaude_LateOrphanToolResultFoldsToText(t
 	if got := last.Get("role").String(); got != "user" {
 		t.Fatalf("messages.4.role = %q, want user. Output: %s", got, string(out))
 	}
-	last.Get("content").ForEach(func(_, block gjson.Result) bool {
+	last.Get("content").ForEach(func(_, block ojson.Result) bool {
 		if block.Get("type").String() == "tool_result" {
 			t.Fatalf("late output must not remain a tool_result. Output: %s", string(out))
 		}
@@ -838,6 +952,9 @@ func TestConvertOpenAIResponsesRequestToClaude_LateOrphanToolResultFoldsToText(t
 	})
 	if got := last.Get("content.0.text").String(); got != "a.txt" {
 		t.Fatalf("messages.4.content.0.text = %q, want a.txt. Output: %s", got, string(out))
+	}
+	if got := last.Get("content.0.cache_control.ttl").String(); got != "1h" {
+		t.Fatalf("messages.4.content.0.cache_control.ttl = %q, want 1h. Output: %s", got, out)
 	}
 }
 
@@ -855,7 +972,7 @@ func TestConvertOpenAIResponsesRequestToClaude_EmptyStandaloneToolOutputKeepsMar
 		}`)
 
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-		root := gjson.ParseBytes(out)
+		root := ojson.ParseBytes(out)
 
 		if got := root.Get("messages.#").Int(); got != 1 {
 			t.Fatalf("message count = %d, want 1 for output %s. Output: %s", got, output, string(out))
@@ -894,7 +1011,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SanitizedIDCollisionKeepsOrphanAs
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	blocks := root.Get("messages.2.content").Array()
 	if len(blocks) != 2 {
@@ -930,14 +1047,14 @@ func TestConvertOpenAIResponsesRequestToClaude_EmptyLateOrphanToolResultKeepsNon
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-fable-5-1", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
-	root.Get("messages").ForEach(func(_, msg gjson.Result) bool {
+	root.Get("messages").ForEach(func(_, msg ojson.Result) bool {
 		content := msg.Get("content")
 		if content.IsArray() && len(content.Array()) == 0 {
 			t.Fatalf("empty content array in message. Output: %s", string(out))
 		}
-		content.ForEach(func(_, block gjson.Result) bool {
+		content.ForEach(func(_, block ojson.Result) bool {
 			if block.Get("type").String() == "tool_result" && block.Get("tool_use_id").String() == "call_a" && !block.Get("is_error").Bool() {
 				t.Fatalf("late empty orphan must not remain a tool_result. Output: %s", string(out))
 			}
@@ -969,10 +1086,10 @@ func TestConvertOpenAIResponsesRequestToClaude_LateOrphanToolResultArrayOfEmptyT
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-fable-5-1", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
-	root.Get("messages").ForEach(func(_, msg gjson.Result) bool {
-		msg.Get("content").ForEach(func(_, block gjson.Result) bool {
+	root.Get("messages").ForEach(func(_, msg ojson.Result) bool {
+		msg.Get("content").ForEach(func(_, block ojson.Result) bool {
 			if block.Get("type").String() == "text" && strings.TrimSpace(block.Get("text").String()) == "" {
 				t.Fatalf("empty text block emitted. Output: %s", string(out))
 			}
@@ -1000,10 +1117,10 @@ func TestConvertOpenAIResponsesRequestToClaude_StandaloneToolOutputDropsEmptyTex
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
-	root.Get("messages").ForEach(func(_, msg gjson.Result) bool {
-		msg.Get("content").ForEach(func(_, block gjson.Result) bool {
+	root.Get("messages").ForEach(func(_, msg ojson.Result) bool {
+		msg.Get("content").ForEach(func(_, block ojson.Result) bool {
 			if block.Get("type").String() == "text" && strings.TrimSpace(block.Get("text").String()) == "" {
 				t.Fatalf("empty text block emitted. Output: %s", string(out))
 			}
@@ -1043,7 +1160,7 @@ func TestConvertOpenAIResponsesRequestToClaude_KeepsToolUseAdjacentToToolResult(
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	if got := root.Get("messages.#").Int(); got != 2 {
 		t.Fatalf("message count = %d, want 2. Output: %s", got, string(out))
@@ -1089,7 +1206,7 @@ func TestConvertOpenAIResponsesRequestToClaude_KeepsApplyPatchCustomTool(t *test
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	if got := root.Get("tools.#").Int(); got != 2 {
 		t.Fatalf("tools count = %d, want 2. Output: %s", got, out)
@@ -1121,7 +1238,7 @@ func TestConvertOpenAIResponsesRequestToClaude_NormalizesRootToolSchemaUnion(t *
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	schema := gjson.GetBytes(out, "tools.0.input_schema")
+	schema := ojson.GetBytes(out, "tools.0.input_schema")
 
 	if got := schema.Get("type").String(); got != "object" {
 		t.Fatalf("input_schema.type = %q, want object. Output: %s", got, string(out))
@@ -1174,7 +1291,7 @@ func TestConvertOpenAIResponsesRequestToClaude_MergesAdditionalToolsAndPrefersTo
 	if errConvert1 != nil {
 		t.Fatal(errConvert1)
 	}
-	root := gjson.ParseBytes(body1)
+	root := ojson.ParseBytes(body1)
 	if got := root.Get("tools.#").Int(); got != 4 {
 		t.Fatalf("tools count = %d, want 4; output=%s", got, root.Raw)
 	}
@@ -1210,7 +1327,7 @@ func TestConvertOpenAIResponsesRequestToClaude_DeduplicatesExpandedToolNames(t *
 	if errConvert2 != nil {
 		t.Fatal(errConvert2)
 	}
-	root := gjson.ParseBytes(body2)
+	root := ojson.ParseBytes(body2)
 	if got := root.Get("tools.#").Int(); got != 2 {
 		t.Fatalf("tools count = %d, want 2; output=%s", got, root.Raw)
 	}
@@ -1244,7 +1361,7 @@ func TestConvertOpenAIResponsesRequestToClaude_DirectToolWinsOverEarlierNamespac
 	if errConvert3 != nil {
 		t.Fatal(errConvert3)
 	}
-	root := gjson.ParseBytes(body3)
+	root := ojson.ParseBytes(body3)
 	if got := root.Get("tools.#").Int(); got != 1 {
 		t.Fatalf("tools count = %d, want 1; output=%s", got, root.Raw)
 	}
@@ -1275,7 +1392,7 @@ func TestConvertOpenAIResponsesRequestToClaude_PrefersDirectToolAcrossAdditional
 	if errConvert4 != nil {
 		t.Fatal(errConvert4)
 	}
-	root := gjson.ParseBytes(body4)
+	root := ojson.ParseBytes(body4)
 	if got := root.Get("tools.#").Int(); got != 1 {
 		t.Fatalf("tools count = %d, want 1; output=%s", got, root.Raw)
 	}
@@ -1308,7 +1425,7 @@ func TestConvertOpenAIResponsesRequestToClaude_PreservesToolDeclarationOrder(t *
 	if errConvert5 != nil {
 		t.Fatal(errConvert5)
 	}
-	root := gjson.ParseBytes(body5)
+	root := ojson.ParseBytes(body5)
 	want := []string{"first", "n__middle", "last"}
 	got := root.Get("tools.#.name").Array()
 	if len(got) != len(want) {
@@ -1334,7 +1451,7 @@ func TestConvertOpenAIResponsesRequestToClaude_ReplaysCustomToolCallHistory(t *t
 	if errConvert6 != nil {
 		t.Fatal(errConvert6)
 	}
-	root := gjson.ParseBytes(body6)
+	root := ojson.ParseBytes(body6)
 	toolUse := root.Get("messages.0.content.0")
 	if got := toolUse.Get("type").String(); got != "tool_use" {
 		t.Fatalf("tool use type = %q, want tool_use; output=%s", got, root.Raw)
@@ -1371,7 +1488,7 @@ func TestConvertOpenAIResponsesRequestToClaude_ReplaysNamespacedFunctionCallHist
 	if errConvert7 != nil {
 		t.Fatal(errConvert7)
 	}
-	root := gjson.ParseBytes(body7)
+	root := ojson.ParseBytes(body7)
 	if !root.Get(`tools.#(name=="mcp__node_repl__js")`).Exists() {
 		t.Fatal("missing qualified namespace tool declaration")
 	}
@@ -1426,7 +1543,7 @@ func TestConvertOpenAIResponsesRequestToClaude_MapsCustomAndNamespacedToolChoice
 			if errConvert8 != nil {
 				t.Fatal(errConvert8)
 			}
-			root := gjson.ParseBytes(body8)
+			root := ojson.ParseBytes(body8)
 			if got := root.Get("tool_choice.type").String(); got != "tool" {
 				t.Fatalf("tool_choice.type = %q, want tool; output=%s", got, root.Raw)
 			}
@@ -1463,7 +1580,7 @@ func TestQualifyResponsesNamespaceToolNameAvoidsPrefixCollision(t *testing.T) {
 	if errConvert9 != nil {
 		t.Fatal(errConvert9)
 	}
-	root := gjson.ParseBytes(body9)
+	root := ojson.ParseBytes(body9)
 	if got := root.Get("tools.0.name").String(); got != "collab__collaboration" {
 		t.Fatalf("qualified tool declaration = %q, want collab__collaboration", got)
 	}
@@ -1542,7 +1659,7 @@ func TestConvertOpenAIResponsesRequestToClaude_PreservesContentPartCacheControl(
 	}`
 
 	result, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-5", []byte(inputJSON), false)
-	resultJSON := gjson.ParseBytes(result)
+	resultJSON := ojson.ParseBytes(result)
 
 	content := resultJSON.Get("messages.0.content")
 	if !content.IsArray() {
@@ -1570,7 +1687,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SystemLevelInputsBecomeSeparateSy
 	}`
 
 	result, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-5", []byte(inputJSON), false)
-	root := gjson.ParseBytes(result)
+	root := ojson.ParseBytes(result)
 
 	system := root.Get("system").Array()
 	if len(system) != 4 {
@@ -1609,7 +1726,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SystemOnlyInputBecomesUserPrompt(
 	inputJSON := `{"model": "gpt-4.1", "instructions": "I1"}`
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-opus-5", []byte(inputJSON), false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 	if root.Get("system").Exists() {
 		t.Fatalf("system-only prompt must not leave a top-level system field: %s", root.Get("system").Raw)
 	}
@@ -1625,6 +1742,120 @@ func TestConvertOpenAIResponsesRequestToClaude_SystemOnlyInputBecomesUserPrompt(
 	}
 	if got := messages[0].Get("content.0.text").String(); got != "I1" {
 		t.Fatalf("messages[0].content[0].text = %q, want I1", got)
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_MidSessionSystemKeepsPromptPrefix(t *testing.T) {
+	firstInput := `[
+		{"role":"developer","content":"base instructions"},
+		{"role":"system","content":[{"type":"input_text","text":"leading context"}]},
+		{"role":"user","content":"first request"},
+		{"role":"assistant","content":"first answer"},
+		{"role":"developer","content":"time context"},
+		{"role":"user","content":"second request"}
+	]`
+	nextInput := strings.TrimSuffix(strings.TrimSpace(firstInput), "]") + `,
+		{"role":"assistant","content":"second answer"},
+		{"role":"system","content":[{"type":"input_text","text":"new skills"}]},
+		{"role":"user","content":"third request"}
+	]`
+	for _, model := range []string{"claude-opus-5", "provider/claude-opus-5-5", "claude-sonnet-5"} {
+		t.Run(model, func(t *testing.T) {
+			convert := func(input string) ojson.Result {
+				t.Helper()
+				out, err := ConvertOpenAIResponsesRequestToClaude(model, []byte(`{"instructions":"top instructions","input":`+input+`}`), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ojson.ParseBytes(out)
+			}
+			first, next := convert(firstInput), convert(nextInput)
+			if got := next.Get("system.#.text").Raw; got != `["top instructions","base instructions","leading context"]` {
+				t.Fatalf("leading instructions = %s", got)
+			}
+			if first.Get("system").Raw != next.Get("system").Raw {
+				t.Fatalf("system prefix changed: %s -> %s", first.Get("system").Raw, next.Get("system").Raw)
+			}
+			for index, message := range first.Get("messages").Array() {
+				if got := next.Get(fmt.Sprintf("messages.%d", index)).Raw; got != message.Raw {
+					t.Fatalf("messages[%d] changed: %s -> %s", index, message.Raw, got)
+				}
+			}
+			if got := next.Get("messages.#.role").Raw; got != `["user","assistant","user","system","assistant","user","system"]` {
+				t.Fatalf("roles = %s", got)
+			}
+			if next.Get("messages.3.content.0.text").String() != "time context" ||
+				next.Get("messages.6.content.0.text").String() != "new skills" {
+				t.Fatalf("mid-session instructions misplaced: %s", next.Get("messages").Raw)
+			}
+		})
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_MidSessionSystemPreservesToolResultsAndCache(t *testing.T) {
+	input := `{"input":[
+		{"role":"user","content":"run both"},
+		{"type":"function_call","call_id":"call_a","name":"shell","arguments":"{}"},
+		{"type":"function_call","call_id":"call_b","name":"shell","arguments":"{}"},
+		{"role":"developer","content":"before results"},
+		{"type":"function_call_output","call_id":"call_a","output":"a"},
+		{"role":"system","cache_control":{"type":"ephemeral","ttl":"1h"},"content":[
+			{"type":"input_text","text":"between results"},
+			{"type":"input_text","text":" ","cache_control":{"type":"ephemeral","ttl":"5m"}}
+		]},
+		{"type":"function_call_output","call_id":"call_b","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+		{"role":"assistant","content":"done"},
+		{"role":"user","content":"next"}
+	]}`
+	result, err := ConvertOpenAIResponsesRequestToClaude("claude-opus-5", []byte(input), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := ojson.ParseBytes(result)
+	if root.Get("system").Exists() {
+		t.Fatalf("mid-session instructions reached prefix: %s", root.Get("system").Raw)
+	}
+	if got := root.Get("messages.#.role").Raw; got != `["user","assistant","user","system","system","assistant","user"]` {
+		t.Fatalf("roles = %s", got)
+	}
+	results := root.Get("messages.2.content").Array()
+	if len(results) != 2 || results[0].Get("tool_use_id").String() != "call_a" || results[0].Get("content").String() != "a" ||
+		results[1].Get("tool_use_id").String() != "call_b" || results[1].Get("content.0.type").String() != "image" {
+		t.Fatalf("parallel results separated or changed: %s", root.Get("messages.2").Raw)
+	}
+	if root.Get("messages.3.content.0.text").String() != "before results" ||
+		root.Get("messages.4.content.0.text").String() != "between results" ||
+		root.Get("messages.4.content.#").Int() != 1 ||
+		root.Get("messages.4.content.0.cache_control.ttl").String() != "5m" {
+		t.Fatalf("instruction order or cache marker changed: %s", root.Get("messages").Raw)
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_MidSessionSystemFallbacksKeepSourceOrder(t *testing.T) {
+	input := `{"instructions":"top","text":{"format":{"type":"json_schema","name":"facts","schema":{"type":"object","properties":{"facts":{"type":"string"}}}}},"input":[
+		{"role":"user","content":"hello"},
+		{"type":"custom_note","role":"developer","content":"typed note"},
+		{"role":"system","content":[{"type":"input_text","text":"image context"},{"type":"input_image","image_url":"https://example.com/a.png"}]},
+		{"role":"assistant","content":"answer"},
+		{"role":"developer","content":"trailing instruction"},
+		{"type":"custom_note","role":"developer","content":"trailing note"}
+	]}`
+	out, err := ConvertOpenAIResponsesRequestToClaude("claude-opus-5", []byte(input), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := ojson.ParseBytes(out)
+	system := root.Get("system").Array()
+	if len(system) != 6 || root.Get("system.#.type").Raw != `["text","text","text","input_image","text","text"]` {
+		t.Fatalf("fallback system = %s", root.Get("system").Raw)
+	}
+	for index, text := range map[int]string{0: "top", 1: "typed note", 2: "image context", 4: "trailing instruction", 5: "trailing note"} {
+		if got := system[index].Get("text").String(); got != text {
+			t.Fatalf("system[%d] = %q, want %q", index, got, text)
+		}
+	}
+	if root.Get("output_config.format.schema.properties.facts.type").String() != "string" || strings.Contains(root.Get("messages.#.role").Raw, "system") {
+		t.Fatalf("fallback order changed: %s", out)
 	}
 }
 
@@ -1644,7 +1875,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SystemNonTextPartKeptAsTypedMarke
 	if errConvert11 != nil {
 		t.Fatal(errConvert11)
 	}
-	root := gjson.ParseBytes(body11)
+	root := ojson.ParseBytes(body11)
 	system := root.Get("system").Array()
 	if len(system) != 2 {
 		t.Fatalf("system blocks = %d, want 2. system: %s", len(system), root.Get("system").Raw)
@@ -1676,7 +1907,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SystemItemCacheControlAppliesToLa
 	if errConvert12 != nil {
 		t.Fatal(errConvert12)
 	}
-	system := gjson.ParseBytes(body12).Get("system").Array()
+	system := ojson.ParseBytes(body12).Get("system").Array()
 	if len(system) != 2 {
 		t.Fatalf("system blocks = %d, want 2", len(system))
 	}
@@ -1751,7 +1982,7 @@ func TestConvertOpenAIResponsesRequestToClaude_DeduplicatesToolOutputs(t *testin
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	root := gjson.ParseBytes(out)
+	root := ojson.ParseBytes(out)
 
 	messages := root.Get("messages").Array()
 	if len(messages) < 5 {
@@ -1919,7 +2150,7 @@ func TestConvertOpenAIResponsesRequestToClaude_ServiceTierToSpeed(t *testing.T) 
 			raw += `}`
 
 			out, _ := ConvertOpenAIResponsesRequestToClaude("claude-3-7-sonnet-20250219", []byte(raw), false)
-			root := gjson.ParseBytes(out)
+			root := ojson.ParseBytes(out)
 
 			speedResult := root.Get("speed")
 			if speedResult.Exists() != tt.wantSpeedExist {
@@ -1958,10 +2189,10 @@ func TestConvertOpenAIResponsesRequestToClaude_PreservesCallerSuppliedMetadataUs
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", []byte(tc.rawJSON), false)
-			if !gjson.ValidBytes(out) {
+			if !ojson.ValidBytes(out) {
 				t.Fatalf("output is invalid json: %s", string(out))
 			}
-			got := gjson.GetBytes(out, "metadata.user_id").String()
+			got := ojson.GetBytes(out, "metadata.user_id").String()
 			if got != tc.expected {
 				t.Fatalf("metadata.user_id = %q, want %q", got, tc.expected)
 			}
@@ -1972,10 +2203,10 @@ func TestConvertOpenAIResponsesRequestToClaude_PreservesCallerSuppliedMetadataUs
 func TestConvertOpenAIResponsesRequestToClaude_PreservesUserField(t *testing.T) {
 	raw := []byte(`{"model":"claude-test","user":"openai-resp-user-456","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
-	if !gjson.ValidBytes(out) {
+	if !ojson.ValidBytes(out) {
 		t.Fatalf("output is invalid json: %s", string(out))
 	}
-	got := gjson.GetBytes(out, "metadata.user_id").String()
+	got := ojson.GetBytes(out, "metadata.user_id").String()
 	if got != "openai-resp-user-456" {
 		t.Fatalf("metadata.user_id = %q, want %q", got, "openai-resp-user-456")
 	}
@@ -1986,8 +2217,8 @@ func TestConvertOpenAIResponsesRequestToClaude_DifferentSessionsProduceDifferent
 	b := []byte(`{"model":"claude-test","prompt_cache_key":"resp-session-b","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
 	outA, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", a, false)
 	outB, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", b, false)
-	idA := gjson.GetBytes(outA, "metadata.user_id").String()
-	idB := gjson.GetBytes(outB, "metadata.user_id").String()
+	idA := ojson.GetBytes(outA, "metadata.user_id").String()
+	idB := ojson.GetBytes(outB, "metadata.user_id").String()
 	if idA == idB {
 		t.Fatalf("different prompt_cache_key produced identical metadata.user_id: %q", idA)
 	}
@@ -2012,8 +2243,8 @@ func TestConvertOpenAIResponsesRequestToClaude_DifferentUserContentWithSameSyste
 	}`)
 	outA, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", rawA, false)
 	outB, _ := ConvertOpenAIResponsesRequestToClaude("claude-test", rawB, false)
-	idA := gjson.GetBytes(outA, "metadata.user_id").String()
-	idB := gjson.GetBytes(outB, "metadata.user_id").String()
+	idA := ojson.GetBytes(outA, "metadata.user_id").String()
+	idB := ojson.GetBytes(outB, "metadata.user_id").String()
 	if idA == "" || idB == "" || idA == "unknown" || idB == "unknown" {
 		t.Fatalf("expected valid derived user_id, got idA=%q idB=%q", idA, idB)
 	}
@@ -2025,7 +2256,7 @@ func TestConvertOpenAIResponsesRequestToClaude_DifferentUserContentWithSameSyste
 func TestConvertOpenAIResponsesRequestToClaude_FableStripsTrailingAssistantPrefill(t *testing.T) {
 	raw := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"progress"}]}]}`)
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-fable-5", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	if len(messages) != 1 || messages[0].Get("role").String() != "user" || messages[0].Get("content").String() != "hello" {
 		t.Fatalf("messages = %v, want one user hello turn", messages)
 	}
@@ -2034,7 +2265,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FableStripsTrailingAssistantPrefi
 func TestConvertOpenAIResponsesRequestToClaude_FableOnlyAssistantMessageYieldsFallbackUser(t *testing.T) {
 	raw := []byte(`{"input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"progress"}]}]}`)
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-fable-5", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	if len(messages) != 1 || messages[0].Get("role").String() != "user" {
 		t.Fatalf("messages = %v, want one fallback user turn", messages)
 	}
@@ -2073,7 +2304,7 @@ func TestConvertOpenAIResponsesRequestToClaude_UnsupportedPrefillModelsStripTrai
 				]
 			}`, model))
 			out, _ := ConvertOpenAIResponsesRequestToClaude(model, raw, false)
-			messages := gjson.GetBytes(out, "messages").Array()
+			messages := ojson.GetBytes(out, "messages").Array()
 			if len(messages) != 1 {
 				t.Fatalf("expected 1 message after stripping trailing assistant prefill for model %s, got %d: %s", model, len(messages), string(out))
 			}
@@ -2118,7 +2349,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SupportedPrefillModelsPreserveAss
 				]
 			}`, model))
 			out, _ := ConvertOpenAIResponsesRequestToClaude(model, raw, false)
-			messages := gjson.GetBytes(out, "messages").Array()
+			messages := ojson.GetBytes(out, "messages").Array()
 			if len(messages) != 2 {
 				t.Fatalf("expected 2 messages preserving assistant prefill for model %s, got %d: %s", model, len(messages), string(out))
 			}
@@ -2135,7 +2366,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SupportedPrefillModelsPreserveAss
 func TestConvertOpenAIResponsesRequestToClaudeWithCompat_FablePreservesAssistantPrefill(t *testing.T) {
 	raw := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"prefill"}]}]}`)
 	out, _ := ConvertOpenAIResponsesRequestToClaudeWithCompat("claude-fable-5", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	if len(messages) != 2 || messages[1].Get("role").String() != "assistant" {
 		t.Fatalf("messages = %v, want preserved compat prefill", messages)
 	}
@@ -2153,7 +2384,7 @@ func TestConvertOpenAIResponsesRequestToClaude_StripsTrailingThinkingBlocksFromA
 			]
 		}`, rawSignature))
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-haiku-4-5-20251001", raw, false)
-		messages := gjson.GetBytes(out, "messages").Array()
+		messages := ojson.GetBytes(out, "messages").Array()
 		if len(messages) != 1 {
 			t.Fatalf("expected 1 message (user only) after stripping trailing thinking, got %d: %s", len(messages), string(out))
 		}
@@ -2175,7 +2406,7 @@ func TestConvertOpenAIResponsesRequestToClaude_StripsTrailingThinkingBlocksFromA
 			]
 		}`, rawSignature))
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-haiku-4-5-20251001", raw, false)
-		messages := gjson.GetBytes(out, "messages").Array()
+		messages := ojson.GetBytes(out, "messages").Array()
 		if len(messages) != 2 {
 			t.Fatalf("expected 2 messages (user + assistant text), got %d: %s", len(messages), string(out))
 		}
@@ -2198,7 +2429,7 @@ func TestConvertOpenAIResponsesRequestToClaude_StripsTrailingThinkingBlocksFromA
 			]
 		}`, rawSignature, ClaudeResponsesRedactedThinkingPrefix+"redacted-data"))
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-haiku-4-5-20251001", raw, false)
-		messages := gjson.GetBytes(out, "messages").Array()
+		messages := ojson.GetBytes(out, "messages").Array()
 		if len(messages) != 2 {
 			t.Fatalf("expected 2 messages (user + assistant text), got %d: %s", len(messages), string(out))
 		}
@@ -2215,7 +2446,7 @@ func TestConvertOpenAIResponsesRequestToClaude_StripsTrailingThinkingBlocksFromA
 			]
 		}`, rawSignature))
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-haiku-4-5-20251001", raw, false)
-		messages := gjson.GetBytes(out, "messages").Array()
+		messages := ojson.GetBytes(out, "messages").Array()
 		if len(messages) != 1 {
 			t.Fatalf("expected 1 message (fallback user), got %d: %s", len(messages), string(out))
 		}
@@ -2233,7 +2464,7 @@ func TestConvertOpenAIResponsesRequestToClaude_StripsTrailingThinkingBlocksFromA
 			]
 		}`, rawSignature))
 		out, _ := ConvertOpenAIResponsesRequestToClaudeWithCompat("claude-haiku-4-5-20251001", raw, false)
-		messages := gjson.GetBytes(out, "messages").Array()
+		messages := ojson.GetBytes(out, "messages").Array()
 		if len(messages) != 2 {
 			t.Fatalf("expected 2 messages in compat mode, got %d: %s", len(messages), string(out))
 		}
@@ -2258,7 +2489,7 @@ func TestConvertOpenAIResponsesRequestToClaudeKeepsAgentMessageText(t *testing.T
 			if errConvert != nil {
 				t.Fatal(errConvert)
 			}
-			root := gjson.ParseBytes(out)
+			root := ojson.ParseBytes(out)
 			messages := root.Get("messages").Array()
 			if len(messages) != 1 {
 				t.Fatalf("messages count = %d, want 1; output=%s", len(messages), string(out))
@@ -2287,7 +2518,7 @@ func TestConvertOpenAIResponsesRequestToClaudeKeepsAgentMessageText(t *testing.T
 			]}
 		]}`)
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-fable-5-1", mixedIn, false)
-		root := gjson.ParseBytes(out)
+		root := ojson.ParseBytes(out)
 		parts := root.Get("messages.0.content").Array()
 		if len(parts) != 2 {
 			t.Fatalf("parts count = %d, want 2; output=%s", len(parts), string(out))
@@ -2324,19 +2555,18 @@ func TestConvertOpenAIResponsesRequestToClaude_TextFormatStructuredOutput(t *tes
 			}
 		}`)
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", input, false)
-		system := gjson.GetBytes(out, "system")
-		if !system.Exists() || len(system.Array()) == 0 {
-			t.Fatalf("system blocks missing. Output: %s", string(out))
+		if ojson.GetBytes(out, "output_config.format.type").String() != "json_schema" ||
+			ojson.GetBytes(out, "output_config.format.schema.required.0").String() != "facts" {
+			t.Fatalf("expected native output_config.format. Output: %s", string(out))
 		}
-		found := false
-		for _, block := range system.Array() {
-			if strings.Contains(block.Get("text").String(), "facts") {
-				found = true
-				break
-			}
+		if ojson.GetBytes(out, "system").Exists() {
+			t.Fatalf("schema without description must not add a system instruction. Output: %s", string(out))
 		}
-		if !found {
-			t.Fatalf("expected structured schema instruction in system prompt. Output: %s", string(out))
+
+		legacy, _ := ConvertOpenAIResponsesRequestToClaude("claude-3-7-sonnet-20250219", input, false)
+		if ojson.GetBytes(legacy, "output_config.format").Exists() ||
+			!strings.Contains(ojson.GetBytes(legacy, "system.0.text").String(), `"facts"`) {
+			t.Fatalf("legacy model must keep the system prompt schema fallback. Output: %s", string(legacy))
 		}
 	})
 
@@ -2351,7 +2581,7 @@ func TestConvertOpenAIResponsesRequestToClaude_TextFormatStructuredOutput(t *tes
 			}
 		}`)
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", input, false)
-		system := gjson.GetBytes(out, "system")
+		system := ojson.GetBytes(out, "system")
 		if !system.Exists() || len(system.Array()) == 0 {
 			t.Fatalf("system blocks missing. Output: %s", string(out))
 		}
@@ -2385,7 +2615,7 @@ func TestConvertOpenAIResponsesRequestToClaude_TextFormatStructuredOutput(t *tes
 			}
 		}`)
 		out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", input, false)
-		system := gjson.GetBytes(out, "system")
+		system := ojson.GetBytes(out, "system")
 		if !system.Exists() || len(system.Array()) < 2 {
 			t.Fatalf("expected at least 2 system blocks. Output: %s", string(out))
 		}
@@ -2397,12 +2627,15 @@ func TestConvertOpenAIResponsesRequestToClaude_TextFormatStructuredOutput(t *tes
 			if strings.Contains(text, "Be concise.") {
 				hasInstructions = true
 			}
-			if strings.Contains(text, "winning_schema") && strings.Contains(text, "Primary facts") && strings.Contains(text, "item") {
+			if strings.Contains(text, "winning_schema") && strings.Contains(text, "Primary facts") && !strings.Contains(text, `"properties"`) {
 				hasWinningSchema = true
 			}
 			if strings.Contains(text, "valid JSON object") {
 				hasFallbackObject = true
 			}
+		}
+		if ojson.GetBytes(out, "output_config.format.schema.properties.item.type").String() != "string" {
+			t.Fatalf("expected winning schema in output_config.format. Output: %s", string(out))
 		}
 		if !hasInstructions || !hasWinningSchema || hasFallbackObject {
 			t.Fatalf("expected instructions and winning schema without fallback. Output: %s", string(out))
@@ -2461,7 +2694,7 @@ func TestConvertOpenAIResponsesRequestToClaude_FunctionCallOutputAlternateIDsAnd
 			}`)
 
 			out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", inputJSON, false)
-			messages := gjson.GetBytes(out, "messages").Array()
+			messages := ojson.GetBytes(out, "messages").Array()
 			if len(messages) != 3 {
 				t.Fatalf("expected 3 messages (user, assistant, user), got %d; output=%s", len(messages), string(out))
 			}
@@ -2507,7 +2740,7 @@ func TestConvertOpenAIResponsesRequestToClaude_MixedMissingAndExplicitParallelOu
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", inputJSON, false)
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	if len(messages) != 3 {
 		t.Fatalf("expected 3 messages, got %d; output=%s", len(messages), string(out))
 	}
@@ -2548,7 +2781,7 @@ func TestConvertOpenAIResponsesRequestToClaude_MixedMissingAndExplicitParallelOu
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", inputJSON, false)
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	resultMap := make(map[string]string)
 	for _, m := range messages {
 		if m.Get("role").String() == "user" {
@@ -2577,7 +2810,7 @@ func TestConvertOpenAIResponsesRequestToClaude_StringInput(t *testing.T) {
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", inputJSON, false)
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	if len(messages) != 1 {
 		t.Fatalf("expected 1 message in translated Claude request, got %d. Output: %s", len(messages), string(out))
 	}
@@ -2615,11 +2848,11 @@ func TestConvertOpenAIResponsesRequestToClaude_StringInput(t *testing.T) {
 		"stream": false
 	}`)
 	outWithInstr, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", withInstructions, false)
-	system := gjson.GetBytes(outWithInstr, "system").Array()
+	system := ojson.GetBytes(outWithInstr, "system").Array()
 	if len(system) != 1 || system[0].Get("text").String() != "Be concise." {
 		t.Fatalf("expected system block with instructions, got %s", string(outWithInstr))
 	}
-	messagesWithInstr := gjson.GetBytes(outWithInstr, "messages").Array()
+	messagesWithInstr := ojson.GetBytes(outWithInstr, "messages").Array()
 	if len(messagesWithInstr) != 1 {
 		t.Fatalf("expected 1 message in translated Claude request with instructions, got %d. Output: %s", len(messagesWithInstr), string(outWithInstr))
 	}
@@ -2635,7 +2868,7 @@ func TestConvertOpenAIResponsesRequestToClaude_StringInput(t *testing.T) {
 		"stream": false
 	}`)
 	outComplex, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", complexInput, false)
-	complexMsgs := gjson.GetBytes(outComplex, "messages").Array()
+	complexMsgs := ojson.GetBytes(outComplex, "messages").Array()
 	if len(complexMsgs) != 1 {
 		t.Fatalf("expected 1 message in translated Claude request with complex input, got %d. Output: %s", len(complexMsgs), string(outComplex))
 	}
@@ -2660,7 +2893,7 @@ func TestConvertOpenAIResponsesRequestToClaude_LongToolNamesUniqueAndReversible(
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", reqJSON, false)
-	tools := gjson.GetBytes(out, "tools").Array()
+	tools := ojson.GetBytes(out, "tools").Array()
 	if len(tools) != 2 {
 		t.Fatalf("expected 2 tools, got %d", len(tools))
 	}
@@ -2696,7 +2929,7 @@ func TestConvertOpenAIResponsesRequestToClaude_LongToolNamesUniqueAndReversible(
 		`data: {"type":"message_stop"}`,
 	}, "\n"))
 	translatedResp := ConvertClaudeResponseToOpenAIResponsesNonStream(context.Background(), "claude-sonnet-5-5", reqJSON, nil, claudeResp, nil)
-	outputItem := gjson.GetBytes(translatedResp, "output.0")
+	outputItem := ojson.GetBytes(translatedResp, "output.0")
 	if outputItem.Get("type").String() != "function_call" {
 		t.Fatalf("output.0.type = %q, want function_call", outputItem.Get("type").String())
 	}
@@ -2716,7 +2949,7 @@ func TestConvertOpenAIResponsesRequestToClaude_LongToolNamesUniqueAndReversible(
 		[]byte(`data: {"type":"message_stop"}`),
 	}
 	var param any
-	var streamAdded, streamDone, streamCompleted gjson.Result
+	var streamAdded, streamDone, streamCompleted ojson.Result
 	for _, chunk := range streamChunks {
 		for _, output := range ConvertClaudeResponseToOpenAIResponses(context.Background(), "claude-sonnet-5-5", reqJSON, nil, chunk, &param) {
 			event, data := parseClaudeResponsesSSEEvent(t, output)
@@ -2757,7 +2990,7 @@ func TestConvertOpenAIResponsesRequestToClaude_SanitizationCollisions(t *testing
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", reqJSON, false)
-	tools := gjson.GetBytes(out, "tools").Array()
+	tools := ojson.GetBytes(out, "tools").Array()
 	if len(tools) != 2 {
 		t.Fatalf("expected 2 tools, got %d", len(tools))
 	}
@@ -2813,16 +3046,16 @@ func TestConvertOpenAIResponsesRequestToClaude_LongToolChoiceAndHistory(t *testi
 	out, _ := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", reqJSON, false)
 
 	// Tool definition name for prices
-	declaredPricesName := gjson.GetBytes(out, "tools.0.name").String()
+	declaredPricesName := ojson.GetBytes(out, "tools.0.name").String()
 
 	// tool_choice should have the exact same Claude name as the declared tool
-	toolChoiceName := gjson.GetBytes(out, "tool_choice.name").String()
+	toolChoiceName := ojson.GetBytes(out, "tool_choice.name").String()
 	if toolChoiceName != declaredPricesName {
 		t.Fatalf("tool_choice.name = %q, want %q", toolChoiceName, declaredPricesName)
 	}
 
 	// In messages history, the assistant tool_use block should have the exact same Claude name
-	messages := gjson.GetBytes(out, "messages").Array()
+	messages := ojson.GetBytes(out, "messages").Array()
 	var foundHistoryToolUseName string
 	for _, msg := range messages {
 		if msg.Get("role").String() == "assistant" {
@@ -2844,7 +3077,7 @@ func TestApplyPatchClaudeRequestContractAndHistory(t *testing.T) {
 	if errConvert13 != nil {
 		t.Fatal(errConvert13)
 	}
-	result := gjson.ParseBytes(body13)
+	result := ojson.ParseBytes(body13)
 	tool := result.Get("tools.0")
 	description := tool.Get("description").String()
 	schema := tool.Get("input_schema")
@@ -2886,11 +3119,11 @@ func TestConvertOpenAIResponsesRequestToClaude_IncompleteToolOutputIsError(t *te
 	if err != nil {
 		t.Fatalf("ConvertOpenAIResponsesRequestToClaude error: %v", err)
 	}
-	resultJSON := gjson.ParseBytes(result)
-	var toolResult gjson.Result
+	resultJSON := ojson.ParseBytes(result)
+	var toolResult ojson.Result
 	found := false
-	resultJSON.Get("messages").ForEach(func(_, message gjson.Result) bool {
-		message.Get("content").ForEach(func(_, block gjson.Result) bool {
+	resultJSON.Get("messages").ForEach(func(_, message ojson.Result) bool {
+		message.Get("content").ForEach(func(_, block ojson.Result) bool {
 			if block.Get("type").String() == "tool_result" && block.Get("tool_use_id").String() == "call_err1" {
 				toolResult = block
 				found = true
@@ -2959,7 +3192,7 @@ func TestConvertOpenAIResponsesRequestToClaude_DropsEmptyAndWhitespaceTextBlocks
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		root := gjson.ParseBytes(out)
+		root := ojson.ParseBytes(out)
 
 		system := root.Get("system").Array()
 		if len(system) != 1 {
@@ -3025,7 +3258,7 @@ func TestConvertOpenAIResponsesRequestToClaude_DropsEmptyAndWhitespaceTextBlocks
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		root := gjson.ParseBytes(out)
+		root := ojson.ParseBytes(out)
 
 		if got := root.Get("system.#").Int(); got != 3 {
 			t.Fatalf("system count = %d, want 3. system=%s", got, root.Get("system").Raw)
@@ -3056,4 +3289,915 @@ func TestConvertOpenAIResponsesRequestToClaude_DropsEmptyAndWhitespaceTextBlocks
 			t.Fatalf("messages.0.content.2 must not receive cache_control from middle empty part. content=%s", root.Get("messages.0.content").Raw)
 		}
 	})
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_InputFileAndToolOutputMedia(t *testing.T) {
+	t.Run("raw base64 input_file infers pdf from filename", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"input": [
+				{
+					"role": "user",
+					"content": [
+						{"type": "input_text", "text": "Read PDF"},
+						{"type": "input_file", "filename": "sample.pdf", "file_data": "JVBERi0xLjQK"}
+					]
+				}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		part := ojson.GetBytes(out, "messages.0.content.1")
+		if got := part.Get("type").String(); got != "document" {
+			t.Fatalf("type = %q, want document. out=%s", got, out)
+		}
+		if got := part.Get("source.type").String(); got != "base64" {
+			t.Fatalf("source.type = %q, want base64. out=%s", got, out)
+		}
+		if got := part.Get("source.media_type").String(); got != "application/pdf" {
+			t.Fatalf("source.media_type = %q, want application/pdf. out=%s", got, out)
+		}
+		if got := part.Get("source.data").String(); got != "JVBERi0xLjQK" {
+			t.Fatalf("source.data = %q, want JVBERi0xLjQK. out=%s", got, out)
+		}
+	})
+
+	t.Run("raw base64 input_file infers pdf from magic prefix without filename", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"input": [
+				{
+					"role": "user",
+					"content": [
+						{"type": "input_file", "file_data": "JVBERi0xLjQK"}
+					]
+				}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		part := ojson.GetBytes(out, "messages.0.content.0")
+		if got := part.Get("source.media_type").String(); got != "application/pdf" {
+			t.Fatalf("source.media_type = %q, want application/pdf. out=%s", got, out)
+		}
+	})
+
+	t.Run("file_url input_file maps to Claude url document", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"input": [
+				{
+					"role": "user",
+					"content": [
+						{"type": "input_file", "file_url": "https://example.test/sample.pdf"}
+					]
+				}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		part := ojson.GetBytes(out, "messages.0.content.0")
+		if got := part.Get("type").String(); got != "document" || part.Get("source.type").String() != "url" || part.Get("source.url").String() != "https://example.test/sample.pdf" {
+			t.Fatalf("unexpected url document part: %s. out=%s", part.Raw, out)
+		}
+	})
+
+	t.Run("single-object and array text tool outputs preserve text for paired and standalone calls", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run"}]},
+				{"type": "function_call", "call_id": "call_txt", "name": "echo", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_txt", "output": {"type": "text", "text": "paired text"}},
+				{"type": "function_call_output", "call_id": "orphan_txt", "output": {"type": "text", "text": "standalone text"}}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytes(out, "messages.2.content.0.content").String(); got != "paired text" {
+			t.Fatalf("paired tool_result content = %q, want %q. out=%s", got, "paired text", out)
+		}
+		if got := ojson.GetBytes(out, "messages.2.content.1.text").String(); got != "standalone text" {
+			t.Fatalf("standalone user text = %q, want %q. out=%s", got, "standalone text", out)
+		}
+	})
+
+	t.Run("single-object function_call_output converts image and pdf", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect"}]},
+				{"type": "function_call", "call_id": "call_img", "name": "view_image", "arguments": "{}"},
+				{"type": "function_call", "call_id": "call_pdf", "name": "read_pdf", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_img", "output": {"type": "input_image", "image_url": "data:image/png;base64,AA=="}},
+				{"type": "function_call_output", "call_id": "call_pdf", "output": {"type": "input_file", "filename": "doc.pdf", "file_data": "JVBERi0xLjQK"}}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		imgBlock := ojson.GetBytes(out, "messages.2.content.0.content.0")
+		if imgBlock.Get("type").String() != "image" || imgBlock.Get("source.media_type").String() != "image/png" || imgBlock.Get("source.data").String() != "AA==" {
+			t.Fatalf("unexpected image tool_result block: %s. out=%s", imgBlock.Raw, out)
+		}
+		pdfBlock := ojson.GetBytes(out, "messages.2.content.1.content.0")
+		if pdfBlock.Get("type").String() != "document" || pdfBlock.Get("source.media_type").String() != "application/pdf" || pdfBlock.Get("source.data").String() != "JVBERi0xLjQK" {
+			t.Fatalf("unexpected pdf tool_result block: %s. out=%s", pdfBlock.Raw, out)
+		}
+	})
+
+	t.Run("raw base64 text/plain input_file decodes to Claude text document and rejects unsupported text subtypes", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"input": [
+				{
+					"role": "user",
+					"content": [
+						{"type": "input_file", "filename": "notes.txt", "file_data": "SGVsbG8gd29ybGQ="}
+					]
+				}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		part := ojson.GetBytes(out, "messages.0.content.0")
+		if part.Get("type").String() != "document" || part.Get("source.type").String() != "text" || part.Get("source.media_type").String() != "text/plain" || part.Get("source.data").String() != "Hello world" {
+			t.Fatalf("unexpected text document part: %s. out=%s", part.Raw, out)
+		}
+
+		htmlRaw := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"input": [
+				{
+					"role": "user",
+					"content": [
+						{"type": "input_file", "filename": "page.html", "file_data": "PGgxPkhpPC9oMT4="}
+					]
+				}
+			]
+		}`)
+		_, htmlErr := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", htmlRaw, false)
+		var unsupported *common.UnsupportedPartError
+		if !errors.As(htmlErr, &unsupported) || unsupported.Type != "input_file" || unsupported.StatusCode() != 400 {
+			t.Fatalf("htmlErr = %v, want UnsupportedPartError{Type:\"input_file\"}", htmlErr)
+		}
+	})
+
+	t.Run("rejects unsupported binary modalities instead of emitting octet-stream or base64 text", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			raw      string
+			wantType string
+		}{
+			{
+				name:     "unknown binary input_file in user turn",
+				raw:      `{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_file","filename":"blob.bin","file_data":"AAAA"}]}]}`,
+				wantType: "input_file",
+			},
+			{
+				name:     "array function_call_output audio",
+				raw:      `{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"rec","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`,
+				wantType: "input_audio",
+			},
+			{
+				name:     "mixed paired function_call_output text and audio",
+				raw:      `{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"rec","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"Recorded audio"},{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`,
+				wantType: "input_audio",
+			},
+			{
+				name:     "mixed standalone function_call_output text and audio",
+				raw:      `{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call_output","call_id":"orphan_1","output":[{"type":"input_text","text":"Recorded audio"},{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`,
+				wantType: "input_audio",
+			},
+			{
+				name:     "object function_call_output audio",
+				raw:      `{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"rec","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}}]}`,
+				wantType: "input_audio",
+			},
+			{
+				name:     "object function_call_output unknown binary file",
+				raw:      `{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":{"type":"input_file","filename":"blob.bin","file_data":"AAAA"}}]}`,
+				wantType: "input_file",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-6", []byte(tc.raw), false)
+				var unsupported *common.UnsupportedPartError
+				if !errors.As(err, &unsupported) || unsupported.Type != tc.wantType || unsupported.StatusCode() != 400 {
+					t.Fatalf("err = %v, want UnsupportedPartError{Type:%q}", err, tc.wantType)
+				}
+			})
+		}
+	})
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_ToolOutputCacheControl(t *testing.T) {
+	findToolResult := func(t *testing.T, out []byte, callID string) ojson.Result {
+		t.Helper()
+		var found ojson.Result
+		ok := false
+		ojson.GetBytesNoCopy(out, "messages").ForEach(func(_, msg ojson.Result) bool {
+			msg.Get("content").ForEach(func(_, block ojson.Result) bool {
+				if block.Get("type").String() == "tool_result" && block.Get("tool_use_id").String() == callID {
+					found = block
+					ok = true
+					return false
+				}
+				return true
+			})
+			return !ok
+		})
+		if !ok {
+			t.Fatalf("expected tool_result for %q. Output: %s", callID, string(out))
+		}
+		return found
+	}
+
+	assertNoInnerCacheControl := func(t *testing.T, toolResult ojson.Result, out []byte) {
+		t.Helper()
+		content := toolResult.Get("content")
+		if !content.IsArray() {
+			return
+		}
+		for i, part := range content.Array() {
+			if part.Get("cache_control").Exists() {
+				t.Fatalf("tool_result.content[%d] must not carry cache_control. Output: %s", i, string(out))
+			}
+		}
+	}
+
+	t.Run("function_call_output item-level cache_control", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run lookup"}]},
+				{"type": "function_call", "call_id": "call_x", "name": "lookup", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_x", "output": "long tool output", "cache_control": {"type": "ephemeral"}}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_x")
+		if got := tr.Get("content").String(); got != "long tool output" {
+			t.Fatalf("content = %q, want %q. Output: %s", got, "long tool output", string(out))
+		}
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("custom_tool_call_output item-level cache_control with ttl", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Patch file"}]},
+				{"type": "custom_tool_call", "call_id": "call_c1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"},
+				{"type": "custom_tool_call_output", "call_id": "call_c1", "output": "patched", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_c1")
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+		if got := tr.Get("cache_control.ttl").String(); got != "1h" {
+			t.Fatalf("tool_result cache_control.ttl = %q, want 1h. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("function_call_output single text part cache_control hoisted", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run lookup"}]},
+				{"type": "function_call", "call_id": "call_p1", "name": "lookup", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_p1", "output": [{"type": "input_text", "text": "part output", "cache_control": {"type": "ephemeral"}}]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_p1")
+		if tr.Get("content").Type != ojson.String || tr.Get("content").String() != "part output" {
+			t.Fatalf("expected collapsed string content %q, got %s. Output: %s", "part output", tr.Get("content").Raw, string(out))
+		}
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+		assertNoInnerCacheControl(t, tr, out)
+	})
+
+	t.Run("function_call_output multi-part hoists last valid cache_control without inner markers", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run lookup"}]},
+				{"type": "function_call", "call_id": "call_m1", "name": "lookup", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_m1", "output": [
+					{"type": "input_text", "text": "part 1", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+					{"type": "input_text", "text": "part 2", "cache_control": {"type": "ephemeral"}}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_m1")
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+		if tr.Get("cache_control.ttl").Exists() {
+			t.Fatalf("expected last part cache_control without ttl to win. Output: %s", string(out))
+		}
+		assertNoInnerCacheControl(t, tr, out)
+	})
+
+	t.Run("function_call_output image part cache_control hoisted", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Capture"}]},
+				{"type": "function_call", "call_id": "call_img", "name": "capture", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_img", "output": [
+					{"type": "input_text", "text": "screenshot"},
+					{"type": "input_image", "image_url": "https://example.com/pic.png", "cache_control": {"type": "ephemeral"}}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_img")
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+		assertNoInnerCacheControl(t, tr, out)
+	})
+
+	t.Run("function_call_output single structured object cache_control hoisted", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run"}]},
+				{"type": "function_call", "call_id": "call_obj", "name": "run", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_obj", "output": {"type": "input_text", "text": "obj output", "cache_control": {"type": "ephemeral"}}}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_obj")
+		if got := tr.Get("content").String(); got != "obj output" {
+			t.Fatalf("content = %q, want %q. Output: %s", got, "obj output", string(out))
+		}
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("part-level cache_control takes precedence over item-level", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run"}]},
+				{"type": "function_call", "call_id": "call_prec", "name": "run", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_prec", "cache_control": {"type": "ephemeral", "ttl": "1h"}, "output": [
+					{"type": "input_text", "text": "result", "cache_control": {"type": "ephemeral"}}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_prec")
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+		if tr.Get("cache_control.ttl").Exists() {
+			t.Fatalf("part-level cache_control should win over item-level ttl. Output: %s", string(out))
+		}
+	})
+
+	t.Run("invalid part-level cache_control falls back to valid item-level", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run"}]},
+				{"type": "function_call", "call_id": "call_fb", "name": "run", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_fb", "cache_control": {"type": "ephemeral", "ttl": "1h"}, "output": [
+					{"type": "input_text", "text": "result", "cache_control": {"type": "invalid"}}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_fb")
+		if got := tr.Get("cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("tool_result cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+		if got := tr.Get("cache_control.ttl").String(); got != "1h" {
+			t.Fatalf("tool_result cache_control.ttl = %q, want 1h. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("invalid item-level cache_control is ignored", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run"}]},
+				{"type": "function_call", "call_id": "call_inv", "name": "run", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_inv", "output": "ok", "cache_control": {"type": "invalid"}}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tr := findToolResult(t, out, "call_inv")
+		if tr.Get("cache_control").Exists() {
+			t.Fatalf("invalid cache_control must not be attached. Output: %s", string(out))
+		}
+	})
+
+	t.Run("standalone unpaired function_call_output preserves item and part cache_control", func(t *testing.T) {
+		rawItem := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_item", "output": "seed context", "cache_control": {"type": "ephemeral"}}
+			]
+		}`)
+		outItem, errItem := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", rawItem, false)
+		if errItem != nil {
+			t.Fatalf("unexpected error: %v", errItem)
+		}
+		if got := ojson.GetBytesNoCopy(outItem, "messages.0.content.0.cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("standalone item cache_control.type = %q, want ephemeral. Output: %s", got, string(outItem))
+		}
+
+		rawPart := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_part", "output": [
+					{"type": "input_text", "text": "seed 1", "cache_control": {"type": "ephemeral"}},
+					{"type": "input_text", "text": "seed 2"}
+				]}
+			]
+		}`)
+		outPart, errPart := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", rawPart, false)
+		if errPart != nil {
+			t.Fatalf("unexpected error: %v", errPart)
+		}
+		if got := ojson.GetBytesNoCopy(outPart, "messages.0.content.0.cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("standalone part[0] cache_control.type = %q, want ephemeral. Output: %s", got, string(outPart))
+		}
+		if ojson.GetBytesNoCopy(outPart, "messages.0.content.1.cache_control").Exists() {
+			t.Fatalf("standalone part[1] should not have cache_control. Output: %s", string(outPart))
+		}
+	})
+
+	t.Run("late orphan tool_result folded during repair preserves cache_control", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "start"}]},
+				{"type": "function_call", "call_id": "call_late", "name": "lookup", "arguments": "{}"},
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "interrupted"}]},
+				{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]},
+				{"type": "function_call_output", "call_id": "call_late", "output": "delayed output", "cache_control": {"type": "ephemeral"}}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		msgs := ojson.GetBytesNoCopy(out, "messages").Array()
+		lastMsg := msgs[len(msgs)-1]
+		if got := lastMsg.Get("role").String(); got != "user" {
+			t.Fatalf("last message role = %q, want user. Output: %s", got, string(out))
+		}
+		if got := lastMsg.Get("content.0.type").String(); got != "text" {
+			t.Fatalf("expected folded text block, got %q. Output: %s", got, string(out))
+		}
+		if got := lastMsg.Get("content.0.cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("folded block cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("standalone empty trailing part cache_control moves to preceding block", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_blank", "output": [
+					{"type": "input_text", "text": "visible seed"},
+					{"type": "input_text", "text": "   ", "cache_control": {"type": "ephemeral"}}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.0.content.0.text").String(); got != "visible seed" {
+			t.Fatalf("content.0.text = %q, want %q. Output: %s", got, "visible seed", string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.0.content.0.cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("content.0.cache_control.type = %q, want ephemeral. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("standalone all-empty output preserves last valid part cache_control on placeholder", func(t *testing.T) {
+		rawOnlyBlank := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_only_blank", "output": [
+					{"type": "input_text", "text": "   ", "cache_control": {"type": "ephemeral"}}
+				]}
+			]
+		}`)
+		outOnlyBlank, errOnlyBlank := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", rawOnlyBlank, false)
+		if errOnlyBlank != nil {
+			t.Fatalf("unexpected error: %v", errOnlyBlank)
+		}
+		if got := ojson.GetBytesNoCopy(outOnlyBlank, "messages.0.content.0.text").String(); got != "Tool result was empty." {
+			t.Fatalf("content.0.text = %q, want %q. Output: %s", got, "Tool result was empty.", string(outOnlyBlank))
+		}
+		if got := ojson.GetBytesNoCopy(outOnlyBlank, "messages.0.content.0.cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("content.0.cache_control.type = %q, want ephemeral. Output: %s", got, string(outOnlyBlank))
+		}
+
+		rawPartWins := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_blank_prec", "cache_control": {"type": "ephemeral", "ttl": "1h"}, "output": [
+					{"type": "input_text", "text": "", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+					{"type": "input_text", "text": "   ", "cache_control": {"type": "ephemeral"}}
+				]}
+			]
+		}`)
+		outPartWins, errPartWins := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", rawPartWins, false)
+		if errPartWins != nil {
+			t.Fatalf("unexpected error: %v", errPartWins)
+		}
+		if got := ojson.GetBytesNoCopy(outPartWins, "messages.0.content.0.cache_control.type").String(); got != "ephemeral" {
+			t.Fatalf("content.0.cache_control.type = %q, want ephemeral. Output: %s", got, string(outPartWins))
+		}
+		if ojson.GetBytesNoCopy(outPartWins, "messages.0.content.0.cache_control.ttl").Exists() {
+			t.Fatalf("last valid blank part cache_control should win over item-level ttl. Output: %s", string(outPartWins))
+		}
+
+		rawInvalidPartFallback := []byte(`{
+			"model": "claude-sonnet-5-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_blank_fb", "cache_control": {"type": "ephemeral", "ttl": "1h"}, "output": [
+					{"type": "input_text", "text": "   ", "cache_control": {"type": "invalid"}}
+				]}
+			]
+		}`)
+		outFallback, errFallback := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", rawInvalidPartFallback, false)
+		if errFallback != nil {
+			t.Fatalf("unexpected error: %v", errFallback)
+		}
+		if got := ojson.GetBytesNoCopy(outFallback, "messages.0.content.0.cache_control.ttl").String(); got != "1h" {
+			t.Fatalf("content.0.cache_control.ttl = %q, want 1h. Output: %s", got, string(outFallback))
+		}
+	})
+
+	t.Run("non-part JSON output does not hoist domain cache_control field", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			output string
+		}{
+			{
+				name:   "untyped JSON array element",
+				output: `[{"id": 1, "cache_control": {"type": "ephemeral"}}]`,
+			},
+			{
+				name:   "case-mismatched TEXT array element",
+				output: `[{"type": "TEXT", "text": "record", "cache_control": {"type": "ephemeral"}}]`,
+			},
+			{
+				name:   "case-mismatched TEXT object",
+				output: `{"type": "TEXT", "text": "record", "cache_control": {"type": "ephemeral"}}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(`{
+					"model": "claude-sonnet-5-5",
+					"input": [
+						{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect"}]},
+						{"type": "function_call", "call_id": "call_raw", "name": "inspect", "arguments": "{}"},
+						{"type": "function_call_output", "call_id": "call_raw", "output": ` + tc.output + `}
+					]
+				}`)
+				out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", raw, false)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				tr := findToolResult(t, out, "call_raw")
+				if tr.Get("cache_control").Exists() {
+					t.Fatalf("non-part JSON payload must not be hoisted as Claude cache_control. Output: %s", string(out))
+				}
+			})
+		}
+	})
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_ToolChoiceNone(t *testing.T) {
+	tools := `[{"type":"function","name":"ping","parameters":{"type":"object"}}]`
+	cases := []struct {
+		name           string
+		request        string
+		wantToolChoice string
+		wantToolsCount int
+	}{
+		{
+			name:           "string none with tools emits claude none",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","tools":` + tools + `,"tool_choice":"none"}`,
+			wantToolChoice: `{"type":"none"}`,
+			wantToolsCount: 1,
+		},
+		{
+			name:           "object none with tools emits claude none",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","tools":` + tools + `,"tool_choice":{"type":"none"}}`,
+			wantToolChoice: `{"type":"none"}`,
+			wantToolsCount: 1,
+		},
+		{
+			name:           "string none with parallel_tool_calls false omits disable_parallel_tool_use",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","parallel_tool_calls":false,"tools":` + tools + `,"tool_choice":"none"}`,
+			wantToolChoice: `{"type":"none"}`,
+			wantToolsCount: 1,
+		},
+		{
+			name:           "string none without tools omits tool_choice",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","tool_choice":"none"}`,
+			wantToolChoice: "",
+			wantToolsCount: 0,
+		},
+		{
+			name:           "string auto without tools omits tool_choice",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","tool_choice":"auto"}`,
+			wantToolChoice: "",
+			wantToolsCount: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errTranslate := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-5", []byte(tc.request), false)
+			if errTranslate != nil {
+				t.Fatalf("unexpected translation error: %v", errTranslate)
+			}
+			if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantToolChoice {
+				t.Fatalf("tool_choice = %q, want %q; out=%s", got, tc.wantToolChoice, string(out))
+			}
+			if got := len(ojson.GetBytesNoCopy(out, "tools").Array()); got != tc.wantToolsCount {
+				t.Fatalf("tools count = %d, want %d; out=%s", got, tc.wantToolsCount, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_ToolChoiceAllowedTools(t *testing.T) {
+	declaredTools := `[
+		{"type":"function","name":"get_weather","parameters":{"type":"object"}},
+		{"type":"function","name":"delete_db","parameters":{"type":"object"}},
+		{"type":"custom","name":"exec","description":"Run shell"},
+		{"type":"namespace","name":"mcp__node_repl","tools":[{"type":"function","name":"js","parameters":{"type":"object"}}]},
+		{"type":"web_search"}
+	]`
+
+	cases := []struct {
+		name           string
+		request        string
+		toolSearch     bool
+		wantToolChoice string
+		wantTools      []string
+	}{
+		{
+			name:           "flat required filters tools and sets any",
+			request:        `{"model":"claude-sonnet-4-5","input":"Check weather","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"get_weather"}]}}`,
+			wantToolChoice: `{"type":"any"}`,
+			wantTools:      []string{"get_weather"},
+		},
+		{
+			name:           "flat auto filters tools and sets auto",
+			request:        `{"model":"claude-sonnet-4-5","input":"Check weather","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"get_weather"}]}}`,
+			wantToolChoice: `{"type":"auto"}`,
+			wantTools:      []string{"get_weather"},
+		},
+		{
+			name:           "flat omitted mode defaults to auto",
+			request:        `{"model":"claude-sonnet-4-5","input":"Check weather","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","tools":[{"type":"function","name":"get_weather"}]}}`,
+			wantToolChoice: `{"type":"auto"}`,
+			wantTools:      []string{"get_weather"},
+		},
+		{
+			name:           "flat any mode maps to any and honors parallel_tool_calls false",
+			request:        `{"model":"claude-sonnet-4-5","input":"Check weather","parallel_tool_calls":false,"tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"any","tools":[{"type":"function","name":"get_weather"}]}}`,
+			wantToolChoice: `{"type":"any","disable_parallel_tool_use":true}`,
+			wantTools:      []string{"get_weather"},
+		},
+		{
+			name:           "flat none mode emits claude none without disable_parallel_tool_use",
+			request:        `{"model":"claude-sonnet-4-5","input":"Check weather","parallel_tool_calls":false,"tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"none","tools":[{"type":"function","name":"get_weather"}]}}`,
+			wantToolChoice: `{"type":"none"}`,
+			wantTools:      []string{"get_weather"},
+		},
+		{
+			name:           "nested allowed_tools shape works",
+			request:        `{"model":"claude-sonnet-4-5","input":"Check weather","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"get_weather"}}]}}}`,
+			wantToolChoice: `{"type":"any"}`,
+			wantTools:      []string{"get_weather"},
+		},
+		{
+			name:           "namespace custom and web_search entries match accurately",
+			request:        `{"model":"claude-sonnet-4-5","input":"Run","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"custom","name":"exec"},{"type":"function","name":"js","namespace":"mcp__node_repl"},{"type":"web_search"}]}}`,
+			wantToolChoice: `{"type":"auto"}`,
+			wantTools:      []string{"exec", "mcp__node_repl__js", "web_search"},
+		},
+		{
+			name:           "namespace type allows all tools in namespace",
+			request:        `{"model":"claude-sonnet-4-5","input":"Run","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"namespace","name":"mcp__node_repl"}]}}`,
+			wantToolChoice: `{"type":"auto"}`,
+			wantTools:      []string{"mcp__node_repl__js"},
+		},
+		{
+			name:           "empty allowed_tools fails closed",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","parallel_tool_calls":false,"tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"required","tools":[]}}`,
+			wantToolChoice: "",
+			wantTools:      nil,
+		},
+		{
+			name:           "undeclared allowed_tools fails closed",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","parallel_tool_calls":false,"tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"missing_tool"}]}}`,
+			wantToolChoice: "",
+			wantTools:      nil,
+		},
+		{
+			name:           "kind mismatch in allowed_tools fails closed",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"custom","name":"get_weather"}]}}`,
+			wantToolChoice: "",
+			wantTools:      nil,
+		},
+		{
+			name:           "unknown mode fails closed",
+			request:        `{"model":"claude-sonnet-4-5","input":"Hello","parallel_tool_calls":false,"tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"bogus","tools":[{"type":"function","name":"get_weather"}]}}`,
+			wantToolChoice: "",
+			wantTools:      nil,
+		},
+		{
+			name:           "client tool_search entry matches when enabled",
+			request:        `{"model":"claude-sonnet-4-5","input":"Search","tools":[{"type":"tool_search","execution":"client"},{"type":"function","name":"get_weather","parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"tool_search"}]}}`,
+			toolSearch:     true,
+			wantToolChoice: `{"type":"any"}`,
+			wantTools:      []string{"tool_search"},
+		},
+		{
+			name:           "known web_search_preview alias matches web_search",
+			request:        `{"model":"claude-sonnet-4-5","input":"Search","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search_preview_2025_03_11"}]}}`,
+			wantToolChoice: `{"type":"auto"}`,
+			wantTools:      []string{"web_search"},
+		},
+		{
+			name:           "unknown web_search_preview typo fails closed",
+			request:        `{"model":"claude-sonnet-4-5","input":"Search","tools":` + declaredTools + `,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search_preview_typo"}]}}`,
+			wantToolChoice: "",
+			wantTools:      nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithClientToolSearch(context.Background(), tc.toolSearch)
+			out, errTranslate := ConvertOpenAIResponsesRequestToClaudeWithCompatContext(ctx, "claude-sonnet-4-5", []byte(tc.request), false)
+			if errTranslate != nil {
+				t.Fatalf("unexpected translation error: %v", errTranslate)
+			}
+			if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantToolChoice {
+				t.Fatalf("tool_choice = %q, want %q; out=%s", got, tc.wantToolChoice, string(out))
+			}
+			var gotNames []string
+			for _, item := range ojson.GetBytesNoCopy(out, "tools").Array() {
+				gotNames = append(gotNames, item.Get("name").String())
+			}
+			if strings.Join(gotNames, ",") != strings.Join(tc.wantTools, ",") {
+				t.Fatalf("tools = %v, want %v; out=%s", gotNames, tc.wantTools, string(out))
+			}
+		})
+	}
+
+	t.Run("allowed_tools filters historical tool_search_output tool_references consistently with tools", func(t *testing.T) {
+		req := []byte(`{
+			"model": "claude-sonnet-4-5",
+			"tools": [
+				{"type": "tool_search", "execution": "client"},
+				{"type": "function", "name": "tool_a", "defer_loading": true, "parameters": {"type": "object"}},
+				{"type": "function", "name": "tool_b", "defer_loading": true, "parameters": {"type": "object"}}
+			],
+			"tool_choice": {
+				"type": "allowed_tools",
+				"mode": "auto",
+				"tools": [
+					{"type": "tool_search"},
+					{"type": "function", "name": "tool_a"}
+				]
+			},
+			"input": [
+				{"role": "user", "content": "Find tools"},
+				{"type": "tool_search_call", "call_id": "call_ts_1", "execution": "client", "arguments": {"query": "tool"}},
+				{
+					"type": "tool_search_output",
+					"call_id": "call_ts_1",
+					"execution": "client",
+					"tools": [
+						{"type": "function", "name": "tool_a", "parameters": {"type": "object"}},
+						{"type": "function", "name": "tool_b", "parameters": {"type": "object"}}
+					]
+				}
+			]
+		}`)
+		ctx := WithClientToolSearch(context.Background(), true)
+		out, errTranslate := ConvertOpenAIResponsesRequestToClaudeWithCompatContext(ctx, "claude-sonnet-4-5", req, false)
+		if errTranslate != nil {
+			t.Fatalf("unexpected translation error: %v", errTranslate)
+		}
+		var gotTools []string
+		for _, item := range ojson.GetBytesNoCopy(out, "tools").Array() {
+			gotTools = append(gotTools, item.Get("name").String())
+		}
+		if strings.Join(gotTools, ",") != "tool_search,tool_search_deferred_anchor,tool_a" {
+			t.Fatalf("tools = %v, want [tool_search tool_search_deferred_anchor tool_a]; out=%s", gotTools, string(out))
+		}
+		var tr ojson.Result
+		foundTR := false
+		for _, msg := range ojson.GetBytesNoCopy(out, "messages").Array() {
+			for _, blk := range msg.Get("content").Array() {
+				if blk.Get("type").String() == "tool_result" && blk.Get("tool_use_id").String() == "call_ts_1" {
+					tr = blk
+					foundTR = true
+				}
+			}
+		}
+		if !foundTR {
+			t.Fatalf("expected tool_result for call_ts_1; out=%s", string(out))
+		}
+		refs := tr.Get("content").Array()
+		if len(refs) != 1 || refs[0].Get("type").String() != "tool_reference" || refs[0].Get("tool_name").String() != "tool_a" {
+			t.Fatalf("tool_search_output tool_result content = %s, want single tool_reference for tool_a", tr.Get("content").Raw)
+		}
+	})
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_CustomGrammarToolPreservesFormatInDescription(t *testing.T) {
+	req := []byte(`{
+		"model": "claude-sonnet-5-5",
+		"tools": [
+			{"type": "custom", "name": "codemode", "description": "Execute code.", "format": {"type": "grammar", "syntax": "regex", "definition": "^[a-z]+$"}},
+			{"type": "custom", "name": "plain_custom", "description": "Plain custom tool."}
+		],
+		"input": "run it"
+	}`)
+	out, errTranslate := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", req, false)
+	if errTranslate != nil {
+		t.Fatalf("unexpected error: %v", errTranslate)
+	}
+	codemode := ojson.GetBytes(out, "tools.0")
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Execute code.", "JSON object", "Input grammar (regex):", "^[a-z]+$"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("claude codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("input_schema.properties.input.type").String() != "string" {
+		t.Fatalf("claude codemode input_schema = %s", codemode.Get("input_schema").Raw)
+	}
+	plain := ojson.GetBytes(out, "tools.1")
+	if got := plain.Get("description").String(); got != "Plain custom tool." {
+		t.Errorf("claude plain custom description = %q, want %q", got, "Plain custom tool.")
+	}
 }

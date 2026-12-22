@@ -3,10 +3,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: release.sh [beta|preview|stable] [--dry-run|--publish] [--commit-message <subject>]
+Usage: release.sh [beta|preview|stable] [--dry-run|--publish] [--commit-message <subject>] [--version vX.Y.Z]
        release.sh --self-test
 
 The default channel is beta. Stable releases require the explicit stable argument.
+Stable releases never change the major version unless --version names the target explicitly.
 When the worktree is dirty, --commit-message must be a single-line Conventional Commit subject.
 EOF
 }
@@ -43,6 +44,19 @@ EOF
   esac
 }
 
+core_version_greater() {
+  local left_major left_minor left_patch right_major right_minor right_patch
+  IFS=. read -r left_major left_minor left_patch <<EOF
+$1
+EOF
+  IFS=. read -r right_major right_minor right_patch <<EOF
+$2
+EOF
+  (( left_major != right_major )) && { (( left_major > right_major )); return; }
+  (( left_minor != right_minor )) && { (( left_minor > right_minor )); return; }
+  (( left_patch > right_patch ))
+}
+
 assert_equal() {
   local want=$1
   local got=$2
@@ -50,6 +64,12 @@ assert_equal() {
   if [[ "$got" != "$want" ]]; then
     fail "$label: got $got, want $want"
   fi
+}
+
+assert_aliases() {
+  local actual
+  actual=$(bash .github/scripts/release-aliases.sh "$1")
+  assert_equal "$2" "$actual" "aliases for $1"
 }
 
 self_test_root=
@@ -78,13 +98,14 @@ find_workflow_run() {
   local workflow_file=$1
   local head_branch=$2
   local head_sha=$3
+  local event=$4
   local run_id=
   local attempt=0
 
   while [[ -z "$run_id" ]] && (( attempt < 60 )); do
     run_id=$(gh run list \
       --workflow "$workflow_file" \
-      --event push \
+      --event "$event" \
       --limit 50 \
       --json databaseId,headBranch,headSha \
       --jq "first(.[] | select(.headBranch == \"$head_branch\" and .headSha == \"$head_sha\")) | .databaseId // empty")
@@ -176,14 +197,15 @@ EOF
   fi
   [[ "$commit_count" -gt 0 ]] || fail "no commits outside www/ exist after ${release_base_tag:-repository start}"
 
-  if printf '%s\n' "$messages" | grep -Eq '(^|[[:space:]])BREAKING([ -]CHANGE)?:' || \
-     printf '%s\n' "$subjects" | grep -Eq '^[[:alnum:]_-]+(\([^)]*\))?!:'; then
+  if grep -Eq '(^|[[:space:]])BREAKING([ -]CHANGE)?:' <<< "$messages" || \
+     grep -Eq '^[[:alnum:]_-]+(\([^)]*\))?!:' <<< "$subjects"; then
     if [[ "$channel" == stable ]]; then
-      bump='major'
+      # 主版本只能由 --version 显式指定；隐式破坏性改动按次版本发布。
+      bump='minor'
     else
       large_beta_change=true
     fi
-  elif printf '%s\n' "$subjects" | grep -Eq '^feat(\([^)]*\))?!?:'; then
+  elif grep -Eq '^feat(\([^)]*\))?!?:' <<< "$subjects"; then
     if [[ "$channel" == stable ]]; then
       bump='minor'
     else
@@ -194,8 +216,15 @@ EOF
   fi
 
   if [[ "$channel" == stable ]]; then
-    next_core=$(next_core_version "$base_version" "$bump")
-    release_tag="v$next_core"
+    if [[ -n "$explicit_version" ]]; then
+      core_version_greater "${explicit_version#v}" "$base_version" || \
+        fail "--version $explicit_version must be greater than ${latest_stable_tag:-v0.0.0}"
+      bump='explicit'
+      release_tag=$explicit_version
+    else
+      next_core=$(next_core_version "$base_version" "$bump")
+      release_tag="v$next_core"
+    fi
     if git rev-parse -q --verify "refs/tags/$release_tag" >/dev/null; then
       fail "tag already exists: $release_tag"
     fi
@@ -237,6 +266,7 @@ self_test() {
   local dry_run_output publish_output published_head published_tag_target remote_ahead_error
   local ci_failure_output ci_failure_head
   local small_beta_output large_beta_output collision_beta_output stable_output stable_publish_output invalid_beta_error
+  local breaking_stable_output explicit_stable_output dispatch_output
   local www_stable_output
   local stable_commit stable_tree orphan_beta_commit invalid_beta_commit stable_published_head stable_tag_target
   script_path=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -250,6 +280,9 @@ self_test() {
   git init --bare "$remote_dir" >/dev/null
   git clone "$remote_dir" "$work_dir" >/dev/null 2>&1
   git -C "$work_dir" config user.name 'Release Self Test'
+  mkdir -p "$work_dir/.github/scripts"
+  cp "$(git -C "$(dirname "$script_path")" rev-parse --show-toplevel)/.github/scripts/release-aliases.sh" "$work_dir/.github/scripts/"
+  git -C "$work_dir" add .github/scripts/release-aliases.sh
   git -C "$work_dir" config user.email 'release-self-test@example.invalid'
   printf 'base\n' >"$work_dir/release-test.txt"
   git -C "$work_dir" add release-test.txt
@@ -282,9 +315,16 @@ case "${1:-} ${2:-}" in
     fi
     exit 0
     ;;
+  'workflow run')
+    [[ "$*" == 'workflow run test.yml --ref master' ]] || exit 1
+    exit 0
+    ;;
   'run list')
     case " $* " in
       *' --workflow test.yml '*)
+        if [[ "$*" == *'--event push'* && "${RELEASE_SELF_TEST_NO_PUSH_TEST:-}" == 1 ]]; then
+          exit 0
+        fi
         expected_sha=$(git rev-parse HEAD)
         [[ "$*" == *'.headBranch == "master"'* ]] || exit 1
         [[ "$*" == *".headSha == \"$expected_sha\""* ]] || exit 1
@@ -313,7 +353,7 @@ case "${1:-} ${2:-}" in
 esac
 EOF
   chmod +x "$stub_path"
-  for command_name in go make node golangci-lint gh docker; do
+  for command_name in go make node golangci-lint gh docker sleep; do
     ln -s tool-stub "$stub_dir/$command_name"
   done
 
@@ -372,6 +412,22 @@ EOF
     --commit-message 'feat: stable minor change')
   [[ "$stable_output" == *'target tag:      v1.1.0'* ]] || \
     fail "stable release did not apply the minor increment"
+  breaking_stable_output=$(cd "$work_dir" && "$script_path" stable --dry-run \
+    --commit-message 'feat!: implicit breaking change')
+  [[ "$breaking_stable_output" == *'target tag:      v1.1.0'* ]] || \
+    fail "implicit breaking change changed the stable major version"
+  explicit_stable_output=$(cd "$work_dir" && "$script_path" stable --dry-run --version v2.0.0 \
+    --commit-message 'feat!: explicit major change')
+  [[ "$explicit_stable_output" == *'target tag:      v2.0.0'* ]] || \
+    fail "explicit stable version was not used"
+  if (cd "$work_dir" && "$script_path" stable --dry-run --version v1.0.0 \
+    --commit-message 'fix: stale version' >/dev/null 2>&1); then
+    fail "explicit stable version not greater than the latest stable was accepted"
+  fi
+  if (cd "$work_dir" && "$script_path" beta --dry-run --version v2.0.0 \
+    --commit-message 'fix: beta version' >/dev/null 2>&1); then
+    fail "beta accepted an explicit version"
+  fi
 
   stable_commit=$(git -C "$work_dir" rev-list -n 1 v1.0.0)
   stable_tree=$(git -C "$work_dir" rev-parse 'v1.0.0^{tree}')
@@ -398,7 +454,20 @@ EOF
   assert_equal "$stable_published_head" "$stable_tag_target" 'stable published Tag target'
   [[ "$stable_publish_output" == *'Container: ghcr.io/caidaoli/ccload:v1.1.0 and ghcr.io/caidaoli/ccload:latest'* ]] || \
     fail "publish did not report the stable container images"
+  (
+    cd "$work_dir"
+    assert_aliases v1.1.0 'latest beta'
+    assert_aliases v1.0.0 ''
+    assert_aliases v1.0.1-beta.1 ''
+  )
   published_head=$stable_published_head
+
+  printf 'path-filtered change\n' >>"$work_dir/release-test.txt"
+  dispatch_output=$(cd "$work_dir" && PATH="$stub_dir:$PATH" RELEASE_SELF_TEST_NO_PUSH_TEST=1 \
+    "$script_path" beta --publish --commit-message 'docs: path-filtered change')
+  [[ "$dispatch_output" == *'dispatching Test on master'* ]] || \
+    fail "publish did not dispatch Test for a commit without a push-triggered run"
+  published_head=$(git -C "$work_dir" rev-parse HEAD)
 
   other_dir="$self_test_root/other"
   git clone "$remote_dir" "$other_dir" >/dev/null 2>&1
@@ -423,10 +492,38 @@ EOF
   printf 'pending site change\n' >>"$work_dir/www/index.html"
   www_stable_output=$(cd "$work_dir" && "$script_path" stable --dry-run \
     --commit-message 'feat(www): pending site change')
-  [[ "$www_stable_output" == *'commits:         1'* ]] || \
+  [[ "$www_stable_output" == *'commits:         2'* ]] || \
     fail "stable release counted www-only commits"
   [[ "$www_stable_output" == *'target tag:      v1.1.1'* ]] || \
     fail "www-only feat commits raised the stable version beyond a patch"
+
+  # 让匹配项位于长提交记录的开头，覆盖提前匹配时的版本判断。
+  (
+    cd "$work_dir"
+    git mv www/index.html history.txt
+    git add history.txt
+    printf 'fix: %01048576d\n' 0 | git commit -q -F -
+    git mv history.txt pending.txt
+    for subject in 'feat: feature' 'fix!: incompatible' 'fix: BREAKING CHANGE: incompatible'; do
+      plan=$("$script_path" stable --dry-run --commit-message "$subject")
+      [[ "$plan" == *'target tag:      v1.2.0'* ]] || fail "missed $subject in long history"
+    done
+  )
+
+  (
+    cd "$work_dir"
+    for tag in v1.1.1-beta.2 v1.1.1-beta.10 v20.0.0-rc.1; do
+      git --git-dir="$remote_dir" tag "$tag" master
+    done
+    assert_aliases v1.1.0 'latest'
+    assert_aliases v1.1.1-beta.10 'beta'
+    git --git-dir="$remote_dir" tag v1.1.1 master
+    assert_aliases v1.1.1 'latest beta'
+    assert_aliases v1.1.1-beta.10 ''
+    if bash .github/scripts/release-aliases.sh v9.9.9 2>/dev/null; then
+      fail "accepted a release Tag missing from origin"
+    fi
+  )
 
   rm -rf -- "$self_test_root"
   self_test_root=
@@ -438,6 +535,7 @@ channel=beta
 mode=dry-run
 channel_argument_seen=false
 commit_message=
+explicit_version=
 
 while (( $# > 0 )); do
   case "$1" in
@@ -469,6 +567,14 @@ while (( $# > 0 )); do
     --commit-message=*)
       commit_message=${1#*=}
       ;;
+    --version)
+      (( $# >= 2 )) || fail "--version requires a value"
+      explicit_version=$2
+      shift
+      ;;
+    --version=*)
+      explicit_version=${1#*=}
+      ;;
     --self-test)
       self_test
       exit 0
@@ -484,6 +590,11 @@ while (( $# > 0 )); do
   esac
   shift
 done
+
+if [[ -n "$explicit_version" ]]; then
+  [[ "$channel" == stable ]] || fail "--version is only supported for stable releases"
+  [[ "$explicit_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--version must look like vX.Y.Z, got $explicit_version"
+fi
 
 require_command git
 
@@ -600,8 +711,13 @@ git fetch --prune origin master
 origin_sha=$(git rev-parse refs/remotes/origin/master)
 [[ "$head_sha" == "$origin_sha" ]] || fail "local HEAD does not match origin/master after branch push"
 
-test_run_id=$(find_workflow_run test.yml master "$head_sha") || \
-  fail "Test workflow run was not found for master at $head_sha"
+# Test 的 push 触发按路径过滤，只改文档或 skill 的提交没有 push 运行；对同一提交手动触发。
+if ! test_run_id=$(find_workflow_run test.yml master "$head_sha" push); then
+  printf 'No push-triggered Test run at %s; dispatching Test on master\n' "$head_sha"
+  gh workflow run test.yml --ref master
+  test_run_id=$(find_workflow_run test.yml master "$head_sha" workflow_dispatch) || \
+    fail "Test workflow run was not found for master at $head_sha"
+fi
 printf 'Test workflow run: https://github.com/caidaoli/ccLoad/actions/runs/%s\n' "$test_run_id"
 if ! gh run watch "$test_run_id" --exit-status; then
   fail "Test workflow failed for master at $head_sha; refusing to create a Tag"
@@ -620,7 +736,7 @@ derive_release_plan ""
 git tag -a "$release_tag" -m "Release $release_tag"
 git push origin "refs/tags/$release_tag"
 
-run_id=$(find_workflow_run release.yml "$release_tag" "$head_sha") || \
+run_id=$(find_workflow_run release.yml "$release_tag" "$head_sha" push) || \
   fail "GitHub Actions run was not found for $release_tag"
 
 printf 'GitHub Actions run: https://github.com/caidaoli/ccLoad/actions/runs/%s\n' "$run_id"
@@ -630,16 +746,20 @@ is_prerelease=$(gh release view "$release_tag" --json isPrerelease --jq '.isPrer
 release_url=$(gh release view "$release_tag" --json url --jq '.url')
 if [[ "$channel" == beta ]]; then
   [[ "$is_prerelease" == true ]] || fail "$release_tag was not published as a prerelease"
-  alias_tag=beta
 else
   [[ "$is_prerelease" == false ]] || fail "$release_tag was unexpectedly published as a prerelease"
-  alias_tag=latest
 fi
 image=ghcr.io/caidaoli/ccload
 release_digest=$(docker buildx imagetools inspect "$image:$release_tag" --format '{{.Manifest.Digest}}')
-alias_digest=$(docker buildx imagetools inspect "$image:$alias_tag" --format '{{.Manifest.Digest}}')
 [[ -n "$release_digest" ]] || fail "$image:$release_tag returned an empty manifest digest"
-[[ "$release_digest" == "$alias_digest" ]] || \
-  fail "$image:$release_tag and $image:$alias_tag reference different images"
+aliases=$(bash .github/scripts/release-aliases.sh "$release_tag")
+read -r -a alias_tags <<< "$aliases"
+containers="$image:$release_tag"
+for alias_tag in "${alias_tags[@]}"; do
+  alias_digest=$(docker buildx imagetools inspect "$image:$alias_tag" --format '{{.Manifest.Digest}}')
+  [[ "$release_digest" == "$alias_digest" ]] || \
+    fail "$image:$release_tag and $image:$alias_tag reference different images"
+  containers+=" and $image:$alias_tag"
+done
 printf 'Release: %s\n' "$release_url"
-printf 'Container: %s:%s and %s:%s\n' "$image" "$release_tag" "$image" "$alias_tag"
+printf 'Container: %s\n' "$containers"

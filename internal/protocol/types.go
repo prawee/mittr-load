@@ -3,14 +3,16 @@ package protocol
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // Protocol identifies a client-facing or upstream request/response protocol.
 type Protocol string
 
-// SystemOne is the native System One decision protocol. It is excluded from
-// chat conversions: its client endpoint only passes through to System One channels.
+/**
+ * @brief 独立于聊天协议的决策入口，原生提供商适配由转发层处理。
+ */
 const SystemOne Protocol = "system_one"
 
 const (
@@ -62,12 +64,11 @@ const (
 	RequestFamilySystemOne RequestFamily = "system_one"
 )
 
-// TransformPlan captures the chosen transform metadata for one proxy attempt.
-//
-// TODO(perf): OriginalBody 与 TranslatedBody 同时持有完整请求体，长流式请求或大上下文场景下
-// 会让 plan 的内存峰值翻倍。后续可以分阶段释放：请求阶段结束后清空 OriginalBody，仅保留
-// TranslatedBody 给响应阶段使用，或反之。当前调用链跨多个 goroutine（forward / writer / debug 捕获）
-// 共享 plan 指针，简单清空可能引入悬挂引用，需先收敛所有读点再做改造。
+/**
+ * @brief 记录一次代理尝试选定的模型、协议和请求正文，供请求及响应转换共享。
+ * @note 转发、写响应和调试捕获可跨 goroutine 读取此计划。
+ * @details TODO(perf)：原始和转换后的正文会在长流期间同时驻留。分阶段释放前需要先收敛各阶段读点。
+ */
 type TransformPlan struct {
 	ClientProtocol   Protocol
 	UpstreamProtocol Protocol
@@ -77,6 +78,7 @@ type TransformPlan struct {
 	OriginalBody     []byte
 	TranslatedBody   []byte
 	OriginalModel    string
+	RequestedModel   string ///< Request model before routing, including an explicit thinking suffix.
 	ActualModel      string
 	Streaming        bool
 	NeedsTransform   bool
@@ -114,12 +116,7 @@ func SupportsTransform(client, upstream Protocol) bool {
 // SupportsTransformFamily reports whether the runtime has a documented transform path for
 // the given client/upstream protocol pair on the current request family.
 func SupportsTransformFamily(client, upstream Protocol, family RequestFamily) bool {
-	for _, supportedFamily := range supportedTransformFamiliesByClientAndUpstream[client][upstream] {
-		if supportedFamily == family {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(supportedTransformFamiliesByClientAndUpstream[client][upstream], family)
 }
 
 func matchesCanonicalEndpoint(path, endpoint string) bool {
@@ -244,8 +241,16 @@ func (p TransformPlan) ResponseModel() string {
 	return p.ActualModel
 }
 
-// RequestTransform rewrites one client request body into the upstream protocol shape.
-type RequestTransform func(model string, rawJSON []byte, stream bool) ([]byte, error)
+/**
+ * @brief 按本次路由的能力将请求转换为上游协议。
+ * @param ctx 本次请求与响应共用的转换策略。
+ * @param model 实际上游模型。
+ * @param rawJSON 客户端请求正文。
+ * @param stream 是否请求流式响应。
+ * @return 上游协议正文。
+ * @return 请求不合法或目标协议无法表达时的转换错误。
+ */
+type RequestTransform func(ctx context.Context, model string, rawJSON []byte, stream bool) ([]byte, error)
 
 // ResponseStreamTransform rewrites one upstream streaming event into client-facing chunks.
 type ResponseStreamTransform func(ctx context.Context, model string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) ([][]byte, error)

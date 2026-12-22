@@ -53,12 +53,12 @@ func TestSub2APIBalanceUsesAuthMeAndSummaryWithoutCheckin(t *testing.T) {
 		t.Fatalf("Sub2API balance representation = %#v", snapshot)
 	}
 	want := []model.ChannelManagementSubscriptionSnapshot{
-		{ID: 2, Name: "Basic", Window: "daily", UsedUSD: float64Ptr(1), ExpiresAt: "2026-09-30T00:00:00Z"},
-		{ID: 2, Name: "Basic", Window: "weekly", UsedUSD: float64Ptr(5), LimitUSD: float64Ptr(20), AvailablePercent: float64Ptr(75), ExpiresAt: "2026-09-30T00:00:00Z"},
-		{ID: 2, Name: "Basic", Window: "monthly", UsedUSD: float64Ptr(6), LimitUSD: float64Ptr(24), AvailablePercent: float64Ptr(75), ExpiresAt: "2026-09-30T00:00:00Z"},
-		{ID: 9, Name: "Pro", Window: "daily", UsedUSD: float64Ptr(2), LimitUSD: float64Ptr(10), AvailablePercent: float64Ptr(80), ExpiresAt: "2026-12-31T00:00:00Z"},
-		{ID: 9, Name: "Pro", Window: "weekly", LimitUSD: float64Ptr(70), ExpiresAt: "2026-12-31T00:00:00Z"},
-		{ID: 9, Name: "Pro", Window: "monthly", UsedUSD: float64Ptr(30), LimitUSD: float64Ptr(0), ExpiresAt: "2026-12-31T00:00:00Z"},
+		{ID: 2, Name: "Basic", Window: "daily", UsedUSD: new(1.0), ExpiresAt: "2026-09-30T00:00:00Z"},
+		{ID: 2, Name: "Basic", Window: "weekly", UsedUSD: new(5.0), LimitUSD: new(20.0), AvailablePercent: new(75.0), ExpiresAt: "2026-09-30T00:00:00Z"},
+		{ID: 2, Name: "Basic", Window: "monthly", UsedUSD: new(6.0), LimitUSD: new(24.0), AvailablePercent: new(75.0), ExpiresAt: "2026-09-30T00:00:00Z"},
+		{ID: 9, Name: "Pro", Window: "daily", UsedUSD: new(2.0), LimitUSD: new(10.0), AvailablePercent: new(80.0), ExpiresAt: "2026-12-31T00:00:00Z"},
+		{ID: 9, Name: "Pro", Window: "weekly", LimitUSD: new(70.0), ExpiresAt: "2026-12-31T00:00:00Z"},
+		{ID: 9, Name: "Pro", Window: "monthly", UsedUSD: new(30.0), LimitUSD: new(0.0), ExpiresAt: "2026-12-31T00:00:00Z"},
 	}
 	assertSub2APISubscriptions(t, snapshot.Subscriptions, want)
 	requests := script.finishedRequests()
@@ -87,7 +87,6 @@ func TestSub2APIBalanceSummaryFallbacksOnceToActive(t *testing.T) {
 		{name: "summary business failure", summaryStatus: http.StatusOK, summaryBody: `{"code":17,"message":"secret","reason":"NO_SUMMARY","data":null}`},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			steps := []sub2APIStep{
@@ -122,12 +121,12 @@ func TestSub2APIBalanceSummaryFallbacksOnceToActive(t *testing.T) {
 				t.Fatalf("fallback balance = (%#v, %d, %v)", snapshot, status, err)
 			}
 			want := []model.ChannelManagementSubscriptionSnapshot{
-				{ID: 3, Name: "Team", Window: "daily", UsedUSD: float64Ptr(1), LimitUSD: float64Ptr(4), AvailablePercent: float64Ptr(75), ExpiresAt: "2026-11-01T00:00:00Z"},
-				{ID: 3, Name: "Team", Window: "weekly", UsedUSD: float64Ptr(2), LimitUSD: float64Ptr(0), ExpiresAt: "2026-11-01T00:00:00Z"},
-				{ID: 3, Name: "Team", Window: "monthly", LimitUSD: float64Ptr(12), ExpiresAt: "2026-11-01T00:00:00Z"},
-				{ID: 8, Window: "daily", UsedUSD: float64Ptr(3), ExpiresAt: "2026-10-01T00:00:00Z"},
-				{ID: 8, Window: "weekly", UsedUSD: float64Ptr(4), ExpiresAt: "2026-10-01T00:00:00Z"},
-				{ID: 8, Window: "monthly", UsedUSD: float64Ptr(5), ExpiresAt: "2026-10-01T00:00:00Z"},
+				{ID: 3, Name: "Team", Window: "daily", UsedUSD: new(1.0), LimitUSD: new(4.0), AvailablePercent: new(75.0), ExpiresAt: "2026-11-01T00:00:00Z"},
+				{ID: 3, Name: "Team", Window: "weekly", UsedUSD: new(2.0), LimitUSD: new(0.0), ExpiresAt: "2026-11-01T00:00:00Z"},
+				{ID: 3, Name: "Team", Window: "monthly", LimitUSD: new(12.0), ExpiresAt: "2026-11-01T00:00:00Z"},
+				{ID: 8, Window: "daily", UsedUSD: new(3.0), ExpiresAt: "2026-10-01T00:00:00Z"},
+				{ID: 8, Window: "weekly", UsedUSD: new(4.0), ExpiresAt: "2026-10-01T00:00:00Z"},
+				{ID: 8, Window: "monthly", UsedUSD: new(5.0), ExpiresAt: "2026-10-01T00:00:00Z"},
 			}
 			assertSub2APISubscriptions(t, snapshot.Subscriptions, want)
 			requests := script.finishedRequests()
@@ -242,7 +241,6 @@ func TestSub2APIBalanceKeepsAuthBalanceWhenSubscriptionsFail(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			steps := append([]sub2APIStep{{
@@ -281,9 +279,9 @@ func TestSub2APIBalanceKeepsAuthBalanceWhenSubscriptionsFail(t *testing.T) {
 func TestSub2APISubscriptionPercentageRequiresFinitePair(t *testing.T) {
 	t.Parallel()
 	items := []sub2APISummaryItem{
-		{ID: 1, DailyUsedUSD: float64Ptr(math.Inf(1)), DailyLimitUSD: float64Ptr(10)},
-		{ID: 2, DailyUsedUSD: float64Ptr(1), DailyLimitUSD: float64Ptr(math.NaN())},
-		{ID: 3, DailyUsedUSD: float64Ptr(1), DailyLimitUSD: float64Ptr(-1)},
+		{ID: 1, DailyUsedUSD: new(math.Inf(1)), DailyLimitUSD: new(10.0)},
+		{ID: 2, DailyUsedUSD: new(1.0), DailyLimitUSD: new(math.NaN())},
+		{ID: 3, DailyUsedUSD: new(1.0), DailyLimitUSD: new(-1.0)},
 	}
 	got := sub2APISummarySubscriptions(items)
 	if len(got) != 9 {
@@ -314,7 +312,6 @@ func TestSub2APIBalanceRejectsUnsafeEnvelopeWithoutLeakingSecrets(t *testing.T) 
 		{name: "unauthorized", status: http.StatusUnauthorized, body: `{"code":401,"message":"` + secret + `"}`},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			script := &sub2APIScript{t: t, steps: []sub2APIStep{{
@@ -339,9 +336,9 @@ func TestSub2APIBalanceRejectsUnsafeEnvelopeWithoutLeakingSecrets(t *testing.T) 
 
 func TestChannelManagementServiceSub2APIRefreshBalancePersistsSnapshot(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-balance")
-	cfg = seedChannelManagementTestEnvelope(t, server.store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-balance")
+	cfg = seedChannelManagementTestEnvelope(t, store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
 	script := &sub2APIScript{t: t, steps: []sub2APIStep{
 		{
 			method: http.MethodGet, target: "https://sub2.example.com/api/v1/auth/me",
@@ -355,7 +352,7 @@ func TestChannelManagementServiceSub2APIRefreshBalancePersistsSnapshot(t *testin
 				`]}}`,
 		},
 	}}
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		return &http.Client{Transport: script}
 	})
 	fixedNow := time.Date(2026, time.August, 25, 9, 30, 0, 0, time.UTC)
@@ -371,7 +368,7 @@ func TestChannelManagementServiceSub2APIRefreshBalancePersistsSnapshot(t *testin
 	if len(requests) != 2 {
 		t.Fatalf("refresh request count = %d, want 2", len(requests))
 	}
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatalf("GetConfig: %v", err)
 	}
@@ -388,13 +385,13 @@ func TestChannelManagementServiceSub2APIRefreshBalancePersistsSnapshot(t *testin
 
 func TestChannelManagementServiceSub2APILoginPersistsDedicatedTokenPair(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-login")
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-login")
 	script := &sub2APIScript{t: t, steps: []sub2APIStep{{
 		method: http.MethodPost, target: "https://sub2.example.com/api/v1/auth/login", status: http.StatusOK,
 		body: `{"code":0,"message":"","data":{"access_token":"dedicated-access","refresh_token":"dedicated-refresh","expires_in":3600,"user":{"id":42}}}`,
 	}}}
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		return &http.Client{Transport: script}
 	})
 	fixedNow := time.Date(2026, time.August, 25, 9, 30, 0, 0, time.UTC)
@@ -412,7 +409,7 @@ func TestChannelManagementServiceSub2APILoginPersistsDedicatedTokenPair(t *testi
 		!strings.Contains(request.body, `"password":"password with spaces"`) {
 		t.Fatalf("login request = %#v", request)
 	}
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,14 +429,14 @@ func TestChannelManagementServiceSub2APILoginPersistsDedicatedTokenPair(t *testi
 
 func TestChannelManagementServicePreviewSub2APILoginDoesNotPersist(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-preview-login")
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-preview-login")
 	originalCredential := cfg.OAuthCredential
 	script := &sub2APIScript{t: t, steps: []sub2APIStep{{
 		method: http.MethodPost, target: "https://sub2.example.com/api/v1/auth/login", status: http.StatusOK,
 		body: `{"code":0,"message":"","data":{"access_token":"preview-access","refresh_token":"preview-refresh","expires_in":3600,"user":{"id":42}}}`,
 	}}}
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		return &http.Client{Transport: script}
 	})
 	fixedNow := time.Date(2026, time.August, 25, 9, 30, 0, 0, time.UTC)
@@ -454,7 +451,7 @@ func TestChannelManagementServicePreviewSub2APILoginDoesNotPersist(t *testing.T)
 		!session.ExpiresAt.Equal(fixedNow.Add(time.Hour)) {
 		t.Fatalf("PreviewSub2APILogin = (%#v, %v)", session, err)
 	}
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,9 +462,9 @@ func TestChannelManagementServicePreviewSub2APILoginDoesNotPersist(t *testing.T)
 
 func TestChannelManagementServiceSub2APISaveSettingsAcceptsExplicitSession(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-explicit-session")
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-explicit-session")
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		t.Fatal("explicit session must not contact Sub2API")
 		return nil
 	})
@@ -483,7 +480,7 @@ func TestChannelManagementServiceSub2APISaveSettingsAcceptsExplicitSession(t *te
 	if err != nil || view == nil || !view.CredentialConfigured {
 		t.Fatalf("SaveSettings explicit session = (%#v, %v)", view, err)
 	}
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,10 +500,10 @@ func TestChannelManagementServiceSub2APISaveSettingsAcceptsExplicitSession(t *te
 
 func TestChannelManagementServiceSub2APISaveSettingsKeepsSessionWhenUpdatingLogin(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-keep-login")
-	cfg = seedChannelManagementTestEnvelope(t, server.store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-keep-login")
+	cfg = seedChannelManagementTestEnvelope(t, store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		t.Fatal("updating stored login credentials must not contact Sub2API")
 		return nil
 	})
@@ -518,7 +515,7 @@ func TestChannelManagementServiceSub2APISaveSettingsKeepsSessionWhenUpdatingLogi
 	if err != nil || view == nil || !view.CredentialConfigured {
 		t.Fatalf("SaveSettings keep login = (%#v, %v)", view, err)
 	}
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,13 +531,13 @@ func TestChannelManagementServiceSub2APISaveSettingsKeepsSessionWhenUpdatingLogi
 
 func TestChannelManagementServiceSub2APILoginRequiresAndCompletesTOTP(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	first := createChannelManagementTestConfig(t, server.store, "sub2-login-totp-required")
+	store := newCodexAuthTestStore(t)
+	first := createChannelManagementTestConfig(t, store, "sub2-login-totp-required")
 	missingCodeScript := &sub2APIScript{t: t, steps: []sub2APIStep{{
 		method: http.MethodPost, target: "https://sub2.example.com/api/v1/auth/login", status: http.StatusOK,
 		body: `{"code":0,"message":"","data":{"requires_2fa":true,"temp_token":"temp-token"}}`,
 	}}}
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		return &http.Client{Transport: missingCodeScript}
 	})
 	_, err := service.SaveSettings(context.Background(), first, &channelManagementInput{
@@ -552,14 +549,14 @@ func TestChannelManagementServiceSub2APILoginRequiresAndCompletesTOTP(t *testing
 	}
 	missingCodeScript.finishedRequests()
 
-	second := createChannelManagementTestConfig(t, server.store, "sub2-login-totp")
+	second := createChannelManagementTestConfig(t, store, "sub2-login-totp")
 	completeScript := &sub2APIScript{t: t, steps: []sub2APIStep{
 		{method: http.MethodPost, target: "https://sub2.example.com/api/v1/auth/login", status: http.StatusOK,
 			body: `{"code":0,"message":"","data":{"requires_2fa":true,"temp_token":"temp-token"}}`},
 		{method: http.MethodPost, target: "https://sub2.example.com/api/v1/auth/login/2fa", status: http.StatusOK,
 			body: `{"code":0,"message":"","data":{"access_token":"totp-access","refresh_token":"totp-refresh","expires_in":7200,"user":{"id":43}}}`},
 	}}
-	service = newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	service = newChannelManagementService(store, func(*model.Config) *http.Client {
 		return &http.Client{Transport: completeScript}
 	})
 	_, err = service.SaveSettings(context.Background(), second, &channelManagementInput{
@@ -574,7 +571,7 @@ func TestChannelManagementServiceSub2APILoginRequiresAndCompletesTOTP(t *testing
 		!strings.Contains(requests[1].body, `"totp_code":"654321"`) {
 		t.Fatalf("TOTP requests = %#v", requests)
 	}
-	stored, err := server.store.GetConfig(context.Background(), second.ID)
+	stored, err := store.GetConfig(context.Background(), second.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,14 +587,14 @@ func TestChannelManagementServiceSub2APILoginRequiresAndCompletesTOTP(t *testing
 
 func TestChannelManagementServiceSub2APIRefreshesExpiredDedicatedSession(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-refresh")
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-refresh")
 	envelope := sub2APITestEnvelope(model.ChannelManagementProfileSub2API)
 	expired := time.Date(2026, time.August, 25, 9, 29, 0, 0, time.UTC)
 	envelope.Settings.ExpiresAt = &expired
 	envelope.Settings.AccessToken = "expired-access"
 	envelope.Settings.RefreshToken = "old-refresh"
-	cfg = seedChannelManagementTestEnvelope(t, server.store, cfg, envelope)
+	cfg = seedChannelManagementTestEnvelope(t, store, cfg, envelope)
 	script := &sub2APIScript{t: t, steps: []sub2APIStep{
 		{method: http.MethodPost, target: "https://sub2.example.com/api/v1/auth/refresh", status: http.StatusOK,
 			body: `{"code":0,"message":"","data":{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600}}`},
@@ -606,7 +603,7 @@ func TestChannelManagementServiceSub2APIRefreshesExpiredDedicatedSession(t *test
 		{method: http.MethodGet, target: "https://sub2.example.com/api/v1/subscriptions/summary", status: http.StatusOK,
 			body: `{"code":0,"message":"","data":{"active_count":0,"total_used_usd":0,"subscriptions":[]}}`},
 	}}
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		return &http.Client{Transport: script}
 	})
 	fixedNow := time.Date(2026, time.August, 25, 9, 30, 0, 0, time.UTC)
@@ -620,7 +617,7 @@ func TestChannelManagementServiceSub2APIRefreshesExpiredDedicatedSession(t *test
 		requests[1].authorization != "Bearer rotated-access" || requests[2].authorization != "Bearer rotated-access" {
 		t.Fatalf("refresh auth headers = %#v", requests)
 	}
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -682,18 +679,17 @@ func TestChannelManagementServiceSub2APIBalanceDegradationPersistsAuthBalance(t 
 		},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			server := newInMemoryServer(t)
-			cfg := createChannelManagementTestConfig(t, server.store, "sub2-degraded-"+strings.ReplaceAll(tt.name, " ", "-"))
-			cfg = seedChannelManagementTestEnvelope(t, server.store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
+			store := newCodexAuthTestStore(t)
+			cfg := createChannelManagementTestConfig(t, store, "sub2-degraded-"+strings.ReplaceAll(tt.name, " ", "-"))
+			cfg = seedChannelManagementTestEnvelope(t, store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
 			steps := append([]sub2APIStep{{
 				method: http.MethodGet, target: "https://sub2.example.com/api/v1/auth/me",
 				status: http.StatusOK, body: `{"code":0,"message":"","data":{"balance":8.75}}`,
 			}}, tt.tail...)
 			script := &sub2APIScript{t: t, steps: steps}
-			service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+			service := newChannelManagementService(store, func(*model.Config) *http.Client {
 				return &http.Client{Transport: script}
 			})
 			fixedNow := time.Date(2026, time.August, 25, 10, 0, 0, 0, time.UTC)
@@ -705,7 +701,7 @@ func TestChannelManagementServiceSub2APIBalanceDegradationPersistsAuthBalance(t 
 				t.Fatalf("degraded RefreshBalance = (%#v, %v)", view, err)
 			}
 			script.finishedRequests()
-			stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+			stored, err := store.GetConfig(context.Background(), cfg.ID)
 			if err != nil {
 				t.Fatalf("GetConfig: %v", err)
 			}
@@ -724,11 +720,11 @@ func TestChannelManagementServiceSub2APIBalanceDegradationPersistsAuthBalance(t 
 
 func TestSub2APINoCheckinStandardIsUnsupportedWithoutUpstreamRequest(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-no-checkin")
-	cfg = seedChannelManagementTestEnvelope(t, server.store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-no-checkin")
+	cfg = seedChannelManagementTestEnvelope(t, store, cfg, sub2APITestEnvelope(model.ChannelManagementProfileSub2API))
 	script := &sub2APIScript{t: t}
-	service := newChannelManagementService(server.store, func(*model.Config) *http.Client {
+	service := newChannelManagementService(store, func(*model.Config) *http.Client {
 		return &http.Client{Transport: script}
 	})
 	fixedNow := time.Date(2026, time.August, 25, 9, 30, 0, 0, time.UTC)
@@ -745,7 +741,7 @@ func TestSub2APINoCheckinStandardIsUnsupportedWithoutUpstreamRequest(t *testing.
 	if len(requests) != 0 {
 		t.Fatalf("standard Sub2API made upstream requests: %#v", requests)
 	}
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatalf("GetConfig: %v", err)
 	}
@@ -815,7 +811,7 @@ func TestSub2APIProCheckinStateMachine(t *testing.T) {
 				status: http.StatusOK, wrote: true,
 				body: `{"code":0,"message":"","data":{"reward_amount":2.5,"new_balance":11,"checked_in_at":"2026-08-25T09:31:02Z"}}`,
 			}}, balance...),
-			wantStatus: newAPICheckinSuccess, wantStatusCode: http.StatusOK, wantReward: float64Ptr(2.5),
+			wantStatus: newAPICheckinSuccess, wantStatusCode: http.StatusOK, wantReward: new(2.5),
 			wantCheckedAt: successTime, wantBalance: true, wantPosts: 1,
 		},
 		{
@@ -825,7 +821,7 @@ func TestSub2APIProCheckinStateMachine(t *testing.T) {
 				status: http.StatusOK, wrote: true,
 				body: `{"code":0,"message":"","data":{"reward_amount":2.5,"new_balance":11,"checked_in_at":"2026-08-25T09:31:02.123Z"}}`,
 			}}, balance...),
-			wantStatus: newAPICheckinSuccess, wantStatusCode: http.StatusOK, wantReward: float64Ptr(2.5),
+			wantStatus: newAPICheckinSuccess, wantStatusCode: http.StatusOK, wantReward: new(2.5),
 			wantCheckedAt: successFractionTime, wantBalance: true, wantPosts: 1,
 		},
 		{
@@ -936,7 +932,6 @@ func TestSub2APIProCheckinStateMachine(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			script := &sub2APIScript{t: t, steps: tt.steps}
@@ -1010,7 +1005,6 @@ func TestSub2APIProCheckinRejectsIncompleteSuccessData(t *testing.T) {
 		{name: "overflow reward", body: `{"code":0,"message":"","data":{"reward_amount":1e309,"new_balance":11,"checked_in_at":"2026-08-25T09:31:02Z"}}`},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			script := &sub2APIScript{t: t, steps: []sub2APIStep{
@@ -1040,12 +1034,12 @@ func TestSub2APIProCheckinRejectsIncompleteSuccessData(t *testing.T) {
 
 func TestChannelManagementServiceSub2APIProCheckinCASConflictMergesWithoutReplaying(t *testing.T) {
 	t.Parallel()
-	server := newInMemoryServer(t)
-	cfg := createChannelManagementTestConfig(t, server.store, "sub2-pro-checkin-cas")
+	store := newCodexAuthTestStore(t)
+	cfg := createChannelManagementTestConfig(t, store, "sub2-pro-checkin-cas")
 	seed := sub2APITestEnvelope(model.ChannelManagementProfileSub2APIPro)
 	seed.Settings.DailyCheckinEnabled = true
 	seed.Settings.DailyCheckinTime = "09:30"
-	cfg = seedChannelManagementTestEnvelope(t, server.store, cfg, seed)
+	cfg = seedChannelManagementTestEnvelope(t, store, cfg, seed)
 
 	steps := []sub2APIStep{
 		{
@@ -1067,7 +1061,7 @@ func TestChannelManagementServiceSub2APIProCheckinCASConflictMergesWithoutReplay
 		},
 	}
 	script := &sub2APIScript{t: t, steps: steps}
-	conflicts := &newAPIManagementConflictStore{Store: server.store}
+	conflicts := &newAPIManagementConflictStore{Store: store}
 	service := newChannelManagementService(conflicts, func(*model.Config) *http.Client {
 		return &http.Client{Transport: script}
 	})
@@ -1089,7 +1083,7 @@ func TestChannelManagementServiceSub2APIProCheckinCASConflictMergesWithoutReplay
 		t.Fatalf("CAS replayed upstream requests: %#v", requests)
 	}
 
-	stored, err := server.store.GetConfig(context.Background(), cfg.ID)
+	stored, err := store.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatalf("GetConfig: %v", err)
 	}
@@ -1247,8 +1241,4 @@ func equalOptionalFloat64(left, right *float64) bool {
 		return left == nil && right == nil
 	}
 	return *left == *right
-}
-
-func float64Ptr(value float64) *float64 {
-	return &value
 }

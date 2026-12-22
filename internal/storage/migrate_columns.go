@@ -9,8 +9,9 @@ import (
 	"strings"
 )
 
-// sqliteMigratableTables 允许增量迁移的SQLite表名白名单
-// 安全设计：防止SQL注入，新增表时需在此处注册
+/**
+ * @brief 限定允许通过 SQLite PRAGMA 检查并增量迁移的内部表名，阻止动态标识符注入
+ */
 var sqliteMigratableTables = map[string]bool{
 	"logs":                    true,
 	"auth_tokens":             true,
@@ -20,6 +21,7 @@ var sqliteMigratableTables = map[string]bool{
 	"channels":                true,
 	"debug_logs":              true,
 	"schema_migrations":       true,
+	"codex_refresh_journal":   true,
 }
 
 type sqliteColumnDef struct {
@@ -116,6 +118,7 @@ func stripMySQLColumnDecorators(def string) string {
 func mysqlColDefToPostgres(def string) string {
 	def = strings.ReplaceAll(def, "TINYINT", "SMALLINT")
 	def = strings.ReplaceAll(def, "DOUBLE", "DOUBLE PRECISION")
+	def = strings.ReplaceAll(def, "LONGBLOB", "BYTEA")
 	return def
 }
 
@@ -185,10 +188,24 @@ func sqliteExistingColumns(ctx context.Context, db *sql.DB, table string) (map[s
 	return existingCols, nil
 }
 
-// ensureLogsNewColumns 确保logs表有新增字段(2025-12新增,支持MySQL和SQLite)
+/**
+ * @brief 幂等补齐日志表字段，旧日志的展示元数据和计费明细快照保持 NULL
+ * @param ctx 迁移上下文
+ * @param db 迁移目标数据库
+ * @param dialect 目标 SQL 方言
+ * @return 列检查或迁移失败时返回数据库错误，否则返回 nil
+ * @note 修改目标数据库的日志表结构
+ */
 func ensureLogsNewColumns(ctx context.Context, db *sql.DB, dialect Dialect) error {
-	if err := ensureColumn(ctx, db, dialect, "logs", "reasoning_decision", "TEXT NULL", "TEXT NULL"); err != nil {
-		return err
+	for _, column := range []string{"reasoning_decision", "privacy_masked", "usage_estimate", "cost_breakdown"} {
+		if err := ensureColumn(ctx, db, dialect, "logs", column, "TEXT NULL", "TEXT NULL"); err != nil {
+			return err
+		}
+	}
+	for _, column := range []string{"cache_30m_input_tokens", "cache_12h_input_tokens", "privacy_mask_ns"} {
+		if err := ensureColumn(ctx, db, dialect, "logs", column, "BIGINT NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
 	}
 	switch dialect {
 	case DialectMySQL:
@@ -559,6 +576,19 @@ func ensureAuthTokensChannelRestrictionMode(ctx context.Context, db *sql.DB, dia
 		"TEXT NOT NULL DEFAULT 'allow'")
 }
 
+/**
+ * @brief 为旧库补齐模型限制模式，保留现有令牌的白名单语义。
+ * @param ctx 迁移上下文。
+ * @param db 待迁移的数据库。
+ * @param dialect 数据库方言。
+ * @return 检查或添加列失败时返回错误。
+ */
+func ensureAuthTokensModelRestrictionMode(ctx context.Context, db *sql.DB, dialect Dialect) error {
+	return ensureColumn(ctx, db, dialect, "auth_tokens", "model_restriction_mode",
+		"VARCHAR(10) NOT NULL DEFAULT 'allow'",
+		"TEXT NOT NULL DEFAULT 'allow'")
+}
+
 // ensureAuthTokensCostLimit 确保auth_tokens表有费用限额字段（2026-01新增）
 func ensureAuthTokensCostLimit(ctx context.Context, db *sql.DB, dialect Dialect) error {
 	switch dialect {
@@ -725,6 +755,22 @@ func ensureChannelsScheduledCheckModel(ctx context.Context, db *sql.DB, dialect 
 	return ensureColumn(ctx, db, dialect, "channels", "scheduled_check_model",
 		"VARCHAR(191) NOT NULL DEFAULT ''",
 		"TEXT NOT NULL DEFAULT ''")
+}
+
+/**
+ * @brief 为旧渠道补齐默认关闭的连通性检测配置。
+ * @param ctx 迁移上下文。
+ * @param db 待迁移的数据库。
+ * @param dialect 数据库方言。
+ * @return 检查或添加任一列失败时返回错误。
+ */
+func ensureChannelsReachabilitySettings(ctx context.Context, db *sql.DB, dialect Dialect) error {
+	if err := ensureColumn(ctx, db, dialect, "channels", "reachability_enabled",
+		"TINYINT NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return ensureColumn(ctx, db, dialect, "channels", "reachability_interval_minutes",
+		"INT NOT NULL DEFAULT 15", "INTEGER NOT NULL DEFAULT 15")
 }
 
 func ensureChannelsCustomRequestRules(ctx context.Context, db *sql.DB, dialect Dialect) error {
@@ -1122,5 +1168,19 @@ func ensureAuthTokensEffectiveCost(ctx context.Context, db *sql.DB, dialect Dial
 
 func ensureAPIKeysPriority(ctx context.Context, db *sql.DB, dialect Dialect) error {
 	return ensureColumn(ctx, db, dialect, "api_keys", "priority",
+		"INT NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0")
+}
+
+/**
+ * @brief 为渠道或 API Key 表补充分流权重列
+ * @param ctx 迁移上下文
+ * @param db 目标数据库
+ * @param dialect 数据库方言
+ * @param table channels 或 api_keys
+ * @return 补列失败时返回错误
+ * @details 存量行为 0，即自动权重，保持升级前的分流结果。
+ */
+func ensureWeightColumn(ctx context.Context, db *sql.DB, dialect Dialect, table string) error {
+	return ensureColumn(ctx, db, dialect, table, "weight",
 		"INT NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0")
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"testing"
 	"time"
@@ -256,10 +257,11 @@ func TestClassifyHTTPResponse(t *testing.T) {
 	}
 }
 
-// TestClassifyHTTPResponseCloudflareChallenge 覆盖 Cloudflare 质询页的分类。
-// 质询由出口 IP 与 TLS 指纹决定，与具体 Key 无关：漏判会落到默认 Key 级，
-// OAuth 渠道（无独立 Key）下既不写 Key 冷却也不写渠道冷却，故障永不收敛。
-func TestClassifyHTTPResponseCloudflareChallenge(t *testing.T) {
+/**
+ * @brief 验证 Cloudflare 质询和浏览器签名拒绝的不同故障作用域。
+ * @param t 测试上下文。
+ */
+func TestClassifyHTTPResponseCloudflare(t *testing.T) {
 	const justAMoment = `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Verifying you are human</body></html>`
 
 	tests := []struct {
@@ -275,10 +277,10 @@ func TestClassifyHTTPResponseCloudflareChallenge(t *testing.T) {
 			name:                  "cf_mitigated_challenge_header",
 			status:                http.StatusForbidden,
 			headers:               map[string][]string{"cf-mitigated": {"challenge"}},
-			body:                  "<html>...</html>",
+			body:                  "error code: 1010",
 			expected:              ErrorLevelChannel,
 			expectedChannelReason: "cloudflare_challenge",
-			reason:                "cf-mitigated: challenge 是质询页的权威标识",
+			reason:                "显式质询头优先于正文的 1010 标识",
 		},
 		{
 			name:                  "cf_mitigated_case_and_space_insensitive",
@@ -299,57 +301,76 @@ func TestClassifyHTTPResponseCloudflareChallenge(t *testing.T) {
 			reason:                "503 质询同样与出口 IP/TLS 指纹相关，应按渠道级处理",
 		},
 		{
-			name:     "just_a_moment_body_without_header",
+			name:                  "just_a_moment_body_without_header",
+			status:                http.StatusForbidden,
+			body:                  justAMoment,
+			expected:              ErrorLevelChannel,
+			expectedChannelReason: "cloudflare_challenge",
+			reason:                "缺少响应头时应回退到正文关键字",
+		},
+		{
+			name:                  "block_page_still_channel_level",
+			status:                http.StatusForbidden,
+			body:                  `<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1><p>error code: 1010</p></body></html>`,
+			expected:              ErrorLevelChannel,
+			expectedChannelReason: "cloudflare_challenge",
+			reason:                "封锁页共用同一判定函数，行为不应回归",
+		},
+		{
+			name:     "cloudflare_1010_plain_text",
 			status:   http.StatusForbidden,
-			body:     justAMoment,
-			expected: ErrorLevelChannel,
-			reason:   "缺少响应头时应回退到正文关键字",
+			body:     "  Error Code: 1010\r\n",
+			expected: ErrorLevelClient,
+			reason:   "完整 1010 文本只终止当前请求",
 		},
 		{
-			name:     "block_page_still_channel_level",
+			name:     "cloudflare_1010_structured_json",
 			status:   http.StatusForbidden,
-			body:     `<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1></body></html>`,
-			expected: ErrorLevelChannel,
-			reason:   "封锁页共用同一判定函数，行为不应回归",
+			body:     `{"title":"Error 1010: Access denied","status":403,"error_code":1010,"error_name":"browser_signature_banned","cloudflare_error":true,"retryable":false}`,
+			expected: ErrorLevelClient,
+			reason:   "Cloudflare 结构化 JSON 错误同样是边缘拦截",
 		},
 		{
-			name:                  "cloudflare_1010_plain_text",
-			status:                http.StatusForbidden,
-			body:                  "error code: 1010",
-			expected:              ErrorLevelChannel,
-			expectedChannelReason: "cloudflare_challenge",
-			reason:                "1010 浏览器签名封禁由出口指纹决定，换 Key 无意义",
+			name:     "cloudflare_1010_nested_string_code",
+			status:   http.StatusForbidden,
+			body:     `{"errors":[{"cloudflare_error":true,"code":"1010"}]}`,
+			expected: ErrorLevelClient,
+			reason:   "中转包装后的 Cloudflare 错误仍应识别",
 		},
 		{
-			name:                  "cloudflare_1010_structured_json",
-			status:                http.StatusForbidden,
-			body:                  `{"title":"Error 1010: Access denied","status":403,"error_code":1010,"error_name":"browser_signature_banned","cloudflare_error":true,"retryable":false}`,
-			expected:              ErrorLevelChannel,
-			expectedChannelReason: "cloudflare_challenge",
-			reason:                "Cloudflare 结构化 JSON 错误同样是边缘拦截",
-		},
-		{
-			name:                  "cloudflare_1010_nested_string_code",
-			status:                http.StatusForbidden,
-			body:                  `{"errors":[{"cloudflare_error":true,"code":"1010"}]}`,
-			expected:              ErrorLevelChannel,
-			expectedChannelReason: "cloudflare_challenge",
-			reason:                "中转包装后的 Cloudflare 错误仍应识别",
-		},
-		{
-			name:                  "browser_signature_banned_name_only",
-			status:                http.StatusForbidden,
-			body:                  `{"error_name":"browser_signature_banned","detail":"blocked by Cloudflare"}`,
-			expected:              ErrorLevelChannel,
-			expectedChannelReason: "cloudflare_challenge",
-			reason:                "error_name 是 1010 的权威标识",
+			name:     "browser_signature_banned_name_only",
+			status:   http.StatusForbidden,
+			body:     `{"error_name":"browser_signature_banned","detail":"blocked by Cloudflare"}`,
+			expected: ErrorLevelClient,
+			reason:   "error_name 是 1010 的权威标识",
 		},
 		{
 			name:     "unrelated_json_code_1010_keeps_key_level",
 			status:   http.StatusForbidden,
 			body:     `{"error":{"code":1010,"message":"forbidden"}}`,
 			expected: ErrorLevelKey,
-			reason:   "非 Cloudflare 的业务错误码 1010 不应升级为渠道级",
+			reason:   "非 Cloudflare 的业务错误码 1010 按普通 403 处理",
+		},
+		{
+			name:     "plain_text_mentioning_1010_keeps_key_level",
+			status:   http.StatusForbidden,
+			body:     "permission denied: error code: 1010",
+			expected: ErrorLevelKey,
+			reason:   "普通文本中的局部匹配不算浏览器签名封禁",
+		},
+		{
+			name:     "different_plain_text_error_code_keeps_key_level",
+			status:   http.StatusForbidden,
+			body:     "error code: 10100",
+			expected: ErrorLevelKey,
+			reason:   "只有完整的 1010 错误码才生效",
+		},
+		{
+			name:     "cloudflare_1010_on_service_unavailable",
+			status:   http.StatusServiceUnavailable,
+			body:     "error code: 1010",
+			expected: ErrorLevelChannel,
+			reason:   "1010 文本只在 403 时归为请求级",
 		},
 		{
 			name:     "json_message_mentioning_1010_keeps_key_level",
@@ -366,13 +387,6 @@ func TestClassifyHTTPResponseCloudflareChallenge(t *testing.T) {
 			expected: ErrorLevelKey,
 			reason:   "cf-mitigated 非 challenge 值不应升级为渠道级",
 		},
-		{
-			name:     "ordinary_forbidden_keeps_key_level",
-			status:   http.StatusForbidden,
-			body:     `{"error":"forbidden"}`,
-			expected: ErrorLevelKey,
-			reason:   "普通 403 不应受质询判定影响",
-		},
 	}
 
 	for _, tt := range tests {
@@ -383,7 +397,7 @@ func TestClassifyHTTPResponseCloudflareChallenge(t *testing.T) {
 				t.Errorf("%s\n  期望: %v\n  实际: %v\n  原因: %s",
 					tt.name, tt.expected, got, tt.reason)
 			}
-			if tt.expectedChannelReason != "" && classification.ChannelCooldownReason != tt.expectedChannelReason {
+			if classification.ChannelCooldownReason != tt.expectedChannelReason {
 				t.Errorf("ChannelCooldownReason=%q, want %q", classification.ChannelCooldownReason, tt.expectedChannelReason)
 			}
 		})
@@ -391,39 +405,43 @@ func TestClassifyHTTPResponseCloudflareChallenge(t *testing.T) {
 }
 
 func TestClassifyHTTPStatus(t *testing.T) {
-	tests := []struct {
-		statusCode int
-		expected   ErrorLevel
-		reason     string
-	}{
-		{200, ErrorLevelNone, "2xx成功"},
-		{201, ErrorLevelNone, "2xx成功"},
-		{402, ErrorLevelKey, "402 应视为Key级（额度/余额/配额）"},
-		{401, ErrorLevelKey, "Key级错误（默认）"},
-		{403, ErrorLevelKey, "Key级错误"},
-		{429, ErrorLevelKey, "Key级限流"},
-		// 499 HTTP响应应触发渠道级重试
-		{499, ErrorLevelChannel, "499来自HTTP响应时，说明上游API返回，应重试其他渠道"},
-		// nginx 非标准状态码
-		{444, ErrorLevelChannel, "444 nginx No Response - 服务器主动关闭连接，渠道级错误"},
-		{500, ErrorLevelChannel, "渠道级错误"},
-		{502, ErrorLevelChannel, "渠道级错误"},
-		{503, ErrorLevelChannel, "渠道级错误"},
-		{504, ErrorLevelChannel, "渠道级错误"},
-		{520, ErrorLevelChannel, "520 Web Server Returned an Unknown Error - 渠道级错误"},
-		{521, ErrorLevelChannel, "521 Web Server Is Down - 渠道级错误"},
-		{524, ErrorLevelChannel, "524 A Timeout Occurred - 渠道级错误"},
-		// 兜底策略测试
-		{418, ErrorLevelKey, "418 未知4xx - 兜底策略应为Key级冷却"},
-		{451, ErrorLevelKey, "451 未知4xx - 兜底策略应为Key级冷却"},
-		{599, ErrorLevelChannel, "599 未知5xx - 兜底策略应为Channel级冷却"},
-	}
+	t.Parallel()
 
+	tests := []struct {
+		status int
+		want   ErrorLevel
+	}{
+		{200, ErrorLevelNone},
+		{201, ErrorLevelNone},
+		{401, ErrorLevelKey},
+		{402, ErrorLevelKey},
+		{403, ErrorLevelKey},
+		{405, ErrorLevelChannel},
+		{406, ErrorLevelClient},
+		{408, ErrorLevelChannel},
+		{413, ErrorLevelKey},
+		{418, ErrorLevelKey},
+		{429, ErrorLevelKey},
+		{444, ErrorLevelChannel},
+		{451, ErrorLevelKey},
+		{499, ErrorLevelChannel},
+		{500, ErrorLevelChannel},
+		{502, ErrorLevelChannel},
+		{503, ErrorLevelChannel},
+		{504, ErrorLevelChannel},
+		{511, ErrorLevelChannel},
+		{520, ErrorLevelChannel},
+		{521, ErrorLevelChannel},
+		{524, ErrorLevelChannel},
+		{StatusQuotaExceeded, ErrorLevelKey},
+		{StatusSSEError, ErrorLevelKey},
+		{StatusFirstByteTimeout, ErrorLevelChannel},
+		{StatusStreamIncomplete, ErrorLevelChannel},
+	}
 	for _, tt := range tests {
-		t.Run(string(rune(tt.statusCode)), func(t *testing.T) {
-			result := ClassifyHTTPStatus(tt.statusCode)
-			if result != tt.expected {
-				t.Errorf("状态码 %d: 期望 %v, 实际 %v (%s)", tt.statusCode, tt.expected, result, tt.reason)
+		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+			if got := ClassifyHTTPStatus(tt.status); got != tt.want {
+				t.Errorf("ClassifyHTTPStatus(%d) = %v, want %v", tt.status, got, tt.want)
 			}
 		})
 	}
@@ -624,7 +642,15 @@ func TestClassifyError_ConnectionResetAndBrokenPipe(t *testing.T) {
 			expectedStatus: 499,
 			expectedLevel:  ErrorLevelClient,
 			expectedRetry:  false,
-			reason:         "broken pipe 基本是客户端断开，不应重试",
+			reason:         "下游写入断开不应重试",
+		},
+		{
+			name:           "broken_pipe_upstream_closed",
+			err:            &url.Error{Op: "Post", URL: "https://upstream.example", Err: errors.New("write: broken pipe")},
+			expectedStatus: http.StatusBadGateway,
+			expectedLevel:  ErrorLevelChannel,
+			expectedRetry:  true,
+			reason:         "出站传输断开应允许切换渠道",
 		},
 		{
 			name:           "connection_reset_by_peer_upstream",
@@ -1299,6 +1325,10 @@ func TestClassifyHTTPResponse413(t *testing.T) {
 	}
 }
 
+/**
+ * @brief Verifies recognized context overflows are returned to the caller without model cooldown.
+ * @param t Test context.
+ */
 func TestClassifyHTTPResponseContextLengthExceededIsClientError(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1320,6 +1350,18 @@ func TestClassifyHTTPResponseContextLengthExceededIsClientError(t *testing.T) {
 			name: "anthropic_prompt_too_long",
 			body: []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 215000 tokens > 200000 maximum"}}`),
 		},
+		{
+			name: "google_input_token_count",
+			body: []byte(`{"error":{"code":400,"message":"The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377.","status":"INVALID_ARGUMENT"}}`),
+		},
+		{
+			name: "google_input_token_count_with_parentheses",
+			body: []byte(`{"error":{"code":400,"message":"The input token count (1050377) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}`),
+		},
+		{
+			name: "xai_flat_string_error",
+			body: []byte(`{"code":"invalid-argument","error":"Failed to start sampling: [input_too_large] The prompt is too long for this model’s context window (612345 tokens > 500000 tokens)"}`),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1332,6 +1374,10 @@ func TestClassifyHTTPResponseContextLengthExceededIsClientError(t *testing.T) {
 	}
 }
 
+/**
+ * @brief Keeps unrelated failures that mention context or token counts on their existing cooldown paths.
+ * @param t Test context.
+ */
 func TestClassifyHTTPResponseContextLengthMessageDoesNotHideServerError(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1345,6 +1391,18 @@ func TestClassifyHTTPResponseContextLengthMessageDoesNotHideServerError(t *testi
 			name: "top_level_explicit_non_context_code",
 			body: []byte(`{"type":"error","code":"billing_config_error","message":"Documentation mentions too many tokens, but billing configuration failed."}`),
 		},
+		{
+			name: "flat_string_error_unrelated",
+			body: []byte(`{"code":"invalid-argument","error":"Failed to start sampling: model is unavailable"}`),
+		},
+		{
+			name: "google_output_token_count",
+			body: []byte(`{"error":{"code":400,"message":"Requested output token count exceeds the maximum; input token count: 100.","status":"INVALID_ARGUMENT"}}`),
+		},
+		{
+			name: "google_rate_limit",
+			body: []byte(`{"error":{"code":429,"message":"The input token count exceeds the maximum rate.","status":"RESOURCE_EXHAUSTED"}}`),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1352,6 +1410,75 @@ func TestClassifyHTTPResponseContextLengthMessageDoesNotHideServerError(t *testi
 			classification := ClassifyHTTPResponseWithMeta(http.StatusBadRequest, nil, tt.body)
 			if classification.Level == ErrorLevelClient || !classification.ModelScoped {
 				t.Fatalf("classification=%+v, want existing model-scoped handling", classification)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证内容策略拦截与托管生图参数错误在 SSE 与 HTTP 400 下都直接返回客户端。
+ * @param t 测试上下文。
+ */
+func TestClassifyHTTPResponseRequestContentRejectionIsClientError(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"bio_policy_error_event", `{"type":"error","error":{"code":"bio_policy","type":"invalid_request","message":"This content was flagged for possible biological risk."},"sequence_number":3}`},
+		{"bio_policy_response_failed", `{"type":"response.failed","response":{"status":"failed","error":{"code":"bio_policy","message":"blocked"}}}`},
+		{"cyber_policy_http", `{"error":{"code":"cyber_policy","type":"invalid_request_error","message":"blocked"}}`},
+		{"typeless_body_error", `{"body":{"error":{"code":"misalignment_policy_violation"}},"sequence_number":7}`},
+		{"typeless_top_level", `{"code":"content_policy_violation","message":"blocked","sequence_number":7}`},
+		{"image_content_policy", `{"type":"error","error":{"code":"image_content_policy_violation","message":"blocked"}}`},
+		{"message_prefix_only", `{"error":{"message":"This content was flagged for possible biological risk. Learn more."}}`},
+		{"string_error_prefix", `{"type":"error","error":"  this request has been flagged for possible cybersecurity risk."}`},
+		{"invalid_prompt_prefix", `{"error":{"code":"invalid_prompt","type":"invalid_request_error","message":"Invalid prompt: we've limited access to this content for safety reasons."}}`},
+		{"anthropic_output_filter", `{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}`},
+		{"claude_refusal", `{"error":{"type":"invalid_request_error","message":"  Claude Refusal  "}}`},
+		{"claude_refusal_category", `{"error":{"type":"invalid_request_error","message":"claude refusal (cyber): blocked"}}`},
+		{"claude_refusal_explanation", `{"error":{"type":"invalid_request_error","message":"claude refusal: blocked"}}`},
+		{"image_generation_response_failed", `{"type":"response.failed","response":{"status":"failed","error":{"type":"image_generation_user_error","code":"invalid_value","param":"complexity","message":"Complexity 'medium' is not supported for this image model."}}}`},
+		{"image_generation_error_event", `{"type":"error","error":{"type":"image_generation_user_error","param":"complexity","message":"Complexity 'medium' is not supported for this image model."},"sequence_number":9}`},
+	}
+	for _, tt := range tests {
+		for _, status := range []int{StatusSSEError, http.StatusBadRequest} {
+			t.Run(fmt.Sprintf("%s/%d", tt.name, status), func(t *testing.T) {
+				classification := ClassifyHTTPResponseWithMeta(status, nil, []byte(tt.body))
+				if classification.Level != ErrorLevelClient || classification.ModelScoped {
+					t.Fatalf("classification=%+v, want client-level without model scope", classification)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 验证只是提到拦截文案或带其他错误码的失败保持原有冷却分类。
+ * @param t 测试上下文。
+ */
+func TestClassifyHTTPResponseRequestContentRejectionKeepsOtherFailures(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"server_error_with_prefix", StatusSSEError, `{"type":"error","error":{"type":"server_error","message":"This content was flagged for possible biological risk."}}`},
+		{"message_contains_phrase", http.StatusBadRequest, `{"error":{"message":"upstream failed: This content was flagged for possible biological risk."}}`},
+		{"generic_invalid_request", http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"Unsupported parameter: foo"}}`},
+		{"anthropic_url_echo", http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"Invalid URL: https://www.anthropic.com/legal/aup"}}`},
+		{"claude_refusal_echo", http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"Invalid value: claude refusal (cyber)"}}`},
+		{"claude_refusal_wrong_type", http.StatusBadRequest, `{"error":{"type":"invalid_request","message":"claude refusal"}}`},
+		{"claude_refusal_with_code", http.StatusBadRequest, `{"error":{"type":"invalid_request_error","code":"invalid_value","message":"claude refusal: blocked"}}`},
+		{"claude_refusal_outer_code", http.StatusBadRequest, `{"code":"model_not_found","error":{"type":"invalid_request_error","message":"claude refusal (cyber)"}}`},
+		{"anthropic_filter_suffix", http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy is not a valid value"}}`},
+		{"generic_invalid_request_sse", StatusSSEError, `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported parameter: foo"}}`},
+		{"policy_code_on_server_status", http.StatusInternalServerError, `{"error":{"code":"bio_policy"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			classification := ClassifyHTTPResponseWithMeta(tt.status, nil, []byte(tt.body))
+			if classification.Level == ErrorLevelClient {
+				t.Fatalf("classification=%+v, want cooldown path", classification)
 			}
 		})
 	}
@@ -1572,55 +1699,6 @@ func TestClassify404Error(t *testing.T) {
 	}
 }
 
-func TestGetStatusCodeMeta(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		status      int
-		wantLevel   ErrorLevel
-		description string
-	}{
-		// Key级错误
-		{401, ErrorLevelKey, "401 -> Key级"},
-		{402, ErrorLevelKey, "402 -> Key级"},
-		{403, ErrorLevelKey, "403 -> Key级"},
-		{429, ErrorLevelKey, "429 -> Key级"},
-
-		// 渠道级错误
-		{499, ErrorLevelChannel, "499 -> 渠道级"},
-		{500, ErrorLevelChannel, "500 -> 渠道级"},
-		{502, ErrorLevelChannel, "502 -> 渠道级"},
-		{503, ErrorLevelChannel, "503 -> 渠道级"},
-		{504, ErrorLevelChannel, "504 -> 渠道级"},
-		{408, ErrorLevelClient, "408 -> 客户端级 (RFC7231: 客户端发送请求慢)"},
-		{405, ErrorLevelChannel, "405 -> 渠道级 (上游endpoint/方法不支持)"},
-
-		// 自定义状态码
-		{StatusQuotaExceeded, ErrorLevelKey, "596 -> Key级"},
-		{StatusSSEError, ErrorLevelKey, "597 -> Key级"},
-		{StatusFirstByteTimeout, ErrorLevelChannel, "598 -> 渠道级"},
-		{StatusStreamIncomplete, ErrorLevelChannel, "599 -> 渠道级"},
-
-		// 客户端错误
-		{406, ErrorLevelClient, "406 -> 客户端级"},
-		{413, ErrorLevelKey, "413 -> Key级(模型作用域由 ClassifyHTTPResponseWithMeta 收窄)"},
-
-		// 默认行为
-		{599, ErrorLevelChannel, "599 -> 渠道级(自定义)"},
-		{418, ErrorLevelKey, "418 -> Key级(兜底策略:未知4xx)"},
-		{511, ErrorLevelChannel, "511 -> 渠道级(默认5xx)"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.description, func(t *testing.T) {
-			meta := GetStatusCodeMeta(tt.status)
-			if meta.Level != tt.wantLevel {
-				t.Errorf("Level: got %v, want %v", meta.Level, tt.wantLevel)
-			}
-		})
-	}
-}
-
 func TestIsModelScopedHTTPStatus(t *testing.T) {
 	t.Parallel()
 
@@ -1628,6 +1706,7 @@ func TestIsModelScopedHTTPStatus(t *testing.T) {
 		status int
 		want   bool
 	}{
+		{http.StatusRequestTimeout, true},
 		{500, true},
 		{520, true},
 		{524, true},
@@ -1745,7 +1824,31 @@ func TestClassifyHTTPResponseWithMeta_UsageLimitReached(t *testing.T) {
 	})
 }
 
-// 上游 WebSocket 连接槽耗尽是瞬时资源竞争：必须切渠道，但不能让健康的 Key
+/**
+ * @brief response.failed 把错误放在 response.error 时，冷却范围与重置时间同顶层 error 一致
+ * @param t 测试上下文
+ */
+func TestClassifyHTTPResponseWithMeta_ResponseFailedCarriesReset(t *testing.T) {
+	t.Parallel()
+
+	quota := ClassifyHTTPResponseWithMeta(StatusSSEError, nil, []byte(`{"type":"response.failed","response":{"status":"failed","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":7260}}}`))
+	if quota.Level != ErrorLevelKey || !quota.HasKeyCooldownUntil || quota.KeyCooldownReason != UsageLimitReachedReason {
+		t.Fatalf("quota classification=%+v, want key cooldown", quota)
+	}
+	if duration := time.Until(quota.KeyCooldownUntil); duration < 7250*time.Second || duration > 7270*time.Second {
+		t.Fatalf("quota cooldown=%v, want about 7260s", duration)
+	}
+
+	cooling := ClassifyHTTPResponseWithMeta(StatusSSEError, nil, []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"model_cooldown","message":"model is cooling down","model":"gpt-5.5","reset_seconds":600}}}`))
+	if !cooling.ModelScoped || cooling.Model != "gpt-5.5" || !cooling.HasModelCooldownUntil {
+		t.Fatalf("model cooldown classification=%+v, want gpt-5.5 model cooldown", cooling)
+	}
+	if duration := time.Until(cooling.ModelCooldownUntil); duration < 590*time.Second || duration > 610*time.Second {
+		t.Fatalf("model cooldown=%v, want about 600s", duration)
+	}
+}
+
+// 上游 WebSocket 连接寿命到期不是凭证或模型故障：必须切渠道，但不能让健康的 Key
 // 或整个模型背上指数退避冷却。
 func TestClassifyWebsocketConnectionLimitIsShortChannelCooldown(t *testing.T) {
 	now := time.Date(2026, 7, 25, 6, 30, 0, 0, time.UTC)
@@ -1799,16 +1902,16 @@ func TestClassifyWebsocketConnectionLimitIsShortChannelCooldown(t *testing.T) {
 				t.Errorf("ChannelCooldownReason=%q, want websocket_connection_limit", got.ChannelCooldownReason)
 			}
 			if got.ModelScoped {
-				t.Error("connection slot exhaustion must not cool down the model")
+				t.Error("connection lifetime limit must not cool down the model")
 			}
 			if got.HasKeyCooldownUntil {
-				t.Error("connection slot exhaustion must not cool down the key")
+				t.Error("connection lifetime limit must not cool down the key")
 			}
 		})
 	}
 }
 
-// 回归保护：普通限流仍然只冷却当前模型，不被连接槽分支吞掉。
+// 回归保护：普通限流仍然只冷却当前模型，不被连接寿命分支吞掉。
 func TestClassifyOrdinaryRateLimitStillModelScoped(t *testing.T) {
 	now := time.Date(2026, 7, 25, 6, 30, 0, 0, time.UTC)
 	body := []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
@@ -1823,6 +1926,70 @@ func TestClassifyOrdinaryRateLimitStillModelScoped(t *testing.T) {
 	}
 	if got.PreventKeyFallback {
 		t.Error("ordinary 429 should preserve independent-key fallback")
+	}
+}
+
+/**
+ * @brief 验证独立 API Key 的有效 429 优先采用不超过最长窗口的明确恢复时间，否则冷却一分钟。
+ * @param t 当前测试上下文。
+ */
+func TestAPIKeyRateLimitUntil(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	windowReset := now.Add(2 * time.Hour)
+	for _, tt := range []struct {
+		name    string
+		headers map[string][]string
+		body    string
+		want    time.Time
+	}{
+		{name: "ordinary 429", want: now.Add(time.Minute)},
+		{name: "unknown reset for daily quota", body: `{"error":{"code":"daily_limit_exceeded"}}`, want: now.Add(time.Minute)},
+		{name: "unknown reset for API key quota", body: `{"error":{"code":"api_key_quota_exhausted"}}`, want: now.Add(time.Minute)},
+		{name: "unknown reset for free tier", body: `{"error":{"code":"free_tier_budget_exceeded"}}`, want: now.Add(time.Minute)},
+		{name: "unknown reset for usage limit", body: `{"error":{"type":"usage_limit_reached"}}`, want: now.Add(time.Minute)},
+		{name: "unknown reset for xAI", body: `{"code":"subscription:free-usage-exhausted"}`, want: now.Add(time.Minute)},
+		{name: "seconds header", headers: map[string][]string{"retry-after": {"13"}}, want: now.Add(13 * time.Second)},
+		{name: "immediate header", headers: map[string][]string{"Retry-After": {"0"}}, want: now},
+		{name: "date header", headers: map[string][]string{"Retry-After": {windowReset.Format(http.TimeFormat)}}, want: windowReset},
+		{name: "oversized seconds header", headers: map[string][]string{"Retry-After": {"99999999"}}, want: now.Add(time.Minute)},
+		{name: "millisecond structured reset", body: `{"error":{"type":"usage_limit_reached","resets_at":` + strconv.FormatInt(windowReset.UnixMilli(), 10) + `}}`, want: now.Add(time.Minute)},
+		{name: "expired date header", headers: map[string][]string{"Retry-After": {now.Add(-time.Second).Format(http.TimeFormat)}}, want: now.Add(time.Minute)},
+		{name: "structured reset without error code", body: `{"error":{"reset_seconds":120}}`, want: now.Add(2 * time.Minute)},
+		{name: "structured reset with quota code", body: `{"error":{"code":"daily_limit_exceeded","resets_in_seconds":120}}`, want: now.Add(2 * time.Minute)},
+		{name: "Responses event reset", body: `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","resets_in_seconds":17}}}`, want: now.Add(17 * time.Second)},
+		{name: "overflowing structured reset", body: `{"error":{"reset_seconds":18446744075}}`, want: now.Add(time.Minute)},
+		{name: "retry info", body: `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"37s"}]}}`, want: now.Add(37 * time.Second)},
+		{name: "retry in text", body: `{"error":{"message":"Please retry in 2.5s."}}`, want: now.Add(2500 * time.Millisecond)},
+		{name: "retry in plain text", body: `Please retry in 2m0s.`, want: now.Add(2 * time.Minute)},
+		{name: "unrelated JSON text", body: `{"debug":{"message":"Please retry in 2m0s."}}`, want: now.Add(time.Minute)},
+		{name: "retry after text", body: `{"error":{"message":"Please retry after 42 seconds."}}`, want: now.Add(42 * time.Second)},
+		{name: "provider reset text", body: `{"error":{"type":"1308","message":"您的限额将在 ` + windowReset.In(time.Local).Format("2006-01-02 15:04:05") + ` 重置。"}}`, want: windowReset},
+		{
+			name: "Anthropic rejected window",
+			headers: map[string][]string{
+				"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"},
+				"Anthropic-Ratelimit-Unified-5h-Reset":  {strconv.FormatInt(windowReset.Unix(), 10)},
+				"Retry-After":                           {"30"},
+			},
+			want: windowReset,
+		},
+		{
+			name: "Anthropic per-minute limit",
+			headers: map[string][]string{
+				"Anthropic-Ratelimit-Unified-Reset": {strconv.FormatInt(windowReset.Unix(), 10)},
+				"Retry-After":                       {"30"},
+			},
+			body: `{"error":{"type":"rate_limit_error","message":"This request would exceed the requests per minute rate limit. Please try again later."}}`,
+			want: now.Add(30 * time.Second),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := APIKeyRateLimitUntil(tt.headers, []byte(tt.body), now)
+			if !got.Equal(tt.want) {
+				t.Fatalf("APIKeyRateLimitUntil=%s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -1972,6 +2139,54 @@ func TestClassifyAnthropicOverageOnlyRejectionStaysModelScoped(t *testing.T) {
 	}
 }
 
+func TestClassifyAnthropicFableRejectionWithOmitted5hHeaders(t *testing.T) {
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	reset := strconv.FormatInt(now.Add(6*24*time.Hour).Unix(), 10)
+	for _, tc := range []struct {
+		name           string
+		setUtilization bool
+		utilization    string
+		wantCredential bool
+	}{
+		{name: "omitted"},
+		{name: "zero", setUtilization: true, utilization: "0.00"},
+		{name: "healthy", setUtilization: true, utilization: "0.50"},
+		{name: "empty", setUtilization: true, wantCredential: true},
+		{name: "whitespace", setUtilization: true, utilization: " \t ", wantCredential: true},
+		{name: "invalid", setUtilization: true, utilization: "invalid", wantCredential: true},
+		{name: "NaN", setUtilization: true, utilization: "NaN", wantCredential: true},
+		{name: "positive infinity", setUtilization: true, utilization: "+Inf", wantCredential: true},
+		{name: "negative infinity", setUtilization: true, utilization: "-Inf", wantCredential: true},
+		{name: "negative", setUtilization: true, utilization: "-0.1", wantCredential: true},
+		{name: "exhausted", setUtilization: true, utilization: "1.0", wantCredential: true},
+		{name: "exceeded", setUtilization: true, utilization: "1.05", wantCredential: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := map[string][]string{
+				"Retry-After":                                         {"518400"},
+				"Anthropic-Ratelimit-Unified-Status":                  {"rejected"},
+				"Anthropic-Ratelimit-Unified-Representative-Claim":    {"seven_day_overage_included"},
+				"Anthropic-Ratelimit-Unified-7d-Status":               {"allowed"},
+				"Anthropic-Ratelimit-Unified-7d-Utilization":          {"0.62"},
+				"Anthropic-Ratelimit-Unified-7d-Reset":                {reset},
+				"Anthropic-Ratelimit-Unified-7d_oi-Status":            {"rejected"},
+				"Anthropic-Ratelimit-Unified-7d_oi-Utilization":       {"1.0"},
+				"Anthropic-Ratelimit-Unified-7d_oi-Reset":             {reset},
+				"Anthropic-Ratelimit-Unified-Overage-Status":          {"rejected"},
+				"Anthropic-Ratelimit-Unified-Overage-Disabled-Reason": {"out_of_credits"},
+				"Anthropic-Ratelimit-Unified-Reset":                   {reset},
+			}
+			if tc.setUtilization {
+				headers["aNtHrOpIc-RaTeLiMiT-uNiFiEd-5h-UtIlIzAtIoN"] = []string{tc.utilization}
+			}
+			got := classifyHTTPResponseWithMetaAt(http.StatusTooManyRequests, headers, nil, now)
+			if got.CredentialScoped != tc.wantCredential || got.ModelScoped == tc.wantCredential {
+				t.Fatalf("classification=%+v, want credential scoped=%v", got, tc.wantCredential)
+			}
+		})
+	}
+}
+
 func TestClassifyAnthropicRateLimitIgnoresBillingBoundaryResets(t *testing.T) {
 	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
 	unix := func(d time.Duration) string { return strconv.FormatInt(now.Add(d).Unix(), 10) }
@@ -2078,14 +2293,18 @@ func TestClassifyAnthropicRateLimitIgnoresBillingBoundaryResets(t *testing.T) {
 	}
 }
 
-func TestClassifyAnthropicFastModeCreditsIsRequestLevel(t *testing.T) {
+/**
+ * @brief Fast 模式缺少积分时，仅当前渠道无法满足该请求。
+ * @param t 测试上下文。
+ */
+func TestClassifyAnthropicFastModeCreditsIsCapabilityError(t *testing.T) {
 	body := []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for fast mode."}}`)
 	headers := map[string][]string{"anthropic-ratelimit-unified-reset": {strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)}}
 
 	got := ClassifyHTTPResponseWithMeta(http.StatusTooManyRequests, headers, body)
 
-	if got.Level != ErrorLevelClient || got.ModelScoped || got.HasModelCooldownUntil {
-		t.Fatalf("classification=%+v, want request-level client error without cooldown", got)
+	if got.Level != ErrorLevelCapability || got.ModelScoped || got.HasModelCooldownUntil {
+		t.Fatalf("classification=%+v, want capability error without cooldown", got)
 	}
 }
 

@@ -3,6 +3,7 @@ package cooldown
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,6 +11,55 @@ import (
 
 	"ccLoad/internal/model"
 )
+
+/**
+ * @brief 成功响应只启用显式匹配当前 2xx 及正文的规则，并保留规则顺序与优先级
+ * @param t 测试上下文
+ */
+func TestSuccessResponseDetectionRules(t *testing.T) {
+	rules := &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{
+		{Enabled: true, Name: "implicit status", Priority: 0, MessagePattern: "quota"},
+		{Enabled: true, Name: "status only", Priority: 1, StatusCodes: []int{200}},
+		{Enabled: false, Name: "disabled", Priority: 2, StatusCodes: []int{200}, MessagePattern: "quota"},
+		{Enabled: true, Name: "other status", Priority: 3, StatusCodes: []int{201, 500}, MessagePattern: "quota"},
+		{Enabled: true, Name: "first eligible", Priority: 7, StatusCodes: []int{500, 200}, MessagePattern: "quota"},
+		{Enabled: true, Name: "second eligible", Priority: 5, StatusCodes: []int{200, 299}, MessagePattern: "balance"},
+	}}
+	tests := []struct {
+		name       string
+		rules      *model.CooldownDetectionRules
+		statusCode int
+		want       []model.CooldownDetectionRule
+	}{
+		{name: "nil rules", statusCode: 200},
+		{name: "empty rules", rules: &model.CooldownDetectionRules{}, statusCode: 200},
+		{name: "before success range", rules: rules, statusCode: 199},
+		{name: "after success range", rules: rules, statusCode: 300},
+		{name: "error status", rules: rules, statusCode: 500},
+		{name: "no eligible rule", rules: rules, statusCode: 204},
+		{name: "success rules retain order", rules: rules, statusCode: 200, want: []model.CooldownDetectionRule{rules.Rules[4], rules.Rules[5]}},
+		{name: "different success status", rules: rules, statusCode: 201, want: []model.CooldownDetectionRule{rules.Rules[3]}},
+		{name: "last success status", rules: rules, statusCode: 299, want: []model.CooldownDetectionRule{rules.Rules[5]}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := SuccessResponseDetectionRules(tt.rules, tt.statusCode)
+			if tt.want == nil {
+				if got != nil {
+					t.Fatalf("SuccessResponseDetectionRules() = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil || !reflect.DeepEqual(got.Rules, tt.want) {
+				t.Fatalf("SuccessResponseDetectionRules() = %+v, want %+v", got, tt.want)
+			}
+			got.Rules[0].Priority = 99
+			if rules.Rules[3].Priority != 3 || rules.Rules[4].Priority != 7 || rules.Rules[5].Priority != 5 {
+				t.Fatal("returned rule slice must be independent of the configured slice")
+			}
+		})
+	}
+}
 
 func TestNormalizeCooldownDetectionRules_SortsAndRenumbersPriority(t *testing.T) {
 	rules := &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{
@@ -83,6 +133,41 @@ func TestEvaluateCooldownDetectionRules_FirstMatchWins(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 普通 HTTP 错误按纯文本正文或结构化错误文案匹配冷却规则。
+ * @param t 测试上下文。
+ */
+func TestEvaluateCooldownDetectionRules_PlainTextError(t *testing.T) {
+	const message = "您当前时间周期Token数已用完，请换个时间使用"
+	rules := &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+		Enabled: true, Name: "Token limit", MessagePattern: "Token",
+		Scope: model.CooldownScopeChannel, Mode: model.CooldownModeFixed, CooldownSeconds: 60,
+	}}}
+	now := time.Date(2026, time.July, 23, 9, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name        string ///< 上游响应场景。
+		status      int    ///< 原始 HTTP 状态码。
+		body        string ///< 原始响应正文。
+		wantMessage string ///< 参与规则匹配的文案。
+	}{
+		{"plain text error", 429, message, message},
+		{"structured error", 429, `{"error":{"message":"` + message + `"}}`, message},
+		{"unrelated JSON field", 429, `{"details":"` + message + `"}`, ""},
+		{"JSON string", 429, `"` + message + `"`, ""},
+		{"unrecognized success body", 200, `{"message":"` + message, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := EvaluateCooldownDetectionRules(rules, DetectionInput{StatusCode: tt.status, ErrorBody: []byte(tt.body)}, now)
+			if got.Message != tt.wantMessage || got.Actionable != (tt.wantMessage != "") {
+				t.Fatalf("message=%q, actionable=%t, want message=%q", got.Message, got.Actionable, tt.wantMessage)
+			}
+			if got.Actionable && !got.CooldownUntil.Equal(now.Add(time.Minute)) {
+				t.Fatalf("cooldown until=%v, want %v", got.CooldownUntil, now.Add(time.Minute))
+			}
+		})
+	}
+}
+
 func TestEvaluateCooldownDetectionRules_ParsesConfiguredResetTimeFormats(t *testing.T) {
 	now := time.Date(2026, time.July, 23, 9, 0, 0, 0, time.UTC)
 	want := now.Add(90 * time.Second)
@@ -143,7 +228,7 @@ func TestEvaluateCooldownDetectionRules_ParsesConfiguredResetTimeFormats(t *test
 
 			evaluation := EvaluateCooldownDetectionRules(rules, DetectionInput{
 				StatusCode: 429,
-				ErrorBody:  []byte(fmt.Sprintf(`{"error":{"message":"reset %s"}}`, tt.capture)),
+				ErrorBody:  fmt.Appendf(nil, `{"error":{"message":"reset %s"}}`, tt.capture),
 			}, now)
 			if !evaluation.Actionable {
 				t.Fatalf("evaluation = %+v, want actionable", evaluation)
@@ -259,7 +344,7 @@ func TestHandleError_ConfiguredCooldownDetectionOverridesBuiltin(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 	cfg := createTestChannel(t, store, "configured-detection")
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 
 	before := time.Now()
 	action := manager.HandleError(ctx, ErrorInput{
@@ -285,17 +370,84 @@ func TestHandleError_ConfiguredCooldownDetectionOverridesBuiltin(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 已匹配的成功响应规则保持 Key 范围及截止时间，并遵守调用方确认的模型范围
+ * @param t 测试上下文
+ */
+func TestHandleError_ReusesConfiguredDetection(t *testing.T) {
+	store, cleanup := setupTestStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	cfg := createTestChannel(t, store, "configured-success-detection")
+	if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+		{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "test-key-0", KeyStrategy: model.KeyStrategySequential},
+		{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "test-key-1", KeyStrategy: model.KeyStrategySequential},
+	}); err != nil {
+		t.Fatalf("CreateAPIKeysBatch() error = %v", err)
+	}
+	rules := &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{
+		{
+			Enabled: true, Name: "existing error rule", Priority: 0, MessagePattern: "quota",
+			Scope: model.CooldownScopeChannel, Mode: model.CooldownModeFixed, CooldownSeconds: 3600,
+		},
+		{
+			Enabled: true, Name: "success response rule", Priority: 1, StatusCodes: []int{200}, MessagePattern: "quota",
+			Scope: model.CooldownScopeKey, Mode: model.CooldownModeFixed, CooldownSeconds: 120,
+		},
+	}}
+	body := []byte(`{"error":{"message":"quota exhausted"}}`)
+	evaluation := EvaluateCooldownDetectionRules(SuccessResponseDetectionRules(rules, 200), DetectionInput{
+		StatusCode: 200,
+		ErrorBody:  body,
+	}, time.Now().Add(-10*time.Second).Truncate(time.Second))
+	if !evaluation.Actionable || evaluation.Scope != model.CooldownScopeKey {
+		t.Fatalf("success response evaluation = %+v, want actionable key rule", evaluation)
+	}
+	in := ErrorInput{
+		ChannelID: cfg.ID, KeyIndex: 0, Model: "test-model", StatusCode: 502, UpstreamStatusCode: 200,
+		ErrorBody: body, CooldownDetectionRules: rules, ConfiguredDetection: &evaluation,
+	}
+	manager := NewManager(store)
+	if got := manager.DecideAction(in); got != ActionRetryKey {
+		t.Fatalf("DecideAction() = %v, want ActionRetryKey", got)
+	}
+	if got := manager.HandleError(ctx, in); got != ActionRetryKey {
+		t.Fatalf("HandleError() = %v, want ActionRetryKey", got)
+	}
+	key, err := store.GetAPIKey(ctx, cfg.ID, 0)
+	if err != nil {
+		t.Fatalf("GetAPIKey() error = %v", err)
+	}
+	if key.CooldownUntil != evaluation.CooldownUntil.Unix() {
+		t.Fatalf("key cooldown = %v, want original deadline %v", time.Unix(key.CooldownUntil, 0), evaluation.CooldownUntil)
+	}
+	updated, err := store.GetConfig(ctx, cfg.ID)
+	if err != nil {
+		t.Fatalf("GetConfig() error = %v", err)
+	}
+	if updated.CooldownUntil != 0 {
+		t.Fatalf("channel cooldown = %v, want no channel cooldown", updated.CooldownUntil)
+	}
+	in.ModelScoped = true
+	if got := manager.DecideAction(in); got != ActionRetryModel {
+		t.Fatalf("model-scoped DecideAction() = %v, want ActionRetryModel", got)
+	}
+}
+
+/**
+ * @brief 独立 Key 的 429 仍优先按自定义规则指定的范围和时长冷却。
+ * @param t 测试上下文。
+ */
 func TestHandleError_ConfiguredCooldownDetectionStoresSelectedScope(t *testing.T) {
 	tests := []struct {
 		name       string
 		scope      string
-		keyIndex   int
 		model      string
 		wantAction Action
 	}{
-		{name: "key", scope: model.CooldownScopeKey, keyIndex: 0, wantAction: ActionRetryKey},
-		{name: "model", scope: model.CooldownScopeModel, keyIndex: NoKeyIndex, model: "test-model", wantAction: ActionRetryModel},
-		{name: "channel", scope: model.CooldownScopeChannel, keyIndex: NoKeyIndex, wantAction: ActionRetryChannel},
+		{name: "key", scope: model.CooldownScopeKey, wantAction: ActionRetryKey},
+		{name: "model", scope: model.CooldownScopeModel, model: "test-model", wantAction: ActionRetryModel},
+		{name: "channel", scope: model.CooldownScopeChannel, wantAction: ActionRetryChannel},
 	}
 
 	for _, tt := range tests {
@@ -304,13 +456,11 @@ func TestHandleError_ConfiguredCooldownDetectionStoresSelectedScope(t *testing.T
 			defer cleanup()
 			ctx := context.Background()
 			cfg := createTestChannel(t, store, "configured-scope-"+tt.name)
-			if tt.scope == model.CooldownScopeKey {
-				if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
-					{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "key-0", KeyStrategy: model.KeyStrategySequential},
-					{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "key-1", KeyStrategy: model.KeyStrategySequential},
-				}); err != nil {
-					t.Fatalf("CreateAPIKeysBatch() error = %v", err)
-				}
+			if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+				{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "key-0", KeyStrategy: model.KeyStrategySequential},
+				{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "key-1", KeyStrategy: model.KeyStrategySequential},
+			}); err != nil {
+				t.Fatalf("CreateAPIKeysBatch() error = %v", err)
 			}
 			if tt.scope == model.CooldownScopeModel {
 				cfg.ModelEntries = append(cfg.ModelEntries, model.ModelEntry{Model: "other-model"})
@@ -320,18 +470,23 @@ func TestHandleError_ConfiguredCooldownDetectionStoresSelectedScope(t *testing.T
 			}
 
 			before := time.Now()
-			action := NewManager(store, nil).HandleError(ctx, ErrorInput{
+			action := NewManager(store).HandleError(ctx, ErrorInput{
 				ChannelID:  cfg.ID,
-				KeyIndex:   tt.keyIndex,
+				KeyIndex:   0,
 				Model:      tt.model,
-				StatusCode: 406,
+				StatusCode: 429,
 				CooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
-					Enabled: true, Name: tt.name, Priority: 0, StatusCodes: []int{406},
+					Enabled: true, Name: tt.name, Priority: 0, StatusCodes: []int{429},
 					Scope: tt.scope, Mode: model.CooldownModeFixed, CooldownSeconds: 120,
 				}}},
 			})
 			if action != tt.wantAction {
 				t.Fatalf("HandleError() action = %v, want %v", action, tt.wantAction)
+			}
+			if tt.scope != model.CooldownScopeKey {
+				if until, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists {
+					t.Fatalf("rule scope=%s, key cooldown=%v", tt.scope, until)
+				}
 			}
 
 			switch tt.scope {

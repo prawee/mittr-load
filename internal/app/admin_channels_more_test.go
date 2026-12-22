@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/cooldown"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
 	"ccLoad/internal/storage"
@@ -20,6 +24,90 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+/**
+ * @brief 验证连通性设置的默认值、编辑保存和列表投影。
+ * @param t 测试上下文。
+ */
+func TestAdminChannelReachabilityConfig(t *testing.T) {
+	server := newInMemoryServer(t)
+	payload := map[string]any{
+		"name": "reachability", "urls": []map[string]string{{"url": "https://example.com"}},
+		"api_key": "sk-test", "models": []map[string]string{{"model": "test-model"}}, "enabled": true,
+	}
+	type settings struct {
+		ID       int64 `json:"id"`
+		Enabled  bool  `json:"reachability_enabled"`
+		Interval int   `json:"reachability_interval_minutes"`
+	}
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels", payload))
+	server.handleCreateChannel(c)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", w.Code, w.Body)
+	}
+	created := mustParseAPIResponse[settings](t, w.Body.Bytes()).Data
+	if created.Enabled || created.Interval != 15 {
+		t.Fatalf("default reachability settings = %+v", created)
+	}
+	path := fmt.Sprintf("/admin/channels/%d", created.ID)
+	payload["reachability_enabled"] = true
+	payload["reachability_interval_minutes"] = 37
+	c, w = newTestContext(t, newJSONRequest(t, http.MethodPut, path, payload))
+	server.handleUpdateChannel(c, created.ID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("update status=%d body=%s", w.Code, w.Body)
+	}
+	delete(payload, "reachability_enabled")
+	delete(payload, "reachability_interval_minutes")
+	c, w = newTestContext(t, newJSONRequest(t, http.MethodPut, path, payload))
+	server.handleUpdateChannel(c, created.ID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("update with omitted fields status=%d body=%s", w.Code, w.Body)
+	}
+	c, w = newTestContext(t, newRequest(http.MethodGet, path+"/editor", nil))
+	c.AddParam("id", fmt.Sprint(created.ID))
+	server.HandleChannelEditor(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("editor status=%d body=%s", w.Code, w.Body)
+	}
+	editor := mustParseAPIResponse[struct {
+		Channel settings `json:"channel"`
+	}](t, w.Body.Bytes()).Data
+	if !editor.Channel.Enabled || editor.Channel.Interval != 37 {
+		t.Fatalf("editor reachability settings = %+v", editor.Channel)
+	}
+	c, w = newTestContext(t, newRequest(http.MethodGet, "/admin/channels", nil))
+	server.handleListChannels(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", w.Code, w.Body)
+	}
+	listed := mustParseAPIResponse[[]settings](t, w.Body.Bytes()).Data
+	if len(listed) != 1 || listed[0] != editor.Channel {
+		t.Fatalf("list reachability settings = %+v", listed)
+	}
+	for _, tc := range []struct {
+		name     string
+		authType string
+		minutes  int
+		field    string
+	}{
+		{name: "zero interval", minutes: 0, field: "reachability_interval_minutes"},
+		{name: "long interval", minutes: 1441, field: "reachability_interval_minutes"},
+		{name: "oauth", authType: model.AuthTypeXAIOAuth, minutes: 37, field: "reachability_enabled"},
+		{name: "system one", authType: model.AuthTypeSystemOne, minutes: 37, field: "reachability_enabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload["auth_type"] = tc.authType
+			payload["reachability_enabled"] = true
+			payload["reachability_interval_minutes"] = tc.minutes
+			c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels", payload))
+			server.handleCreateChannel(c)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tc.field) {
+				t.Fatalf("invalid reachability settings status=%d body=%s", w.Code, w.Body)
+			}
+		})
+	}
+}
 
 type failChannelDeleteStore struct {
 	storage.Store
@@ -31,6 +119,354 @@ func (s *failChannelDeleteStore) DeleteConfig(ctx context.Context, id int64) err
 		return fmt.Errorf("forced delete failure for channel %d", id)
 	}
 	return s.Store.DeleteConfig(ctx, id)
+}
+
+/**
+ * @brief 验证短信挑战的管理员绑定、一次性消费、限流及重新登录状态保留。
+ * @param t 当前测试上下文。
+ * @note 使用本地模拟上游和虚拟时间，不发送真实短信，也不修改挑战或限流器内部状态。
+ */
+func TestLoomySMSLoginChallengeLifecycle(t *testing.T) {
+	synctest.Test(t, testLoomySMSLoginChallengeLifecycle)
+}
+
+/**
+ * @brief 通过管理 API 验证挑战有效期与短信冷却边界共享真实业务时钟。
+ * @param t 虚拟时间环境内的测试上下文。
+ * @note 必须在 synctest 环境内调用；时间推进同时作用于挑战有效期和短信限流。
+ */
+func testLoomySMSLoginChallengeLifecycle(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	var sends, logins atomic.Int32
+	var failSend atomic.Bool
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/phone/sendMsgCode":
+			sends.Add(1)
+			if failSend.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":"000000","data":{"msgid":"challenge"}}`))
+		case "/login/phone/checkCode":
+			logins.Add(1)
+			_, _ = w.Write([]byte(`{"code":"000000","data":{"session":"verified-session","userid":"verified-user"}}`))
+		case "/api/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"chat","type":"chat"}]}`))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	server.loomyService = &loomyauth.Service{BaseURL: upstream.URL, AccountURL: upstream.URL}
+	/**
+	 * @brief 调用带管理员身份的管理 API，验证挑战的所有权边界。
+	 * @param owner 管理员会话哈希；空值表示未登录。
+	 * @param path 管理 API 请求路径。
+	 * @param input 编码为 JSON 请求体的输入。
+	 * @param handler 被测试的 HTTP 管理处理函数。
+	 * @return 返回记录状态码与响应体的 httptest.ResponseRecorder。
+	 */
+	call := func(owner, path string, input any, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+		t.Helper()
+		c, response := newTestContext(t, newJSONRequest(t, http.MethodPost, path, input))
+		if owner != "" {
+			c.Set(webIdentityContextKey, WebIdentity{Role: model.WebRoleAdmin, SessionHash: owner})
+		}
+		handler(c)
+		return response
+	}
+	/**
+	 * @brief 通过真实管理处理器创建本地模拟短信挑战。
+	 * @param owner 管理员会话哈希。
+	 * @param phone 提交给短信接口的手机号。
+	 * @return 返回短信接口的状态码与响应记录。
+	 */
+	send := func(owner, phone string) *httptest.ResponseRecorder {
+		return call(owner, "/admin/loomy/login/send-code", gin.H{"phone": phone}, server.HandleLoomySendCode)
+	}
+	/**
+	 * @brief 用固定模拟验证码验证指定管理员的一次性挑战。
+	 * @param owner 管理员会话哈希。
+	 * @param id 待消费的登录挑战 ID。
+	 * @return 返回验证接口的状态码与响应记录。
+	 */
+	verify := func(owner, id string) *httptest.ResponseRecorder {
+		return call(owner, "/admin/loomy/login/verify", gin.H{"login_id": id, "code": "123456"}, server.HandleLoomyLogin)
+	}
+	if response := send("", "13800138000"); response.Code != http.StatusUnauthorized || sends.Load() != 0 {
+		t.Fatal("missing administrator session must not send SMS")
+	}
+	response := send("owner", "13800138000")
+	if response.Code != http.StatusOK {
+		t.Fatalf("send status=%d", response.Code)
+	}
+	id := mustParseAPIResponse[struct {
+		LoginID string `json:"login_id"` ///< 服务端一次性短信挑战 ID，不包含上游会话。
+	}](t, response.Body.Bytes()).Data.LoginID
+	if id == "" {
+		t.Fatal("missing login challenge")
+	}
+	if response := send("owner", "13800138000"); response.Code != http.StatusTooManyRequests || sends.Load() != 1 {
+		t.Fatal("rapid resend must not reach upstream")
+	}
+	if response := verify("other-owner", id); response.Code != http.StatusBadRequest || logins.Load() != 0 {
+		t.Fatal("another administrator session must not consume the challenge")
+	}
+	if response := verify("owner", id); response.Code != http.StatusOK || logins.Load() != 1 {
+		t.Fatalf("owner verification status=%d", response.Code)
+	}
+	if response := verify("owner", id); response.Code != http.StatusBadRequest || logins.Load() != 1 {
+		t.Fatal("consumed challenge must not replay login")
+	}
+	if response := send("owner", "13800138000"); response.Code != http.StatusTooManyRequests || sends.Load() != 1 {
+		t.Fatal("successful verification must not release the SMS cooldown")
+	}
+	configs, err := store.ListConfigs(context.Background())
+	if err != nil || len(configs) != 1 || !configs[0].UsesLoomySession() {
+		t.Fatalf("saved channels=%d err=%v", len(configs), err)
+	}
+	credential, err := loomyauth.ParseCredential([]byte(configs[0].OAuthCredential))
+	if err != nil || credential.UserID != "verified-user" || credential.Session != "verified-session" {
+		t.Fatal("channel must use identity returned by the account service")
+	}
+	response = send("owner", "13900139000")
+	if response.Code != http.StatusOK {
+		t.Fatalf("second send status=%d", response.Code)
+	}
+	expiredID := mustParseAPIResponse[struct {
+		LoginID string `json:"login_id"` ///< 服务端一次性短信挑战 ID，不包含上游会话。
+	}](t, response.Body.Bytes()).Data.LoginID
+	if expiredID == "" {
+		t.Fatal("missing challenge for expiration scenario")
+	}
+	time.Sleep(5 * time.Minute)
+	if response := verify("owner", expiredID); response.Code != http.StatusBadRequest || logins.Load() != 1 {
+		t.Fatal("expired challenge must not reach upstream")
+	}
+	// 错误验证码消费挑战后，发送预算仍按手机号保留，不能借换管理员会话绕过。
+	response = send("owner", "13800000003")
+	if response.Code != http.StatusOK {
+		t.Fatalf("send for invalid-code scenario status=%d", response.Code)
+	}
+	invalidID := mustParseAPIResponse[struct {
+		LoginID string `json:"login_id"` ///< 服务端一次性短信挑战 ID，不包含上游会话。
+	}](t, response.Body.Bytes()).Data.LoginID
+	if invalidID == "" {
+		t.Fatal("missing challenge for invalid-code scenario")
+	}
+	response = call("owner", "/admin/loomy/login/verify", gin.H{"login_id": invalidID, "code": "x"}, server.HandleLoomyLogin)
+	if response.Code != http.StatusBadGateway || logins.Load() != 1 {
+		t.Fatal("invalid code must fail without reaching upstream login")
+	}
+	time.Sleep(59 * time.Second)
+	response = send("other-owner", "13800000003")
+	if response.Code != http.StatusTooManyRequests || sends.Load() != 3 || response.Header().Get("Retry-After") != "1" {
+		t.Fatalf("resend before cooldown status=%d sends=%d retry=%s", response.Code, sends.Load(), response.Header().Get("Retry-After"))
+	}
+	time.Sleep(time.Second)
+	if response := send("other-owner", "13800000003"); response.Code != http.StatusOK || sends.Load() != 4 {
+		t.Fatalf("resend at cooldown boundary status=%d sends=%d", response.Code, sends.Load())
+	}
+	// 发码结果不确定时也不重置预算，避免上游已发送却被本地连续重试。
+	failSend.Store(true)
+	if response := send("owner", "13800000004"); response.Code != http.StatusBadGateway {
+		t.Fatalf("upstream send failure status=%d", response.Code)
+	}
+	if response := send("owner", "13800000004"); response.Code != http.StatusTooManyRequests || sends.Load() != 5 {
+		t.Fatal("upstream failure must not release the SMS cooldown")
+	}
+}
+
+/**
+ * @brief 验证 Loomy 编辑器凭证可见性与合成 Key 展示的权限边界。
+ * @param t 当前测试上下文。
+ */
+func TestLoomyChannelEditorCredentialVisibility(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	credential := &loomyauth.Credential{
+		Session: "loomy-editor-private-session", UserID: "loomy-editor-user",
+		LastCheckinDay: "2026-11-04", OnboardingCompletedAt: "2026-11-04T01:00:00+08:00",
+	}
+	raw, err := credential.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := store.CreateConfig(context.Background(), &model.Config{
+		Name: "loomy-editor", AuthType: model.AuthTypeLoomySession, OAuthCredential: raw,
+		URLs:         model.ChannelURLs{{URL: loomyauth.CompletionsURL, Exact: true, Protocols: []string{util.ProtocolOpenAI}}},
+		ModelEntries: []model.ModelEntry{{Model: "chat"}}, Enabled: true, CostMultiplier: 2.5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprint(created.ID)
+	editorContext, editorResponse := newTestContext(t, newRequest(http.MethodGet, "/admin/channels/"+id+"/editor", nil))
+	editorContext.Params = gin.Params{{Key: "id", Value: id}}
+	server.HandleChannelEditor(editorContext)
+	if editorResponse.Code != http.StatusOK {
+		t.Fatalf("editor status=%d body=%s", editorResponse.Code, editorResponse.Body.String())
+	}
+	editor := mustParseAPIResponse[channelEditorData](t, editorResponse.Body.Bytes()).Data
+	var exposed loomyauth.Credential
+	if err := json.Unmarshal(editor.OAuthCredential, &exposed); err != nil {
+		t.Fatal(err)
+	}
+	if exposed.Session != credential.Session || exposed.UserID != credential.UserID ||
+		exposed.LastCheckinDay != credential.LastCheckinDay || exposed.OnboardingCompletedAt != credential.OnboardingCompletedAt {
+		t.Fatalf("incomplete editor credential: %+v", exposed)
+	}
+	if len(editor.Keys) != 1 || editor.Keys[0].APIKey != util.MaskAPIKey(credential.Session) || editor.Keys[0].CostMultiplier != 2.5 {
+		t.Fatalf("invalid synthetic key: %+v", editor.Keys)
+	}
+	listContext, listResponse := newTestContext(t, newRequest(http.MethodGet, "/admin/channels", nil))
+	server.HandleChannels(listContext)
+	list := mustParseAPIResponse[[]map[string]any](t, listResponse.Body.Bytes()).Data
+	if len(list) != 1 || list[0]["oauth_credential"] != nil || list[0]["session"] != nil {
+		t.Fatalf("list must omit private credentials: %+v", list)
+	}
+	// 没有余额快照时，也必须提供持久化签到日期；不需要暴露原始凭证。
+	if list[0]["loomy_last_checkin_day"] != credential.LastCheckinDay || editor.Channel.LoomyLastCheckinDay != credential.LastCheckinDay {
+		t.Fatal("list/editor omitted the persisted check-in day")
+	}
+	detailContext, detailResponse := newTestContext(t, newRequest(http.MethodGet, "/admin/channels/"+id, nil))
+	detailContext.Params = gin.Params{{Key: "id", Value: id}}
+	server.HandleChannelByID(detailContext)
+	detail := mustParseAPIResponse[map[string]any](t, detailResponse.Body.Bytes()).Data
+	if detail["oauth_credential"] != nil || detail["session"] != nil {
+		t.Fatalf("detail must omit private credentials: %+v", detail)
+	}
+	if detail["loomy_last_checkin_day"] != credential.LastCheckinDay {
+		t.Fatal("detail omitted the persisted check-in day")
+	}
+}
+
+/**
+ * @brief 复制 Loomy 创建独立渠道并保留服务端会话，拒绝客户端替换身份和错误来源。
+ * @param t 当前测试上下文。
+ */
+func TestCopyLoomyChannel(t *testing.T) {
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	ctx := context.Background()
+	raw := `{"session":"verified-session","user_id":"verified-user","last_checkin_day":"2026-11-05","onboarding_completed_at":"2026-11-05T00:00:00Z"}`
+	source, err := store.CreateConfig(ctx, &model.Config{
+		Name: "loomy-source", AuthType: model.AuthTypeLoomySession, OAuthCredential: raw,
+		URLs:         model.ChannelURLs{{URL: loomyauth.CompletionsURL, Exact: true, Protocols: []string{util.ProtocolOpenAI}}},
+		ModelEntries: []model.ModelEntry{{Model: "chat"}}, CostMultiplier: 2.5, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.CreateConfig(ctx, &model.Config{Name: "other", AuthType: model.AuthTypeAPIKey, URLs: source.URLs, ModelEntries: source.ModelEntries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		id        int64
+		authType  string
+		forbidden string
+		status    int
+	}{
+		{"copy", source.ID, model.AuthTypeLoomySession, "", http.StatusCreated},
+		{"missing source", 999999, model.AuthTypeLoomySession, "", http.StatusNotFound},
+		{"wrong source", other.ID, model.AuthTypeLoomySession, "", http.StatusBadRequest},
+		{"wrong target", source.ID, model.AuthTypeAPIKey, "", http.StatusBadRequest},
+		{"credential injection", source.ID, model.AuthTypeLoomySession, "oauth_credential", http.StatusConflict},
+		{"management injection", source.ID, model.AuthTypeLoomySession, "management_account", http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := gin.H{"name": "loomy-copy", "auth_type": tc.authType, "urls": source.URLs, "models": []model.ModelEntry{{Model: "alias", RedirectModel: "chat"}},
+				"protocol_transform_mode": "local", "priority": 123, "max_concurrency": 2, "proxy_url": "http://127.0.0.1:7890", "enabled": true,
+				"api_keys": []gin.H{{"api_key": "masked-placeholder", "cost_multiplier": 3}}}
+			if tc.forbidden != "" {
+				input[tc.forbidden] = nil
+			}
+			id := fmt.Sprint(tc.id)
+			c, response := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+id+"/loomy-copy", input))
+			c.Params = gin.Params{{Key: "id", Value: id}}
+			server.HandleCopyLoomyChannel(c)
+			if response.Code != tc.status {
+				t.Fatalf("status=%d want=%d body=%s", response.Code, tc.status, response.Body.String())
+			}
+			if tc.status != http.StatusCreated {
+				return
+			}
+			data := mustParseAPIResponse[map[string]any](t, response.Body.Bytes()).Data
+			for _, key := range []string{"oauth_credential", "session", "user_id", "api_key", "api_keys"} {
+				if _, exposed := data[key]; exposed {
+					t.Fatalf("copy response exposes %s", key)
+				}
+			}
+			copyID := int64(data["id"].(float64))
+			copied, err := store.GetConfig(ctx, copyID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if copyID == source.ID || copied.Name != "loomy-copy" || !copied.UsesLoomySession() || copied.OAuthCredential != raw || copied.Priority != 123 || copied.MaxConcurrency != 2 || copied.CostMultiplier != 3 || copied.ProtocolTransformMode != "local" || copied.ProxyURL != "http://127.0.0.1:7890" || copied.ModelEntries[0].RedirectModel != "chat" || !copied.URLs[0].Exact {
+				t.Fatalf("copy did not preserve configured behavior: id=%d type=%s", copyID, copied.AuthType)
+			}
+			keys, err := store.GetAPIKeys(ctx, copyID)
+			if err != nil || len(keys) != 0 {
+				t.Fatalf("synthetic key was persisted: count=%d err=%v", len(keys), err)
+			}
+		})
+	}
+	unchanged, err := store.GetConfig(ctx, source.ID)
+	if err != nil || unchanged.Name != source.Name || unchanged.OAuthCredential != raw || unchanged.CostMultiplier != 2.5 {
+		t.Fatal("source channel was modified")
+	}
+	configs, err := store.ListConfigs(ctx)
+	if err != nil || len(configs) != 3 {
+		t.Fatalf("rejected requests created channels: count=%d err=%v", len(configs), err)
+	}
+
+	// 重新登录同步全部共享会话的渠道；登录代理只落到源渠道，复制渠道保留自身代理。
+	// 真实回环服务同时充当登录代理，验证代理写入而不依赖外部网络。
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"chat","type":"chat"}]}`))
+	}))
+	defer upstream.Close()
+	server.loomyService = &loomyauth.Service{BaseURL: upstream.URL}
+	for _, cfg := range configs {
+		if cfg.UsesLoomySession() {
+			if _, err := store.UpdateChannelEnabled(ctx, cfg.ID, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	loginProxy := upstream.URL
+	updated, created, err := server.commitLoomyCredential(ctx, &loomyauth.Credential{Session: "fresh-session", UserID: "verified-user"}, loginProxy)
+	if err != nil || created || updated.ID != source.ID {
+		t.Fatalf("relogin updated=%v created=%v err=%v", updated, created, err)
+	}
+	for _, cfg := range configs {
+		if !cfg.UsesLoomySession() {
+			continue
+		}
+		stored, err := store.GetConfig(ctx, cfg.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		credential, err := loomyauth.ParseCredential([]byte(stored.OAuthCredential))
+		if err != nil || credential.Session != "fresh-session" || !stored.Enabled {
+			t.Fatalf("channel %d missed relogin: session=%q enabled=%v err=%v", cfg.ID, credential.Session, stored.Enabled, err)
+		}
+		wantProxy := "http://127.0.0.1:7890"
+		if cfg.ID == source.ID {
+			wantProxy = loginProxy
+		}
+		if stored.ProxyURL != wantProxy {
+			t.Fatalf("channel %d proxy=%q want=%q", cfg.ID, stored.ProxyURL, wantProxy)
+		}
+	}
 }
 
 func TestXAIChannelResponsesExposeOnlySafeOAuthMetadata(t *testing.T) {
@@ -686,7 +1122,7 @@ func TestHandleBatchSetEnabled(t *testing.T) {
 	server, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
 	server.channelCache = storage.NewChannelCache(store, time.Minute)
-	server.cooldownManager = cooldown.NewManager(store, server)
+	server.cooldownManager = cooldown.NewManager(store)
 
 	ctx := context.Background()
 	c1, err := store.CreateConfig(ctx, &model.Config{Name: "c1", URLs: model.ChannelURLs{{URL: "https://x"}}, Priority: 1, ModelEntries: []model.ModelEntry{{Model: "m"}}, Enabled: true})
@@ -852,7 +1288,7 @@ func TestHandleBatchClearCooldowns(t *testing.T) {
 	server, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
 	server.channelCache = storage.NewChannelCache(store, time.Minute)
-	server.cooldownManager = cooldown.NewManager(store, server)
+	server.cooldownManager = cooldown.NewManager(store)
 	server.urlSelector = NewURLSelector()
 
 	ctx := context.Background()
@@ -1055,6 +1491,8 @@ func TestHandleBatchPatchChannels(t *testing.T) {
 		{name: "fractional RPM limit", field: "rpm_limit", value: 1.5},
 		{name: "negative max concurrency", field: "max_concurrency", value: -1},
 		{name: "negative daily cost limit", field: "daily_cost_limit", value: -0.01},
+		{name: "negative weight", field: "weight", value: -1},
+		{name: "weight above max", field: "weight", value: model.MaxRoutingWeight + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := map[string]any{"channel_ids": []int64{c1.ID}, tc.field: tc.value}
@@ -1095,6 +1533,7 @@ func TestHandleBatchPatchChannels(t *testing.T) {
 		c, w := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/batch-advanced", map[string]any{
 			"channel_ids":             []int64{c1.ID, c2.ID, c3.ID, c2.ID, 99999},
 			"priority":                -20,
+			"weight":                  7,
 			"protocol_transform_mode": model.ProtocolTransformModeUpstream,
 			"cost_multiplier":         0.25,
 			"daily_cost_limit":        12.5,
@@ -1141,8 +1580,8 @@ func TestHandleBatchPatchChannels(t *testing.T) {
 			if cfg.GetProtocolTransformMode() != model.ProtocolTransformModeUpstream {
 				t.Fatalf("channel %d mode=%q, want %q", channelID, cfg.GetProtocolTransformMode(), model.ProtocolTransformModeUpstream)
 			}
-			if cfg.Priority != -20 {
-				t.Fatalf("channel %d priority=%d, want -20", channelID, cfg.Priority)
+			if cfg.Priority != -20 || cfg.Weight != 7 {
+				t.Fatalf("channel %d priority=%d weight=%d, want -20 and 7", channelID, cfg.Priority, cfg.Weight)
 			}
 			// api_key 渠道的批量倍率落到 Key 级，渠道列保持不变（0=未设置）
 			if cfg.CostMultiplier != 0 {

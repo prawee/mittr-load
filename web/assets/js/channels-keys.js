@@ -10,9 +10,13 @@ function parseKeys(input) {
   return [...new Set(keys)];
 }
 
+/**
+ * @brief 统一判断当前渠道 Key 编辑区是否受凭证模式约束。
+ * @return 凭证渠道返回 true；编辑认证类型尚未定义或普通 Key 渠道返回 false。
+ */
 function isChannelKeyEditorReadOnly() {
   return typeof editingChannelAuthType !== 'undefined' &&
-    ['codebuddy_oauth', 'codex_oauth', 'antigravity_oauth', 'xai_oauth', 'anthropic_oauth', 'zai_oauth', 'cursor_oauth', 'zed_oauth', 'vertex_oauth'].includes(editingChannelAuthType);
+    isCredentialChannelAuthType(editingChannelAuthType);
 }
 
 function canFetchInlineKeyRate() {
@@ -61,7 +65,8 @@ function normalizeInlineKeyRow(row) {
       allowed_models: normalizeKeyAllowedModels(row.allowed_models),
       model_scope_auto: row.model_scope_auto === true,
       cost_multiplier: normalizeKeyCostMultiplier(row.cost_multiplier),
-      priority: Number(row.priority ?? 0)
+      priority: Number(row.priority ?? 0),
+      weight: Number(row.weight ?? 0)
     };
     if (Array.isArray(row.detected_models) && row.detected_models.length > 0) {
       normalized.detected_models = normalizeKeyAllowedModels(row.detected_models);
@@ -75,7 +80,8 @@ function normalizeInlineKeyRow(row) {
     allowed_models: [],
     model_scope_auto: false,
     cost_multiplier: 1,
-    priority: 0
+    priority: 0,
+    weight: 0
   };
 }
 
@@ -185,11 +191,17 @@ function countConfiguredInlineKeys(rows) {
   return count;
 }
 
-function updateInlineKeyHiddenInput() {
+/**
+ * @brief 根据当前有效 Key 同步表单隐藏字段和排序按钮状态。
+ */
+function syncInlineKeyControls() {
+  const validRows = getValidInlineKeyRows();
   const hiddenInput = document.getElementById('channelApiKey');
   if (hiddenInput) {
-    hiddenInput.value = getInlineKeyValues().filter(Boolean).join(',');
+    hiddenInput.value = validRows.map(row => row.api_key).join(',');
   }
+  const sortButton = document.getElementById('sortKeysBtn');
+  if (sortButton) sortButton.disabled = isChannelKeyEditorReadOnly() || validRows.length < 2;
 }
 
 function setInlineKeyTableDataFromAPI(apiKeys) {
@@ -203,7 +215,8 @@ function setInlineKeyTableDataFromAPI(apiKeys) {
         model_scope_empty: item.model_scope_empty === true,
         model_scope_auto: item.model_scope_auto === true,
         cost_multiplier: item.cost_multiplier,
-        priority: item.priority
+        priority: item.priority,
+        weight: item.weight
       });
     }
     return makeInlineKeyRow(item || '', '');
@@ -440,6 +453,11 @@ function filterKeyModelScopeOptions(query) {
   updateKeyModelScopeSelectionCount();
 }
 
+/**
+ * @brief 使用当前渠道配置及未保存的请求改写规则探测单个 Key 的模型范围。
+ * @return Promise<void>：匹配结果已更新到范围选择区，或错误已在弹窗反馈。
+ * @note 结果仅应用于仍打开的同一 Key 范围会话，确认后才写入渠道草稿。
+ */
 async function detectKeyModelScope() {
   if (keyModelScopeEditingIndex < 0) return;
   const detectionIndex = keyModelScopeEditingIndex;
@@ -469,6 +487,7 @@ async function detectKeyModelScope() {
         urls,
         api_keys: [row.api_key],
         per_key: true,
+        custom_request_rules: window.collectCustomRulesForSubmit(),
         ...(proxyURL ? { proxy_url: proxyURL } : {})
       })
     });
@@ -663,7 +682,7 @@ function renderVirtualRows(tbody, visibleStart, visibleEnd, filteredIndices) {
 
   if (visibleStart > 0) {
     const topSpacer = document.createElement('tr');
-    topSpacer.innerHTML = `<td colspan="7" style="height: ${visibleStart * ROW_HEIGHT}px; padding: 0; border: none;"></td>`;
+    topSpacer.innerHTML = `<td colspan="8" style="height: ${visibleStart * ROW_HEIGHT}px; padding: 0; border: none;"></td>`;
     tbody.appendChild(topSpacer);
   }
 
@@ -676,7 +695,7 @@ function renderVirtualRows(tbody, visibleStart, visibleEnd, filteredIndices) {
   if (visibleEnd < filteredIndices.length) {
     const bottomSpacer = document.createElement('tr');
     const bottomHeight = (filteredIndices.length - visibleEnd) * ROW_HEIGHT;
-    bottomSpacer.innerHTML = `<td colspan="7" style="height: ${bottomHeight}px; padding: 0; border: none;"></td>`;
+    bottomSpacer.innerHTML = `<td colspan="8" style="height: ${bottomHeight}px; padding: 0; border: none;"></td>`;
     tbody.appendChild(bottomSpacer);
   }
 }
@@ -771,6 +790,9 @@ function createKeyRow(index) {
     priority: keyRow.priority,
     priorityLabel: window.t('channels.keyPriority'),
     priorityHint: window.t('channels.keyPriorityHint'),
+    weight: keyRow.weight,
+    weightLabel: window.t('channels.keyWeight'),
+    weightHint: window.t('channels.keyWeightHint'),
     fetchRateTitle: window.t('channels.fetchRateTitle'),
     fetchRateLabel: window.t('channels.fetchRate'),
     notePlaceholder: window.t('channels.keyNotePlaceholder')
@@ -795,6 +817,8 @@ function createKeyRow(index) {
     const noteInput = row.querySelector('.inline-key-note-input');
     const priorityInput = row.querySelector('.inline-key-priority-input');
     if (priorityInput) priorityInput.disabled = true;
+    const weightInput = row.querySelector('.inline-key-weight-input');
+    if (weightInput) weightInput.disabled = true;
     const checkbox = row.querySelector('.key-checkbox');
     if (keyInput) keyInput.readOnly = true;
     if (noteInput) noteInput.readOnly = true;
@@ -1032,6 +1056,11 @@ function initKeyTableEventDelegation() {
       updateInlineKeyPriority(Number(priorityInput.dataset.index), priorityInput.value);
       return;
     }
+    const weightInput = e.target.closest('.inline-key-weight-input');
+    if (weightInput) {
+      updateInlineKeyWeight(Number(weightInput.dataset.index), weightInput.value);
+      return;
+    }
     const input = e.target.closest('.inline-key-input');
     if (input) {
       const index = parseInt(input.dataset.index);
@@ -1048,7 +1077,7 @@ function initKeyTableEventDelegation() {
 
   // 处理输入框焦点样式
   tbody.addEventListener('focusin', (e) => {
-    const input = e.target.closest('.inline-key-input, .inline-key-note-input, .inline-key-multiplier-input, .inline-key-priority-input');
+    const input = e.target.closest('.inline-key-input, .inline-key-note-input, .inline-key-multiplier-input, .inline-key-priority-input, .inline-key-weight-input');
     if (input) {
       input.style.borderColor = 'var(--primary-500)';
       input.style.boxShadow = '0 0 0 3px rgba(59,130,246,0.1)';
@@ -1056,7 +1085,7 @@ function initKeyTableEventDelegation() {
   });
 
   tbody.addEventListener('focusout', (e) => {
-    const input = e.target.closest('.inline-key-input, .inline-key-note-input, .inline-key-multiplier-input, .inline-key-priority-input');
+    const input = e.target.closest('.inline-key-input, .inline-key-note-input, .inline-key-multiplier-input, .inline-key-priority-input, .inline-key-weight-input');
     if (input) {
       input.style.borderColor = 'var(--neutral-300)';
       input.style.boxShadow = 'none';
@@ -1093,12 +1122,8 @@ function initKeyTableEventDelegation() {
 function renderInlineKeyTable() {
   const tbody = document.getElementById('inlineKeyTableBody');
 
-  normalizeInlineKeyTableData();
+  syncInlineKeyControls();
   tbody.innerHTML = '';
-  const sortButton = document.getElementById('sortKeysBtn');
-  if (sortButton) sortButton.disabled = isChannelKeyEditorReadOnly() || getValidInlineKeyRows().length < 2;
-
-  updateInlineKeyHiddenInput();
 
   // 初始化事件委托
   initKeyTableEventDelegation();
@@ -1180,6 +1205,29 @@ function renderInlineKeyTable() {
   }
 }
 
+/**
+ * @brief 在渠道草稿中添加一个空 Key，并将新行滚动到可见范围后聚焦。
+ * @note 凭证渠道不添加；重置状态筛选以显示新行，保留已有 Key 与选中状态，并标记草稿未保存。
+ */
+function addInlineKey() {
+  if (isChannelKeyEditorReadOnly()) return;
+  const newIndex = inlineKeyTableData.length;
+  inlineKeyTableData.push(makeInlineKeyRow());
+  resetModalKeyStatusFilter();
+  renderInlineKeyTable();
+  markChannelFormDirty();
+
+  setTimeout(() => {
+    const container = getKeyTableContainer();
+    if (container && virtualScrollState.enabled) {
+      const position = virtualScrollState.filteredIndices.indexOf(newIndex);
+      container.scrollTop = position * VIRTUAL_SCROLL_CONFIG.ROW_HEIGHT;
+      refreshVirtualKeyRows(container);
+    }
+    document.querySelector(`.inline-key-input[data-index="${newIndex}"]`)?.focus();
+  }, 0);
+}
+
 function toggleInlineKeyVisibility() {
   inlineKeyVisible = !inlineKeyVisible;
   const eyeIcon = document.getElementById('inlineEyeIcon');
@@ -1207,7 +1255,7 @@ function updateInlineKey(index, value) {
   row.model_scope_auto = false;
   inlineKeyTableData[index] = row;
   markChannelFormDirty();
-  updateInlineKeyHiddenInput();
+  syncInlineKeyControls();
 }
 
 function updateInlineKeyNote(index, value) {
@@ -1227,6 +1275,21 @@ function updateInlineKeyPriority(index, value) {
   const priority = Number(value);
   if (row.priority === priority) return;
   row.priority = priority;
+  inlineKeyTableData[index] = row;
+  markChannelFormDirty();
+}
+
+/**
+ * @brief 记录 Key 行权重输入
+ * @param index Key 行下标
+ * @param value 输入框原始值；空串表示自动（0），非法值留给保存时校验
+ */
+function updateInlineKeyWeight(index, value) {
+  if (isChannelKeyEditorReadOnly()) return;
+  const row = normalizeInlineKeyRow(inlineKeyTableData[index]);
+  const weight = value.trim() === '' ? 0 : Number(value);
+  if (row.weight === weight) return;
+  row.weight = weight;
   inlineKeyTableData[index] = row;
   markChannelFormDirty();
 }

@@ -61,7 +61,7 @@ HTTP 200 responses that are actually errors trigger the same failover path as re
   - `protocol/builtin/register.go`: Registers all 12 directed cross-protocol pairs
   - `protocol/builtin/cliproxy_adapter.go`: ccLoad-owned request validation, JSON/SSE normalization, and stream framing
   - `protocol/cliproxy/`: In-tree snapshot boundary for the pure [CLIProxyAPI](https://github.com/caidaoli/CLIProxyAPI) four-protocol core and allowlisted provider request/response adapters; [`UPSTREAM.md`](../../internal/protocol/cliproxy/UPSTREAM.md) records provenance, synchronization rules, and which provider adapters are actually present
-  - Upstream refresh workflow: invoke `$sync-cliproxy-core` in Codex or `/sync-cliproxy-core` in Claude Code; one atomic operation pins one commit and synchronizes both the core and every registered provider adapter
+  - Upstream refresh workflow: invoke `$sync-cliproxy-core` in Codex or `/sync-cliproxy-core` in Claude Code; one atomic operation pins one commit range, synchronizes both the core and every registered provider adapter, and reviews each upstream runtime (executor/auth/handler) commit for fixes to port
   - Requests that cannot be represented in the selected upstream protocol return `400 Bad Request`; they do not trigger channel failover or cooldown
   - Automatic detection translates only after an uncommitted HTTP 400, a non-model 404/405, a structured `convert_request_failed` + `not implemented` 500, or a Cloudflare 403 block page returned before the API origin; exact URLs without declarations translate directly across protocols
 - **Cooldown Manager** (DRY):
@@ -70,6 +70,9 @@ HTTP 200 responses that are actually errors trigger the same failover path as re
   - Distinguishes network vs HTTP error classification
   - Uses separate Key/Model/Channel actions; `ActionRetryModel` does not retry another Key or URL in the same channel
   - Persists structured `model_cooldown` responses, upstream HTTP 5xx failures, key-level 429 rate limits, model-unavailable 404 errors, and explicit model-retirement 410 errors by `(channel_id, actual upstream model)`; other models on that channel stay eligible
+  - When a Codex OAuth HTTP 429 reports depleted workspace credits and a full window in the active quota pool, ccLoad cools the enabled models sharing that pool on the channel. Main and Reserve quotas stay separate. Unidentified pools follow the existing cooldown rules.
+  - When an Anthropic OAuth HTTP 429 rejects Fable’s weekly quota (`7d_oi`) and provides a valid reset time, ccLoad cools the channel’s enabled Fable models together. Other models remain available. Rejections of the shared five-hour or seven-day window still cool the entire channel.
+  - For Antigravity OAuth, `QUOTA_EXHAUSTED` cools models together only when a quota snapshot from the current period confirms the pool is depleted and its reset time matches the error. Argon’s dedicated weekly limit affects only Argon. Claude and GPT share standard quota, and eligible Claude requests can still use credits.
   - Automatically promotes to channel cooldown only when all configured models or all enabled keys are cooling
 - **Multi-URL Selector** (URLSelector):
   - `url_selector.go`: Smart URL selection within a single channel

@@ -3,17 +3,22 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/oauthcost"
 	"ccLoad/internal/testutil"
+
+	"github.com/gin-gonic/gin"
 )
 
 func createScheduledCheckChannel(t *testing.T, srv *Server, cfg *model.Config, keys ...*model.APIKey) *model.Config {
@@ -49,6 +54,202 @@ func createScheduledCheckChannel(t *testing.T, srv *Server, cfg *model.Config, k
 	return created
 }
 
+/**
+ * @brief 管理员可逐个检查启用的接口，不泄漏认证信息，不跟随重定向或触发推理。
+ * @param t 测试上下文。
+ */
+func TestChannelReachability(t *testing.T) {
+	srv := newInMemoryServer(t)
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" {
+			t.Errorf("unexpected probe: %s %s, headers %v", r.Method, r.URL, r.Header)
+		}
+		switch r.URL.Path {
+		case "/restricted":
+			w.WriteHeader(http.StatusForbidden)
+		case "/moved":
+			http.Redirect(w, r, "/must-not-follow", http.StatusFound)
+		case "/busy":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer upstream.Close()
+	cfg := createScheduledCheckChannel(t, srv, &model.Config{
+		Name: "probe", Enabled: true, ReachabilityEnabled: true, ReachabilityIntervalMinutes: 10,
+		URLs:         model.ChannelURLs{{URL: upstream.URL + "/restricted?key=secret", Exact: true}, {URL: upstream.URL + "/moved"}, {URL: upstream.URL + "/busy"}, {URL: upstream.URL + "/disabled"}},
+		ModelEntries: []model.ModelEntry{{Model: "test-model"}},
+	}, &model.APIKey{APIKey: "sk-test"})
+	srv.urlSelector.DisableURL(cfg.ID, cfg.URLs[3].RuntimeURL())
+	id := strconv.FormatInt(cfg.ID, 10)
+	c, w := newTestContext(t, newRequest(http.MethodPost, "/admin/channels/"+id+"/reachability", nil))
+	c.Params = gin.Params{{Key: "id", Value: id}}
+	srv.HandleChannelReachability(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	result := mustParseAPIResponse[channelReachabilityView](t, w.Body.Bytes()).Data
+	if len(result.URLs) != 3 || result.URLs[0].Status != "reachable" || result.URLs[1].Status != "reachable" ||
+		result.URLs[2].Status != "service_error" || result.URLs[2].Error != "503 Service Unavailable" || result.URLs[2].ConsecutiveFailures != 1 ||
+		result.URLs[0].URL != upstream.URL+"/restricted" {
+		t.Fatalf("unexpected results %+v", result)
+	}
+}
+
+/**
+ * @brief 验证三次网络失败后选路跳过渠道，恢复时仍尊重其他冷却。
+ * @param t 测试上下文。
+ */
+func TestReachabilityCooldownRecovery(t *testing.T) {
+	srv := newInMemoryServerWithSettings(t, map[string]string{"cooldown_fallback_enabled": "false"})
+	ctx := t.Context()
+	cfg := createScheduledCheckChannel(t, srv, &model.Config{
+		Name: "offline", Enabled: true, ReachabilityEnabled: true, ReachabilityIntervalMinutes: 5,
+		URLs: model.ChannelURLs{{URL: "https://api.test"}}, ModelEntries: []model.ModelEntry{{Model: "test-model"}},
+	}, &model.APIKey{APIKey: "sk-test"})
+	var online atomic.Bool
+	srv.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if !online.Load() {
+			return nil, errors.New("connection failed")
+		}
+		return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+	})}
+	check := func(failures int) {
+		t.Helper()
+		c, w := newTestContext(t, newRequest(http.MethodPost, "/", nil))
+		c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(cfg.ID, 10)}}
+		srv.HandleChannelReachability(c)
+		result := mustParseAPIResponse[channelReachabilityView](t, w.Body.Bytes()).Data
+		if len(result.URLs) != 1 || result.URLs[0].ConsecutiveFailures != failures || (result.URLs[0].UnavailableSince != nil) != (failures != 0) {
+			t.Fatalf("want %d failures, got %s", failures, w.Body)
+		}
+	}
+	assertCandidates := func(want int) {
+		t.Helper()
+		got, err := srv.selectCandidatesByModelAndClientProtocol(ctx, "test-model", "openai")
+		if err != nil || len(got) != want {
+			t.Fatalf("want %d channels, got %v err %v", want, got, err)
+		}
+	}
+	check(1)
+	check(2)
+	assertCandidates(1)
+	check(3)
+	assertCandidates(0)
+	c, w := newTestContext(t, newJSONRequest(t, http.MethodPut, "/", map[string]any{
+		"name": "renamed", "enabled": true, "urls": cfg.URLs, "models": cfg.ModelEntries, "api_key": "sk-test", "weight": 3,
+	}))
+	srv.handleUpdateChannel(c, cfg.ID)
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Body)
+	}
+	assertCandidates(0)
+	online.Store(true)
+	check(0)
+	assertCandidates(1)
+	if err := srv.store.SetChannelCooldown(ctx, cfg.ID, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	srv.invalidateCooldownCache()
+	check(0)
+	assertCandidates(0)
+}
+
+/**
+ * @brief 定时探活无需启用模型检测，按独立周期运行，部分地址不可达时继续使用正常地址。
+ * @param t 测试上下文。
+ */
+func TestScheduledReachability(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newInMemoryServerWithSettings(t, map[string]string{"cooldown_fallback_enabled": "false"})
+		var goodProbes, badProbes atomic.Int32
+		srv.client = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodHead {
+				if r.URL.Host == "bad.test" {
+					badProbes.Add(1)
+					return &http.Response{StatusCode: http.StatusBadGateway, Body: http.NoBody}, nil
+				}
+				goodProbes.Add(1)
+			} else if r.URL.Host != "good.test" {
+				t.Errorf("inference used failed URL %s", r.URL)
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"ok","choices":[{"message":{"content":"ok"}}]}`))}, nil
+		})}
+		cfg := createScheduledCheckChannel(t, srv, &model.Config{
+			Name: "two endpoints", Enabled: true, ReachabilityEnabled: true, ReachabilityIntervalMinutes: 5,
+			URLs:         model.ChannelURLs{{URL: "https://bad.test", Protocols: []string{"codex"}}, {URL: "https://good.test", Protocols: []string{"openai"}}},
+			ModelEntries: []model.ModelEntry{{Model: "test-model"}},
+		}, &model.APIKey{APIKey: "sk-test"})
+		time.Sleep(time.Minute)
+		for second := 0; second <= 20; second++ {
+			synctest.Wait()
+			if goodProbes.Load() != 1 || badProbes.Load() != int32(1+second/10) {
+				t.Fatalf("second %d: HEAD calls healthy=%d failing=%d", second, goodProbes.Load(), badProbes.Load())
+			}
+			time.Sleep(time.Second)
+		}
+		if candidates, err := srv.selectAlphaSearchCandidates(t.Context(), "test-model"); err != nil || len(candidates) != 0 {
+			t.Fatalf("Alpha Search should skip the only Codex endpoint while it is unreachable, got %v err %v", candidates, err)
+		}
+		if logs, err := srv.store.ListLogs(t.Context(), time.Now().Add(-time.Minute), 10, 0, nil); err != nil || len(logs) != 0 {
+			t.Fatalf("unexpected logs %v, %v", logs, err)
+		}
+		c, w := newTestContext(t, newJSONRequestBytes(http.MethodPost, "/v1/chat/completions", []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)))
+		srv.HandleProxyRequest(c)
+		if w.Code != 200 {
+			t.Fatalf("channel %d: %d %s", cfg.ID, w.Code, w.Body)
+		}
+	})
+}
+
+/**
+ * @brief 混合网络故障与 5xx 后快速复检并退避，501 恢复正常检测间隔。
+ * @param t 测试上下文。
+ */
+func TestScheduledReachabilityBackoff(t *testing.T) {
+	srv := newInMemoryServerWithSettings(t, map[string]string{"cooldown_fallback_enabled": "false"})
+	var calls atomic.Int32
+	srv.client = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		status := http.StatusServiceUnavailable
+		switch calls.Add(1) {
+		case 1:
+			return nil, errors.New("connection refused")
+		case 2:
+			status = http.StatusInternalServerError
+		case 3:
+			status = http.StatusGatewayTimeout
+		case 8:
+			status = http.StatusNotImplemented
+		}
+		return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+	})}
+	createScheduledCheckChannel(t, srv, &model.Config{
+		Name: "hourly", Enabled: true, ReachabilityEnabled: true, ReachabilityIntervalMinutes: 60,
+		URLs: model.ChannelURLs{{URL: "https://hourly.test"}}, ModelEntries: []model.ModelEntry{{Model: "test-model"}},
+	}, &model.APIKey{APIKey: "sk-test"})
+	start := time.Now().Truncate(time.Minute).Add(time.Minute)
+	expected := []int{0, 10, 20, 5 * 60, 15 * 60, 35 * 60, 65 * 60, 95 * 60, 155 * 60}
+	next := 0
+	for _, second := range []int{0, 9, 10, 19, 20, 4 * 60, 5 * 60, 14 * 60, 15 * 60, 34 * 60, 35 * 60, 64 * 60, 65 * 60, 94 * 60, 95 * 60, 154 * 60, 155 * 60} {
+		if err := srv.runScheduledChannelChecks(t.Context(), start.Add(time.Duration(second)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if second == expected[next] {
+			next++
+		}
+		if int(calls.Load()) != next {
+			t.Fatalf("second %d: got %d checks, want %d", second, calls.Load(), next)
+		}
+		if second == 19 || second == 20 || second == 94*60 || second == 95*60 || second == 155*60 {
+			got, err := srv.selectCandidatesByModelAndClientProtocol(t.Context(), "test-model", "openai")
+			if err != nil || (len(got) == 0) != (second >= 20 && second < 95*60) {
+				t.Fatalf("second %d: candidates %v, err %v", second, got, err)
+			}
+		}
+	}
+}
+
 func TestConfiguredChannelTestContentUsesFirstPipeSeparatedValue(t *testing.T) {
 	srv := newInMemoryServerWithSettings(t, map[string]string{
 		"channel_test_content": " first prompt | second prompt ",
@@ -60,6 +261,7 @@ func TestConfiguredChannelTestContentUsesFirstPipeSeparatedValue(t *testing.T) {
 }
 
 func TestScheduledCheckUsesURLProtocol(t *testing.T) {
+	srv := newInMemoryServer(t)
 	for _, mode := range []string{model.ProtocolTransformModeAuto, model.ProtocolTransformModeLocal, model.ProtocolTransformModeUpstream} {
 		for _, tc := range []struct {
 			name      string
@@ -115,17 +317,25 @@ func TestScheduledCheckUsesURLProtocol(t *testing.T) {
 					}
 				}))
 				defer upstream.Close()
-				srv := newInMemoryServer(t)
 				urls := model.ChannelURLs{{URL: upstream.URL, Protocols: tc.protocols}}
 				if tc.multiURL {
 					urls = append(model.ChannelURLs{{URL: upstream.URL + "/first", Protocols: []string{"anthropic"}}}, urls...)
-					srv.urlSelector = nil // Keep the failing URL first to exercise fallback deterministically.
 				}
-				createScheduledCheckChannel(t, srv, &model.Config{
+				cfg := createScheduledCheckChannel(t, srv, &model.Config{
 					Name: "protocol-check", Enabled: true, ScheduledCheckEnabled: true,
 					URLs:                  urls,
 					ProtocolTransformMode: mode, ModelEntries: []model.ModelEntry{{Model: "test-model"}},
 				}, &model.APIKey{APIKey: "sk-test", DetectedModels: []string{"test-model"}})
+				t.Cleanup(func() {
+					if err := srv.store.DeleteConfig(context.Background(), cfg.ID); err != nil {
+						t.Fatal(err)
+					}
+					srv.removeDeletedChannelRuntimeState(cfg)
+				})
+				if tc.multiURL {
+					// 已探索的 URL 排在未探索 URL 之后，失败 URL 稳定先行以覆盖回退。
+					srv.urlSelector.RecordLatency(cfg.ID, cfg.URLs[1].RuntimeURL(), time.Millisecond)
+				}
 				ctx := context.Background()
 				if err := srv.runScheduledChannelChecks(ctx, time.Now().Add(time.Minute)); err != nil {
 					t.Fatal(err)
@@ -133,7 +343,7 @@ func TestScheduledCheckUsesURLProtocol(t *testing.T) {
 				if strings.Join(paths, ",") != strings.Join(tc.paths, ",") {
 					t.Fatalf("paths = %v, want %v", paths, tc.paths)
 				}
-				logs, err := srv.store.ListLogs(ctx, time.Now().Add(-time.Minute), 10, 0, &model.LogFilter{LogSource: model.LogSourceScheduledCheck})
+				logs, err := srv.store.ListLogs(ctx, time.Now().Add(-time.Minute), 10, 0, &model.LogFilter{LogSource: model.LogSourceScheduledCheck, ChannelID: &cfg.ID})
 				if err != nil || len(logs) != 1 {
 					t.Fatalf("logs = %v, err = %v", logs, err)
 				}
@@ -335,7 +545,7 @@ func TestScheduledCheckCodexSSECostUsesRedirectedModel(t *testing.T) {
 		event, err := json.Marshal(map[string]any{
 			"type": "codex.rate_limits",
 			"additional_rate_limits": map[string]any{
-				"GPT-5.3-Codex-Spark": map[string]any{
+				"gpt-reserve": map[string]any{
 					"primary": map[string]any{"used_percent": 42, "window_minutes": 10080, "reset_at": resetAt},
 				},
 			},
@@ -349,7 +559,7 @@ func TestScheduledCheckCodexSSECostUsesRedirectedModel(t *testing.T) {
 	}))
 	srv := newInMemoryServer(t)
 	cfg := createCodexOAuthChannelForAdminTest(t, srv, upstream.URL+"/backend-api/codex/responses")
-	cfg.ModelEntries = []model.ModelEntry{{Model: "test-alias", RedirectModel: "gpt-5.3-codex-spark"}}
+	cfg.ModelEntries = []model.ModelEntry{{Model: "test-alias", RedirectModel: "gpt-reserve", Pricing: channelPrice(1, 2)}}
 	cfg.ProtocolTransformMode = model.ProtocolTransformModeLocal
 	srv.runScheduledChannelCheck(context.Background(), cfg, nil, "hello")
 	stored, err := srv.store.GetConfig(context.Background(), cfg.ID)
@@ -368,8 +578,8 @@ func TestScheduledCheckCodexSSECostUsesRedirectedModel(t *testing.T) {
 	}
 	window := credential.QuotaCostUsage.Windows[0]
 	cost := quotaCostViewAt(t, srv.store, cfg.ID, time.Now()).FindWindow(window.Key)
-	if window.Family != oauthcost.FamilySpark || cost == nil || cost.StandardCostMicroUSD <= 0 {
-		t.Fatalf("redirected detection must charge Spark: %+v", window)
+	if window.Family != oauthcost.FamilyCodexReserve || cost == nil || cost.StandardCostMicroUSD <= 0 {
+		t.Fatalf("redirected detection must charge reserve: %+v", window)
 	}
 }
 
@@ -383,8 +593,8 @@ func TestRunScheduledChannelChecks_CodexOAuthWithoutAPIKeys(t *testing.T) {
 	}{
 		{name: "current credential"},
 		{name: "expired credential", expired: true},
-		{name: "invalid credential", invalid: true, wantSkip: "加载 Codex OAuth 凭证失败"},
-		{name: "refresh failure", expired: true, refreshFails: true, wantSkip: "加载 Codex OAuth 凭证失败"},
+		{name: "invalid credential", invalid: true, wantSkip: "Codex OAuth credential load failed"},
+		{name: "refresh failure", expired: true, refreshFails: true, wantSkip: "Codex OAuth credential load failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var inferenceCalls, refreshCalls atomic.Int32
@@ -565,7 +775,18 @@ func TestRunScheduledChannelChecks_UsesScheduledCheckModelAndAvailableKey(t *tes
 		ModelEntries:          []model.ModelEntry{{Model: "gpt-4o-mini"}},
 	}, &model.APIKey{APIKey: "sk-disabled", KeyStrategy: model.KeyStrategySequential})
 
-	if err := srv.runScheduledChannelChecks(ctx, time.Now().Add(time.Minute)); err != nil {
+	firstSlot := time.Now().Truncate(time.Minute).Add(time.Minute)
+	coolUntil := firstSlot.Add(time.Minute)
+	if err := srv.store.SetChannelCooldown(ctx, eligible.ID, coolUntil); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.runScheduledChannelChecks(ctx, firstSlot); err != nil {
+		t.Fatal(err)
+	}
+	if eligibleCalls != 0 {
+		t.Fatalf("expected no upstream calls during channel cooldown, got %d", eligibleCalls)
+	}
+	if err := srv.runScheduledChannelChecks(ctx, coolUntil); err != nil {
 		t.Fatalf("runScheduledChannelChecks failed: %v", err)
 	}
 
@@ -581,6 +802,77 @@ func TestRunScheduledChannelChecks_UsesScheduledCheckModelAndAvailableKey(t *tes
 	if eligibleAuth != "Bearer sk-available" {
 		t.Fatalf("expected available key selected, got %q", eligibleAuth)
 	}
+}
+
+/**
+ * @brief 验证 Accio 确认额度窗口期间跳过自动检测，手动检测和窗口到期后的自动检测仍可发送。
+ * @param t 测试上下文。
+ */
+func TestScheduledChannelCheckSkipsConfirmedAccioQuotaWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newInMemoryServer(t)
+		ctx := t.Context()
+		var requests []string
+		accioTestClient(srv, func(r *http.Request) (*http.Response, error) {
+			requests = append(requests, r.URL.Path)
+			switch r.URL.Path {
+			case "/api/llm/config":
+				return accioTestResponse(r, http.StatusOK, accioTestCatalog), nil
+			case "/api/adk/llm/generateContent":
+				return accioTestResponse(r, http.StatusOK, accioTestCompletion), nil
+			default:
+				t.Errorf("unexpected Accio endpoint %s", r.URL.Path)
+				return accioTestResponse(r, http.StatusNotFound, "{}"), nil
+			}
+		})
+		credential := accioTestCredential(t, "global", "scheduled-accio-token")
+		cfg := createScheduledCheckChannel(t, srv, &model.Config{
+			Name: "scheduled-accio", AuthType: model.AuthTypeAccioOAuth, OAuthCredential: credential,
+			URLs:    model.ChannelURLs{{URL: "https://phoenix-gw.alibaba.com/v1/chat/completions", Protocols: []string{"openai"}}},
+			Enabled: true, ScheduledCheckEnabled: true, ScheduledCheckModel: "accio-test",
+			ModelEntries: []model.ModelEntry{{Model: "accio-test"}, {Model: "another-accio-model"}},
+		})
+		now := time.Now()
+		const window = 30 * time.Second
+		temporary, query, err := srv.store.BeginAccioQuotaCooldown(ctx, cfg.ID, credential, "another-accio-model", now)
+		if err != nil || !query {
+			t.Fatalf("begin quota cooldown: query=%v, err=%v", query, err)
+		}
+		confirmed, err := srv.store.ConfirmAccioQuotaWindow(ctx, cfg.ID, credential, "another-accio-model", temporary, now.Add(window))
+		if err != nil || !confirmed {
+			t.Fatalf("confirm quota window: confirmed=%v, err=%v", confirmed, err)
+		}
+		// The detection worker may have captured cfg before the channel cooldown changed.
+		srv.runScheduledChannelCheck(ctx, cfg, nil, "hello")
+		if len(requests) != 0 {
+			t.Fatalf("scheduled check sent requests during quota cooldown: %v", requests)
+		}
+
+		id := strconv.FormatInt(cfg.ID, 10)
+		c, response := newTestContext(t, newJSONRequest(t, http.MethodPost, "/admin/channels/"+id+"/test", map[string]any{
+			"model": "accio-test", "client_protocol": "openai", "content": "hi",
+		}))
+		c.Params = gin.Params{{Key: "id", Value: id}}
+		srv.HandleChannelTest(c)
+		result := mustParseAPIResponse[struct {
+			Success bool `json:"success"` ///< 手动检测是否成功。
+		}](t, response.Body.Bytes())
+		if response.Code != http.StatusOK || !result.Data.Success || len(requests) != 2 {
+			t.Fatalf("explicit test during quota cooldown: requests=%v, status=%d, body=%s", requests, response.Code, response.Body.String())
+		}
+		srv.runScheduledChannelCheck(ctx, cfg, nil, "hello")
+		logs, err := srv.store.ListLogs(ctx, now.Add(-time.Second), 10, 0, &model.LogFilter{LogSource: model.LogSourceScheduledCheck})
+		if len(requests) != 2 || err != nil || len(logs) != 0 {
+			t.Fatalf("scheduled check during quota cooldown: requests=%v, logs=%+v, err=%v", requests, logs, err)
+		}
+
+		time.Sleep(window)
+		srv.runScheduledChannelCheck(ctx, cfg, nil, "hello")
+		logs, err = srv.store.ListLogs(ctx, now, 10, 0, &model.LogFilter{LogSource: model.LogSourceScheduledCheck})
+		if len(requests) != 3 || requests[2] != "/api/adk/llm/generateContent" || err != nil || len(logs) != 1 || logs[0].StatusCode != http.StatusOK {
+			t.Fatalf("scheduled check after quota reset: requests=%v, logs=%+v, err=%v", requests, logs, err)
+		}
+	})
 }
 
 func TestScheduledCheckSkipsModelVariantWithoutCompatibleKey(t *testing.T) {

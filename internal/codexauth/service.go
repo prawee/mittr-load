@@ -12,10 +12,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"ccLoad/internal/util"
 )
 
 // Production Codex OAuth endpoints and public client configuration.
@@ -25,9 +30,9 @@ const (
 	DefaultWhoAmIURL        = "https://auth.openai.com/api/accounts/v1/user-auth-credential/whoami"
 	DefaultClientID         = "app_EMoamEEZ73f0CkXaXp7hrann"
 	DefaultRedirectURI      = "http://localhost:1455/auth/callback"
-	DefaultClientVersion    = "0.159.2"
+	DefaultClientVersion    = "0.179.0"
 	DefaultOriginator       = "codex-tui"
-	DefaultUserAgent        = DefaultOriginator + "/" + DefaultClientVersion + " (Mac OS 27.0.1; arm64) iTerm.app/3.7.1beta1 (" + DefaultOriginator + "; " + DefaultClientVersion + ")"
+	DefaultUserAgent        = DefaultOriginator + "/" + DefaultClientVersion + " (Mac OS 27.2.1; arm64) iTerm.app/3.7.8beta2 (" + DefaultOriginator + "; " + DefaultClientVersion + ")"
 	defaultTokenTimeout     = 30 * time.Second
 	maxTokenResponseBytes   = 1 << 20
 )
@@ -51,6 +56,7 @@ type Service struct {
 type tokenEndpointError struct {
 	statusCode   int
 	responseBody string
+	retryAfter   time.Time
 }
 
 type personalAccessTokenEndpointError struct {
@@ -105,6 +111,71 @@ func (e *tokenEndpointError) StatusCode() int {
 	return e.statusCode
 }
 
+/**
+ * @brief 返回令牌端点给出的恢复时间。
+ * @return 有效的 Retry-After 截止时间；缺失或无效时为零。
+ */
+func (e *tokenEndpointError) RetryAfter() time.Time { return e.retryAfter }
+
+/**
+ * @brief 判断上游或持久化回执是否明确拒绝了 Codex 刷新 grant
+ * @param err 刷新错误
+ * @return 明确拒绝时返回 true；不确定结果或客户端配置错误不视为个人凭据失效
+ */
+func IsTerminalRefreshError(err error) bool {
+	if IsRefreshOutcomeUnknown(err) {
+		return false
+	}
+	if _, rejected := errors.AsType[*refreshGrantRejectedError](err); rejected {
+		return true
+	}
+	var endpoint *tokenEndpointError
+	if !errors.As(err, &endpoint) || endpoint == nil {
+		return false
+	}
+	if endpoint.statusCode != http.StatusBadRequest && endpoint.statusCode != http.StatusForbidden && endpoint.statusCode != http.StatusUnauthorized {
+		return false
+	}
+	var payload struct {
+		Error json.RawMessage `json:"error"`
+		Code  string          `json:"code"`
+	}
+	if json.Unmarshal([]byte(endpoint.responseBody), &payload) != nil {
+		return endpoint.statusCode == http.StatusUnauthorized
+	}
+	code := payload.Code
+	var errorCode string
+	if json.Unmarshal(payload.Error, &errorCode) == nil {
+		code = errorCode
+	} else {
+		var detail struct {
+			Code string `json:"code"`
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(payload.Error, &detail) == nil {
+			if detail.Code != "" {
+				code = detail.Code
+			} else if code == "" {
+				code = detail.Type
+			}
+		}
+	}
+	code = strings.ToLower(strings.TrimSpace(code))
+	if code == "invalid_client" {
+		return false
+	}
+	if endpoint.statusCode == http.StatusUnauthorized {
+		return true
+	}
+	switch code {
+	case "invalid_grant", "invalid_token", "invalid_refresh_token", "refresh_token_expired",
+		"refresh_token_revoked", "expired_token", "refresh_token_reused", "refresh_token_invalidated", "token_revoked":
+		return true
+	default:
+		return false
+	}
+}
+
 // NewService returns the production Codex OAuth service.
 func NewService(client *http.Client) *Service {
 	if client == nil {
@@ -124,15 +195,12 @@ func NewService(client *http.Client) *Service {
 // to an at-* Codex token. PAT credentials intentionally contain no OAuth
 // refresh token or expiry metadata.
 func (s *Service) ValidatePersonalAccessToken(ctx context.Context, accessToken string) (*Credential, error) {
-	if s == nil || s.Client == nil || strings.TrimSpace(s.WhoAmIURL) == "" {
+	if strings.TrimSpace(s.WhoAmIURL) == "" {
 		return nil, errors.New("codex personal access token validation is unavailable")
 	}
 	accessToken = strings.TrimSpace(accessToken)
 	if !strings.HasPrefix(accessToken, personalAccessTokenPrefix) {
 		return nil, errors.New("codex personal access token must start with at-")
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, defaultTokenTimeout)
 	defer cancel()
@@ -253,8 +321,18 @@ func (s *Service) AuthorizationLink(state string, pkce PKCE) (string, error) {
 	return parsed.String(), nil
 }
 
-// ExchangeCode exchanges one authorization code for a persistent credential.
+/**
+ * @brief 将授权码交换为可持久化的 Codex 凭据
+ * @param ctx 交换上下文
+ * @param code OAuth 授权码
+ * @param pkce 授权会话对应的 PKCE 验证信息
+ * @return 交换成功的凭据；失败时返回 nil
+ * @return 配置、授权输入或上游交换错误
+ */
 func (s *Service) ExchangeCode(ctx context.Context, code string, pkce PKCE) (*Credential, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(code) == "" {
 		return nil, errors.New("authorization code is required")
 	}
@@ -268,15 +346,28 @@ func (s *Service) ExchangeCode(ctx context.Context, code string, pkce PKCE) (*Cr
 		"redirect_uri":  {s.RedirectURI},
 		"code_verifier": {pkce.Verifier},
 	}
-	return s.requestToken(ctx, "application/x-www-form-urlencoded", []byte(form.Encode()))
+	return s.requestToken(ctx, "application/x-www-form-urlencoded", []byte(form.Encode()), false)
 }
 
-// Refresh exchanges a refresh token for a new access token. The request matches
-// native Codex (rust-v0.157.1 request_chatgpt_token_refresh): a JSON body
-// without scope, unlike the form-encoded authorization-code exchange.
-func (s *Service) Refresh(ctx context.Context, refreshToken string) (*Credential, error) {
+/**
+ * @brief 在持久化提交权与回执保护下交换 Codex 刷新 token
+ * @param ctx 请求上下文；取消后仍保存回执或释放确证未发送的提交权
+ * @param refreshToken 已规范化的刷新 token
+ * @param journal 权威凭据存储，与凭据一同备份和恢复
+ * @return 新凭据或已记录的未过期轮换结果；失败时返回 nil
+ * @return 确证未发送且已释放时返回 RefreshPreSendError；明确拒绝返回永久错误，结果无法确认时返回 RefreshOutcomeUnknownError
+ * @note 同一 grant 只能提交一次；仅原 owner 确证未发送可释放；无回执或回执过期时必须恢复结果或重新授权。
+ * @details 与原生 Codex 一致，刷新使用不含 scope 的 JSON 请求，授权码交换继续使用表单。
+ */
+func (s *Service) Refresh(ctx context.Context, refreshToken string, journal RefreshJournal) (*Credential, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(refreshToken) == "" {
 		return nil, errors.New("refresh token is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	payload, err := json.Marshal(map[string]string{
 		"client_id":     s.ClientID,
@@ -286,16 +377,49 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string) (*Credential
 	if err != nil {
 		return nil, fmt.Errorf("encode Codex refresh request: %w", err)
 	}
-	return s.requestToken(ctx, "application/json", payload)
+	key := RefreshGrantKey(s.ClientID, refreshToken)
+	owner := rand.Text()
+	claimed, err := journal.RefreshClaim(ctx, key, owner)
+	if err != nil {
+		return nil, &RefreshOutcomeUnknownError{stage: "claim", cause: err}
+	}
+	if !claimed {
+		credential, exists, err := readRefreshReceipt(ctx, journal, key, s.ClientID)
+		if !exists && err == nil {
+			return nil, &RefreshPreSendError{stage: "claim_released"}
+		}
+		return credential, err
+	}
+	credential, refreshErr := s.requestToken(ctx, "application/json", payload, true)
+	receiptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTokenTimeout)
+	defer cancel()
+	if IsRefreshPreSendError(refreshErr) {
+		if err := journal.RefreshRelease(receiptCtx, key, owner); err != nil {
+			return nil, errors.Join(refreshErr, &RefreshOutcomeUnknownError{stage: "claim_release", cause: err})
+		}
+		return nil, refreshErr
+	}
+	receipt := refreshReceipt{Credential: credential}
+	if refreshErr != nil {
+		if unknown, ok := errors.AsType[*RefreshOutcomeUnknownError](refreshErr); ok {
+			receipt.Stage = unknown.stage
+		} else {
+			receipt.Rejected = true
+		}
+	} else if credential.RefreshToken == "" {
+		credential.RefreshToken = refreshToken
+	}
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return nil, &RefreshOutcomeUnknownError{stage: "receipt_encode", cause: err}
+	}
+	if err := journal.RefreshComplete(receiptCtx, key, raw); err != nil {
+		return nil, &RefreshOutcomeUnknownError{stage: "receipt_write", cause: err}
+	}
+	return credential, refreshErr
 }
 
 func (s *Service) validate() error {
-	if s == nil {
-		return errors.New("codex OAuth service is nil")
-	}
-	if s.Client == nil {
-		return errors.New("codex OAuth HTTP client is nil")
-	}
 	if strings.TrimSpace(s.AuthorizationURL) == "" || strings.TrimSpace(s.TokenURL) == "" ||
 		strings.TrimSpace(s.ClientID) == "" || strings.TrimSpace(s.RedirectURI) == "" {
 		return errors.New("codex OAuth service configuration is incomplete")
@@ -303,19 +427,31 @@ func (s *Service) validate() error {
 	return nil
 }
 
-func (s *Service) requestToken(ctx context.Context, contentType string, payload []byte) (*Credential, error) {
-	if err := s.validate(); err != nil {
-		return nil, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+/**
+ * @brief 执行授权码或刷新交换，区分确证未发送和不可重放的失败阶段
+ * @param ctx 交换上下文
+ * @param contentType OAuth 请求的内容类型
+ * @param payload 已编码的授权请求
+ * @param refreshing 是否执行已 claim 的 refresh grant
+ * @return 上游颁发的凭据，失败时返回 nil
+ * @return 请求、响应或校验错误；刷新时返回 RefreshPreSendError、RefreshOutcomeUnknownError 或明确拒绝错误
+ */
+func (s *Service) requestToken(ctx context.Context, contentType string, payload []byte, refreshing bool) (*Credential, error) {
 	tokenCtx, cancel := context.WithTimeout(ctx, defaultTokenTimeout)
 	defer cancel()
+	tokenError := func(stage string, cause error) error {
+		if refreshing {
+			return &RefreshOutcomeUnknownError{stage: stage, cause: cause}
+		}
+		return cause
+	}
 
 	req, err := http.NewRequestWithContext(tokenCtx, http.MethodPost, s.TokenURL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("build Codex token request: %w", err)
+		if refreshing {
+			return nil, &RefreshPreSendError{stage: "request_create", cause: err}
+		}
+		return nil, tokenError("request_create", fmt.Errorf("build Codex token request: %w", err))
 	}
 	// Native Codex sends token requests through its default client: reqwest's
 	// Accept plus the originator and User-Agent it sends everywhere.
@@ -324,17 +460,76 @@ func (s *Service) requestToken(ctx context.Context, contentType string, payload 
 	req.Header.Set("Originator", DefaultOriginator)
 	req.Header.Set("User-Agent", DefaultUserAgent)
 
-	resp, err := s.Client.Do(req)
+	client := s.Client
+	var sawPreConn, sawConnReady, sawBodyRead atomic.Bool
+	var wireConn atomic.Pointer[refreshWireConn]
+	var startBytes atomic.Int64
+	if refreshing {
+		if err := tokenCtx.Err(); err != nil {
+			return nil, &RefreshPreSendError{stage: "request_context", cause: err}
+		}
+		req.GetBody = nil
+		req.Body = &refreshBodyReadTracker{body: req.Body, readSeen: &sawBodyRead}
+		traceCtx := context.WithValue(req.Context(), refreshTransportContextKey{}, true)
+		req = req.WithContext(httptrace.WithClientTrace(traceCtx, &httptrace.ClientTrace{
+			GetConn:           func(string) { sawPreConn.Store(true) },
+			DNSStart:          func(httptrace.DNSStartInfo) { sawPreConn.Store(true) },
+			ConnectStart:      func(string, string) { sawPreConn.Store(true) },
+			TLSHandshakeStart: func() { sawPreConn.Store(true) },
+			GotConn: func(info httptrace.GotConnInfo) {
+				sawConnReady.Store(true)
+				if conn := trackedRefreshWireConn(info.Conn); conn != nil && !info.Reused {
+					startBytes.Store(conn.written.Load())
+					wireConn.Store(conn)
+				}
+			},
+			WroteHeaderField: func(string, []string) { sawConnReady.Store(true) },
+			WroteHeaders:     func() { sawConnReady.Store(true) },
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					sawConnReady.Store(true)
+				}
+			},
+		}))
+		isolated := *client
+		isolated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		base := client.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		if transport, ok := base.(*http.Transport); ok {
+			isolated.Transport = refreshRoundTripper{transport}
+		}
+		client = &isolated
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("codex token request: %w", err)
+		if refreshing {
+			if !sawConnReady.Load() && !sawBodyRead.Load() {
+				_, dnsError := errors.AsType[*net.DNSError](err)
+				opError, networkError := errors.AsType[*net.OpError](err)
+				if sawPreConn.Load() || dnsError || (networkError && opError.Op == "dial") {
+					return nil, &RefreshPreSendError{stage: "connect", cause: err}
+				}
+			}
+			if conn := wireConn.Load(); conn != nil && conn.proveUnsent(startBytes.Load()) {
+				return nil, &RefreshPreSendError{stage: "write-zero", cause: err}
+			}
+		}
+		return nil, tokenError("transport", fmt.Errorf("codex token request: %w", err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("read Codex token response: %w", err)
+		return nil, tokenError("response_read", fmt.Errorf("read Codex token response: %w", err))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &tokenEndpointError{statusCode: resp.StatusCode, responseBody: string(body)}
+		retryAfter, _ := util.ParseRetryAfter(resp.Header, time.Now())
+		endpointErr := &tokenEndpointError{statusCode: resp.StatusCode, responseBody: string(body), retryAfter: retryAfter}
+		if refreshing && !IsTerminalRefreshError(endpointErr) {
+			return nil, tokenError("response_status", endpointErr)
+		}
+		return nil, endpointErr
 	}
 
 	var token struct {
@@ -344,13 +539,13 @@ func (s *Service) requestToken(ctx context.Context, contentType string, payload 
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &token); err != nil {
-		return nil, fmt.Errorf("decode Codex token response: %w", err)
+		return nil, tokenError("response_decode", fmt.Errorf("decode Codex token response: %w", err))
 	}
 	if strings.TrimSpace(token.AccessToken) == "" {
-		return nil, errors.New("codex token response is missing access_token")
+		return nil, tokenError("response_validate", errors.New("codex token response is missing access_token"))
 	}
 	if token.ExpiresIn <= 0 {
-		return nil, errors.New("codex token response has invalid expires_in")
+		return nil, tokenError("response_validate", errors.New("codex token response has invalid expires_in"))
 	}
 
 	credential := &Credential{
@@ -369,6 +564,32 @@ func (s *Service) requestToken(ctx context.Context, contentType string, payload 
 	}
 	return credential, nil
 }
+
+/**
+ * @brief 跟踪刷新正文是否已交给传输层，防止缺少 trace 的传输错误被误判为未发送
+ */
+type refreshBodyReadTracker struct {
+	body     io.ReadCloser ///< 原始请求正文
+	readSeen *atomic.Bool  ///< 传输层开始读取正文时置为 true
+}
+
+/**
+ * @brief 在交付正文前记录刷新 grant 已可能发送
+ * @param p 接收正文的缓冲区
+ * @return 实际读取的字节数，EOF 时可为零
+ * @return 原始正文读取错误，包括 io.EOF
+ * @note 并发安全地发布已读取状态。
+ */
+func (r *refreshBodyReadTracker) Read(p []byte) (int, error) {
+	r.readSeen.Store(true)
+	return r.body.Read(p)
+}
+
+/**
+ * @brief 关闭原始刷新正文
+ * @return 原始正文关闭错误，成功时为 nil
+ */
+func (r *refreshBodyReadTracker) Close() error { return r.body.Close() }
 
 type idTokenClaims struct {
 	Email string `json:"email"`

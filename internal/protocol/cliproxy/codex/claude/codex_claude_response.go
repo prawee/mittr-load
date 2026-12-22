@@ -16,8 +16,7 @@ import (
 	sigcompat "ccLoad/internal/protocol/cliproxy/signature"
 	"ccLoad/internal/protocol/cliproxy/util"
 
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 var (
@@ -47,7 +46,7 @@ type ConvertCodexResponseToClaudeParams struct {
 	ResponseID               string
 	HasEmittedToolUse        bool
 	BlockIndex               int
-	HasTextDelta             bool
+	messages                 translatorcommon.ResponsesMessageStream
 	TextBlockOpen            bool
 	// CommentaryMessageOpen is set while the current `message` output item carries
 	// phase "commentary": a preamble GPT-5.x emits before its final_answer item.
@@ -71,7 +70,7 @@ type codexFunctionCallStream struct {
 	CallID                    string
 	Name                      string
 	BlockIndex                int
-	Arguments                 string
+	Arguments                 strings.Builder
 	EmittedArgumentsLength    int
 	HasReceivedArgumentsDelta bool
 	EmitInitialEmptyDelta     bool
@@ -96,7 +95,7 @@ type codexFunctionCallStream struct {
 //
 // Returns:
 //   - [][]byte: A slice of Claude Code-compatible JSON responses
-func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalRequestRawJSON, _ []byte, rawJSON []byte, param *any) [][]byte {
+func ConvertCodexResponseToClaude(ctx context.Context, modelName string, originalRequestRawJSON, _ []byte, rawJSON []byte, param *any) [][]byte {
 	if *param == nil {
 		*param = &ConvertCodexResponseToClaudeParams{
 			BlockIndex: 0,
@@ -112,7 +111,7 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 	rawJSON = bytes.TrimSpace(rawJSON[5:])
 
 	output := make([]byte, 0, 512)
-	rootResult := gjson.ParseBytes(rawJSON)
+	rootResult := ojson.ParseBytes(rawJSON)
 	params := (*param).(*ConvertCodexResponseToClaudeParams)
 
 	typeResult := rootResult.Get("type")
@@ -121,6 +120,7 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 		params.DeferredStreamEvents = append(params.DeferredStreamEvents, streamEventRawJSON)
 		return [][]byte{}
 	}
+	params.messages.ObserveEvent(typeStr, rootResult)
 	var template []byte
 	if typeStr != "" && typeStr != "error" && typeStr != "response.created" {
 		output = append(output, startCodexMessage(params, rootResult)...)
@@ -156,7 +156,7 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 		// Intentionally does not close the thinking block: it stays open until
 		// output_item.done delivers the reasoning item's final encrypted_content.
 	case "response.content_part.added":
-		if rootResult.Get("part.type").String() == "output_text" {
+		if partType := rootResult.Get("part.type").String(); partType == "output_text" || partType == "refusal" {
 			if params.CommentaryMessageOpen {
 				output = append(output, startCodexThinkingBlock(params)...)
 			} else {
@@ -166,22 +166,25 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 		} else {
 			output = append(output, finalizeCodexThinkingBlock(params)...)
 		}
-	case "response.output_text.delta":
-		params.HasTextDelta = true
+	case "response.output_text.delta", "response.refusal.delta":
+		delta := rootResult.Get("delta").String()
+		if !params.messages.ObserveDelta(rootResult, delta) {
+			break
+		}
 		if params.CommentaryMessageOpen {
 			output = append(output, startCodexThinkingBlock(params)...)
-			output = append(output, appendCodexThinkingDelta(params, rootResult.Get("delta").String())...)
+			output = append(output, appendCodexThinkingDelta(params, delta)...)
 			break
 		}
 		output = append(output, finalizeCodexThinkingBlock(params)...)
 		output = append(output, startCodexTextBlock(params)...)
 		template = []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`)
-		template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
-		template, _ = sjson.SetBytes(template, "delta.text", rootResult.Get("delta").String())
+		template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
+		template, _ = ojson.SetBytes(template, "delta.text", delta)
 
 		output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", template, 2)
 	case "response.content_part.done":
-		if rootResult.Get("part.type").String() == "output_text" {
+		if partType := rootResult.Get("part.type").String(); partType == "output_text" || partType == "refusal" {
 			if params.CommentaryMessageOpen {
 				output = append(output, finalizeCodexCommentaryBlock(params)...)
 			} else {
@@ -195,23 +198,32 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 		responseData := rootResult.Get("response")
 		output = append(output, finalizeCodexThinkingBlock(params)...)
 		output = append(output, stopCodexTextBlock(params)...)
+		// Without an open tool_use block, recovered messages precede terminal-only
+		// tool calls, matching upstream's done-before-completed synthesis order.
+		messagesFirst := params.ActiveFunctionCall == nil
+		if messagesFirst {
+			output = appendCodexMissingMessages(ctx, output, modelName, originalRequestRawJSON, responseData, param)
+		}
 		output = appendCodexFunctionCallsFromTerminal(output, params, originalRequestRawJSON, responseData)
 		output = appendDeferredCodexStreamEvents(output, originalRequestRawJSON, param)
 		output = append(output, finalizeCodexThinkingBlock(params)...)
 		output = append(output, stopCodexTextBlock(params)...)
-		template, _ = sjson.SetBytes(template, "delta.stop_reason", mapCodexStopReasonToClaude(codexStopReason(responseData), params.HasEmittedToolUse))
+		if !messagesFirst {
+			output = appendCodexMissingMessages(ctx, output, modelName, originalRequestRawJSON, responseData, param)
+		}
+		template, _ = ojson.SetBytes(template, "delta.stop_reason", mapCodexStopReasonToClaude(codexStopReason(responseData), params.HasEmittedToolUse))
 		template = setClaudeStopSequence(template, "delta.stop_sequence", responseData)
 		inputTokens, outputTokens, cachedTokens, reasoningTokens, cacheWriteTokens := extractResponsesUsageWithReasoning(responseData.Get("usage"))
-		template, _ = sjson.SetBytes(template, "usage.input_tokens", inputTokens)
-		template, _ = sjson.SetBytes(template, "usage.output_tokens", outputTokens)
+		template, _ = ojson.SetBytes(template, "usage.input_tokens", inputTokens)
+		template, _ = ojson.SetBytes(template, "usage.output_tokens", outputTokens)
 		if cachedTokens > 0 {
-			template, _ = sjson.SetBytes(template, "usage.cache_read_input_tokens", cachedTokens)
+			template, _ = ojson.SetBytes(template, "usage.cache_read_input_tokens", cachedTokens)
 		}
 		if cacheWriteTokens > 0 {
-			template, _ = sjson.SetBytes(template, "usage.cache_creation_input_tokens", cacheWriteTokens)
+			template, _ = ojson.SetBytes(template, "usage.cache_creation_input_tokens", cacheWriteTokens)
 		}
 		if reasoningTokens > 0 {
-			template, _ = sjson.SetBytes(template, "usage.thinking_tokens", reasoningTokens)
+			template, _ = ojson.SetBytes(template, "usage.thinking_tokens", reasoningTokens)
 		}
 		template = setClaudeReasoningUsage(template, responseData.Get("usage"))
 
@@ -222,11 +234,8 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 		itemType := itemResult.Get("type").String()
 		switch itemType {
 		case "message":
-			// Each message item streams its own text; a later item's done fallback
-			// must not be skipped because an earlier item had deltas.
 			output = append(output, finalizeCodexThinkingBlock(params)...)
 			output = append(output, stopCodexTextBlock(params)...)
-			params.HasTextDelta = false
 			params.CommentaryMessageOpen = itemResult.Get("phase").String() == "commentary"
 		case "function_call":
 			output = append(output, finalizeCodexThinkingBlock(params)...)
@@ -258,32 +267,16 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 		switch itemType {
 		case "message":
 			commentary := params.CommentaryMessageOpen || itemResult.Get("phase").String() == "commentary"
-			defer func() {
-				params.CommentaryMessageOpen = false
-				params.HasTextDelta = false
-			}()
-			if params.HasTextDelta {
+			defer func() { params.CommentaryMessageOpen = false }()
+			var textBuilder strings.Builder
+			for _, part := range params.messages.FinishMessage(rootResult) {
+				textBuilder.WriteString(part.Text)
+			}
+			text := textBuilder.String()
+			if text == "" {
 				if commentary {
 					output = append(output, finalizeCodexCommentaryBlock(params)...)
 				}
-				return [][]byte{output}
-			}
-			contentResult := itemResult.Get("content")
-			if !contentResult.Exists() || !contentResult.IsArray() {
-				return [][]byte{output}
-			}
-			var textBuilder strings.Builder
-			contentResult.ForEach(func(_, part gjson.Result) bool {
-				if part.Get("type").String() != "output_text" {
-					return true
-				}
-				if txt := part.Get("text").String(); txt != "" {
-					textBuilder.WriteString(txt)
-				}
-				return true
-			})
-			text := textBuilder.String()
-			if text == "" {
 				return [][]byte{output}
 			}
 			if commentary {
@@ -301,8 +294,8 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 			output = append(output, startCodexTextBlock(params)...)
 
 			template = []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`)
-			template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
-			template, _ = sjson.SetBytes(template, "delta.text", text)
+			template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
+			template, _ = ojson.SetBytes(template, "delta.text", text)
 			output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", template, 2)
 
 			output = append(output, stopCodexTextBlock(params)...)
@@ -342,16 +335,16 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 			output = appendCodexWebSearchToolResult(output, params, rootResult, itemResult)
 		}
 	case "response.function_call_arguments.delta":
-		call := codexFunctionCallForEvent(params, rootResult, gjson.Result{})
+		call := codexFunctionCallForEvent(params, rootResult, ojson.Result{})
 		if call == nil {
-			call = recordCodexFunctionCall(params, rootResult, gjson.Result{})
+			call = recordCodexFunctionCall(params, rootResult, ojson.Result{})
 		}
 		updateCodexFunctionCallArguments(call, rootResult.Get("delta").String(), true)
 		output = appendCodexFunctionCallBufferedArguments(output, params, call)
 	case "response.function_call_arguments.done":
-		call := codexFunctionCallForEvent(params, rootResult, gjson.Result{})
+		call := codexFunctionCallForEvent(params, rootResult, ojson.Result{})
 		if call == nil {
-			call = recordCodexFunctionCall(params, rootResult, gjson.Result{})
+			call = recordCodexFunctionCall(params, rootResult, ojson.Result{})
 		}
 		updateCodexFunctionCallArguments(call, rootResult.Get("arguments").String(), false)
 		output = appendCodexFunctionCallBufferedArguments(output, params, call)
@@ -363,7 +356,7 @@ func ConvertCodexResponseToClaude(_ context.Context, modelName string, originalR
 	return [][]byte{output}
 }
 
-func startCodexMessage(params *ConvertCodexResponseToClaudeParams, root gjson.Result) []byte {
+func startCodexMessage(params *ConvertCodexResponseToClaudeParams, root ojson.Result) []byte {
 	if params.MessageStarted {
 		return nil
 	}
@@ -374,13 +367,13 @@ func startCodexMessage(params *ConvertCodexResponseToClaudeParams, root gjson.Re
 		params.ResponseID = responseID
 	}
 	template := []byte(`{"type":"message_start","message":{"id":"","type":"message","role":"assistant","model":"","stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0},"content":[],"stop_reason":null}}`)
-	template, _ = sjson.SetBytes(template, "message.model", params.Model)
-	template, _ = sjson.SetBytes(template, "message.id", params.ResponseID)
+	template, _ = ojson.SetBytes(template, "message.model", params.Model)
+	template, _ = ojson.SetBytes(template, "message.id", params.ResponseID)
 	params.MessageStarted = true
 	return translatorcommon.AppendSSEEventBytes(nil, "message_start", template, 2)
 }
 
-func shouldDeferCodexStreamEvent(typeStr string, rootResult gjson.Result) bool {
+func shouldDeferCodexStreamEvent(typeStr string, rootResult ojson.Result) bool {
 	switch typeStr {
 	case "error", "response.completed", "response.incomplete", "response.function_call_arguments.delta", "response.function_call_arguments.done":
 		return false
@@ -389,6 +382,19 @@ func shouldDeferCodexStreamEvent(typeStr string, rootResult gjson.Result) bool {
 	default:
 		return true
 	}
+}
+
+// appendCodexMissingMessages translates terminal message parts never seen in
+// the stream; each synthesized done event closes the block it opens.
+func appendCodexMissingMessages(ctx context.Context, output []byte, modelName string, originalRequestRawJSON []byte, responseData ojson.Result, param *any) []byte {
+	params := (*param).(*ConvertCodexResponseToClaudeParams)
+	params.CommentaryMessageOpen = false
+	for _, event := range params.messages.MissingMessageDoneEvents(responseData.Get("output"), nil) {
+		for _, chunk := range ConvertCodexResponseToClaude(ctx, modelName, originalRequestRawJSON, nil, event, param) {
+			output = append(output, chunk...)
+		}
+	}
+	return output
 }
 
 func appendDeferredCodexStreamEvents(output []byte, originalRequestRawJSON []byte, param *any) []byte {
@@ -411,7 +417,7 @@ func appendDeferredCodexStreamEvents(output []byte, originalRequestRawJSON []byt
 	return output
 }
 
-func codexStreamErrorToClaudeError(rootResult gjson.Result) []byte {
+func codexStreamErrorToClaudeError(rootResult ojson.Result) []byte {
 	errorResult := rootResult.Get("error")
 	errType := strings.TrimSpace(errorResult.Get("type").String())
 	if errType == "" {
@@ -427,19 +433,35 @@ func codexStreamErrorToClaudeError(rootResult gjson.Result) []byte {
 		message = strings.TrimSpace(rootResult.Get("message").String())
 	}
 	if message == "" {
-		message = code
+		switch strings.ToLower(code) {
+		case "bio_policy":
+			message = "This content was flagged for possible biological risk."
+		case "cyber_policy", "cyber_policy_violation":
+			message = "This request has been flagged for possible cybersecurity risk."
+		case "misalignment_policy_violation":
+			message = "This request was blocked due to a misalignment policy violation."
+		case "invalid_prompt":
+			message = "Invalid request."
+		default:
+			message = code
+		}
 	}
 	if message == "" {
 		message = errType
 	}
 
-	if code == "cyber_policy" || errType == "invalid_request" {
+	switch strings.ToLower(code) {
+	case "cyber_policy", "cyber_policy_violation", "bio_policy", "misalignment_policy_violation", "invalid_prompt", "content_policy_violation", "image_content_policy_violation":
 		errType = "invalid_request_error"
+	default:
+		if errType == "invalid_request" {
+			errType = "invalid_request_error"
+		}
 	}
 
 	out := []byte(`{"type":"error","error":{"type":"api_error","message":""}}`)
-	out, _ = sjson.SetBytes(out, "error.type", errType)
-	out, _ = sjson.SetBytes(out, "error.message", message)
+	out, _ = ojson.SetBytes(out, "error.type", errType)
+	out, _ = ojson.SetBytes(out, "error.message", message)
 	return translatorcommon.AppendSSEEventBytes(nil, "error", out, 2)
 }
 
@@ -450,7 +472,7 @@ func codexStreamErrorToClaudeError(rootResult gjson.Result) []byte {
 func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, originalRequestRawJSON, _ []byte, rawJSON []byte, _ *any) []byte {
 	revNames := buildReverseMapFromClaudeOriginalShortToOriginal(originalRequestRawJSON)
 
-	rootResult := gjson.ParseBytes(rawJSON)
+	rootResult := ojson.ParseBytes(rawJSON)
 	typeStr := rootResult.Get("type").String()
 	if typeStr != "response.completed" && typeStr != "response.incomplete" {
 		return []byte{}
@@ -462,19 +484,19 @@ func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, original
 	}
 
 	out := []byte(`{"id":"","type":"message","role":"assistant","model":"","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`)
-	out, _ = sjson.SetBytes(out, "id", responseData.Get("id").String())
-	out, _ = sjson.SetBytes(out, "model", responseData.Get("model").String())
+	out, _ = ojson.SetBytes(out, "id", responseData.Get("id").String())
+	out, _ = ojson.SetBytes(out, "model", responseData.Get("model").String())
 	inputTokens, outputTokens, cachedTokens, reasoningTokens, cacheWriteTokens := extractResponsesUsageWithReasoning(responseData.Get("usage"))
-	out, _ = sjson.SetBytes(out, "usage.input_tokens", inputTokens)
-	out, _ = sjson.SetBytes(out, "usage.output_tokens", outputTokens)
+	out, _ = ojson.SetBytes(out, "usage.input_tokens", inputTokens)
+	out, _ = ojson.SetBytes(out, "usage.output_tokens", outputTokens)
 	if cachedTokens > 0 {
-		out, _ = sjson.SetBytes(out, "usage.cache_read_input_tokens", cachedTokens)
+		out, _ = ojson.SetBytes(out, "usage.cache_read_input_tokens", cachedTokens)
 	}
 	if cacheWriteTokens > 0 {
-		out, _ = sjson.SetBytes(out, "usage.cache_creation_input_tokens", cacheWriteTokens)
+		out, _ = ojson.SetBytes(out, "usage.cache_creation_input_tokens", cacheWriteTokens)
 	}
 	if reasoningTokens > 0 {
-		out, _ = sjson.SetBytes(out, "usage.thinking_tokens", reasoningTokens)
+		out, _ = ojson.SetBytes(out, "usage.thinking_tokens", reasoningTokens)
 	}
 	out = setClaudeReasoningUsage(out, responseData.Get("usage"))
 
@@ -483,16 +505,16 @@ func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, original
 	var contentBlocks [][]byte
 
 	if output := responseData.Get("output"); output.Exists() && output.IsArray() {
-		output.ForEach(func(_, item gjson.Result) bool {
+		output.ForEach(func(_, item ojson.Result) bool {
 			switch item.Get("type").String() {
 			case "reasoning":
 				thinkingText := extractCodexReasoningItemText(item)
 				signature := item.Get("encrypted_content").String()
 				if thinkingText != "" || signature != "" {
 					block := []byte(`{"type":"thinking","thinking":""}`)
-					block, _ = sjson.SetBytes(block, "thinking", thinkingText)
+					block, _ = ojson.SetBytes(block, "thinking", thinkingText)
 					if signature != "" {
-						block, _ = sjson.SetBytes(block, "signature", signature)
+						block, _ = ojson.SetBytes(block, "signature", signature)
 					}
 					contentBlocks = append(contentBlocks, block)
 				}
@@ -505,12 +527,9 @@ func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, original
 				}
 				if content := item.Get("content"); content.Exists() {
 					if content.IsArray() {
-						content.ForEach(func(_, part gjson.Result) bool {
-							if part.Get("type").String() == "output_text" {
-								text := part.Get("text").String()
-								if text != "" {
-									contentBlocks = append(contentBlocks, codexMessageTextBlock(blockType, text))
-								}
+						content.ForEach(func(_, part ojson.Result) bool {
+							if text := translatorcommon.ResponsesMessagePartText(part).String(); text != "" {
+								contentBlocks = append(contentBlocks, codexMessageTextBlock(blockType, text))
 							}
 							return true
 						})
@@ -531,16 +550,16 @@ func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, original
 				}
 
 				toolBlock := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-				toolBlock, _ = sjson.SetBytes(toolBlock, "id", shortenCodexCallIDIfNeeded(util.SanitizeClaudeToolID(item.Get("call_id").String())))
-				toolBlock, _ = sjson.SetBytes(toolBlock, "name", name)
+				toolBlock, _ = ojson.SetBytes(toolBlock, "id", shortenCodexCallIDIfNeeded(util.SanitizeClaudeToolID(item.Get("call_id").String())))
+				toolBlock, _ = ojson.SetBytes(toolBlock, "name", name)
 				inputRaw := "{}"
-				if argsStr := item.Get("arguments").String(); argsStr != "" && gjson.Valid(argsStr) {
-					argsJSON := gjson.Parse(argsStr)
+				if argsStr := item.Get("arguments").String(); argsStr != "" && ojson.Valid(argsStr) {
+					argsJSON := ojson.Parse(argsStr)
 					if argsJSON.IsObject() {
 						inputRaw = argsJSON.Raw
 					}
 				}
-				toolBlock, _ = sjson.SetRawBytes(toolBlock, "input", []byte(inputRaw))
+				toolBlock, _ = ojson.SetRawBytes(toolBlock, "input", []byte(inputRaw))
 				contentBlocks = append(contentBlocks, toolBlock)
 			}
 			return true
@@ -551,13 +570,13 @@ func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, original
 		out = translatorcommon.SetRawArrayItems(out, "content", contentBlocks)
 	}
 
-	out, _ = sjson.SetBytes(out, "stop_reason", mapCodexStopReasonToClaude(codexStopReason(responseData), hasToolCall))
+	out, _ = ojson.SetBytes(out, "stop_reason", mapCodexStopReasonToClaude(codexStopReason(responseData), hasToolCall))
 	out = setClaudeStopSequence(out, "stop_sequence", responseData)
 
 	return out
 }
 
-func codexStopReason(responseData gjson.Result) string {
+func codexStopReason(responseData ojson.Result) string {
 	if stopReason := responseData.Get("stop_reason"); stopReason.Exists() && stopReason.String() != "" {
 		if stopReason.String() == "stop" && codexStopSequence(responseData).String() != "" {
 			return "stop_sequence"
@@ -594,22 +613,22 @@ func mapCodexStopReasonToClaude(stopReason string, hasToolCall bool) string {
 	}
 }
 
-func codexStopSequence(responseData gjson.Result) gjson.Result {
+func codexStopSequence(responseData ojson.Result) ojson.Result {
 	return responseData.Get("stop_sequence")
 }
 
-func setClaudeStopSequence(out []byte, path string, responseData gjson.Result) []byte {
+func setClaudeStopSequence(out []byte, path string, responseData ojson.Result) []byte {
 	if stopSequence := codexStopSequence(responseData); stopSequence.Exists() && stopSequence.String() != "" {
-		out, _ = sjson.SetRawBytes(out, path, []byte(stopSequence.Raw))
+		out, _ = ojson.SetRawBytes(out, path, []byte(stopSequence.Raw))
 	}
 	return out
 }
 
-func codexFunctionCallID(itemResult gjson.Result) string {
+func codexFunctionCallID(itemResult ojson.Result) string {
 	return itemResult.Get("call_id").String()
 }
 
-func codexFunctionCallKeys(rootResult, itemResult gjson.Result) []string {
+func codexFunctionCallKeys(rootResult, itemResult ojson.Result) []string {
 	keys := make([]string, 0, 5)
 	if outputIndex := rootResult.Get("output_index"); outputIndex.Exists() {
 		keys = appendUniqueCodexFunctionCallKey(keys, "output:"+outputIndex.Raw)
@@ -653,7 +672,7 @@ func codexFunctionCallForKeys(params *ConvertCodexResponseToClaudeParams, keys [
 	return nil
 }
 
-func codexFunctionCallForEvent(params *ConvertCodexResponseToClaudeParams, rootResult, itemResult gjson.Result) *codexFunctionCallStream {
+func codexFunctionCallForEvent(params *ConvertCodexResponseToClaudeParams, rootResult, itemResult ojson.Result) *codexFunctionCallStream {
 	keys := codexFunctionCallKeys(rootResult, itemResult)
 	if len(keys) > 0 {
 		return codexFunctionCallForKeys(params, keys)
@@ -664,7 +683,7 @@ func codexFunctionCallForEvent(params *ConvertCodexResponseToClaudeParams, rootR
 	return params.LastFunctionCall
 }
 
-func recordCodexFunctionCall(params *ConvertCodexResponseToClaudeParams, rootResult, itemResult gjson.Result) *codexFunctionCallStream {
+func recordCodexFunctionCall(params *ConvertCodexResponseToClaudeParams, rootResult, itemResult ojson.Result) *codexFunctionCallStream {
 	keys := codexFunctionCallKeys(rootResult, itemResult)
 	call := codexFunctionCallForKeys(params, keys)
 	if call == nil {
@@ -688,7 +707,7 @@ func addCodexFunctionCallAliases(params *ConvertCodexResponseToClaudeParams, cal
 	}
 }
 
-func updateCodexFunctionCallIdentity(params *ConvertCodexResponseToClaudeParams, call *codexFunctionCallStream, rootResult, itemResult gjson.Result) {
+func updateCodexFunctionCallIdentity(params *ConvertCodexResponseToClaudeParams, call *codexFunctionCallStream, rootResult, itemResult ojson.Result) {
 	if call == nil {
 		return
 	}
@@ -706,37 +725,39 @@ func updateCodexFunctionCallArguments(call *codexFunctionCallStream, arguments s
 		return
 	}
 	if delta {
-		call.Arguments += arguments
+		_, _ = call.Arguments.WriteString(arguments)
 		call.HasReceivedArgumentsDelta = true
 		return
 	}
 	if !call.HasReceivedArgumentsDelta {
-		call.Arguments = arguments
+		call.Arguments.Reset()
+		_, _ = call.Arguments.WriteString(arguments)
 		return
 	}
-	if strings.HasPrefix(arguments, call.Arguments) {
-		call.Arguments = arguments
+	if strings.HasPrefix(arguments, call.Arguments.String()) {
+		call.Arguments.Reset()
+		_, _ = call.Arguments.WriteString(arguments)
 	}
 }
 
 func appendCodexFunctionCallStart(output []byte, params *ConvertCodexResponseToClaudeParams, originalRequestRawJSON []byte, callID, name string, blockIndex int) []byte {
 	template := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`)
-	template, _ = sjson.SetBytes(template, "index", blockIndex)
-	template, _ = sjson.SetBytes(template, "content_block.id", shortenCodexCallIDIfNeeded(util.SanitizeClaudeToolID(callID)))
-	template, _ = sjson.SetBytes(template, "content_block.name", params.resolveToolUseName(originalRequestRawJSON, name))
+	template, _ = ojson.SetBytes(template, "index", blockIndex)
+	template, _ = ojson.SetBytes(template, "content_block.id", shortenCodexCallIDIfNeeded(util.SanitizeClaudeToolID(callID)))
+	template, _ = ojson.SetBytes(template, "content_block.name", params.resolveToolUseName(originalRequestRawJSON, name))
 	return translatorcommon.AppendSSEEventBytes(output, "content_block_start", template, 2)
 }
 
 func appendCodexFunctionCallArgumentDelta(output []byte, partialJSON string, blockIndex int) []byte {
 	template := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`)
-	template, _ = sjson.SetBytes(template, "index", blockIndex)
-	template, _ = sjson.SetBytes(template, "delta.partial_json", partialJSON)
+	template, _ = ojson.SetBytes(template, "index", blockIndex)
+	template, _ = ojson.SetBytes(template, "delta.partial_json", partialJSON)
 	return translatorcommon.AppendSSEEventBytes(output, "content_block_delta", template, 2)
 }
 
 func appendCodexFunctionCallStop(output []byte, blockIndex int) []byte {
 	template := []byte(`{"type":"content_block_stop","index":0}`)
-	template, _ = sjson.SetBytes(template, "index", blockIndex)
+	template, _ = ojson.SetBytes(template, "index", blockIndex)
 	return translatorcommon.AppendSSEEventBytes(output, "content_block_stop", template, 2)
 }
 
@@ -744,12 +765,13 @@ func appendCodexFunctionCallBufferedArguments(output []byte, params *ConvertCode
 	if params == nil || call == nil || params.ActiveFunctionCall != call || !call.Started || call.Closed {
 		return output
 	}
-	if call.EmittedArgumentsLength >= len(call.Arguments) {
+	if call.EmittedArgumentsLength >= call.Arguments.Len() {
 		return output
 	}
 
-	output = appendCodexFunctionCallArgumentDelta(output, call.Arguments[call.EmittedArgumentsLength:], call.BlockIndex)
-	call.EmittedArgumentsLength = len(call.Arguments)
+	accumulated := call.Arguments.String()
+	output = appendCodexFunctionCallArgumentDelta(output, accumulated[call.EmittedArgumentsLength:], call.BlockIndex)
+	call.EmittedArgumentsLength = len(accumulated)
 	return output
 }
 
@@ -810,17 +832,17 @@ func removeCodexFunctionCallFromQueue(params *ConvertCodexResponseToClaudeParams
 	}
 }
 
-func appendCodexFunctionCallsFromTerminal(output []byte, params *ConvertCodexResponseToClaudeParams, originalRequestRawJSON []byte, responseData gjson.Result) []byte {
+func appendCodexFunctionCallsFromTerminal(output []byte, params *ConvertCodexResponseToClaudeParams, originalRequestRawJSON []byte, responseData ojson.Result) []byte {
 	if params == nil {
 		return output
 	}
 
-	responseData.Get("output").ForEach(func(index, item gjson.Result) bool {
+	responseData.Get("output").ForEach(func(index, item ojson.Result) bool {
 		if item.Get("type").String() != "function_call" {
 			return true
 		}
 
-		keys := codexFunctionCallKeys(gjson.Result{}, item)
+		keys := codexFunctionCallKeys(ojson.Result{}, item)
 		if itemOutputIndex := item.Get("output_index"); itemOutputIndex.Exists() {
 			keys = appendUniqueCodexFunctionCallKey(keys, "output:"+itemOutputIndex.Raw)
 		}
@@ -833,7 +855,7 @@ func appendCodexFunctionCallsFromTerminal(output []byte, params *ConvertCodexRes
 			params.FunctionCallQueue = append(params.FunctionCallQueue, call)
 		}
 		addCodexFunctionCallAliases(params, call, keys)
-		updateCodexFunctionCallIdentity(params, call, gjson.Result{}, item)
+		updateCodexFunctionCallIdentity(params, call, ojson.Result{}, item)
 		updateCodexFunctionCallArguments(call, item.Get("arguments").String(), false)
 		call.Done = true
 		return true
@@ -892,13 +914,13 @@ func resolveCodexClaudeToolUseName(originalRequestRawJSON []byte, name string) s
 	return name
 }
 
-func extractResponsesUsage(usage gjson.Result) (inputTokens, outputTokens, cachedTokens, cacheWriteTokens int64) {
+func extractResponsesUsage(usage ojson.Result) (inputTokens, outputTokens, cachedTokens, cacheWriteTokens int64) {
 	inputTokens, outputTokens, cachedTokens, _, cacheWriteTokens = extractResponsesUsageWithReasoning(usage)
 	return inputTokens, outputTokens, cachedTokens, cacheWriteTokens
 }
 
-func extractResponsesUsageWithReasoning(usage gjson.Result) (inputTokens, outputTokens, cachedTokens, reasoningTokens, cacheWriteTokens int64) {
-	if !usage.Exists() || usage.Type == gjson.Null {
+func extractResponsesUsageWithReasoning(usage ojson.Result) (inputTokens, outputTokens, cachedTokens, reasoningTokens, cacheWriteTokens int64) {
+	if !usage.Exists() || usage.Type == ojson.Null {
 		return 0, 0, 0, 0, 0
 	}
 
@@ -949,9 +971,9 @@ func extractResponsesUsageWithReasoning(usage gjson.Result) (inputTokens, output
 
 // setClaudeReasoningUsage maps Codex reasoning usage to Claude's thinking usage
 // field while rejecting invalid values and clamping to output tokens.
-func setClaudeReasoningUsage(out []byte, usage gjson.Result) []byte {
+func setClaudeReasoningUsage(out []byte, usage ojson.Result) []byte {
 	detail := usage.Get("output_tokens_details.reasoning_tokens")
-	if !detail.Exists() || detail.Type != gjson.Number {
+	if !detail.Exists() || detail.Type != ojson.Number {
 		return out
 	}
 	if strings.HasPrefix(detail.Raw, "-") || detail.Num < 0 {
@@ -964,7 +986,7 @@ func setClaudeReasoningUsage(out []byte, usage gjson.Result) []byte {
 	} else {
 		tokens = detail.Int()
 	}
-	updated, errSetBytes := sjson.SetBytes(out, "usage.output_tokens_details.thinking_tokens", tokens)
+	updated, errSetBytes := ojson.SetBytes(out, "usage.output_tokens_details.thinking_tokens", tokens)
 	if errSetBytes != nil {
 		return out
 	}
@@ -973,24 +995,10 @@ func setClaudeReasoningUsage(out []byte, usage gjson.Result) []byte {
 
 // buildReverseMapFromClaudeOriginalShortToOriginal builds a map[short]original from original Claude request tools.
 func buildReverseMapFromClaudeOriginalShortToOriginal(original []byte) map[string]string {
-	tools := gjson.GetBytes(original, "tools")
 	rev := map[string]string{}
-	if !tools.IsArray() {
-		return rev
-	}
-	var names []string
-	arr := tools.Array()
-	for i := 0; i < len(arr); i++ {
-		n := arr[i].Get("name").String()
-		if n != "" {
-			names = append(names, n)
-		}
-	}
-	if len(names) > 0 {
-		m := buildShortNameMap(names)
-		for orig, short := range m {
-			rev[short] = orig
-		}
+	m := buildReverseMapFromClaudeOriginalToShort(original)
+	for orig, short := range m {
+		rev[short] = orig
 	}
 	return rev
 }
@@ -1006,7 +1014,7 @@ func startCodexTextBlock(params *ConvertCodexResponseToClaudeParams) []byte {
 	}
 
 	template := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
-	template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
+	template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
 	params.TextBlockOpen = true
 
 	return translatorcommon.AppendSSEEventBytes(nil, "content_block_start", template, 2)
@@ -1029,12 +1037,12 @@ func finalizeCodexCommentaryBlock(params *ConvertCodexResponseToClaudeParams) []
 func codexMessageTextBlock(blockType, text string) []byte {
 	if blockType == "thinking" {
 		block := []byte(`{"type":"thinking","thinking":"","signature":""}`)
-		block, _ = sjson.SetBytes(block, "thinking", text)
-		block, _ = sjson.SetBytes(block, "signature", codexCommentarySignatureMarker)
+		block, _ = ojson.SetBytes(block, "thinking", text)
+		block, _ = ojson.SetBytes(block, "signature", codexCommentarySignatureMarker)
 		return block
 	}
 	block := []byte(`{"type":"text","text":""}`)
-	block, _ = sjson.SetBytes(block, "text", text)
+	block, _ = ojson.SetBytes(block, "text", text)
 	return block
 }
 
@@ -1044,18 +1052,18 @@ func stopCodexTextBlock(params *ConvertCodexResponseToClaudeParams) []byte {
 	}
 
 	template := []byte(`{"type":"content_block_stop","index":0}`)
-	template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
+	template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
 	params.TextBlockOpen = false
 	params.BlockIndex++
 
 	return translatorcommon.AppendSSEEventBytes(nil, "content_block_stop", template, 2)
 }
 
-func extractCodexReasoningItemText(item gjson.Result) string {
+func extractCodexReasoningItemText(item ojson.Result) string {
 	thinkingBuilder := strings.Builder{}
 	if summary := item.Get("summary"); summary.Exists() {
 		if summary.IsArray() {
-			summary.ForEach(func(_, part gjson.Result) bool {
+			summary.ForEach(func(_, part ojson.Result) bool {
 				if txt := part.Get("text"); txt.Exists() {
 					thinkingBuilder.WriteString(txt.String())
 				} else {
@@ -1070,7 +1078,7 @@ func extractCodexReasoningItemText(item gjson.Result) string {
 	if thinkingBuilder.Len() == 0 {
 		if content := item.Get("content"); content.Exists() {
 			if content.IsArray() {
-				content.ForEach(func(_, part gjson.Result) bool {
+				content.ForEach(func(_, part ojson.Result) bool {
 					if txt := part.Get("text"); txt.Exists() {
 						thinkingBuilder.WriteString(txt.String())
 					} else {
@@ -1092,7 +1100,7 @@ func startCodexThinkingBlock(params *ConvertCodexResponseToClaudeParams) []byte 
 	}
 
 	template := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`)
-	template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
+	template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
 	params.ThinkingBlockOpen = true
 
 	return translatorcommon.AppendSSEEventBytes(nil, "content_block_start", template, 2)
@@ -1105,8 +1113,8 @@ func appendCodexThinkingDelta(params *ConvertCodexResponseToClaudeParams, text s
 	}
 
 	template := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}`)
-	template, _ = sjson.SetBytes(template, "index", params.BlockIndex)
-	template, _ = sjson.SetBytes(template, "delta.thinking", text)
+	template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
+	template, _ = ojson.SetBytes(template, "delta.thinking", text)
 
 	return translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", template, 2)
 }
@@ -1136,13 +1144,13 @@ func finalizeCodexThinkingBlock(params *ConvertCodexResponseToClaudeParams) []by
 	}
 	if signatureToEmit != "" {
 		signatureDelta := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}`)
-		signatureDelta, _ = sjson.SetBytes(signatureDelta, "index", params.BlockIndex)
-		signatureDelta, _ = sjson.SetBytes(signatureDelta, "delta.signature", signatureToEmit)
+		signatureDelta, _ = ojson.SetBytes(signatureDelta, "index", params.BlockIndex)
+		signatureDelta, _ = ojson.SetBytes(signatureDelta, "delta.signature", signatureToEmit)
 		output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", signatureDelta, 2)
 	}
 
 	contentBlockStop := []byte(`{"type":"content_block_stop","index":0}`)
-	contentBlockStop, _ = sjson.SetBytes(contentBlockStop, "index", params.BlockIndex)
+	contentBlockStop, _ = ojson.SetBytes(contentBlockStop, "index", params.BlockIndex)
 	output = translatorcommon.AppendSSEEventBytes(output, "content_block_stop", contentBlockStop, 2)
 
 	params.BlockIndex++

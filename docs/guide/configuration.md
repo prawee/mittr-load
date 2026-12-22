@@ -25,8 +25,8 @@ Environment variables cover bootstrap configuration only — the values ccLoad n
 | `SQLITE_JOURNAL_MODE` | `WAL` | SQLite Journal mode (WAL/TRUNCATE/DELETE, recommend TRUNCATE for containers) |
 | `CCLOAD_HOST_OVERRIDES` | None | DNS override: pin upstream domains to fixed IPs, bypassing DNS resolution. Format: `host1=ip1,host2=ip2`, e.g. `anyrouter.top=47.246.23.200`. TLS SNI/cert/Host header unaffected |
 | `CCLOAD_MODEL_CATALOG_CACHE` | None | Explicit path for the models.dev catalog cache file (default `data/model-catalog.json`, falls back to a temp path when the default dir is not writable) |
-| `CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` | `true` | Hourly sync of the latest Claude Code CLI version from GitHub, used as the version floor for Anthropic OAuth fingerprints; `false` keeps the built-in and cached version only |
-| `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` | None | Explicit path for the Claude Code CLI version cache (default `anthropic-cli-version.json` next to the model catalog cache; keep it on a persistent volume in containers) |
+
+`CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` and `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` have been removed and are ignored. Anthropic OAuth uses a complete software baseline shipped with ccLoad (Claude Code `2.1.354`, SDK `0.128.0`, Node `v26.12.1`), or preserves the current native request's complete valid software profile when its CLI version is at least the official stable release recorded with ccLoad (`2.1.352`). The old `anthropic-cli-version.json` cache is no longer read and can be deleted.
 
 > If the service sits behind a reverse proxy or load balancer, set `TRUSTED_PROXIES` explicitly so spoofed `X-Forwarded-For` values cannot affect client IP detection or login rate limiting.
 > Responses WebSocket runtime usage and limits are available from `GET /admin/runtime-metrics`.
@@ -64,7 +64,7 @@ export CCLOAD_ENABLE_SQLITE_REPLICA=1
 
 ## Web Admin Configuration (Database-backed, Auto Restart)
 
-These settings live in the database and are managed from `/web/settings.html`. Saving a change writes it to the database and restarts the process about two seconds later; the restart is what applies the new value, so in-flight requests finish first. `model_multimodal_fallback` is the only hot-reloaded setting — saving just that mapping atomically swaps an immutable in-memory snapshot without a restart:
+These settings live in the database and are managed from `/web/settings.html`. Saving a change writes it to the database and restarts the process about two seconds later; the restart is what applies the new value, so in-flight requests finish first. `model_multimodal_fallback`, `model_custom_pricing`, `reasoning_auto` (dynamic reasoning effort) and `privacy_redaction` (privacy redaction) are hot-reloaded — when a save contains only these, their in-memory snapshots are swapped atomically without a restart; saving any other setting alongside them still restarts:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -74,6 +74,7 @@ These settings live in the database and are managed from `/web/settings.html`. S
 | `http_read_timeout_seconds` | `0` | Downstream request read timeout in seconds; `0` uses the built-in 120-second default. It covers the complete request header/body read, returns 408 on timeout, and is independent of body-size limits. |
 | `max_body_bytes` | `33554432` | Max request body bytes, 32MB by default |
 | `max_image_body_bytes` | `20971520` | Max Images API request body bytes, 20MB by default |
+| `request_body_memory_budget_bytes` | `536870912` | Shared HTTP proxy request body memory budget (512 MiB); positive integer bytes, edited in MiB in the Limits group; restart required after saving |
 | `cooldown_auth_seconds` | `300` | Auth error (401/402/403) initial cooldown in seconds |
 | `cooldown_server_seconds` | `120` | Server error (5xx) initial cooldown in seconds |
 | `cooldown_timeout_seconds` | `60` | Timeout error (597/598) initial cooldown in seconds |
@@ -111,9 +112,11 @@ These settings live in the database and are managed from `/web/settings.html`. S
 | `model_catalog_sync_interval_hours` | `6` | Syncs the models.dev catalog every 6 hours; `0` disables network sync. At startup, the last-good cache is used, with the embedded catalog as fallback; channel `cost_multiplier` still applies. |
 | `auto_update_interval_hours` | `12` | Non-container release check interval (hours, 0=disabled, minimum enabled value is 1); unavailable in containers |
 | `auto_update_channel` | `stable` | Non-container release channel: `stable` accepts stable releases only; `preview` accepts stable and prerelease versions and selects the highest SemVer; unavailable in containers |
-| `model_multimodal_fallback` | `{}` | JSON map `{"non-vision model":"fallback model"}` (max 64 mappings / 8 KB); the only setting applied immediately without a process restart |
+| `model_multimodal_fallback` | `{}` | JSON map `{"non-vision model":"fallback model"}` (max 64 mappings / 8 KB); applied immediately without a process restart |
 | `model_fuzzy_match` | `false` | When an exact model name misses, fall back to substring matching plus version sorting |
 | `model_custom_pricing` | `{}` | JSON object overriding model prices (USD per million tokens); takes precedence over the models.dev catalog and the embedded pricing |
+| `reasoning_auto` | `{"enabled":false,…,"timeout_ms":2000}` | Dynamic reasoning effort: `enabled`, `decision_model` (routed across enabled System One channels with failover), `business_models` (exact base names; an empty list enables nothing), `timeout_ms` (100–10000); applied immediately on save, see the [usage guide](usage.md#dynamic-reasoning-effort) |
+| `privacy_redaction` | `{}` | Privacy redaction rules (off by default); edit them in the Settings "Privacy redaction" dialog; applied immediately on save, see the [usage guide](usage.md#privacy-redaction) |
 | `responses_ws_max_connections` | `128` | Max concurrent downstream Responses WebSocket connections across the process; `0` uses the built-in default |
 | `responses_ws_max_connections_per_token` | `64` | Max concurrent downstream Responses WebSocket connections per auth token; `0` uses the built-in default |
 | `responses_ws_max_sessions` | `256` | Max retained Responses WebSocket execution sessions across the process; `0` uses the built-in default |
@@ -129,13 +132,19 @@ These settings live in the database and are managed from `/web/settings.html`. S
 | `CODEX_BASE_URL` | Empty | Global upstream address for Codex OAuth channels (complete Responses URL; official default `https://chatgpt.com/backend-api/codex/responses`) |
 | `ANTHROPIC_BASE_URL` | Empty | Global API root for Anthropic OAuth channels (official default `https://api.anthropic.com`) |
 | `XAI_BASE_URL` | Empty | Global API root for xAI OAuth channels (usually ends with `/v1`; official default `https://cli-chat-proxy.grok.com/v1`) |
-| `ANTIGRAVITY_URL` | Empty | Global upstream address for Antigravity OAuth channels (official default `https://daily-cloudcode-pa.googleapis.com`, backup `https://cloudcode-pa.googleapis.com`) |
+| `ANTIGRAVITY_URL` | Empty | Overrides the upstream URL for all Antigravity OAuth channels. The built-in default uses only `https://daily-cloudcode-pa.googleapis.com`, with no automatic fallback to prod or sandbox. |
+
+To enable AICode v1alpha for one Antigravity channel, set its Gemini upstream URL to `https://aicode.googleapis.com`. A nonempty global `ANTIGRAVITY_URL` takes precedence. Personal accounts need a Google-verified paid license. Enterprise accounts use `https://businessaicode.googleapis.com` with a `quota_project` and an `auth_mode` of `business_licensed_enterprise` or `business_agent_platform_paygo` in the imported credential. Fetch models on the channel page to select from that account’s catalog. If Google denies `auth/aicode`, reauthorize the channel with the same OAuth client. The initial request uses an AICode-only token. Google can request a continuation through Cloud Code under the same account. Quota queries also use Cloud Code.
+
+For AICode, select a Gemini family name to let ccLoad choose an available variant for the requested `thinkingLevel`. An exact model ID in the account catalog takes precedence. Select a specific variant to pin it. If the account lacks that variant, the request fails.
+
+`request_body_memory_budget_bytes` is shared by all in-flight HTTP proxy requests. It accounts for retained request body buffers until their handlers finish, both old and new buffers during growth, and decoding workspace reserved for the request's content encodings. Insufficient budget returns HTTP 503 with `Retry-After: 1`; individual body-size limits still return 413. A request may exceed the budget even when it fits its individual limit. Adjust the default 512 MiB to suit deployment memory. This budget excludes protocol rewriting, responses, and WebSocket transcripts (which have their own budget), and does not cap the process's total heap.
 
 Per-protocol timeouts apply to the runtime upstream protocol: if a transformed request is forwarded to OpenAI, ccLoad reads `openai_*_timeout`; when that value is `0`, it falls back to the global timeout.
 
 Scheduled channel checks are configured per channel rather than globally. The channel editor owns `scheduled_check_enabled`, `scheduled_check_interval_minutes` (1–1440, default `300`), and `scheduled_check_start_time` (`HH:MM`, default `00:00`), so each channel can run on its own cadence. The legacy global `channel_check_interval_hours` setting was removed: the first startup after upgrading converts its value into every channel's interval and deletes the row.
 
-The four global OAuth upstream addresses default to empty, meaning each provider's official address is used. When set, the matching OAuth channels use only that global address for data requests, model discovery, channel tests, and quota queries, ignoring the channel URL; OAuth authorization and token exchange/refresh still use the provider's official endpoints, and API-key channels are unaffected.
+The four global OAuth upstream addresses default to empty, meaning each provider's official address is used. When set, the matching OAuth channels use only that global address for data requests, model discovery, channel tests, and quota queries (subject to the AICode Cloud Code operations above), ignoring the channel URL; OAuth authorization and token exchange/refresh still use the provider's official endpoints, and API-key channels are unaffected.
 
 ### Dynamic Channel Sorting
 
@@ -152,7 +161,7 @@ ttfb_penalty = relative_slowness × ttfb_penalty_weight × ttfb_confidence
 effective_priority = base_priority - failure_penalty - ttfb_penalty
 ```
 
-**Confidence factors** prevent new or low-traffic channels from receiving a full penalty from a few samples. TTFB scoring uses the median of valid per-channel average first-byte times across the entire health-statistics window. Statistics and the baseline refresh together. The channel list, route preview, and actual HTTP/WS routing use the same scoring basis; model, token, list, and cooldown filters do not recalculate scores. Channels at or faster than the median receive no TTFB penalty. The penalty is skipped when fewer than two channels globally have valid TTFB data, and channels without samples are not penalized.
+**Confidence factors** prevent new or low-traffic channels from receiving a full penalty from a few samples. TTFB scoring uses the median of valid per-channel average first-byte times across the entire health-statistics window. Statistics and the baseline refresh together. The channel list and actual HTTP/WS routing use the same scoring basis; model, token, list, and cooldown filters do not recalculate scores. Channels at or faster than the median receive no TTFB penalty. The penalty is skipped when fewer than two channels globally have valid TTFB data, and channels without samples are not penalized.
 
 Ordinary session affinity applies only within the highest effective-priority tier. Bound Responses execution sessions still prefer their original channel to preserve upstream connections and continuation state; unavailable channels follow the existing failover rules. Health scores determine health ordering without overriding these execution-session constraints.
 
@@ -188,7 +197,7 @@ Base priority order: A > B > C > D
 
 **Advanced Token Features**:
 - **Cost Limits**: Set independent total, daily, and monthly USD limits with `cost_limit_usd`, `cost_daily_limit_usd`, and `cost_monthly_limit_usd`; `0` means unlimited. A request is rejected with 429 when any enabled limit is reached. Cost-limited tokens also require `max_concurrency > 0`.
-- **Model Restrictions**: Restrict which models a token can access for fine-grained access control
+- **Model restrictions** use `allowed_models` for both modes. Set `model_restriction_mode` to `allow` (default) or `deny`. An empty list allows all models in either mode. New models are available unless denied or absent from a nonempty allowlist. Model and channel permissions apply together to both model discovery and requests. Omitting the mode on update preserves its value.
 - **Channel Restrictions**: Combine `allowed_channel_ids` with `channel_restriction_mode` — `allow` treats the list as an allowlist, `deny` as a denylist; an empty list is unrestricted in either mode
 - **Concurrency Limit**: `max_concurrency` caps a token's simultaneous in-flight requests (`0` = unlimited)
 - **First Byte Time**: Records streaming request TTFB (milliseconds) for upstream latency diagnosis

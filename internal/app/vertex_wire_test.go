@@ -9,11 +9,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"ccLoad/internal/model"
+	"ccLoad/internal/protocol"
 	"ccLoad/internal/testutil"
 	"ccLoad/internal/util"
 	"ccLoad/internal/vertexauth"
@@ -202,6 +205,124 @@ func TestProxy_VertexOAuthMapsGeminiPassthroughToPublisherEndpoint(t *testing.T)
 	}
 }
 
+/**
+ * @brief 验证 Nano Banana 3 在 Vertex 上改用全球区域，并遵守精确 URL 和中转路径契约。
+ * @param t 测试上下文。
+ */
+func TestProxy_VertexNanoBanana3UsesGlobalLocation(t *testing.T) {
+	t.Parallel()
+	const modelName = "gemini-nano-banana-3"
+	const prefix = "/proxy/tenant%2Fblue"
+	const requestPath = "/v1beta/models/" + modelName + ":generateContent"
+	for _, tc := range []struct {
+		name         string
+		authType     string
+		exact        bool
+		wantLocation string
+	}{
+		{name: "service account", authType: model.AuthTypeVertexOAuth, wantLocation: "global"},
+		{name: "API key", authType: model.AuthTypeAPIKey, wantLocation: "global"},
+		{name: "exact URL", authType: model.AuthTypeAPIKey, exact: true, wantLocation: "us-central1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstream := newVertexTestUpstream(t)
+			baseURL := upstream.server.URL + prefix + vertexTestRegionURL
+			if tc.exact {
+				baseURL += "/models/" + modelName + ":generateContent" + model.ExactUpstreamURLMarker
+			}
+			channel := testChannel{name: "vertex-nano-banana", upstreamProtocol: util.ProtocolGemini, models: modelName, authType: tc.authType}
+			if tc.authType == model.AuthTypeVertexOAuth {
+				channel.oauthCredential = vertexTestCredential(t, upstream.tokenURI())
+			}
+			env := setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: baseURL})
+			response := doProxyRequest(t, env.engine, requestPath, map[string]any{
+				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
+			}, nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			requests, _ := upstream.calls()
+			wantPath := prefix + strings.Replace(vertexTestRegionURL, "us-central1", tc.wantLocation, 1) + "/models/" + modelName + ":generateContent"
+			if len(requests) != 1 || requests[0].URL.EscapedPath() != wantPath {
+				t.Fatalf("publisher requests=%v, want %s", requests, wantPath)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Nano Banana 3 的生成、流式和计数请求均重写 Google Vertex 区域主机和位置。
+ * @param t 测试上下文。
+ */
+func TestVertexPublisherURLNanoBanana3GlobalHost(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, baseURL, action, query, wantPath string
+	}{
+		{
+			name: "regional", baseURL: "https://us-central1-aiplatform.googleapis.com" + vertexTestRegionURL,
+			action: "generateContent", wantPath: "/v1/projects/" + vertexTestProject + "/locations/global/publishers/google",
+		},
+		{
+			name: "regional short publisher", baseURL: "https://us-central1-aiplatform.googleapis.com/v1/publishers/google",
+			action: "streamGenerateContent", query: "?alt=sse", wantPath: "/v1/publishers/google",
+		},
+		{
+			name: "regional endpoint profile", baseURL: "https://aiplatform.eu.rep.googleapis.com/v1/projects/p/locations/eu/publishers/google",
+			action: "countTokens", wantPath: "/v1/projects/p/locations/global/publishers/google",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const modelPath = "/models/gemini-nano-banana-3:"
+			got := buildVertexPublisherURL(tc.baseURL, "/v1beta"+modelPath+tc.action, "key=client", true)
+			want := "https://aiplatform.googleapis.com" + tc.wantPath + modelPath + tc.action + tc.query
+			if got != want {
+				t.Fatalf("URL=%s, want %s", got, want)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Responses 通过 Vertex 生成图像时实际发送图像配置，并返回客户端可用的输出项目。
+ * @param t 测试上下文。
+ */
+func TestProxy_VertexNanoBanana3ResponsesImageGeneration(t *testing.T) {
+	t.Parallel()
+	const modelName = "gemini-nano-banana-3"
+	upstream := newVertexTestUpstream(t)
+	upstream.respond = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/svg+xml","data":"PHN2Zz48L3N2Zz4="}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":5,"totalTokenCount":6}}`)
+	}
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "vertex-nano-banana", upstreamProtocol: util.ProtocolGemini, models: modelName,
+	}}, map[int]string{0: upstream.server.URL + vertexTestRegionURL})
+	response := doProxyRequest(t, env.engine, "/v1/responses", map[string]any{
+		"model":       modelName,
+		"input":       "Draw a square icon",
+		"tools":       []map[string]any{{"type": "image_generation", "size": "1920x1080", "task": "SVG_LAYERING"}},
+		"tool_choice": map[string]any{"type": "image_generation"},
+	}, nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	item := gjson.GetBytes(response.Body.Bytes(), "output.0")
+	if item.Get("type").Str != "image_generation_call" || item.Get("output_format").Str != "svg" || item.Get("result").Str != "PHN2Zz48L3N2Zz4=" {
+		t.Fatalf("unexpected Responses image output: %s", response.Body.String())
+	}
+	requests, bodies := upstream.calls()
+	wantPath := "/v1/projects/" + vertexTestProject + "/locations/global/publishers/google/models/" + modelName + ":generateContent"
+	if len(requests) != 1 || requests[0].URL.Path != wantPath {
+		t.Fatalf("publisher requests=%v, want %s", requests, wantPath)
+	}
+	config := gjson.GetBytes(bodies[0], "generationConfig")
+	if config.Get("responseModalities.0").Str != "IMAGE" || config.Get("imageConfig.imageSize").Str != "1920x1080" || config.Get("imageConfig.task").Str != "SVG_LAYERING" {
+		t.Fatalf("unexpected image generation config: %s", config.Raw)
+	}
+}
+
 func TestProxy_VertexPreservesBareTinkThoughtSignatures(t *testing.T) {
 	t.Parallel()
 	// Vertex emits bare Tink output with this observed key ID, without the
@@ -374,6 +495,136 @@ func TestProxy_VertexOAuthTranslatedResponsesStreamUsesSSEAndDropsCallIDs(t *tes
 	}
 }
 
+/**
+ * @brief 验证通过渠道请求体规则启用 Vertex 工具参数流式传输，Responses 客户端收到可拼合的参数片段。
+ * @param t 测试上下文。
+ */
+func TestProxy_VertexStreamsResponsesToolArgumentsWithBodyRule(t *testing.T) {
+	t.Parallel()
+	const field = "toolConfig.functionCallingConfig.streamFunctionCallArguments"
+	for _, authType := range []string{model.AuthTypeAPIKey, model.AuthTypeVertexOAuth} {
+		t.Run(authType, func(t *testing.T) {
+			t.Parallel()
+			upstream := newVertexTestUpstream(t)
+			upstream.respond = func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_vertex","partialArgs":[{"jsonPath":"$.cities[0]","stringValue":"New ","willContinue":true}],"willContinue":true}}]}}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.cities[0]","stringValue":"York"}],"willContinue":true}}]}}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.cities[]"}]}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}
+
+`)
+			}
+			channel := testChannel{
+				name: "vertex", upstreamProtocol: util.ProtocolGemini, models: vertexTestModel, authType: authType,
+				customRequestRules: &model.CustomRequestRules{Body: []model.CustomBodyRule{{
+					Action: model.RuleActionOverride, Path: field, Value: json.RawMessage(`true`),
+				}}},
+			}
+			baseURL := upstream.server.URL + "/v1/publishers/google"
+			if authType == model.AuthTypeVertexOAuth {
+				channel.oauthCredential = vertexTestCredential(t, upstream.tokenURI())
+				baseURL = upstream.server.URL + vertexTestRegionURL
+			}
+			env := setupProxyTestEnv(t, []testChannel{channel}, map[int]string{0: baseURL})
+			response := doProxyRequest(t, env.engine, "/v1/responses", json.RawMessage(`{
+				"model":"`+vertexTestModel+`","input":"weather?","stream":true,
+				"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+				"tool_choice":{"type":"function","name":"lookup"}
+			}`), nil)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body)
+			}
+			requests, bodies := upstream.calls()
+			if len(requests) != 1 {
+				t.Fatalf("publisher calls=%d, want 1", len(requests))
+			}
+			wire := gjson.ParseBytes(bodies[0])
+			if target := requests[0].URL; !strings.HasSuffix(target.Path, ":streamGenerateContent") ||
+				target.Query().Get("alt") != "sse" || wire.Get(field).Type != gjson.True ||
+				wire.Get("toolConfig.functionCallingConfig.allowedFunctionNames.0").Str != "lookup" {
+				t.Fatalf("unexpected Vertex request URL=%s body=%s", requests[0].URL, bodies[0])
+			}
+			var deltas []string
+			var done string
+			var completed bool
+			for _, event := range parseSSEJSONPayloads(response.Body.String()) {
+				switch event["type"] {
+				case "response.function_call_arguments.delta":
+					delta, _ := event["delta"].(string)
+					deltas = append(deltas, delta)
+				case "response.function_call_arguments.done":
+					done, _ = event["arguments"].(string)
+				case "response.completed":
+					completed = true
+				}
+			}
+			var args struct {
+				Cities []string `json:"cities"` ///< 从 Vertex 的 JSONPath 续片拼装得到的参数。
+			}
+			if joined := strings.Join(deltas, ""); len(deltas) < 2 || done != joined || !completed ||
+				json.Unmarshal([]byte(done), &args) != nil || !slices.Equal(args.Cities, []string{"New York"}) {
+				t.Fatalf("tool argument stream=%s", response.Body)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Chat 历史发往 Vertex 时去除工具调用和结果 ID，保留平行调用顺序及关联数据。
+ * @param t 测试上下文。
+ */
+func TestProxy_VertexOAuthTranslatedChatDropsCallIDs(t *testing.T) {
+	t.Parallel()
+	upstream := newVertexTestUpstream(t)
+	env := setupVertexProxyTestEnv(t, upstream)
+	request := map[string]any{
+		"model": vertexTestModel,
+		"messages": []any{
+			map[string]any{"role": "user", "content": "weather?"},
+			map[string]any{"role": "assistant", "tool_calls": []any{
+				map[string]any{"type": "function", "id": "call_seattle", "function": map[string]any{"name": "lookup", "arguments": `{"city":"Seattle"}`}},
+				map[string]any{"type": "function", "id": "call_berlin", "function": map[string]any{"name": "lookup", "arguments": `{"city":"Berlin"}`}},
+			}},
+			map[string]any{"role": "tool", "tool_call_id": "call_seattle", "content": `{"weather":"rain"}`},
+			map[string]any{"role": "tool", "tool_call_id": "call_berlin", "content": `{"weather":"sun"}`},
+		},
+		"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup", "parameters": map[string]any{"type": "object"}}}},
+	}
+	response := doProxyRequest(t, env.engine, "/v1/chat/completions", request, nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body)
+	}
+	_, bodies := upstream.calls()
+	if len(bodies) != 1 {
+		t.Fatalf("publisher calls=%d, want 1", len(bodies))
+	}
+	var cities, weather []string
+	gjson.GetBytes(bodies[0], "contents").ForEach(func(_, content gjson.Result) bool {
+		content.Get("parts").ForEach(func(_, part gjson.Result) bool {
+			if call := part.Get("functionCall"); call.Exists() {
+				cities = append(cities, call.Get("args.city").String())
+				if call.Get("id").Exists() {
+					t.Errorf("Vertex body kept call ID: %s", call.Raw)
+				}
+			}
+			if reply := part.Get("functionResponse"); reply.Exists() {
+				result := gjson.Parse(reply.Get("response.result").Str).Str
+				weather = append(weather, gjson.Get(result, "weather").Str)
+				if reply.Get("id").Exists() {
+					t.Errorf("Vertex body kept response ID: %s", reply.Raw)
+				}
+			}
+			return true
+		})
+		return true
+	})
+	if strings.Join(cities, ",") != "Seattle,Berlin" || strings.Join(weather, ",") != "rain,sun" {
+		t.Fatalf("tool history cities=%v weather=%v body=%s", cities, weather, bodies[0])
+	}
+}
+
 func TestProxy_VertexOAuthRemintsTokenAfterUnauthorized(t *testing.T) {
 	t.Parallel()
 	upstream := newVertexTestUpstream(t)
@@ -400,6 +651,156 @@ func TestProxy_VertexOAuthRemintsTokenAfterUnauthorized(t *testing.T) {
 	}
 	if calls := upstream.tokenCalls.Load(); calls != 2 {
 		t.Fatalf("token mints=%d, want 2", calls)
+	}
+}
+
+/**
+ * @brief 验证 Vertex 令牌获取失败按可恢复性冷却渠道并切换备用渠道
+ * @param t 测试上下文
+ */
+func TestProxy_VertexOAuthMintFailureCoolsChannelAndFailsOver(t *testing.T) {
+	t.Parallel()
+	for _, rejected := range []bool{false, true} {
+		for _, tc := range []struct {
+			name         string
+			status       int
+			body         string
+			tokenError   error
+			retryAfter   string
+			wantCooldown time.Duration
+		}{
+			{name: "network", tokenError: errors.New("token endpoint connection refused"), wantCooldown: 17 * time.Second},
+			{name: "timeout", tokenError: context.DeadlineExceeded, wantCooldown: 17 * time.Second},
+			{name: "unexpected_eof", tokenError: io.ErrUnexpectedEOF, wantCooldown: 17 * time.Second},
+			{name: "server", status: http.StatusServiceUnavailable, body: `{"error":"invalid_grant"}`, wantCooldown: 17 * time.Second},
+			{name: "rate_limit", status: http.StatusTooManyRequests, body: `{"error":"temporarily_unavailable"}`, wantCooldown: 11 * time.Second},
+			{name: "rate_limit_after", status: http.StatusTooManyRequests, body: `{"error":"temporarily_unavailable"}`, retryAfter: "41", wantCooldown: 41 * time.Second},
+			{name: "invalid_grant", status: http.StatusBadRequest, body: `{"error":"invalid_grant"}`, wantCooldown: 24 * time.Hour},
+		} {
+			t.Run(fmt.Sprintf("%s/rejected=%v", tc.name, rejected), func(t *testing.T) {
+				t.Parallel()
+				primary := newVertexTestUpstream(t)
+				primary.respond = func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+				}
+				fallback := newVertexTestUpstream(t)
+				env := setupProxyTestEnvWithSettings(t, []testChannel{
+					{
+						name: "vertex-primary", upstreamProtocol: util.ProtocolGemini, models: vertexTestModel,
+						authType: model.AuthTypeVertexOAuth, oauthCredential: vertexTestCredential(t, primary.tokenURI()),
+					},
+					{name: "vertex-fallback", upstreamProtocol: util.ProtocolGemini, models: vertexTestModel},
+				}, map[int]string{0: primary.server.URL + vertexTestRegionURL, 1: fallback.server.URL}, map[string]string{
+					"cooldown_server_seconds": "17", "cooldown_rate_limit_seconds": "11", "cooldown_max_seconds": "30",
+				})
+				var mintCalls atomic.Int32
+				tokenClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					call := mintCalls.Add(1)
+					status, body := tc.status, tc.body
+					header := http.Header{"Content-Type": {"application/json"}}
+					if rejected && call == 1 {
+						status, body = http.StatusOK, `{"access_token":"tok-1","expires_in":3600,"token_type":"Bearer"}`
+					} else if tc.tokenError != nil {
+						return nil, tc.tokenError
+					} else if tc.retryAfter != "" {
+						header.Set("Retry-After", tc.retryAfter)
+					}
+					return &http.Response{
+						StatusCode: status, Header: header,
+						Body: io.NopCloser(strings.NewReader(body)), Request: req,
+					}, nil
+				})}
+				env.server.vertexCredentials = newVertexCredentialManager(func(*model.Config) *http.Client { return tokenClient })
+
+				response := doProxyRequest(t, env.engine, "/v1beta/models/"+vertexTestModel+":generateContent", map[string]any{
+					"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
+				}, nil)
+				if response.Code != http.StatusOK || gjson.GetBytes(response.Body.Bytes(), "candidates.0.content.parts.0.text").String() != "ok" {
+					t.Fatalf("status=%d body=%s, want fallback response", response.Code, response.Body.String())
+				}
+				wantMints, wantPrimary := int32(1), 0
+				if rejected {
+					wantMints, wantPrimary = 2, 1
+				}
+				if calls := mintCalls.Load(); calls != wantMints {
+					t.Fatalf("token mints=%d, want %d", calls, wantMints)
+				}
+				if calls, _ := primary.calls(); len(calls) != wantPrimary {
+					t.Fatalf("primary publisher calls=%d, want %d", len(calls), wantPrimary)
+				}
+				if calls, _ := fallback.calls(); len(calls) != 1 {
+					t.Fatalf("fallback publisher calls=%d, want 1", len(calls))
+				}
+
+				configs, err := env.store.ListConfigs(context.Background())
+				if err != nil || len(configs) != 2 {
+					t.Fatalf("channels=%d err=%v, want both channels preserved", len(configs), err)
+				}
+				var primaryConfig *model.Config
+				for _, cfg := range configs {
+					if !cfg.Enabled {
+						t.Fatalf("channel %s was disabled", cfg.Name)
+					}
+					if cfg.Name == "vertex-primary" {
+						primaryConfig = cfg
+					}
+				}
+				if primaryConfig == nil {
+					t.Fatal("primary channel missing")
+				}
+				minimumDuration, maximumDuration := tc.wantCooldown-time.Millisecond, tc.wantCooldown
+				if tc.retryAfter != "" {
+					maximumDuration += time.Second
+				}
+				if duration := time.Duration(primaryConfig.CooldownDurationMs) * time.Millisecond; duration > maximumDuration || duration < minimumDuration {
+					t.Fatalf("primary cooldown duration=%v, want %v", duration, tc.wantCooldown)
+				}
+				cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(cooldowns) != 1 || !cooldowns[primaryConfig.ID].After(time.Now()) {
+					t.Fatalf("channel cooldowns=%v, want only primary channel %d cooling", cooldowns, primaryConfig.ID)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 验证客户端在 Vertex 令牌获取阶段取消请求时不冷却渠道
+ * @param t 测试上下文
+ */
+func TestProxy_VertexOAuthMintCancellationDoesNotCoolChannel(t *testing.T) {
+	t.Parallel()
+	upstream := newVertexTestUpstream(t)
+	env := setupVertexProxyTestEnv(t, upstream)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tokenClient := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		cancel()
+		return nil, errors.New("token endpoint connection refused")
+	})}
+	env.server.vertexCredentials = newVertexCredentialManager(func(*model.Config) *http.Client { return tokenClient })
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1beta/models/"+vertexTestModel+":generateContent",
+		strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer test-api-key")
+	response := httptest.NewRecorder()
+	env.engine.ServeHTTP(response, request)
+	if response.Code != StatusClientClosedRequest {
+		t.Fatalf("status=%d body=%s, want client cancellation", response.Code, response.Body.String())
+	}
+	if requests, _ := upstream.calls(); len(requests) != 0 {
+		t.Fatalf("publisher calls=%d, want none after cancellation", len(requests))
+	}
+	cooldowns, err := env.store.GetAllChannelCooldowns(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cooldowns) != 0 {
+		t.Fatalf("channel cooldowns=%v, want none after cancellation", cooldowns)
 	}
 }
 
@@ -616,6 +1017,126 @@ func TestProxy_VertexPublisherURLWithAPIKeyKeepsGoogleAPIKey(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 Vertex 明确拒绝 topP 范围时只拒绝当前请求，其他异常保留原有故障切换。
+ * @param t 测试上下文。
+ */
+func TestProxy_VertexTopPRangeRejection(t *testing.T) {
+	t.Parallel()
+
+	const plain = `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"generationConfig.topP must be between 0 and 1"}}`
+	const structured = `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid request","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"generation_config.top_p"}]}]}}`
+	const errorInfo = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INVALID_ARGUMENT","domain":"aiplatform.googleapis.com"}`
+	const structuredWithErrorInfo = `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid request","details":[` + errorInfo + `,{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"generationConfig.topP"}]}]}}`
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		oauth      bool
+		sse        bool
+		ordinary   bool
+		chat       bool
+		bodyRule   bool
+		wantReturn bool
+	}{
+		{name: "express range message", status: 400, body: plain, wantReturn: true},
+		{name: "express structured violation", status: 400, body: structured, wantReturn: true},
+		{name: "express structured violation with ErrorInfo", status: 400, body: structuredWithErrorInfo, wantReturn: true},
+		{name: "service account range message", status: 400, body: plain, oauth: true, wantReturn: true},
+		{name: "express stream error", status: 400, body: plain, sse: true, wantReturn: true},
+		{name: "express stream structured violation with ErrorInfo", status: 400, body: structuredWithErrorInfo, sse: true, wantReturn: true},
+		{name: "Chat top_p translated to Vertex", status: 400, body: plain, chat: true, wantReturn: true},
+		{name: "topP invalid only after channel rule", status: 400, body: plain, bodyRule: true},
+		{name: "structured topP invalid only after channel rule", status: 400, body: structuredWithErrorInfo, bodyRule: true},
+		{name: "unknown invalid argument", status: 400, body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Request rejected"}}`},
+		{name: "mixed model and topP violations", status: 400, body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"generationConfig.topP must be between 0 and 1","details":[` + errorInfo + `,{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"generation_config.top_p"},{"field":"model"}]}]}}`},
+		{name: "model unavailable", status: 400, body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Model is not available in this location"}}`},
+		{name: "invalid key", status: 400, body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}`},
+		{name: "malformed credentials", status: 400, body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Request credential must be between 0 and 1"}}`},
+		{name: "permission denied", status: 403, body: `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Permission denied"}}`},
+		{name: "ordinary Gemini endpoint", status: 400, body: plain, ordinary: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			primary := newVertexTestUpstream(t)
+			primary.respond = func(w http.ResponseWriter, _ *http.Request) {
+				if tc.sse {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: "+tc.body+"\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}
+			fallback := newVertexTestUpstream(t)
+			channel := testChannel{name: "primary", upstreamProtocol: util.ProtocolGemini, models: vertexTestModel, priority: 100}
+			baseURL := primary.server.URL + "/v1/publishers/google"
+			wantPublisherPath := "/v1/publishers/google/models/" + vertexTestModel
+			if tc.oauth {
+				channel.authType = model.AuthTypeVertexOAuth
+				channel.oauthCredential = vertexTestCredential(t, primary.tokenURI())
+				baseURL = primary.server.URL + vertexTestRegionURL
+				wantPublisherPath = vertexTestRegionURL + "/models/" + vertexTestModel
+			}
+			if tc.ordinary {
+				baseURL = primary.server.URL
+				wantPublisherPath = "/v1beta/models/" + vertexTestModel
+			}
+			if tc.bodyRule {
+				channel.customRequestRules = &model.CustomRequestRules{Body: []model.CustomBodyRule{{
+					Action: model.RuleActionOverride, Path: "generationConfig.topP", Value: json.RawMessage(`1.25`),
+				}}}
+			}
+			env := setupProxyTestEnv(t, []testChannel{
+				channel, {name: "fallback", upstreamProtocol: util.ProtocolGemini, models: vertexTestModel, priority: 90},
+			}, map[int]string{0: baseURL, 1: fallback.server.URL})
+			action, query := ":generateContent", ""
+			if tc.sse {
+				action, query = ":streamGenerateContent", "?alt=sse"
+			}
+			path := "/v1beta/models/" + vertexTestModel + action + query
+			topP := 1.25
+			if tc.bodyRule {
+				topP = 0.5
+			}
+			request := map[string]any{
+				"contents":         []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
+				"generationConfig": map[string]any{"topP": topP},
+			}
+			if tc.chat {
+				path = "/v1/chat/completions"
+				request = map[string]any{"model": vertexTestModel, "top_p": topP, "messages": []map[string]string{{"role": "user", "content": "hello"}}}
+			}
+			response := doProxyRequest(t, env.engine, path, request, nil)
+			calls, bodies := primary.calls()
+			if len(calls) != 1 || calls[0].URL.Path != wantPublisherPath+action || gjson.GetBytes(bodies[0], "generationConfig.topP").Float() != 1.25 {
+				t.Fatalf("primary calls = %v, bodies = %q", calls, bodies)
+			}
+			otherCalls, _ := fallback.calls()
+			if tc.wantReturn {
+				if response.Code != http.StatusBadRequest || !bytes.Equal(response.Body.Bytes(), []byte(tc.body)) || len(otherCalls) != 0 {
+					t.Errorf("want original 400 and no retries, got status=%d body=%s fallback calls=%d", response.Code, response.Body.String(), len(otherCalls))
+				}
+			} else if response.Code != http.StatusOK || len(otherCalls) != 1 {
+				t.Errorf("want existing fallback, got status=%d body=%s fallback calls=%d", response.Code, response.Body.String(), len(otherCalls))
+			}
+
+			models, modelErr := env.store.GetAllModelCooldowns(t.Context())
+			keys, keyErr := env.store.GetAllKeyCooldowns(t.Context())
+			channels, channelErr := env.store.GetAllChannelCooldowns(t.Context())
+			if err := errors.Join(modelErr, keyErr, channelErr); err != nil {
+				t.Fatal(err)
+			}
+			wantModel := !tc.wantReturn && tc.status == http.StatusBadRequest
+			wantKey := !tc.wantReturn && tc.status == http.StatusForbidden
+			if (len(models) != 0) != wantModel || (len(keys) != 0) != wantKey || (len(channels) != 0) == tc.wantReturn {
+				t.Errorf("models=%v keys=%v channels=%v, want model/key/channel cooldown=%t/%t/%t", models, keys, channels, wantModel, wantKey, !tc.wantReturn)
+			}
+		})
+	}
+}
+
 // Vertex publisher bases carry /v1 in their path, which ordinary channels
 // reject. Saving an imported Vertex channel from the editor or CSV must stay possible.
 func TestValidateChannelBaseURLAcceptsVertexPublisherBase(t *testing.T) {
@@ -752,6 +1273,9 @@ func TestFetchModelsForVertexOAuthListsPublisherGeminiModels(t *testing.T) {
 				(tc.wantModels != nil && strings.Join(got, ",") != strings.Join(tc.wantModels, ",")) {
 				t.Fatalf("source=%s protocol=%s models=%v", response.Source, response.Protocol, got)
 			}
+			if tc.wantSource == "predefined" && !slices.Contains(got, "gemini-4-neon") {
+				t.Fatalf("Vertex fallback is missing gemini-4-neon: %v", got)
+			}
 			requests, _ := upstream.calls()
 			if len(requests) == 0 {
 				t.Fatal("model list was not requested")
@@ -859,7 +1383,7 @@ func TestHandleImportOAuthCredentialsDetectsVertexServiceAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := newVertexTestUpstream(t)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store, client: newTestHTTPClient()}
+	server := newTestServer(&Server{store: store, client: newTestHTTPClient()})
 
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -911,7 +1435,7 @@ func TestHandleImportVertexCredentialEgressesThroughProxy(t *testing.T) {
 	}))
 	t.Cleanup(proxy.Close)
 	// A real transport: an injected test RoundTripper would bypass the channel proxy.
-	srv := &Server{store: newCodexAuthTestStore(t), client: &http.Client{Transport: &http.Transport{}}}
+	srv := newTestServer(&Server{store: newCodexAuthTestStore(t), client: &http.Client{Transport: &http.Transport{}}})
 	key := vertexTestServiceAccount(t, "http://vertex-token.invalid/token", 0)
 
 	w := importVertexCredential(t, srv, "/admin/vertex/credentials/import?proxy_url=ftp%3A%2F%2Fproxy.invalid", key)
@@ -929,5 +1453,25 @@ func TestHandleImportVertexCredentialEgressesThroughProxy(t *testing.T) {
 	}
 	if !created.Created || cfg.ProxyURL != proxy.URL || proxyHits.Load() != 1 {
 		t.Fatalf("created=%v proxy=%q proxy hits=%d", created.Created, cfg.ProxyURL, proxyHits.Load())
+	}
+}
+
+/**
+ * @brief 验证精确 Vertex 发布者端点按最后一个冒号识别动作，模型 ID 可含冒号。
+ * @param t 测试上下文。
+ */
+func TestUsesVertexWireExactEndpointModelWithColons(t *testing.T) {
+	const base = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/"
+	for endpoint, want := range map[string]bool{
+		"qwen3:32b:streamGenerateContent": true,
+		"qwen3:32b:countTokens":           true,
+		"gemini-2.5-pro:generateContent":  true,
+		"qwen3:32b":                       false,
+		":generateContent":                false,
+		"gemini-2.5-pro":                  false,
+	} {
+		if got := usesVertexWire(&model.Config{}, protocol.Gemini, base+endpoint+model.ExactUpstreamURLMarker); got != want {
+			t.Errorf("usesVertexWire(%q)=%v, want %v", endpoint, got, want)
+		}
 	}
 }

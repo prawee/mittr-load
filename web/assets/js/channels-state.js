@@ -48,7 +48,10 @@ let allAvailableModels = [];
 let allAvailableChannelNames = [];
 let batchRefreshResultsByChannelId = new Map();
 
-// 认证类型选项：渠道筛选与编辑抽屉头部共用（日志页复用抽屉时不加载 channels-filters.js）
+/**
+ * @brief 提供筛选、凭证清理等入口共用的本地化认证类型名称。
+ * @return 返回首项为 all 的认证类型选项数组。
+ */
 function getChannelAuthTypeOptions() {
   return [
     { value: 'all', label: window.t('channels.authTypeAll') },
@@ -56,10 +59,12 @@ function getChannelAuthTypeOptions() {
     { value: 'codex_oauth', label: window.t('channels.authTypeCodex') },
     { value: 'anthropic_oauth', label: window.t('channels.authTypeAnthropic') },
     { value: 'antigravity_oauth', label: window.t('channels.authTypeAntigravity') },
+    { value: 'accio_oauth', label: window.t('channels.authTypeAccio') },
+    { value: 'qoder_oauth', label: window.t('channels.authTypeQoder') },
     { value: 'codebuddy_oauth', label: window.t('channels.authTypeCodeBuddy') },
+    { value: 'loomy_session', label: window.t('channels.authTypeLoomy') },
     { value: 'xai_oauth', label: window.t('channels.authTypeXAI') },
     { value: 'cursor_oauth', label: window.t('channels.authTypeCursor') },
-    { value: 'zed_oauth', label: window.t('channels.authTypeZed') },
     { value: 'zai_oauth', label: window.t('channels.authTypeZAI') },
     { value: 'vertex_oauth', label: window.t('channels.authTypeVertex') },
     { value: 'system_one', label: window.t('channels.authTypeSystemOne') }
@@ -198,6 +203,7 @@ function initChannelFormDirtyTracking() {
   form.dataset.dirtyTracking = '1';
 
   const uiOnlyIDs = new Set([
+    'channelZAIFreeFirst', // 独立接口即时保存，不属于渠道表单草稿。
     'channelApiKey',
     'selectAllURLs',
     'selectAllKeys',

@@ -2,18 +2,22 @@ package app
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	neturl "net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/model"
+	"ccLoad/internal/privacy"
 	"ccLoad/internal/protocol"
 	"ccLoad/internal/util"
 
@@ -39,6 +43,16 @@ const (
 	SSEBufferSize    = 4 * 1024  // SSE流式传输缓冲区（4KB，优化实时响应）
 )
 
+/**
+ * @brief 零拷贝解析 JSON 字节为 gjson 结果。
+ * @param data JSON 字节；结果直接引用其底层内存。
+ * @return 解析结果；data 为空时返回零值结果。
+ * @note 使用结果期间不得修改 data，也不得在 data 失效后保留结果；gjson.ParseBytes 会整份复制，大响应事件开销过高。
+ */
+func parseJSONBytesNoCopy(data []byte) gjson.Result {
+	return gjson.Parse(unsafe.String(unsafe.SliceData(data), len(data)))
+}
+
 func writeResponseWithHeaders(w http.ResponseWriter, status int, hdr http.Header, body []byte) {
 	disableResponseWriteTimeout(w, "最终响应")
 
@@ -60,6 +74,39 @@ func writeResponseWithHeaders(w http.ResponseWriter, status int, hdr http.Header
 	}
 }
 
+/**
+ * @brief OpenAI 兼容的代理错误详情，同时用于 Responses WebSocket 错误帧。
+ */
+type openAIProxyErrorBody struct {
+	RetryAfter   int    `json:"retry_after,omitempty"`
+	Message      string `json:"message"`
+	Type         string `json:"type"`
+	Code         string `json:"code"`
+	Param        string `json:"param,omitempty"`
+	Setting      string `json:"setting,omitempty"`
+	SettingValue int64  `json:"setting_value,omitempty"`
+	Current      int64  `json:"current,omitempty"`
+	Unit         string `json:"unit,omitempty"`
+}
+
+/**
+ * @brief 在候选耗尽时区分访问限制、未配置模型和已配置模型暂不可用。
+ * @param ctx 路由请求上下文，含渠道授权筛选结果。
+ * @param modelName 筛选候选时使用的路由模型。
+ * @param clientProtocol 客户端协议，决定查询哪个模型池。
+ * @return 客户端应收到的状态码。
+ * @return 可直接用于 OpenAI 兼容响应的错误详情。
+ */
+func (s *Server) noRouteError(ctx context.Context, modelName string, clientProtocol protocol.Protocol) (int, openAIProxyErrorBody) {
+	if channelRestrictionDeniedFromContext(ctx) {
+		return http.StatusForbidden, openAIProxyErrorBody{Type: "invalid_request_error", Code: "permission_denied", Message: "no allowed upstream channel for this token"}
+	}
+	if !s.modelConfigured(ctx, modelName, clientProtocol) {
+		return http.StatusNotFound, openAIProxyErrorBody{Type: "invalid_request_error", Code: "model_not_found", Param: "model", Message: fmt.Sprintf("model not found: %s", modelName)}
+	}
+	return http.StatusServiceUnavailable, openAIProxyErrorBody{Type: "server_error", Code: "upstream_unavailable", Message: "no available upstream (all cooled or none)"}
+}
+
 // writeLocalProxyError 写网关自身产生的错误：Anthropic 客户端按官方错误体
 // 返回，便于 SDK 按 error.type 分支；其他协议保持既有 {"error": "..."} 形状。
 func writeLocalProxyError(c *gin.Context, status int, message string) {
@@ -72,6 +119,24 @@ func writeLocalProxyError(c *gin.Context, status int, message string) {
 
 func anthropicErrorBody(status int, message string) gin.H {
 	return gin.H{"type": "error", "error": gin.H{"type": anthropicErrorType(status), "message": message}}
+}
+
+/**
+ * @brief Formats a Google context overflow for Claude Code's automatic compaction.
+ * @param reqCtx Client and actual upstream protocol for this attempt.
+ * @param status Proxy status derived from the upstream HTTP response or SSE event.
+ * @param body Original upstream error payload.
+ * @return Claude-compatible message, or an empty string if this error should stay unchanged.
+ */
+func anthropicGoogleInputTokenLimitMessage(reqCtx *proxyRequestContext, status int, body []byte) string {
+	if reqCtx.clientProtocol != protocol.Anthropic || reqCtx.upstreamProtocol != protocol.Gemini || status != http.StatusBadRequest {
+		return ""
+	}
+	message := util.GoogleInputTokenLimitMessage(body)
+	if message == "" || strings.HasPrefix(strings.ToLower(message), "prompt is too long:") {
+		return message
+	}
+	return "prompt is too long: " + message
 }
 
 func anthropicErrorType(status int) string {
@@ -99,9 +164,14 @@ func anthropicErrorType(status int) string {
 	return "invalid_request_error"
 }
 
-// writeAnthropicStreamErrorEvent 在已提交的 Anthropic SSE 流末尾追加 error 事件。
-func writeAnthropicStreamErrorEvent(w http.ResponseWriter, message string) {
-	encoded, err := json.Marshal(anthropicErrorBody(http.StatusInternalServerError, message))
+/**
+ * @brief 在已提交的 Anthropic SSE 流末尾写入与真实状态对应的 error 事件。
+ * @param w 正在发送响应的客户端连接。
+ * @param status 网关判定的上游错误状态。
+ * @param message 错误说明。
+ */
+func writeAnthropicStreamErrorEvent(w http.ResponseWriter, status int, message string) {
+	encoded, err := json.Marshal(anthropicErrorBody(status, message))
 	if err != nil {
 		return
 	}
@@ -113,28 +183,61 @@ func writeAnthropicStreamErrorEvent(w http.ResponseWriter, message string) {
 	}
 }
 
-// responsesStreamCursor 记录已发给 Responses 客户端的转换流位置，补写终态时沿用。
+/**
+ * @brief 记录 Responses 流的事件位置和可供下一轮恢复的终态。
+ */
 type responsesStreamCursor struct {
-	responseID   string
-	nextSequence int64
+	responseID   string                       ///< 最先观察到的响应 ID，补写失败事件时沿用。
+	nextSequence int64                        ///< 补写事件的下一个序号。
+	turn         responsesWebsocketTurnResult ///< 转换后的成功终态，供执行会话续轮。
 }
 
-func (c *responsesStreamCursor) observe(data []byte) {
-	if seq := gjson.GetBytes(data, "sequence_number"); seq.Exists() {
+/**
+ * @brief 从下游 Responses 事件更新流位置并保存成功终态。
+ * @param event 下游 Responses 事件；不保留其输入缓冲。
+ * @param terminalType 规范化终态名，普通事件为空。
+ */
+func (c *responsesStreamCursor) observe(event gjson.Result, terminalType string) {
+	if seq := event.Get("sequence_number"); seq.Exists() {
 		c.nextSequence = seq.Int() + 1
 	}
 	if c.responseID == "" {
-		c.responseID = gjson.GetBytes(data, "response.id").String()
+		c.responseID = strings.Clone(event.Get("response.id").String())
+	}
+	if isSuccessfulResponsesTerminal(terminalType) {
+		if response := event.Get("response"); response.IsObject() {
+			c.turn = responsesWebsocketTurnFromResponse(response)
+		}
 	}
 }
 
-// writeResponsesStreamFailedEvent 在已提交的 Responses SSE 流末尾追加 response.failed，
-// 接续流内的 response id 与 sequence_number。
-func writeResponsesStreamFailedEvent(w http.ResponseWriter, cursor responsesStreamCursor, message string) {
+/**
+ * @brief 在已开启的 Responses SSE 流末尾追加失败终态，保留上游错误类型和错误码。
+ * @param w 下游 HTTP 响应。
+ * @param cursor 已发出的响应 ID 与事件序号，只有保活时为零值。
+ * @param body 上游错误正文，断流时可为空。
+ */
+func writeResponsesStreamFailedEvent(w http.ResponseWriter, cursor responsesStreamCursor, body []byte) {
 	payload := []byte(`{"type":"response.failed","sequence_number":0,"response":{"id":"","object":"response","status":"failed","error":{"type":"server_error","code":"upstream_stream_interrupted","message":"","param":null}}}`)
 	payload, _ = sjson.SetBytes(payload, "sequence_number", cursor.nextSequence)
 	payload, _ = sjson.SetBytes(payload, "response.id", cursor.responseID)
-	payload, _ = sjson.SetBytes(payload, "response.error.message", message)
+	payload, _ = sjson.SetBytes(payload, "response.error.message", committedStreamFailureMessage(body))
+	event := gjson.ParseBytes(body)
+	code := event.Get("code").Str
+	for _, path := range [...]string{"error", "response.error", "body.error"} {
+		failure := event.Get(path)
+		if failure.IsObject() {
+			// 平铺错误的顶层 type 是事件名，只有嵌套错误才提供错误类别。
+			if typ := failure.Get("type").Str; typ != "" {
+				payload, _ = sjson.SetBytes(payload, "response.error.type", typ)
+			}
+			code = cmp.Or(failure.Get("code").Str, code)
+			break
+		}
+	}
+	if code != "" {
+		payload, _ = sjson.SetBytes(payload, "response.error.code", code)
+	}
 	if _, err := fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", payload); err != nil {
 		return
 	}
@@ -156,12 +259,117 @@ func writeOpenAIStreamErrorEvent(w http.ResponseWriter, message string) {
 	}
 }
 
-// committedStreamFailureMessage 是已提交流补写错误事件时的提示：上游给过错误事件就用它的原因。
+/**
+ * @brief 将已提交的 Gemini 流错误作为单行 Google RPC JSON 写给 SDK。
+ * @param w 已提交流的下游响应。
+ * @param status 网关判定的失败状态。
+ * @param body 原始流错误正文；读流中断时为空。
+ * @param message 没有上游错误文案时的下游提示。
+ * @return 下游写入错误，成功返回 nil。
+ * @details Google Go SDK 从裸 JSON 行解码 APIError；保留上游标准错误中的状态和详情。
+ */
+func writeGeminiStreamError(w http.ResponseWriter, status int, body []byte, message string) error {
+	type rpcError struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Status  string          `json:"status"`
+		Details json.RawMessage `json:"details,omitempty"`
+	}
+	if status < 400 || status >= util.StatusQuotaExceeded {
+		status = http.StatusBadGateway
+	}
+	detail := rpcError{Code: status, Message: message}
+	if len(body) != 0 {
+		if json.Valid(body) {
+			event := parseJSONBytesNoCopy(body)
+			for _, path := range [...]string{"error", "0.error", "response.error", "body.error", "@this"} {
+				source := event.Get(path)
+				if source.Type == gjson.String && strings.TrimSpace(source.Str) != "" {
+					detail.Message = source.Str
+					break
+				}
+				msg := source.Get("message").Str
+				if strings.TrimSpace(msg) != "" {
+					detail.Message = msg
+				}
+				if details := source.Get("details"); details.IsArray() {
+					detail.Details = json.RawMessage(details.Raw)
+				}
+				if code, ok := jsonIntegerValue(source.Get("code")); ok && code >= 400 && code < util.StatusQuotaExceeded {
+					detail.Code = int(code)
+					detail.Status = strings.TrimSpace(source.Get("status").Str)
+					break
+				}
+				if strings.TrimSpace(msg) != "" || len(detail.Details) > 0 {
+					break
+				}
+			}
+		} else if text := strings.TrimSpace(string(body)); text != "" {
+			detail.Message = text
+		}
+	}
+	if detail.Status == "" {
+		detail.Status = geminiRPCStatus(detail.Code)
+	}
+	frame, err := json.Marshal(struct {
+		Error rpcError `json:"error"`
+	}{Error: detail})
+	if err != nil {
+		return err
+	}
+	return writeSSEChunks(w, [][]byte{append(frame, '\n', '\n')})
+}
+
+/**
+ * @brief 将失败的 HTTP 状态映射到 Google RPC 的 status 名称。
+ * @param code HTTP 错误状态。
+ * @return Google RPC status 名称。
+ */
+func geminiRPCStatus(code int) string {
+	switch code {
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "PERMISSION_DENIED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "DEADLINE_EXCEEDED"
+	case http.StatusConflict:
+		return "ABORTED"
+	case http.StatusTooManyRequests:
+		return "RESOURCE_EXHAUSTED"
+	case util.StatusClientClosedRequest:
+		return "CANCELLED"
+	case http.StatusNotImplemented:
+		return "UNIMPLEMENTED"
+	case http.StatusBadGateway, http.StatusServiceUnavailable:
+		return "UNAVAILABLE"
+	default:
+		if code >= http.StatusInternalServerError {
+			return "INTERNAL"
+		}
+		return "INVALID_ARGUMENT"
+	}
+}
+
+/**
+ * @brief 优先使用已提交流收到的上游错误消息。
+ * @param sseErrorEvent 错误事件的 JSON；连接中断时为空。
+ * @return 客户端错误终帧可展示的文案。
+ */
 func committedStreamFailureMessage(sseErrorEvent []byte) string {
 	if len(sseErrorEvent) == 0 {
 		return "upstream stream interrupted before completion"
 	}
-	if message := gjson.GetBytes(sseErrorEvent, "error.message").String(); message != "" {
+	event := gjson.ParseBytes(sseErrorEvent)
+	for _, path := range [...]string{"error", "response.error", "body.error"} {
+		failure := event.Get(path)
+		if message := cmp.Or(failure.Str, failure.Get("message").Str); strings.TrimSpace(message) != "" {
+			return message
+		}
+	}
+	if message := event.Get("message").Str; strings.TrimSpace(message) != "" {
 		return message
 	}
 	return "upstream stream failed before completion"
@@ -219,29 +427,46 @@ type upstreamWireAliases struct {
 	anthropicTools anthropicMCPToolAliases
 }
 
-// fwResult 转发结果
+/**
+ * @brief 一次上游尝试的响应、原始计费用量及诊断信息。
+ */
 type fwResult struct {
+	zaiTrialStarted     time.Time ///< 实际体验发送时间，恢复历史时不能使用排队起点。
+	zaiLocalPlanError   bool      ///< 本地资格拒绝，未请求推理上游，不能产生故障冷却。
+	zaiLocalPlanKind    string    ///< 可信本地拒绝类别，区分排队与终态。
+	zaiModel            string    ///< ZCode 实际 wire 模型，独立于 -Trial 路由身份。
+	zaiTrial            bool      ///< 实际体验请求注入了日期消息，修复错误位置需减一。
 	Status              int
-	UpstreamStatus      int // 原始上游 HTTP 状态码；Status 可被改写为 596-599 等内部分类码
+	UpstreamStatus      int                           // 原始上游 HTTP 状态码；Status 可被改写为 596-599 等内部分类码
+	ConfiguredDetection *cooldown.DetectionEvaluation ///< 对原始响应的冷却规则匹配结果，避免用归一后的错误正文重新匹配
 	Header              http.Header
 	Body                []byte              // filled for non-2xx or when needed
 	upstreamRequestBody []byte              // 实际发送的 provider wire body，仅用于同请求内安全降级重试
+	upstreamReplayBody  []byte              // 原生 WS 已应用渠道规则的完整回放体，重连修复不能使用增量体
 	wireAliases         upstreamWireAliases // 同请求重试保留 wire 工具身份映射
 	FirstByteTime       float64             // 首字节响应时间（秒）
+
+	codeBuddyStreamComplete bool ///< CodeBuddy 已收到上游完成标记；仅完整成功可学习身份句修复。
 
 	// Token统计（2025-11新增，从SSE响应中提取）
 	InputTokens              int
 	OutputTokens             int
 	ReasoningTokens          int
+	UsageEstimate            *model.TokenUsageEstimate ///< 真实用量缺失时的展示估算，不参与统计或计费
+	cursorUsageIncrements    []util.TokenCostUsage     ///< Cursor 已知计费轮次，按各自上下文选档。
+	cursorBillingModel       string                    ///< Cursor 自有模型与有效速度；为空时使用通用价目。
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int // 5m+1h缓存总和（兼容字段）
 	Cache5mInputTokens       int // 5分钟缓存写入Token数（新增2025-12）
+	Cache30mInputTokens      int ///< OpenAI 30 分钟缓存写入。
+	Cache12hInputTokens      int ///< OpenAI 12 小时缓存写入。
 	Cache1hInputTokens       int // 1小时缓存写入Token数（新增2025-12）
 	ToolCostUSD              float64
 	ImageUsage               *util.ImageGenerationToolUsage
 
 	// 转发诊断信息（2025-12新增）
-	StreamDiagMsg string // 诊断消息（例如：流中断/不完整、上游响应体读取失败），合并到日志的 Message 字段
+	StreamDiagMsg    string ///< 流故障的详细诊断，非空会触发失败分类。
+	streamLogMessage string ///< 仅供日志列展示的摘要，不参与错误分类。
 
 	// 重试策略（例如 Codex 400 后剥离 reasoning/thinking 再成功）
 	RetryStrategy string
@@ -278,12 +503,14 @@ type fwResult struct {
 
 	// Debug日志数据（debug开启时填充，传递到日志写入管道）
 	DebugData *model.DebugLogEntry
+	// 本次尝试实际发出正文中的脱敏占位符计数（与 Debug 捕获同源）
+	PrivacyMasked privacy.Counts
 
 	ResponsesTurnResult    responsesWebsocketTurnResult
 	HasResponsesTurnResult bool
-	// UnterminatedTranslatedStream 非空表示发给 Responses/OpenAI Chat 客户端的转换流既没有终态
+	// UnterminatedStream 非空表示发给 Responses/OpenAI Chat 客户端的流既没有终态
 	// 也没有错误事件；Responses 补写终态时沿用其中的 response id 与 sequence_number。
-	UnterminatedTranslatedStream *responsesStreamCursor
+	UnterminatedStream *responsesStreamCursor
 }
 
 // ForwardObserver 封装转发过程中的观测回调（遵循SRP，避免函数签名膨胀）
@@ -297,6 +524,7 @@ type ForwardObserver struct {
 
 // proxyRequestContext 代理请求上下文（封装请求信息，遵循DIP原则）
 type proxyRequestContext struct {
+	zaiStart                *zaiStartRequest        ///< ZAI Trial 忙拒绝按下游请求去重，跨渠道保留。
 	abortChannel            context.CancelCauseFunc // 覆盖当前渠道所有 Key/URL 和重试等待
 	antigravityCreditsTried map[string]bool
 	antigravityRateRetried  map[string]bool
@@ -327,19 +555,29 @@ type proxyRequestContext struct {
 	attemptCostMultiplier   float64                // 当前 attempt 的成本倍率（api_key 渠道取 Key 级，OAuth 取渠道级）
 	attemptModelPrice       *util.CustomModelPrice // 当前渠道此模型的价格（nil 按全局价格计费）
 	attemptModel            modelRoutingSelection  // 本次渠道尝试固定的配置行
+	cursorToolRoute         cursorToolRoute        ///< 工具续轮应优先尝试的可用渠道与模型行。
 	debugData               *model.DebugLogEntry   // Debug日志数据（debug开启时填充）
+	privacyMasked           privacy.Counts         // 当前尝试实际外发的脱敏占位符计数
+	privacySession          *privacy.Session       ///< HTTP 请求或 WS 回合共用的脱敏会话。
+	privacyLoggedNS         int64                  ///< 已分配给本次请求先前代理日志的脱敏耗时（纳秒）。
 	skipProxyLog            bool                   // 管理测试等外层会统一持久化日志的调用路径
+	deferCursorCooldown     bool                   ///< 渠道测试由外层统一决定是否持久化 SDK 限流。
+	requireFastFallback     bool                   ///< 当前请求经历过 Fast 积分拒绝，备用请求必须保留 Fast。
 	thinkingEffort          string
 	reasoning               *reasoningTurn
 	reasoningExpected       string
 	reasoningApplied        string
 	reasoningApplyReason    string
+	claudeEffort            *claudeEffortHistory       ///< 当前尝试以消息级指令写入的 Claude 等级，发送后提交；其他写法为 nil
 	routingSession          *responsesExecutionSession // 当前 Responses execution session 的首选渠道
 	sessionAffinityKey      string                     // Anthropic/Codex 会话绑定键（令牌+会话 ID），空表示不绑定
 	sessionAffinity         sessionAffinityTarget      // 请求开始时的会话绑定，channelID=0 表示无
 	nativeCodexWS           *codexUpstreamWebsocketSession
 	nativeCodexBody         []byte
-	responsesReplayBody     []byte // HTTP Responses 的完整 transcript，供跨协议或本地压缩恢复使用
+	responsesReplayBody     []byte                         // HTTP Responses 的完整 transcript，供跨协议或本地压缩恢复使用
+	responsesReplayLocalID  bool                           ///< 客户端引用了本地 ID，发给原生 Responses 候选前也需完整回放。
+	cursorHTTPToolReplay    *cursorResponsesHTTPToolReplay ///< 已验证本地历史后的 HTTP 工具续轮，可在成功后记录重放。
+	initialPrewarm          bool                           ///< 下游 WebSocket 首轮仅预热，HTTP 上游不能承接。
 }
 
 // countTokens reports the auxiliary count_tokens request: it is never billed,
@@ -371,11 +609,15 @@ func (r *proxyRequestContext) attemptModelOrOriginal() string {
 	return r.originalModel
 }
 
-// proxyResult 代理请求结果
+/**
+ * @brief 记录一次代理尝试的结果及后续路由动作
+ */
 type proxyResult struct {
+	aicodeScopedUnauthorized  bool ///< AICode rejected the single-scope bearer; the broad OAuth grant was not used.
 	status                    int
 	header                    http.Header
 	body                      []byte
+	forwarded                 *fwResult ///< 已消费的上游真实用量及展示估算，供管理测试复用
 	channelID                 *int64
 	duration                  float64
 	firstByteTime             float64
@@ -384,14 +626,21 @@ type proxyResult struct {
 	isNetworkError            bool
 	operatorAborted           bool            // 管理员跳过当前渠道，不重试同渠道或施加冷却
 	nextAction                cooldown.Action // 统一重试决策：RetryKey/RetryChannel/ReturnClient
+	keyCooldownPromoted       bool            ///< 429 冷却当前 Key 后因资源耗尽升级为切渠道。
 	deferredCooldown          *cooldown.ErrorInput
 	deferredLog               *model.LogEntry
 	proxyLogWritten           bool
 	antigravityCapacity429    bool
 	protocolCapabilityMissing bool
+	candidateSkipped          bool ///< 凭证或协议不可用，未向模型发出请求，保留此前的失败响应。
+	cursorRunReplayed         bool ///< Cursor 返回已完成的工具轮，禁止对重放错误再次恢复或切换。
 	// 本地转换无法表示本次请求，不代表端点能力；回退成功后也不写能力缓存。
 	requestScopedProtocolMiss bool
 	websocketTargetCooling    bool
+	upstreamErrorEvent        bool   ///< 错误来自 SSE/原生 WS 事件，而非 HTTP 错误响应体
+	localResponsesPrewarm     bool   ///< 本轮应由下游 WebSocket 本地完成预热。
+	zaiTrial                  bool   ///< 最终响应来自体验套餐，不能据此刷新付费 Key。
+	zaiLocalPlanKind          string ///< 本地 Trial 拒绝，不计入渠道上游故障。
 	responsesTurn             responsesWebsocketTurnResult
 	hasResponsesTurn          bool
 }
@@ -501,7 +750,7 @@ var hopByHopHeaders = map[string]struct{}{
 func connectionHeaderTokens(h http.Header) map[string]struct{} {
 	var tokens map[string]struct{}
 	for _, v := range h.Values("Connection") {
-		for _, t := range strings.Split(v, ",") {
+		for t := range strings.SplitSeq(v, ",") {
 			t = strings.ToLower(strings.TrimSpace(t))
 			if t == "" {
 				continue
@@ -575,8 +824,6 @@ func injectAPIKeyHeaders(req *http.Request, apiKey string, upstreamProtocol stri
 	case util.ProtocolGemini:
 		// Gemini API: 仅使用 x-goog-api-key
 		req.Header.Set("x-goog-api-key", apiKey)
-	case util.ProtocolSystemOne:
-		req.Header.Set("Authorization", "Bearer "+apiKey)
 	case util.ProtocolAnthropic:
 		req.Header.Set("x-api-key", apiKey)
 		if anthropicAPIKeyAuthorizationAllowed(req.URL) {
@@ -630,7 +877,7 @@ func injectAnthropicBetaFlag(req *http.Request, flag string) {
 	tokens := make([]string, 0, len(h[key])+1)
 	found := false
 	for _, value := range h[key] {
-		for _, token := range strings.Split(value, ",") {
+		for token := range strings.SplitSeq(value, ",") {
 			token = strings.TrimSpace(token)
 			if token == "" {
 				continue
@@ -781,30 +1028,23 @@ func filterAndWriteResponseHeaders(w http.ResponseWriter, hdr http.Header) {
 // 模型和路径解析工具函数
 // ============================================================================
 
-// extractModelFromPath 从URL路径中提取模型名称
-// 支持格式：/models/{model}:method 或 /models/{model}
+/**
+ * @brief 从 URL 路径中提取模型名称。
+ * @param path 形如 /models/{model}:method 或 /models/{model} 的请求路径。
+ * @return 模型名；路径不含 /models/ 时为空串。
+ * @details 模型段按首个 / 截断后，按最后一个 : 拆出动作，支持 qwen3:32b 这类含冒号的模型 ID。
+ * 不带动作的 /models/qwen3:32b 仍会把末段当成动作。
+ */
 func extractModelFromPath(path string) string {
-	// 查找 "/models/" 子串
-	modelsPrefix := "/models/"
-	idx := strings.Index(path, modelsPrefix)
-	if idx == -1 {
+	_, remaining, found := strings.Cut(path, "/models/")
+	if !found {
 		return ""
 	}
-
-	// 提取 "/models/" 之后的部分
-	start := idx + len(modelsPrefix)
-	remaining := path[start:]
-
-	// 查找模型名称的结束位置（遇到 : 或 / 或字符串结尾）
-	end := len(remaining)
-	for i, ch := range remaining {
-		if ch == ':' || ch == '/' {
-			end = i
-			break
-		}
+	segment, _, _ := strings.Cut(remaining, "/")
+	if modelName, _, hasAction := strings.CutLast(segment, ":"); hasAction {
+		return modelName
 	}
-
-	return remaining[:end]
+	return segment
 }
 
 func replaceModelInPath(path string, originalModel string, actualModel string) string {
@@ -926,9 +1166,14 @@ func resolveActualModel(cfg *model.Config, selected modelRoutingSelection) strin
 	return model.RoutingModelName(target)
 }
 
-// resolveFinalUpstreamModel 返回真正发送给上游的模型身份。
-// 协议转换使用 resolved model 构造上游 body，随后 custom_request_rules 可能再次覆盖 body.model。
-// Gemini 的模型位于 URL 路径，body 规则不改变其路由模型。
+/**
+ * @brief 解析模型行与请求体规则作用后真正发送给上游的模型身份
+ * @param cfg 本次候选渠道
+ * @param selected 已选定的渠道模型行
+ * @param upstreamProtocol 当前上游协议
+ * @return 实际上游模型名；Codex 原生图像模型去除路由前缀并规范大小写
+ * @details Gemini 模型由 URL 决定，请求体规则不改变其路由模型。
+ */
 func (s *Server) resolveFinalUpstreamModel(cfg *model.Config, selected modelRoutingSelection, upstreamProtocol string) string {
 	actualModel := resolveActualModel(cfg, selected)
 	if protocol.Protocol(util.NormalizeProtocol(upstreamProtocol)) != protocol.Gemini {
@@ -936,13 +1181,22 @@ func (s *Server) resolveFinalUpstreamModel(cfg *model.Config, selected modelRout
 	}
 	if cfg.UsesCodexOAuth() {
 		if canonical, ok := canonicalCodexImageModel(actualModel); ok &&
-			(canonical == "gpt-image-2.5" || canonical == "gpt-image-2.5-flare" || canonical == "gpt-image-2.5-sunburst") {
+			(canonical == "gpt-image-2.5" || canonical == "gpt-image-2.5-flare" || canonical == "gpt-image-2.5-sunburst" ||
+				canonical == "gpt-image-2.6" || canonical == "gpt-image-2.6-flare" || canonical == "gpt-image-2.6-sunburst") {
 			return canonical
 		}
 	}
 	return actualModel
 }
 
+/**
+ * @brief 为本次渠道尝试应用模型路由及思考策略，再交给协议转换。
+ * @param cfg 当前尝试的渠道配置。
+ * @param reqCtx 本次代理请求上下文。
+ * @param upstreamProtocol 当前上游协议。
+ * @return 实际上游模型名。
+ * @return 转换前的客户端协议请求正文。
+ */
 func (s *Server) prepareRequestBody(cfg *model.Config, reqCtx *proxyRequestContext, upstreamProtocol protocol.Protocol) (actualModel string, bodyToSend []byte) {
 	selected := reqCtx.attemptModel
 	if selected.logicalModel == "" && reqCtx.originalModel != "" {
@@ -952,7 +1206,7 @@ func (s *Server) prepareRequestBody(cfg *model.Config, reqCtx *proxyRequestConte
 
 	bodyToSend = reqCtx.body
 	if reqCtx.clientProtocol == protocol.Codex && len(reqCtx.responsesReplayBody) > 0 &&
-		(upstreamProtocol != protocol.Codex || hasLocalResponsesCompaction(reqCtx.responsesReplayBody)) {
+		(upstreamProtocol != protocol.Codex || reqCtx.responsesReplayLocalID || hasLocalResponsesCompaction(reqCtx.responsesReplayBody)) {
 		bodyToSend = reqCtx.responsesReplayBody
 	}
 	requestedModel := reqCtx.requestedModel
@@ -960,7 +1214,11 @@ func (s *Server) prepareRequestBody(cfg *model.Config, reqCtx *proxyRequestConte
 		requestedModel = reqCtx.originalModel
 	}
 	// 后缀来自客户端字面模型名，能力却属于重定向/模糊匹配后的实际上游模型。
-	bodyToSend = applyThinkingSuffixForModel(bodyToSend, reqCtx.clientProtocol, requestedModel, actualModel)
+	bodyToSend = applyThinkingSuffixForModel(bodyToSend, reqCtx.clientProtocol, upstreamProtocol, requestedModel, actualModel)
+	if reqCtx.clientProtocol == protocol.OpenAI && upstreamProtocol == protocol.Gemini &&
+		protocol.DetectRequestFamily(reqCtx.requestPath) == protocol.RequestFamilyChatCompletions {
+		bodyToSend = omitOpenAIGoogleThinkingForAuto(bodyToSend, requestedModel)
+	}
 	bodyToSend = applyAutomaticReasoning(bodyToSend, reqCtx, upstreamProtocol, actualModel)
 	// billing/CCH 块是真 Claude Code 请求的身份与签名载体。只有跨协议
 	// 转换时才能删除；Anthropic -> Anthropic 必须保留，供 OAuth finalizer
@@ -1023,9 +1281,9 @@ func stripAnthropicBillingHeaders(body []byte) []byte {
 		return body
 	}
 	result := body
-	for index := len(indices) - 1; index >= 0; index-- {
+	for _, indice := range slices.Backward(indices) {
 		var err error
-		result, err = sjson.DeleteBytes(result, fmt.Sprintf("system.%d", indices[index]))
+		result, err = sjson.DeleteBytes(result, fmt.Sprintf("system.%d", indice))
 		if err != nil {
 			return body
 		}
@@ -1097,6 +1355,11 @@ func normalizeThinkingEffort(value string) string {
 	return strings.ToLower(strings.TrimSpace(value))
 }
 
+/**
+ * @brief 读取 JSON 声明的思考等级，结果独立于解析时的正文缓冲区。
+ * @param body 请求或响应的 JSON 正文。
+ * @return 规范化的思考等级，缺失或正文无效时为空。
+ */
 func extractThinkingEffortFromJSON(body []byte) string {
 	if len(body) == 0 {
 		return ""
@@ -1105,7 +1368,11 @@ func extractThinkingEffortFromJSON(body []byte) string {
 	if err := sonic.Unmarshal(body, &payload); err != nil {
 		return ""
 	}
-	return extractThinkingEffortFromPayload(payload)
+	effort := protocol.AnthropicEffortDirective(body)
+	if effort == "" {
+		effort = extractThinkingEffortFromPayload(payload)
+	}
+	return strings.Clone(effort)
 }
 
 func extractThinkingEffortFromPayload(payload map[string]any) string {
@@ -1139,14 +1406,18 @@ func extractThinkingEffortFromPayload(payload map[string]any) string {
 		}
 	}
 
-	if thinkingConfig, ok := payload["thinkingConfig"].(map[string]any); ok {
-		if effort := firstStringMapValue(thinkingConfig, "thinkingLevel", "thinking_level", "effort", "level"); effort != "" {
-			return normalizeThinkingEffort(effort)
+	for _, key := range [...]string{"thinkingConfig", "thinking_config"} {
+		if thinkingConfig, ok := payload[key].(map[string]any); ok {
+			if effort := firstStringMapValue(thinkingConfig, "thinkingLevel", "thinking_level", "effort", "level"); effort != "" {
+				return normalizeThinkingEffort(effort)
+			}
 		}
 	}
-	if generationConfig, ok := payload["generationConfig"].(map[string]any); ok {
-		if effort := extractThinkingEffortFromPayload(generationConfig); effort != "" {
-			return effort
+	for _, key := range [...]string{"generationConfig", "generation_config"} {
+		if generationConfig, ok := payload[key].(map[string]any); ok {
+			if effort := extractThinkingEffortFromPayload(generationConfig); effort != "" {
+				return effort
+			}
 		}
 	}
 
@@ -1178,6 +1449,11 @@ func stringMapValue(values map[string]any, key string) string {
 	}
 	return strings.TrimSpace(value)
 }
+
+/**
+ * @brief 普通代理日志包含来源和重试信息的字节上限。
+ */
+const maxProxyLogMessageBytes = 2048
 
 // logEntryParams 日志条目构建参数（避免多个 string 参数顺序混淆）
 type logEntryParams struct {
@@ -1213,7 +1489,11 @@ func resolveProxyBillingModel(requestPath, actualModel, requestModel string) str
 	return util.ResolveBillingModel(actualModel, requestModel)
 }
 
-// buildLogEntry 构建日志条目（消除重复代码，遵循DRY原则）
+/**
+ * @brief 构建请求日志，独立保留真实用量与仅供展示的估算。
+ * @param p 当前尝试的请求、上游结果及计费参数。
+ * @return 包含诊断信息及按真实用量计算成本的日志条目。
+ */
 func buildLogEntry(p logEntryParams) *model.LogEntry {
 	logTime := p.StartTime
 	if logTime.IsZero() {
@@ -1257,47 +1537,7 @@ func buildLogEntry(p logEntryParams) *model.LogEntry {
 	}
 	entry.ResponseModel = p.ResponseModel
 
-	if p.ErrMsg != "" {
-		// [FIX] 2026-02: 错误场景下也保留诊断信息（特别是499客户端取消）
-		// 场景：流式请求中途取消，此时已有 FirstByteTime 和 BytesReceived
-		// 将字节数追加到 message 中便于诊断
-		msg := p.ErrMsg
-		if p.StatusCode >= http.StatusInternalServerError && p.Result != nil && p.Result.UpstreamStatus == 0 {
-			msg = fmt.Sprintf("upstream transport error before HTTP response (no response body): %s", msg)
-		}
-		if p.Result != nil && len(p.Result.Body) > 0 {
-			body := strings.TrimSpace(safeBodyToString(p.Result.Body))
-			if body != "" && body != strings.TrimSpace(p.ErrMsg) {
-				msg = fmt.Sprintf("%s: %s", msg, body)
-			}
-		}
-		if p.Result != nil && p.IsStreaming && p.Result.BytesReceived > 0 {
-			msg = fmt.Sprintf("%s (received %s)", msg, formatBytes(p.Result.BytesReceived))
-		}
-		entry.Message = truncateErr(msg)
-	} else if p.Result != nil {
-		res := p.Result
-		if p.StatusCode >= 200 && p.StatusCode < 300 {
-			// [INFO] 2025-12: 流传输诊断信息优先于 "ok"
-			if res.StreamDiagMsg != "" {
-				entry.Message = res.StreamDiagMsg
-			} else {
-				entry.Message = "ok"
-			}
-		} else {
-			msg := fmt.Sprintf("upstream status %d", p.StatusCode)
-			// 诊断信息优先：body 已存于 fwResult.Body 可随时查阅，但 diag 仅记录在 Message
-			if res.StreamDiagMsg != "" {
-				msg = fmt.Sprintf("%s [%s]", msg, truncateErr(res.StreamDiagMsg))
-			}
-			if len(res.Body) > 0 {
-				msg = fmt.Sprintf("%s: %s", msg, truncateErr(safeBodyToString(res.Body)))
-			}
-			entry.Message = truncateErr(msg)
-		}
-	} else {
-		entry.Message = "unknown"
-	}
+	entry.Message = p.message()
 
 	// 用量与消息分支无关：流式中途失败（499/599）也带着已解析的 usage。
 	if res := p.Result; res != nil {
@@ -1310,10 +1550,13 @@ func buildLogEntry(p logEntryParams) *model.LogEntry {
 		entry.InputTokens = res.InputTokens
 		entry.OutputTokens = res.OutputTokens
 		entry.ReasoningTokens = res.ReasoningTokens
+		entry.UsageEstimate = res.UsageEstimate
 		entry.CacheReadInputTokens = res.CacheReadInputTokens
 		entry.CacheCreationInputTokens = res.CacheCreationInputTokens
 		entry.Cache5mInputTokens = res.Cache5mInputTokens
 		entry.Cache1hInputTokens = res.Cache1hInputTokens
+		entry.Cache30mInputTokens = res.Cache30mInputTokens
+		entry.Cache12hInputTokens = res.Cache12hInputTokens
 		entry.ServiceTier = res.ServiceTier
 
 		if billableResult(p.StatusCode, res) {
@@ -1321,20 +1564,76 @@ func buildLogEntry(p logEntryParams) *model.LogEntry {
 			// 始终调用以支持按次计费图像模型（tokens=0 时返回固定成本）。
 			// 优先 actual（重定向可能换价）；无定价时回退 request（渠道第一列作定价别名）
 			// alpha/search 固定按 search_call 计费。
-			entry.Cost = computeRequestCostWithPrice(billingModel, res.ServiceTier, p.ModelPrice, res)
+			entry.Cost, entry.CostBreakdown = calculateRequestCost(billingModel, res.ServiceTier, p.ModelPrice, res)
 		}
 	}
 	if p.Result != nil {
 		entry.Message = appendRetryStrategyToMessage(entry.Message, p.Result.RetryStrategy)
-	}
-
-	if p.Result != nil {
 		if effort := normalizeThinkingEffort(p.Result.ThinkingEffort); effort != "" {
 			entry.ThinkingEffort = effort
 		}
 	}
+	entry.Message = truncateUTF8(strings.TrimSpace(entry.Message), maxProxyLogMessageBytes)
 	entry.DebugData = p.DebugData
 	return entry
+}
+
+/**
+ * @brief 生成普通日志摘要，保留可粘贴到冷却规则测试的上游状态和正文。
+ * @return 本次尝试的消息，未取得结果或错误时返回 unknown。
+ */
+func (p logEntryParams) message() string {
+	res := p.Result
+	if res != nil && res.streamLogMessage != "" && (p.StatusCode == StatusClientClosedRequest || p.StatusCode == util.StatusStreamIncomplete) {
+		return res.streamLogMessage
+	}
+	msg := strings.TrimSpace(p.ErrMsg)
+	if msg == "" {
+		if res == nil {
+			return "unknown"
+		}
+		if p.StatusCode >= 200 && p.StatusCode < 300 {
+			if res.StreamDiagMsg != "" {
+				return res.StreamDiagMsg
+			}
+			return "ok"
+		}
+		switch {
+		case len(res.SSEErrorEvent) > 0:
+			msg = "upstream SSE error"
+		case res.UpstreamStatus >= http.StatusBadRequest:
+			msg = fmt.Sprintf("upstream status %d", res.UpstreamStatus)
+		case p.StatusCode == util.StatusFirstByteTimeout:
+			return "gateway: upstream first byte timeout"
+		case p.StatusCode == util.StatusStreamIncomplete:
+			msg = "incomplete stream"
+		default:
+			msg = fmt.Sprintf("upstream status %d", p.StatusCode)
+		}
+		if res.StreamDiagMsg != "" && len(res.SSEErrorEvent) == 0 {
+			msg += " [" + truncateUTF8(res.StreamDiagMsg, maxProxyLogMessageBytes) + "]"
+		}
+	} else if p.UpstreamProtocol != protocol.SystemOne && msg != errOperatorAbort.Error() {
+		switch {
+		case p.StatusCode == StatusClientClosedRequest:
+			msg = "downstream: " + msg
+		case p.StatusCode == util.StatusFirstByteTimeout || p.StatusCode == http.StatusGatewayTimeout:
+			msg = "gateway: " + strings.TrimSuffix(msg, ": "+util.ErrUpstreamFirstByteTimeout.Error())
+		case p.StatusCode == http.StatusBadGateway && res != nil && res.UpstreamStatus == 0:
+			msg = "upstream connection failed before HTTP response: " + msg
+		}
+	}
+	if res != nil {
+		body := strings.TrimSpace(safeBodyToString(res.Body))
+		included := body == p.ErrMsg || body == res.StreamDiagMsg || (len(res.SSEErrorEvent) > 0 && strings.HasSuffix(p.ErrMsg, body))
+		if body != "" && !included {
+			msg += ": " + truncateUTF8(body, maxProxyLogMessageBytes)
+		}
+		if p.ErrMsg != "" && p.IsStreaming && res.BytesReceived > 0 {
+			msg += " | in=" + formatBytes(res.BytesReceived)
+		}
+	}
+	return msg
 }
 
 func appendRetryStrategyToMessage(message, strategy string) string {
@@ -1346,33 +1645,64 @@ func appendRetryStrategyToMessage(message, strategy string) string {
 	if message == "" {
 		message = "ok"
 	}
-	return truncateErr(fmt.Sprintf("%s [%s]", message, strategy))
+	return fmt.Sprintf("%s [%s]", message, strategy)
 }
 
-// computeRequestCostWithPrice 是请求总成本的唯一口径：标准 token 成本加服务端工具成本（Responses 图像、Anthropic web_search）。
-// price 非空时用渠道模型价格替代标准 token 价格；工具费率只来自系统目录，不受渠道价格影响。
-// OpenAI service_tier 是价格倍率，不改变按 token 数选择的长上下文分档；
-// 非 OpenAI 白名单模型即使响应携带 service_tier 也不加倍率。
+/**
+ * @brief 给用量统计和额度计算取标准请求总成本。
+ * @param model 计费模型。
+ * @param serviceTier 本次统一服务档位。
+ * @param price 渠道模型价格覆盖，nil 时沿用全局或系统目录。
+ * @param res 转发结果，nil 时无用量。
+ * @return 包含标准 Token 和工具费用的总成本，单位为美元。
+ */
 func computeRequestCostWithPrice(model string, serviceTier string, price *util.CustomModelPrice, res *fwResult) float64 {
+	cost, _ := calculateRequestCost(model, serviceTier, price, res)
+	return cost
+}
+
+/**
+ * @brief 按真实 Token 与服务端工具消费计算一次请求的标准成本。
+ * @param model 计费模型。
+ * @param serviceTier 请求使用的统一服务档位。
+ * @param price 渠道模型价格覆盖，nil 时沿用全局或系统目录。
+ * @param res 转发结果，nil 时没有用量。
+ * @return 标准总成本，工具费率独立于渠道价格。
+ * @return Cursor 自有模型和逐轮费用的分项快照；能由日志统计量重算时返回 nil。
+ */
+func calculateRequestCost(model, serviceTier string, price *util.CustomModelPrice, res *fwResult) (float64, *util.StandardCostBreakdown) {
 	if res == nil {
-		return 0
+		return 0, nil
 	}
 	if res.ImageUsage != nil {
 		if cost := util.CalculateImageGenerationToolCost(model, *res.ImageUsage); cost > 0 {
-			return cost
+			return cost, nil
 		}
+	}
+	if res.cursorBillingModel != "" && len(res.cursorUsageIncrements) > 0 {
+		breakdown, ok := util.CalculateCursorCostBreakdown(model, res.cursorBillingModel, price, res.cursorUsageIncrements)
+		if ok {
+			return breakdown.Total, &breakdown
+		}
+	}
+	if len(res.cursorUsageIncrements) > 1 {
+		breakdown := util.CalculateIncrementalCostBreakdownWithPrice(
+			model, serviceTier, res.RateCard, time.Now(), price, res.cursorUsageIncrements,
+		)
+		return breakdown.Total, &breakdown
 	}
 	return util.CalculateStandardCostBreakdownWithPrice(
 		model,
 		serviceTier,
 		res.RateCard,
+		time.Now(),
 		price,
 		res.InputTokens,
 		res.OutputTokens,
 		res.CacheReadInputTokens,
 		res.Cache5mInputTokens,
-		res.Cache1hInputTokens,
-	).Total + res.ToolCostUSD
+		res.Cache1hInputTokens, res.Cache30mInputTokens, res.Cache12hInputTokens,
+	).Total + res.ToolCostUSD, nil
 }
 
 // openAIRateCard 选择 service_tier 倍率价目：Codex OAuth 按本次是否落入购买积分区分
@@ -1410,14 +1740,27 @@ func requestBodyServiceTier(upstreamProtocol protocol.Protocol, body []byte) str
 	return normalizeBillingServiceTier(gjson.GetBytes(body, "service_tier").String())
 }
 
-func normalizeObservedServiceTier(value string) string {
-	return strings.ToLower(strings.TrimSpace(value))
-}
-
+/**
+ * @brief 将计费档位归一为固定值，使日志中的档位独立于原始 JSON。
+ * @param value 上游或客户端声明的档位。
+ * @return 已知档位的小写常量，未知档位返回空字符串。
+ */
 func normalizeBillingServiceTier(value string) string {
-	switch normalizeObservedServiceTier(value) {
-	case "ultrafast", "auto", "priority", "fast", "flex", "default", "standard":
-		return normalizeObservedServiceTier(value)
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "ultrafast":
+		return "ultrafast"
+	case "auto":
+		return "auto"
+	case "priority":
+		return "priority"
+	case "fast":
+		return "fast"
+	case "flex":
+		return "flex"
+	case "default":
+		return "default"
+	case "standard":
+		return "standard"
 	default:
 		return ""
 	}
@@ -1471,14 +1814,9 @@ func resolveBillingServiceTier(requested, observed string) string {
 	return observed
 }
 
-// truncateErr 截断错误信息到512字符（防止日志过长）
+// truncateErr 限制控制台和管理接口的错误摘要长度。
 func truncateErr(s string) string {
-	const maxLen = 512
-	s = strings.TrimSpace(s)
-	if len(s) > maxLen {
-		return s[:maxLen]
-	}
-	return s
+	return truncateUTF8(strings.TrimSpace(s), 512)
 }
 
 // formatBytes 格式化字节数为人类可读的格式（KB/MB）

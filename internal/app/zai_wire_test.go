@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -9,13 +12,104 @@ import (
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
 	"ccLoad/internal/zaiauth"
+
+	"github.com/tidwall/gjson"
 )
+
+/**
+ * @brief 在实际发送边界验证 Trial 会话优先级、严格 UUID 和网络失败的 wire 归因。
+ * @param t 测试上下文。
+ */
+func TestZAITrialSessionWire(t *testing.T) {
+	env, configs := newZAIStartHarness(t)
+	const bodySession = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		want    string
+	}{
+		{"explicit", http.Header{"X-Session-Id": {"11111111-2222-4333-8444-555555555555"}, "Session-Id": {"other"}}, "11111111-2222-4333-8444-555555555555"},
+		{"hash", http.Header{"X-Session-Id": {"client-session"}}, "07f85c2e-b7c3-4797-9912-2c34d9b1690d"},
+		{"thread", http.Header{"Session-Id": {"parent"}, "Thread-Id": {"child"}, "Session_id": {"ignored"}}, "9f7215d6-268e-4392-a05f-175bdaba3543"},
+		{"underscore", http.Header{"Session_id": {"parent"}, "Thread-Id": {"child"}}, "9f7215d6-268e-4392-a05f-175bdaba3543"},
+		{"claude", http.Header{"X-Claude-Code-Session-Id": {"client-session"}}, "07f85c2e-b7c3-4797-9912-2c34d9b1690d"},
+		{"urn_is_seed", http.Header{"X-Session-Id": {"urn:uuid:11111111-2222-4333-8444-555555555555"}}, "d500ed84-9350-40ac-8733-03d8f04b3b54"},
+		{"body", nil, bodySession},
+		{"invalid_directory_utf8", http.Header{"X-Magpie-Work-Dir": {"%FF"}, "X-Magpie-Work-Git": {"yes"}}, bodySession},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"GLM-5.3-Flash-Trial","metadata":{"user_id":"{\"session_id\":\"` + bodySession + `\"}"},"messages":[{"role":"user","content":"hello"}]}`
+			req, err := http.NewRequestWithContext(context.Background(), "POST", "http://paid.invalid/v1/messages", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			captureZAISources(req, "key-a.secret", tc.headers, nil, anthropicCallerWire{})
+			var wire []byte
+			var final *http.Request
+			failure := errors.New("connection refused")
+			resp, err := env.server.doUpstreamRequestWithSender(configs[0], req, func(outbound *http.Request) (*http.Response, error) {
+				wire, _ = io.ReadAll(outbound.Body)
+				final = outbound
+				return nil, failure
+			})
+			if resp != nil {
+				defer func() { _ = resp.Body.Close() }()
+			}
+			if resp != nil || !errors.Is(err, failure) {
+				t.Fatalf("response=%v err=%v", resp, err)
+			}
+			identity := decodeZAIRequestIdentity(t, wire)
+			// 非法 UTF-8 不得替换成乱码后作为调用方目录发送。
+			if tc.name == "invalid_directory_utf8" && strings.Contains(gjson.GetBytes(wire, "system.2.text").String(), "Primary working directory:") {
+				t.Fatal("invalid directory entered environment")
+			}
+			if identity.SessionID != tc.want || anthropicHeaderValue(final.Header, "x-session-id") != tc.want {
+				t.Fatalf("session=%q want=%q", identity.SessionID, tc.want)
+			}
+			actual, recorded, repair := captureZAIForwardRequest(configs[0], resp, req, []byte(body))
+			if actual.URL.String() != final.URL.String() || string(recorded) != string(wire) || len(gjson.GetBytes(repair, "messages").Array()) != 1 {
+				t.Fatal("transport failure lost final wire or repair baseline")
+			}
+		})
+	}
+}
+
+/**
+ * @brief 尚未发送的资格/准备失败不把含规则新增文本的候选当作出站日志或计数来源。
+ * @param t 测试上下文。
+ */
+func TestZAIUnsentCandidateHasNoWireCapture(t *testing.T) {
+	env, configs := newZAIStartHarness(t)
+	for _, tc := range []struct{ name, body string }{
+		{"ineligible", `{"model":"unknown-Trial","system":"private candidate","messages":[{"role":"user","content":"hi"}]}`},
+		{"bad_messages", `{"model":"GLM-5.3-Flash-Trial","system":"private candidate","messages":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest("POST", "http://paid.invalid/v1/messages", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			captureZAISources(req, "key", nil, nil, anthropicCallerWire{})
+			resp, _ := env.server.doUpstreamRequestWithSender(configs[0], req, func(*http.Request) (*http.Response, error) {
+				t.Error("unsent candidate reached transport")
+				return nil, errors.New("unexpected")
+			})
+			if resp != nil {
+				defer func() { _ = resp.Body.Close() }()
+			}
+			_, body, repair := captureZAIForwardRequest(configs[0], resp, req, []byte(tc.body))
+			if len(body) != 0 || len(repair) != 0 {
+				t.Fatal("candidate leaked into actual wire capture")
+			}
+		})
+	}
+}
 
 func newZAITestChannel() *model.Config {
 	return &model.Config{
 		ID: 7, Name: "Z.ai-test", AuthType: model.AuthTypeZAIOAuth,
 		OAuthCredential: `{"type":"zai","api_key":"key-id.secret","user_id":"u-1","email":"user@example.com"}`,
-		URLs:            model.ChannelURLs{{URL: zaiauth.CodingPlanProxyBaseURL, Protocols: []string{"anthropic"}}},
+		URLs:            model.ChannelURLs{{URL: zaiauth.CodingPlanAPIBaseURL, Protocols: []string{"anthropic"}}},
 		ZAIDeviceID:     "11111111-2222-4333-8444-555555555555",
 	}
 }
@@ -100,7 +194,7 @@ func TestFinalizeZAICodingPlanBodyRejectsInvalidJSON(t *testing.T) {
 func TestInjectZAICodingPlanHeadersReplicatesZCodeIdentity(t *testing.T) {
 	t.Parallel()
 	cfg := newZAITestChannel()
-	request, err := http.NewRequest(http.MethodPost, zaiauth.CodingPlanProxyBaseURL+"/v1/messages", nil)
+	request, err := http.NewRequest(http.MethodPost, zaiauth.CodingPlanAPIBaseURL+"/v1/messages", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,8 +206,8 @@ func TestInjectZAICodingPlanHeadersReplicatesZCodeIdentity(t *testing.T) {
 
 	injectZAICodingPlanHeaders(request, cfg, "key-id.secret", []byte(`{"messages":[]}`), incoming)
 
-	if anthropicHeaderValue(request.Header, "Authorization") != "" {
-		t.Fatal("ZCode authenticates with x-api-key only")
+	if got := anthropicHeaderValue(request.Header, "Authorization"); got != "Bearer key-id.secret" {
+		t.Fatalf("Authorization = %q, want the channel's paid Key", got)
 	}
 	if got := anthropicHeaderValue(request.Header, "x-api-key"); got != "key-id.secret" {
 		t.Fatalf("x-api-key = %q", got)
@@ -154,7 +248,7 @@ func hasRawHeaderName(headers http.Header, name string) bool {
 
 func TestInjectZAICodingPlanHeadersKeepsClientAnthropicVersion(t *testing.T) {
 	t.Parallel()
-	request, err := http.NewRequest(http.MethodPost, zaiauth.CodingPlanProxyBaseURL+"/v1/messages", nil)
+	request, err := http.NewRequest(http.MethodPost, zaiauth.CodingPlanAPIBaseURL+"/v1/messages", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,8 +346,10 @@ func TestNormalizeZAIUsageRejectsEmptyQuota(t *testing.T) {
 	}
 }
 
-// The usage snapshot must round-trip through the credential so the channel list
-// can render it without another upstream call.
+/**
+ * @brief 付费窗口、未来权益与实际余额桶通过凭证快照持久化，列表读取不丢失分组和额度语义。
+ * @param t 测试上下文。
+ */
 func TestZAIUsageSnapshotPersistsOnCredential(t *testing.T) {
 	t.Parallel()
 	cfg := newZAITestChannel()
@@ -266,7 +362,9 @@ func TestZAIUsageSnapshotPersistsOnCredential(t *testing.T) {
 	}
 	snapshot := []byte(`{"requested_at":"2026-08-18T00:00:00Z","sampled_at":"2026-08-18T00:00:01Z",` +
 		`"summary":{"provider":"zai","windows":[{"limit_name":"five_hour","kind":"tokens","used_percent":42.5,` +
-		`"remaining_percent":57.5,"limit_window_seconds":18000,"reset_at":1787040000}]}}`)
+		`"remaining_percent":57.5,"limit_window_seconds":18000,"reset_at":1787040000}],` +
+		`"zai_plans":{"gift_known":true,"gifts":[{"id":"future","plan_key":"trial/one","entitlement_id":"flash","name":"Trial","display_name":"GLM-5.3-Flash","status":"pending","starts_at":1800000000,"expires_at":1800100000,"grant_units":300000000,"unit_type":"token","models":[]},` +
+		`{"id":"active","plan_key":"trial/two","entitlement_id":"glm","bucket_id":"bucket","name":"Trial","status":"active","unit_type":"token","total":100,"remaining":30,"models":["glm-5.3","glm-4.7"]}]}}}`)
 	payload, err := state.encode(snapshot, nil)
 	if err != nil {
 		t.Fatalf("encode() error = %v", err)
@@ -278,5 +376,19 @@ func TestZAIUsageSnapshotPersistsOnCredential(t *testing.T) {
 	usage, _, _ := persistedOAuthUsage(stored.OAuthUsage, zaiauth.ChannelType)
 	if usage == nil || len(usage.Windows) != 1 || usage.Windows[0].LimitName != "five_hour" {
 		t.Fatalf("persisted usage = %+v", usage)
+	}
+	if usage.ZAIPlans == nil || !usage.ZAIPlans.GiftKnown || len(usage.ZAIPlans.Gifts) != 2 {
+		t.Fatalf("persisted plans = %+v", usage.ZAIPlans)
+	}
+	gift := usage.ZAIPlans.Gifts[0]
+	if gift.Status != "pending" || gift.StartsAt != 1800000000 || gift.DisplayName != "GLM-5.3-Flash" || len(gift.Models) != 0 || gift.Total != nil || gift.Used != nil || gift.Remaining != nil {
+		t.Fatalf("persisted pending plan = %+v", gift)
+	}
+	if gift.PlanKey != "trial/one" || gift.EntitlementID != "flash" || gift.ExpiresAt != 1800100000 || gift.UnitType != "token" || gift.GrantUnits == nil || *gift.GrantUnits != 300000000 {
+		t.Fatalf("persisted planned quota = %+v", gift)
+	}
+	active := usage.ZAIPlans.Gifts[1]
+	if active.PlanKey != "trial/two" || active.EntitlementID != "glm" || active.BucketID != "bucket" || active.UnitType != "token" || len(active.Models) != 2 || active.Total == nil || *active.Total != 100 || active.Remaining == nil || *active.Remaining != 30 {
+		t.Fatalf("persisted shared bucket = %+v", active)
 	}
 }

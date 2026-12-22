@@ -7,7 +7,7 @@ import (
 
 	translatorcommon "ccLoad/internal/protocol/cliproxy/common"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 const (
@@ -71,7 +71,7 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_RefusesAnyEmptiedU
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body, err := convertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", tc.input, false)
+			body, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", tc.input, false)
 			var unsupported *translatorcommon.UnsupportedPartError
 			if !errors.As(err, &unsupported) || unsupported.Type != tc.wantType || unsupported.StatusCode() != 400 {
 				t.Fatalf("err = %v, want unsupported content part: %s; body = %s", err, tc.wantType, body)
@@ -79,7 +79,7 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_RefusesAnyEmptiedU
 			if got, want := err.Error(), "unsupported content part: "+tc.wantType; got != want {
 				t.Fatalf("error text = %q, want %q", got, want)
 			}
-			if !gjson.ValidBytes(body) {
+			if !ojson.ValidBytes(body) {
 				t.Fatalf("body is not JSON: %q", body)
 			}
 
@@ -116,11 +116,11 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_MapsFilesAndAudio(
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			input := chatPayload("", chatTurnHello, chatTurnAssistant, chatUserTurn(tc.part))
-			body, err := convertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false)
+			body, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false)
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
-			part := gjson.GetBytes(body, "messages.2.content.0")
+			part := ojson.GetBytes(body, "messages.2.content.0")
 			for path, want := range tc.want {
 				if got := part.Get(path).String(); got != want {
 					t.Fatalf("%s = %q, want %q; part = %s, body = %s", path, got, want, part.Raw, body)
@@ -134,11 +134,11 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_KeepsTurnWithTextB
 	for name, attachment := range map[string]string{"file without a reference": chatTurnNoFile, "audio without bytes": chatTurnNoAudio} {
 		t.Run(name, func(t *testing.T) {
 			input := chatPayload("", chatTurnHello, chatTurnAssistant, chatUserTurn(chatTurnText, attachment))
-			body, err := convertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false)
+			body, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false)
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
-			if got := gjson.GetBytes(body, "messages.2.content.0.text").String(); got != "keep me" {
+			if got := ojson.GetBytes(body, "messages.2.content.0.text").String(); got != "keep me" {
 				t.Fatalf("text was lost: %s", body)
 			}
 		})
@@ -147,11 +147,11 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_KeepsTurnWithTextB
 
 func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_MappedAttachmentBesideTextKeepsBoth(t *testing.T) {
 	input := chatPayload("", chatUserTurn(chatTurnText, chatTurnFileID, chatTurnAudio))
-	body, err := convertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false)
+	body, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
-	content := gjson.GetBytes(body, "messages.0.content")
+	content := ojson.GetBytes(body, "messages.0.content")
 	if got := content.Get("#").Int(); got != 3 {
 		t.Fatalf("content = %s, want text, file and audio", content.Raw)
 	}
@@ -159,7 +159,7 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_MappedAttachmentBe
 
 func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ExportedWrapperKeepsAJSONBody(t *testing.T) {
 	input := chatPayload("", chatUserTurn(chatTurnNoFile))
-	if body, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false); !gjson.ValidBytes(body) {
+	if body, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", input, false); !ojson.ValidBytes(body) {
 		t.Fatalf("body is not JSON: %q", body)
 	}
 }

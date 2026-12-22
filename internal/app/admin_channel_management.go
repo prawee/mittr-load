@@ -21,8 +21,7 @@ func (s *Server) rollbackCreatedChannel(ctx context.Context, channelID int64) {
 }
 
 func (s *Server) managementAccountView(cfg *model.Config) *channelManagementView {
-	if s == nil || s.channelManagement == nil || !supportsChannelManagement(cfg) ||
-		strings.TrimSpace(cfg.OAuthCredential) == "" {
+	if !supportsChannelManagement(cfg) || strings.TrimSpace(cfg.OAuthCredential) == "" {
 		return nil
 	}
 	view, err := s.channelManagement.View(cfg)
@@ -90,6 +89,15 @@ type channelCheckinAuditMessage struct {
 	Balance *channelCheckinAuditBalance `json:"balance,omitempty"`
 }
 
+/**
+ * @brief 将管理账户签到结果与失败状态归一为渠道审计记录。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param result 管理账户签到结果，可为 nil。
+ * @param operationErr 业务操作错误；成功时为 nil。
+ * @return 序列化或写库失败时返回错误，成功返回 nil。
+ * @note 写入签到来源的日志；结果缺失时由操作错误补充状态。
+ */
 func (s *Server) addChannelCheckinAuditLog(ctx context.Context, cfg *model.Config, result *channelCheckinResult, operationErr error) error {
 	status := ""
 	statusCode := 0
@@ -108,7 +116,22 @@ func (s *Server) addChannelCheckinAuditLog(ctx context.Context, cfg *model.Confi
 	if status == "" && operationErr != nil {
 		_, status = channelManagementErrorCode(operationErr)
 	}
-	message, err := json.Marshal(channelCheckinAuditMessage{Profile: managementProfileForAudit(cfg), Status: status, Balance: balance})
+	return s.writeChannelCheckinAuditLog(ctx, cfg, checkedAt, statusCode,
+		channelCheckinAuditMessage{Profile: managementProfileForAudit(cfg), Status: status, Balance: balance})
+}
+
+/**
+ * @brief 按统一渠道字段写入提供商的签到审计结果。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param checkedAt 提供商签到结果的采样时间。
+ * @param statusCode 本次签到的 HTTP 或归一状态码。
+ * @param payload 不含认证材料且可编码为 JSON 的提供商审计消息。
+ * @return 编码或持久化失败时返回错误，成功返回 nil。
+ * @note 写入渠道级日志并记录渠道倍率快照，避免零倍率被解释为免费请求。
+ */
+func (s *Server) writeChannelCheckinAuditLog(ctx context.Context, cfg *model.Config, checkedAt time.Time, statusCode int, payload any) error {
+	message, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -146,6 +169,40 @@ func (s *Server) HandleChannelManagementBalance(c *gin.Context) {
 		return
 	}
 	RespondJSON(c, http.StatusOK, view)
+}
+
+/**
+ * @brief 查询编辑器草稿的管理账户余额。
+ * @param c 已鉴权的请求上下文，JSON 包含面板类型、根地址、管理凭据和可选代理。
+ * @note 返回无凭据的余额与固定错误码，不读取或写入已保存的渠道。
+ */
+func (s *Server) HandleChannelManagementBalancePreview(c *gin.Context) {
+	var req struct {
+		channelManagementInput
+		ProxyURL string `json:"proxy_url"`
+	}
+	c.Header("Cache-Control", "no-store")
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondErrorMsg(c, http.StatusBadRequest, "invalid_response")
+		return
+	}
+	proxyURL, err := normalizeChannelProxyURL(req.ProxyURL)
+	if err != nil {
+		RespondErrorMsg(c, http.StatusBadRequest, "invalid_response")
+		return
+	}
+	balance, err := s.channelManagement.PreviewBalance(c.Request.Context(), &model.Config{
+		AuthType: model.AuthTypeAPIKey,
+		ProxyURL: proxyURL,
+	}, &req.channelManagementInput)
+	if err != nil {
+		status, code := channelManagementErrorCode(err)
+		RespondErrorMsg(c, status, code)
+		return
+	}
+	RespondJSON(c, http.StatusOK, struct {
+		Balance *channelManagementBalanceView `json:"balance"`
+	}{Balance: balance})
 }
 
 // HandleChannelManagementCheckin performs one manual upstream check-in.
@@ -186,10 +243,6 @@ type sub2APILoginView struct {
 // token session without writing the channel. The editor displays the refresh
 // token and only persists it when the channel is saved.
 func (s *Server) HandleChannelManagementSub2APILogin(c *gin.Context) {
-	if s == nil || s.channelManagement == nil {
-		RespondErrorMsg(c, http.StatusInternalServerError, "uncertain")
-		return
-	}
 	var req sub2APILoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		RespondErrorMsg(c, http.StatusBadRequest, "invalid_response")

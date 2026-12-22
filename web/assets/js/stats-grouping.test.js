@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 
 const {
   aggregateStatsEntries,
+  getVisibleStatsModels,
   groupStatsByChannel,
   mergeHealthTimelines
 } = require('./stats-grouping.js');
@@ -26,6 +27,30 @@ test('渠道分组按 channel_id 聚合，保持首次出现顺序并保留组�
   assert.deepEqual(groups.map(group => group.channel_id), [2, 1]);
   assert.deepEqual(groups[0].models.map(entry => entry.model), ['m-b1', 'm-b2']);
   assert.equal(groups[0].channel_name, 'beta');
+});
+
+test('隐藏零成功模型时隐藏全失败渠道，混合渠道的健康时间线和请求计数仍包含失败请求', () => {
+  const entries = [
+    { channel_id: 1, model: 'working', success: 8, total: 8, health_timeline: [point(100, 8, 0)] },
+    { channel_id: 1, model: 'failing', success: 0, error: 2, total: 2, health_timeline: [point(100, 0, 2)] },
+    { channel_id: 2, model: 'only-failing', success: 0, error: 5, total: 5, health_timeline: [point(100, 0, 5)] }
+  ];
+
+  const visibleGroups = groupStatsByChannel(entries, true);
+  assert.deepEqual(visibleGroups.map(group => group.channel_id), [1]);
+  const [mixed] = visibleGroups;
+  assert.deepEqual(mixed.models.map(entry => entry.model), ['working']);
+  assert.equal(mixed.total, 10);
+  assert.equal(mixed.health_timeline[0].rate, 0.8);
+  const [unfiltered, failed] = groupStatsByChannel(entries, false);
+  assert.deepEqual(unfiltered.models.map(entry => entry.model), ['working', 'failing']);
+  assert.deepEqual(mixed, { ...unfiltered, models: [entries[0]] });
+  assert.equal(failed.channel_id, 2);
+  assert.deepEqual(failed.models.map(entry => entry.model), ['only-failing']);
+  assert.equal(failed.error, 5);
+  assert.equal(failed.health_timeline[0].error, 5);
+  assert.deepEqual(getVisibleStatsModels(entries, true).map(entry => entry.model), ['working']);
+  assert.equal(aggregateStatsEntries(entries).total, 15);
 });
 
 test('渠道汇总：计数、Token、费用相加，倍率后费用缺失时按标准费用计入', () => {
@@ -73,12 +98,10 @@ test('渠道 RPM：峰值取渠道级 channel_peak_rpm 而非各模型峰值之�
   assert.equal(group.recent_rpm, 1);
 });
 
-test('汇总首字/耗时按各自样本数加权，Tok/s 用总输出除以总生成秒数', () => {
+test('汇总首字/耗时按各自样本数加权，Tok/s 分子分母按后端累加值相加', () => {
   const aggregate = aggregateStatsEntries([
-    // 生成秒数 = 5 - 1 = 4，共 3 次成功 → 12 秒
-    { success: 3, total_output_tokens: 300, avg_first_byte_time_seconds: 1, avg_duration_seconds: 5, first_byte_count: 3, duration_count: 3 },
-    // 耗时减首字不足 1 秒时退回总耗时 2 秒，共 1 次成功 → 2 秒
-    { success: 1, total_output_tokens: 40, avg_first_byte_time_seconds: 1.5, avg_duration_seconds: 2, first_byte_count: 1, duration_count: 1 },
+    { success: 3, total_output_tokens: 300, avg_first_byte_time_seconds: 1, avg_duration_seconds: 5, first_byte_count: 3, duration_count: 3, speed_output_tokens: 300, speed_duration_seconds: 12 },
+    { success: 1, total_output_tokens: 40, avg_first_byte_time_seconds: 1.5, avg_duration_seconds: 2, first_byte_count: 1, duration_count: 1, speed_output_tokens: 40, speed_duration_seconds: 2 },
     // 非流式为主的模型：成功多但首字样本少，不能按成功数稀释首字均值
     { success: 100, avg_first_byte_time_seconds: 3, avg_duration_seconds: 1, first_byte_count: 2, duration_count: 100 },
     // 无样本不参与加权
@@ -87,12 +110,8 @@ test('汇总首字/耗时按各自样本数加权，Tok/s 用总输出除以总�
 
   assert.equal(aggregate.avg_first_byte_time_seconds, (1 * 3 + 1.5 * 1 + 3 * 2) / 6);
   assert.equal(aggregate.avg_duration_seconds, (5 * 3 + 2 * 1 + 1 * 100) / 104);
-  assert.equal(aggregate.aggregate_speed, 340 / 14);
-});
-
-test('汇总无有效输出时 Tok/s 为空', () => {
-  const aggregate = aggregateStatsEntries([{ success: 2, avg_duration_seconds: 3 }]);
-  assert.equal(aggregate.aggregate_speed, null);
+  assert.equal(aggregate.speed_output_tokens, 340);
+  assert.equal(aggregate.speed_duration_seconds, 14);
 });
 
 test('健康时间线按桶索引合并：计数相加、成功率重算、无数据桶保持未知', () => {

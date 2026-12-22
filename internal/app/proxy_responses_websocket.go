@@ -2,17 +2,22 @@ package app
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
@@ -36,6 +41,11 @@ const (
 	responsesWebsocketInterruptedCode    = "upstream_stream_interrupted"
 	responsesWebsocketInterruptedMessage = "upstream response was interrupted; reconnect and replay the full conversation state"
 )
+
+/**
+ * @brief Google OAuth 令牌及上游 API Key 不允许出现在下游申诉地址里。
+ */
+var responsesWebsocketAppealCredential = regexp.MustCompile(`\b(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|sk-[A-Za-z0-9._-]{16,})`)
 
 // responsesWebsocketUpgradePaths lists every downstream path that terminates a
 // Responses WebSocket. /backend-api/codex/responses is the Codex CLI direct
@@ -91,7 +101,7 @@ func (s *Server) HandleResponsesWebsocket(c *gin.Context) {
 	}
 	tokenHash, _ := c.Get("token_hash")
 	tokenHashString, _ := tokenHash.(string)
-	if s.authService == nil || !s.authService.IsTokenActive(tokenHashString) {
+	if !s.authService.IsTokenActive(tokenHashString) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired authorization"})
 		return
 	}
@@ -113,7 +123,7 @@ func (s *Server) HandleResponsesWebsocket(c *gin.Context) {
 				setting,
 			)
 		}
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": responsesWebsocketErrorBody{
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": openAIProxyErrorBody{
 			Message:      message,
 			Type:         "rate_limit_error",
 			Code:         "responses_websocket_connection_limit_exceeded",
@@ -150,7 +160,7 @@ func (s *Server) HandleResponsesWebsocket(c *gin.Context) {
 		return conn.SetReadDeadline(time.Now().Add(idleTimeout))
 	})
 	startResponsesWebsocketPingLoop(connectionCtx, cancelConnection, conn, pingInterval, func() bool {
-		return s.authService != nil && s.authService.IsTokenActive(tokenHashString)
+		return s.authService.IsTokenActive(tokenHashString)
 	})
 	interrupt := &responsesWebsocketInterrupt{}
 	messages := readResponsesWebsocketMessages(connectionCtx, cancelConnection, conn, idleTimeout, interrupt)
@@ -168,7 +178,7 @@ func (s *Server) HandleResponsesWebsocket(c *gin.Context) {
 			return
 		case message = <-messages:
 		}
-		if s.authService == nil || !s.authService.IsTokenActive(tokenHashString) {
+		if !s.authService.IsTokenActive(tokenHashString) {
 			_ = closeResponsesWebsocketPolicyViolation(conn, "authorization expired or revoked")
 			return
 		}
@@ -193,105 +203,106 @@ func (s *Server) HandleResponsesWebsocket(c *gin.Context) {
 					continue
 				}
 			}
-			if errAcquire := executionSession.acquireTurn(connectionCtx); errAcquire != nil {
+			if shouldClose := func() bool {
+				if errAcquire := executionSession.acquireTurn(connectionCtx); errAcquire != nil {
+					return true
+				}
+				defer executionSession.releaseTurn()
+				if errAdmit := s.responsesExecutionSessions.admitTurn(executionSession); errAdmit != nil {
+					if errWrite := writeResponsesWebsocketRateLimit(conn, errAdmit); errWrite != nil {
+						return true
+					}
+					return false
+				}
+				turnCtx, cancelTurn := context.WithCancel(connectionCtx)
+				defer cancelTurn()
+				interrupt.begin(cancelTurn, executionSession.upstream)
+				defer interrupt.end()
+				releaseSlots, errSlots := s.acquireResponsesWebsocketTurnSlots(turnCtx, tokenHashString, c.GetInt64("token_id"))
+				if errSlots != nil {
+					var errWrite error
+					if rpmErr, ok := errors.AsType[*tokenRPMExceededError](errSlots); ok {
+						errWrite = writeResponsesWebsocketErrorPayload(conn, http.StatusTooManyRequests, openAIProxyErrorBody{
+							Type: "rate_limit_error", Code: "token_rpm_exceeded", Message: rpmErr.Error(),
+							RetryAfter: rpmErr.retryAfterSeconds(),
+						})
+					} else if errors.Is(errSlots, errTokenConcurrencyExceeded) {
+						errWrite = writeResponsesWebsocketErrorPayload(conn, http.StatusTooManyRequests, openAIProxyErrorBody{
+							Type: "rate_limit_error", Code: "token_concurrency_exceeded", Message: errSlots.Error(),
+						})
+					} else {
+						errWrite = writeResponsesWebsocketError(conn, "upstream_error", errSlots.Error())
+					}
+					if errWrite != nil {
+						return true
+					}
+					return false
+				}
+				defer releaseSlots()
+				privacyMode, active := s.authService.activeTokenPrivacyMode(tokenHashString)
+				if !active {
+					_ = closeResponsesWebsocketPolicyViolation(conn, "authorization expired or revoked")
+					return true
+				}
+				c.Set(tokenPrivacyModeContextKey, privacyMode)
+				emptySession := len(executionSession.transcript.lastRequest) == 0
+				requestBody, nativeRequestBody, errNormalize := executionSession.transcript.normalizeRequests(message.payload)
+				if errNormalize != nil {
+					if errors.Is(errNormalize, errResponsesWebsocketPreviousResponseNotFound) {
+						s.responsesExecutionSessions.recordPreviousResponseMiss(
+							executionSession,
+							gjson.GetBytes(message.payload, "previous_response_id").String(),
+							emptySession,
+						)
+						if errWrite := writeResponsesWebsocketPreviousResponseNotFound(
+							conn,
+							s.responsesExecutionSessions.sessionTTL(),
+						); errWrite != nil {
+							return true
+						}
+						return false
+					}
+					if errWrite := writeResponsesWebsocketError(conn, "invalid_request", errNormalize.Error()); errWrite != nil {
+						return true
+					}
+					return false
+				}
+				initialPrewarm := emptySession && gjson.GetBytes(message.payload, "generate").Type == gjson.False
+				turnResult, errTurn := s.executeResponsesWebsocketTurn(
+					turnCtx, c, conn, message.payload, requestBody, nativeRequestBody, executionSession, initialPrewarm, interrupt,
+				)
+				if errTurn != nil {
+					if turnResult.interrupted {
+						s.responsesExecutionSessions.commit(executionSession, requestBody, turnResult)
+					}
+					var retryErr *responsesWebsocketClientRetryError
+					clientRetry := errors.As(errTurn, &retryErr)
+					if clientRetry {
+						executionSession.transcript.requireReplacementReplay()
+					}
+					if clientRetry {
+						if errWrite := turnResult.writeError(conn, errTurn); errWrite != nil {
+							return true
+						}
+						_ = closeResponsesWebsocketForClientRetry(conn)
+						return true
+					}
+					var terminalErr *responsesWebsocketTerminalError
+					if errors.As(errTurn, &terminalErr) && terminalErr.forwarded {
+						turnResult.finishPrivacy()
+						return false
+					}
+					if errWrite := turnResult.writeError(conn, errTurn); errWrite != nil {
+						return true
+					}
+					return false
+				}
+				s.responsesExecutionSessions.commit(executionSession, requestBody, turnResult)
+				turnResult.finishPrivacy()
+				return false
+			}(); shouldClose {
 				return
 			}
-			if errAdmit := s.responsesExecutionSessions.admitTurn(executionSession); errAdmit != nil {
-				executionSession.releaseTurn()
-				if errWrite := writeResponsesWebsocketRateLimit(conn, errAdmit); errWrite != nil {
-					return
-				}
-				continue
-			}
-			turnCtx, cancelTurn := context.WithCancel(connectionCtx)
-			interrupt.begin(cancelTurn, executionSession.upstream)
-			releaseSlots, errSlots := s.acquireResponsesWebsocketTurnSlots(turnCtx, tokenHashString, c.GetInt64("token_id"))
-			if errSlots != nil {
-				interrupt.end()
-				cancelTurn()
-				executionSession.releaseTurn()
-				var rpmErr *tokenRPMExceededError
-				var errWrite error
-				if errors.As(errSlots, &rpmErr) {
-					errWrite = writeResponsesWebsocketErrorPayload(conn, http.StatusTooManyRequests, responsesWebsocketErrorBody{
-						Type: "rate_limit_error", Code: "token_rpm_exceeded", Message: rpmErr.Error(),
-						RetryAfter: rpmErr.retryAfterSeconds(),
-					})
-				} else {
-					errWrite = writeResponsesWebsocketError(conn, "upstream_error", errSlots.Error())
-				}
-				if errWrite != nil {
-					return
-				}
-				continue
-			}
-			emptySession := len(executionSession.transcript.lastRequest) == 0
-			allowLocalPrewarm := emptySession
-			requestBody, nativeRequestBody, errNormalize := executionSession.transcript.normalizeRequests(message.payload)
-			if errNormalize != nil {
-				interrupt.end()
-				cancelTurn()
-				releaseSlots()
-				executionSession.releaseTurn()
-				if errors.Is(errNormalize, errResponsesWebsocketPreviousResponseNotFound) {
-					s.responsesExecutionSessions.recordPreviousResponseMiss(
-						executionSession,
-						gjson.GetBytes(message.payload, "previous_response_id").String(),
-						emptySession,
-					)
-					if errWrite := writeResponsesWebsocketPreviousResponseNotFound(
-						conn,
-						s.responsesExecutionSessions.sessionTTL(),
-					); errWrite != nil {
-						return
-					}
-					continue
-				}
-				if errWrite := writeResponsesWebsocketError(conn, "invalid_request", errNormalize.Error()); errWrite != nil {
-					return
-				}
-				continue
-			}
-			turnResult, errTurn := s.executeResponsesWebsocketTurn(
-				turnCtx, c, conn, message.payload, requestBody, nativeRequestBody, executionSession, allowLocalPrewarm, interrupt,
-			)
-			interrupt.end()
-			cancelTurn()
-			releaseSlots()
-			if errTurn != nil {
-				if turnResult.interrupted {
-					s.responsesExecutionSessions.commit(executionSession, requestBody, turnResult)
-				}
-				var retryErr *responsesWebsocketClientRetryError
-				clientRetry := errors.As(errTurn, &retryErr)
-				if clientRetry {
-					executionSession.transcript.requireReplacementReplay()
-				}
-				executionSession.releaseTurn()
-				if clientRetry {
-					if errWrite := writeResponsesWebsocketClientRetryError(conn, retryErr); errWrite != nil {
-						return
-					}
-					_ = closeResponsesWebsocketForClientRetry(conn)
-					return
-				}
-				var terminalErr *responsesWebsocketTerminalError
-				if errors.As(errTurn, &terminalErr) {
-					if terminalErr.forwarded {
-						continue
-					}
-					if errWrite := writeResponsesWebsocketPayload(conn, terminalErr.payload); errWrite != nil {
-						return
-					}
-					continue
-				}
-				if errWrite := writeResponsesWebsocketError(conn, "upstream_error", errTurn.Error()); errWrite != nil {
-					return
-				}
-				continue
-			}
-			s.responsesExecutionSessions.commit(executionSession, requestBody, turnResult)
-			executionSession.releaseTurn()
 		case responsesWebsocketRequestInterrupt:
 			// 进行中的回合已由读协程直接中断；到这里说明没有可中断的回合，
 			// 对应响应的终结事件已发出。此时回错误会被客户端算到它的下一个回合上。
@@ -441,9 +452,14 @@ func responsesWebsocketInterruptResponseID(payload []byte) string {
 	return strings.TrimSpace(responseID.String())
 }
 
-// writeResponsesWebsocketLocalInterrupt 以 response.incomplete（reason=interrupted）
-// 结束本地取消的回合，与上游确认中断的事件同形；output 只含已完成的 item，
-// 客户端随后可以在同一连接继续下一回合。
+/**
+ * @brief 以可在当前执行会话续接的 response.incomplete 结束本地取消。
+ * @param conn 下游 WebSocket 连接。
+ * @param interruptPayload 含被取消响应 ID 的中断事件。
+ * @param output 已交付的完整输出条目。
+ * @return 已发送的完成信息，响应 ID 由本地续接；失败时为零值。
+ * @return 编码或写出失败时返回错误。
+ */
 func writeResponsesWebsocketLocalInterrupt(
 	conn *websocket.Conn,
 	interruptPayload []byte,
@@ -464,6 +480,7 @@ func writeResponsesWebsocketLocalInterrupt(
 	return responsesWebsocketTurnResult{
 		completedOutput:     output,
 		completedResponseID: responseID,
+		localResponseID:     true,
 		pendingToolCallIDs:  responsesWebsocketPendingToolCallIDs(output),
 	}, nil
 }
@@ -512,11 +529,68 @@ func closeResponsesWebsocketPolicyViolation(conn *websocket.Conn, reason string)
 	)
 }
 
+/**
+ * @brief 保存客户端可见的 Responses 终态及会话续轮信息。
+ */
 type responsesWebsocketTurnResult struct {
-	completedOutput     []byte
-	completedResponseID string
-	pendingToolCallIDs  []string
-	interrupted         bool
+	completedOutput      []byte
+	completedResponseID  string
+	localResponseID      bool                           ///< 本地生成或转换的 ID 无法续接原生 Responses 上游。
+	cursorHTTPToolReplay *cursorResponsesHTTPToolReplay ///< 最后一轮 HTTP Cursor 工具续轮的可重放响应。
+	pendingToolCallIDs   []string
+	interrupted          bool
+	privacyOutput        *privacyResponseWriter
+	privacyRequestID     int64
+	privacyStats         *privacyStats
+}
+
+func (r responsesWebsocketTurnResult) finishPrivacy() {
+	if r.privacyOutput != nil {
+		r.privacyStats.finish(r.privacyOutput, r.privacyRequestID)
+	}
+}
+
+/**
+ * @brief 输出回合最终错误及安全重试时间，并完成同一回合的隐私诊断
+ * @param conn 下游 WebSocket 连接
+ * @param turnErr 回合执行失败；重放错误保持其状态与错误码
+ * @return 编码或下游写入失败；成功返回 nil
+ */
+func (r responsesWebsocketTurnResult) writeError(conn *websocket.Conn, turnErr error) error {
+	defer r.finishPrivacy()
+	var payload []byte
+	if terminalErr, ok := errors.AsType[*responsesWebsocketTerminalError](turnErr); ok {
+		var err error
+		payload, err = normalizeResponsesWebsocketErrorCodes(terminalErr.payload)
+		if err != nil {
+			return err
+		}
+	} else {
+		status := http.StatusBadRequest
+		body := openAIProxyErrorBody{Type: "invalid_request_error", Code: "upstream_error", Message: turnErr.Error()}
+		var retryAfter string
+		if retryErr, ok := errors.AsType[*responsesWebsocketClientRetryError](turnErr); ok {
+			status = retryErr.responseStatus()
+			body = openAIProxyErrorBody{Type: "server_error", Code: retryErr.responseCode(), Message: retryErr.Error()}
+			retryAfter = retryErr.retryAfter
+		}
+		event := gin.H{"type": "error", "status": status, "error": body}
+		if retryAfter != "" {
+			event["headers"] = map[string]string{"Retry-After": retryAfter}
+		}
+		var err error
+		payload, err = json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		payload = append(payload, '\n') // match the existing WriteJSON framing
+	}
+	if r.privacyOutput != nil {
+		// The error body is already restored. Observe remaining placeholders
+		// without replacing tokens that may be part of an original value.
+		_, _ = r.privacyOutput.observer.RestoreJSON(payload)
+	}
+	return writeResponsesWebsocketPayload(conn, payload)
 }
 
 type responsesWebsocketTerminalError struct {
@@ -531,10 +605,14 @@ func (e *responsesWebsocketTerminalError) Error() string {
 	return safeBodyToString(e.payload)
 }
 
+/**
+ * @brief 以 1011 关闭连接并要求客户端完整重放的回合错误
+ */
 type responsesWebsocketClientRetryError struct {
-	status  int
-	code    string
-	message string
+	status     int    ///< 客户端可见状态；零值使用默认网关错误
+	code       string ///< 客户端错误码；空值使用默认重放错误码
+	message    string ///< 错误说明；空值使用默认重放提示
+	retryAfter string ///< 最终限流响应的安全重试时间；空值不输出
 }
 
 func (e *responsesWebsocketClientRetryError) Error() string {
@@ -558,6 +636,11 @@ func (e *responsesWebsocketClientRetryError) responseStatus() int {
 	return http.StatusBadGateway
 }
 
+/**
+ * @brief 令牌并发槽已满，WebSocket 回合按 HTTP 同语义返回 429 token_concurrency_exceeded
+ */
+var errTokenConcurrencyExceeded = errors.New("token concurrency limit exceeded")
+
 // acquireResponsesWebsocketTurnSlots admits one client turn before transcript
 // normalization or execution. Replays and retries inside the turn reuse it.
 func (s *Server) acquireResponsesWebsocketTurnSlots(ctx context.Context, tokenHash string, tokenID int64) (func(), error) {
@@ -568,7 +651,7 @@ func (s *Server) acquireResponsesWebsocketTurnSlots(ctx context.Context, tokenHa
 	releaseToken, active, limit, acquired := s.authService.acquireTokenConcurrencySlot(tokenHash)
 	if !acquired {
 		releaseGlobal()
-		return nil, fmt.Errorf("token concurrency limit exceeded: %d active of %d limit", active, limit)
+		return nil, fmt.Errorf("%w: %d active of %d limit", errTokenConcurrencyExceeded, active, limit)
 	}
 	if err := ctx.Err(); err != nil {
 		releaseToken()
@@ -586,6 +669,20 @@ func (s *Server) acquireResponsesWebsocketTurnSlots(ctx context.Context, tokenHa
 	}, nil
 }
 
+/**
+ * @brief 执行一个 Responses WebSocket 回合，保留最终上游错误的状态与结构
+ * @param ctx 回合上下文
+ * @param c 客户端请求上下文
+ * @param conn 下游 WebSocket 连接
+ * @param clientPayload 客户端原始事件
+ * @param requestBody 完整会话请求
+ * @param nativeRequestBody 原生上游增量请求
+ * @param executionSession 当前执行会话
+ * @param initialPrewarm 客户端是否显式关闭空会话首轮生成
+ * @param interrupt 当前回合的中断状态
+ * @return 已发送响应和待提交会话状态
+ * @return 请求、上游或传输失败；终态与重放错误由调用方按类型处理
+ */
 func (s *Server) executeResponsesWebsocketTurn(
 	ctx context.Context,
 	c *gin.Context,
@@ -594,9 +691,9 @@ func (s *Server) executeResponsesWebsocketTurn(
 	requestBody []byte,
 	nativeRequestBody []byte,
 	executionSession *responsesExecutionSession,
-	allowLocalPrewarm bool,
+	initialPrewarm bool,
 	interrupt *responsesWebsocketInterrupt,
-) (responsesWebsocketTurnResult, error) {
+) (turnResult responsesWebsocketTurnResult, turnErr error) {
 	nativeCodexWS := executionSession.upstream
 	requestedModel := strings.TrimSpace(gjson.GetBytes(requestBody, "model").String())
 	if requestedModel == "" {
@@ -607,8 +704,8 @@ func (s *Server) executeResponsesWebsocketTurn(
 	// 仅非 auto 后缀跳过判断，请求体中本轮或继承的等级都允许自动改写。
 	reasoningModel := requestedModel
 	// 多模态回退：按完整 transcript 检测。一旦某轮带图，历史里会一直留着这张图，
-	// 用完整体检测才能让后续每一轮的判定保持稳定。改写必须在 Token 白名单
-	// （:431 modelName）与候选选择之前，与 HTTP 入口同契约。
+	// 用完整体检测才能让后续每一轮的判定保持稳定。改写必须在令牌模型权限校验
+	// 和候选选择之前，与 HTTP 入口同契约。
 	if fallback := s.multimodalFallbackModel(requestedModel, requestHasNonTextContent(protocol.Codex, requestBody)); fallback != "" {
 		requestedModel = fallback
 	}
@@ -637,6 +734,9 @@ func (s *Server) executeResponsesWebsocketTurn(
 	if err == nil {
 		candidates = s.appendAntigravityCreditsCandidates(ctx, candidates, modelName, string(protocol.Codex), requestBody)
 	}
+	if errors.Is(err, errGenerationModelDenied) {
+		return responsesWebsocketTurnResult{}, fmt.Errorf("model %q is not allowed for this token", modelName)
+	}
 	if err != nil {
 		return responsesWebsocketTurnResult{}, fmt.Errorf("select upstream candidates: %w", err)
 	}
@@ -645,15 +745,19 @@ func (s *Server) executeResponsesWebsocketTurn(
 			candidates = filtered
 		}
 	}
+	if len(candidates) == 0 {
+		status, body := s.noRouteError(ctx, modelName, protocol.Codex)
+		if err := writeResponsesWebsocketErrorPayload(conn, status, body); err != nil {
+			return responsesWebsocketTurnResult{}, err
+		}
+		return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{forwarded: true}
+	}
 	reqChannelFilter := extractRequestedChannelFilter(c.Request)
 	if reqChannelFilter.hasFilter {
 		candidates, _ = filterByRequestedChannel(candidates, reqChannelFilter)
 		if len(candidates) == 0 {
 			return responsesWebsocketTurnResult{}, errors.New(requestedChannelUnavailableMessage)
 		}
-	}
-	if len(candidates) == 0 {
-		return responsesWebsocketTurnResult{}, errors.New("no available upstream")
 	}
 	sessionAffinityKey, sessionAffinity, hasSessionAffinity := s.lookupCodexSessionAffinity(tokenHashString, c.Request.Header, time.Now())
 	if hasSessionAffinity {
@@ -662,14 +766,28 @@ func (s *Server) executeResponsesWebsocketTurn(
 	if channelID, ok := executionSession.routeChannelSnapshot(); ok {
 		candidates = prioritizePinnedChannel(candidates, channelID)
 	}
-	if allowLocalPrewarm && responsesWebsocketGenerateDisabled(requestBody) &&
-		!isNativeCodexWebsocketCandidate(candidates[0]) {
-		return writeResponsesWebsocketSyntheticPrewarm(conn, requestBody)
+	if initialPrewarm && !isNativeCodexWebsocketCandidate(candidates[0]) {
+		return writeResponsesWebsocketSyntheticPrewarm(conn, nativeCodexWS, requestBody)
 	}
 
 	startTime := time.Now()
 	tokenID, _ := c.Get("token_id")
 	tokenIDInt64, _ := tokenID.(int64)
+	privacySession := s.privacySession(c)
+	requestBody, err = privacySession.MaskJSON(requestBody)
+	if err == nil {
+		nativeRequestBody, err = privacySession.MaskJSON(nativeRequestBody)
+	}
+	if err == nil {
+		clientPayload, err = privacySession.MaskJSON(clientPayload)
+	}
+	if err != nil {
+		return responsesWebsocketTurnResult{}, s.rejectPrivacyRequest(&proxyRequestContext{
+			clientModel: clientModel, clientProtocol: protocol.Codex, isStreaming: true,
+			tokenID: tokenIDInt64, clientIP: c.ClientIP(), startTime: startTime, privacySession: privacySession,
+		}, err)
+	}
+	ctx = withPrivacySession(ctx, privacySession)
 	header := responsesWebsocketUpstreamHeaders(c.Request.Header)
 	header.Set("Content-Type", "application/json")
 	reqCtx := &proxyRequestContext{
@@ -690,14 +808,16 @@ func (s *Server) executeResponsesWebsocketTurn(
 		clientIP:           c.ClientIP(),
 		startTime:          startTime,
 		thinkingEffort:     thinkingEffort,
+		privacySession:     privacySession,
 		routingSession:     executionSession,
 		nativeCodexWS:      nativeCodexWS,
 		nativeCodexBody:    bytes.Clone(nativeRequestBody),
+		initialPrewarm:     initialPrewarm,
 		sessionAffinityKey: sessionAffinityKey,
 		sessionAffinity:    sessionAffinity,
 	}
 	if s.reasoningTarget(reqCtx) {
-		s.prepareReasoningTurn(ctx, reqCtx, requestBody, clientPayload, hasExplicitThinkingSuffix(reasoningModel))
+		s.prepareReasoningTurn(ctx, reqCtx, candidates, requestBody, clientPayload, hasExplicitThinkingSuffix(reasoningModel))
 	}
 	ctx = withReasoningRequest(ctx, reqCtx)
 	reqCtx.observer = &ForwardObserver{
@@ -712,6 +832,7 @@ func (s *Server) executeResponsesWebsocketTurn(
 			s.activeRequests.SetUpstreamWebsocket(reqCtx.activeReqID, upstreamWebsocket)
 		},
 		OnDebugCapture: func(dc *debugCapture) {
+			dc.captureSessionRequest(responsesSessionRequestBody(reqCtx))
 			s.activeRequests.SetDebugCapture(reqCtx.activeReqID, dc)
 		},
 		OnThinkingEffort: func(sent, client string) {
@@ -726,6 +847,17 @@ func (s *Server) executeResponsesWebsocketTurn(
 
 	bridgeWriter := newResponsesWebsocketBridgeWriter(conn, s.bodyLimits.maxForPath("/v1/responses"))
 	bridgeWriter.interrupt = interrupt
+	var outputWriter http.ResponseWriter = bridgeWriter
+	var privacyOutput *privacyResponseWriter
+	if privacySession != nil {
+		privacyOutput = newPrivacyResponseWriter(bridgeWriter, privacySession)
+		outputWriter = privacyOutput
+		defer func() {
+			turnResult.privacyOutput = privacyOutput
+			turnResult.privacyRequestID = reqCtx.activeReqID
+			turnResult.privacyStats = &s.privacyStats
+		}()
+	}
 	clientReplay := false
 	stopBeforeNativeWebsocket := func(current, next *model.Config, result *proxyResult) bool {
 		// 管理员中断要继续切渠道，不在此处收口。
@@ -742,25 +874,40 @@ func (s *Server) executeResponsesWebsocketTurn(
 		return true
 	}
 	lastResult, succeeded := s.runProxyAttemptLoopWithFailureBoundary(
-		ctx, candidates, reqCtx, bridgeWriter, stopBeforeNativeWebsocket,
+		ctx, candidates, reqCtx, outputWriter, stopBeforeNativeWebsocket,
 	)
+	if privacyOutput != nil {
+		if finishErr := privacyOutput.Finish(); finishErr != nil {
+			return responsesWebsocketTurnResult{}, &responsesWebsocketClientRetryError{
+				code: responsesWebsocketInterruptedCode, message: "privacy response restoration failed",
+			}
+		}
+		if lastResult != nil && len(lastResult.body) > 0 {
+			if restored, restoreErr := privacySession.RestoreJSON(lastResult.body); restoreErr == nil {
+				lastResult.body = restored
+			}
+		}
+	}
 	if bridgeWriter.closedForMessageTooBig {
 		return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{forwarded: true}
+	}
+	if bridgeWriter.failed && isResponsesWebsocketTerminalPayload(bridgeWriter.failedPayload) {
+		return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{
+			payload: bytes.Clone(bridgeWriter.failedPayload), forwarded: true,
+		}
 	}
 	// 本地中断按客户端取消收尾（499、不冷却、不换渠道）；上游抢先终结时以上游为准。
 	if payload := interrupt.localPayload(); payload != nil && !bridgeWriter.completed {
 		return writeResponsesWebsocketLocalInterrupt(conn, payload, bridgeWriter.collectedOutput())
+	}
+	if lastResult != nil && lastResult.localResponsesPrewarm {
+		return writeResponsesWebsocketSyntheticPrewarm(conn, nativeCodexWS, requestBody)
 	}
 	if clientReplay && !succeeded {
 		return responsesWebsocketTurnResult{}, &responsesWebsocketClientRetryError{}
 	}
 	if succeeded {
 		if !bridgeWriter.completed {
-			if bridgeWriter.failed && isResponsesWebsocketTerminalPayload(bridgeWriter.failedPayload) {
-				return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{
-					payload: bytes.Clone(bridgeWriter.failedPayload), forwarded: true,
-				}
-			}
 			// 裸 error 事件（server_is_overloaded 等）终结不了回合，和流被截断是同一种
 			// 故障：回合没有终结事件，只能中断连接让客户端完整重放。
 			message := responsesWebsocketInterruptedMessage
@@ -787,16 +934,28 @@ func (s *Server) executeResponsesWebsocketTurn(
 		return responsesWebsocketTurnResult{
 			completedOutput:     bytes.Clone(bridgeWriter.completedOutput),
 			completedResponseID: bridgeWriter.completedResponseID,
-			pendingToolCallIDs:  responsesWebsocketPendingToolCallIDs(bridgeWriter.completedOutput),
+			localResponseID: lastResult.responsesTurn.localResponseID &&
+				lastResult.responsesTurn.completedResponseID == bridgeWriter.completedResponseID,
+			pendingToolCallIDs: responsesWebsocketPendingToolCallIDs(bridgeWriter.completedOutput),
 		}, nil
 	}
+	hasPoolRetryAfter := s.annotatePoolCooldownRetryAfter(ctx, reqCtx, lastResult)
 	originalStatus := determineFinalClientStatus(lastResult)
 	status := s.clientFacingFinalStatus(reqCtx.codexClient, lastResult)
 	if originalStatus == http.StatusTooManyRequests && status == http.StatusServiceUnavailable {
 		return responsesWebsocketTurnResult{}, &responsesWebsocketClientRetryError{
-			status:  http.StatusServiceUnavailable,
-			code:    "upstream_rate_limited",
-			message: "all upstream channels were rate limited; reconnect and retry the request",
+			status:     http.StatusServiceUnavailable,
+			code:       "upstream_rate_limited",
+			message:    "all upstream channels were rate limited; reconnect and retry the request",
+			retryAfter: lastResult.header.Get("Retry-After"),
+		}
+	}
+	if lastResult != nil && status == http.StatusForbidden && lastResult.channelID != nil &&
+		slices.ContainsFunc(candidates, func(cfg *model.Config) bool {
+			return cfg.ID == *lastResult.channelID && cfg.UsesAntigravityOAuth()
+		}) && isAntigravityPermissionReason(status, lastResult.body, "TOS_VIOLATION") {
+		return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{
+			payload: responsesWebsocketAntigravityTOSError(lastResult.body),
 		}
 	}
 	if lastResult != nil && status == http.StatusRequestEntityTooLarge &&
@@ -810,9 +969,13 @@ func (s *Server) executeResponsesWebsocketTurn(
 		}
 		return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{forwarded: true}
 	}
-	if lastResult != nil && isResponsesWebsocketFailurePayload(lastResult.body) {
-		if isResponsesWebsocketTerminalPayload(lastResult.body) {
-			return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{payload: bytes.Clone(lastResult.body)}
+	if lastResult != nil && lastResult.upstreamErrorEvent && isResponsesWebsocketFailurePayload(lastResult.body) {
+		payload := normalizeResponsesWebsocketAccountQuotaError(lastResult.body)
+		if isResponsesWebsocketTerminalPayload(payload) {
+			if hasPoolRetryAfter {
+				payload = reconcileResponsesWebsocketRetryAfter(payload, lastResult.header.Get("Retry-After"))
+			}
+			return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{payload: bytes.Clone(payload)}
 		}
 		// 候选全部失败后剩下的裸 error 事件同样终结不了回合，转发给客户端只会让它
 		// 一直等下去，必须按中断处理。
@@ -834,35 +997,178 @@ func (s *Server) executeResponsesWebsocketTurn(
 			message: responsesWebsocketInterruptedMessage,
 		}
 	}
-	if lastResult != nil && len(lastResult.body) > 0 {
-		return responsesWebsocketTurnResult{}, fmt.Errorf("upstream status %d: %s", status, safeBodyToString(lastResult.body))
+	message := fmt.Sprintf("upstream status %d", status)
+	errorType := "invalid_request_error"
+	if status == http.StatusTooManyRequests {
+		errorType = "rate_limit_error"
+	} else if status >= http.StatusInternalServerError {
+		errorType = "server_error"
 	}
-	return responsesWebsocketTurnResult{}, fmt.Errorf("upstream status %d", status)
+	var errorBody any
+	headers := make(map[string]string)
+	if lastResult != nil {
+		if len(lastResult.body) > 0 {
+			message += ": " + safeBodyToString(lastResult.body)
+			if upstreamError := responsesWebsocketHTTPErrorObject(lastResult.body); upstreamError != nil {
+				errorBody = upstreamError
+			}
+		}
+		for name, values := range lastResult.header {
+			if isForwardableWebsocketErrorHeader(name) && len(values) > 0 {
+				headers[name] = values[0]
+			}
+		}
+		if !lastResult.upstreamErrorEvent && !hasPoolRetryAfter {
+			addResponsesWebsocketRetryHeaders(headers, lastResult.body)
+		}
+	}
+	if errorBody == nil {
+		errorBody = openAIProxyErrorBody{Type: errorType, Code: "upstream_error", Message: message}
+	}
+	event := gin.H{"type": "error", "status": status, "error": errorBody}
+	if len(headers) > 0 {
+		event["headers"] = headers
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return responsesWebsocketTurnResult{}, err
+	}
+	if hasPoolRetryAfter {
+		payload = reconcileResponsesWebsocketRetryAfter(payload, lastResult.header.Get("Retry-After"))
+	}
+	return responsesWebsocketTurnResult{}, &responsesWebsocketTerminalError{payload: payload}
 }
 
-func responsesWebsocketGenerateDisabled(payload []byte) bool {
-	generate := gjson.GetBytes(payload, "generate")
-	return generate.Exists() && !generate.Bool()
+/**
+ * @brief 生成终结 Responses WebSocket 回合的 Antigravity 服务条款拒绝事件。
+ * @param body 已确认包含 Antigravity 403 TOS ErrorInfo 的上游错误正文。
+ * @return 标准权限错误及上游提供的有效 HTTPS 申诉地址。
+ */
+func responsesWebsocketAntigravityTOSError(body []byte) []byte {
+	detail := gin.H{
+		"type": "permission_error", "code": "tos_violation",
+		"message": "Antigravity account suspended for TOS_VIOLATION", "retryable": false,
+	}
+appeal:
+	for failure := range antigravityauth.RPCErrorObjects(body) {
+		for _, info := range failure.Get("details").Array() {
+			if info.Get("@type").Str != "type.googleapis.com/google.rpc.ErrorInfo" ||
+				!antigravityauth.IsTOSViolationReason(info.Get("reason").Str) {
+				continue
+			}
+			link := strings.TrimSpace(info.Get("metadata.appeal_url").Str)
+			parsed, err := url.Parse(link)
+			if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
+				continue
+			}
+			query, err := url.ParseQuery(parsed.RawQuery)
+			if err != nil {
+				continue
+			}
+			for name := range query {
+				if strings.EqualFold(name, "plt") {
+					query.Set(name, "[REDACTED]")
+				}
+			}
+			parsed.RawQuery = query.Encode()
+			decoded, err := url.QueryUnescape(parsed.String())
+			if err != nil || responsesWebsocketAppealCredential.MatchString(decoded) {
+				continue
+			}
+			detail["appeal_url"] = parsed.String()
+			break appeal
+		}
+	}
+	payload, _ := json.Marshal(gin.H{"type": "error", "status": http.StatusForbidden, "error": detail})
+	return payload
+}
+
+/**
+ * @brief 让最终 WebSocket 失败帧只暴露池级重试时间。
+ * @param payload 将下发的错误 JSON。
+ * @param deadline 网关根据全部可用渠道计算的 Retry-After 秒数。
+ * @return 保留其他字段，更新顶层和已有重试提示的内层 headers。
+ */
+func reconcileResponsesWebsocketRetryAfter(payload []byte, deadline string) []byte {
+	for _, path := range [...]string{"headers", "error.headers", "body.headers", "body.error.headers", "response.error.headers"} {
+		var hints map[string]json.RawMessage
+		if obj := gjson.GetBytes(payload, path); obj.IsObject() {
+			_ = json.Unmarshal([]byte(obj.Raw), &hints)
+		}
+		rewrite := path == "headers"
+		for name := range hints {
+			switch http.CanonicalHeaderKey(strings.TrimSpace(name)) {
+			case "Retry-After", "Retry-After-Ms":
+				delete(hints, name)
+				rewrite = true
+			}
+		}
+		if rewrite {
+			if hints == nil {
+				hints = make(map[string]json.RawMessage)
+			}
+			hints["Retry-After"] = json.RawMessage(jsonEscapedString(deadline))
+			payload, _ = sjson.SetBytes(payload, path, hints)
+		}
+	}
+	return payload
+}
+
+/**
+ * @brief 补充最终 HTTP 错误正文携带的有效重试提示。
+ * @param headers 已保留的 HTTP 响应头；同名 HTTP 头优先。
+ * @param body 上游 HTTP 错误正文。
+ */
+func addResponsesWebsocketRetryHeaders(headers map[string]string, body []byte) {
+	_, embedded := websocketErrorStatusAndHeaders(body)
+	for name := range headers {
+		embedded.Del(name)
+	}
+	if _, valid := util.ParseRetryAfterHint(embedded, time.Now()); valid {
+		headers["Retry-After"] = embedded.Get("Retry-After")
+	}
+	millisValue := embedded.Get("Retry-After-Ms")
+	if millis, err := strconv.ParseUint(millisValue, 10, 64); err == nil && millis <= uint64((1<<63-1)/time.Millisecond) {
+		headers["Retry-After-Ms"] = millisValue
+	}
 }
 
 func isNativeCodexWebsocketCandidate(candidate *model.Config) bool {
-	return candidate != nil && candidate.Websockets && !candidate.UsesXAIOAuth() && !candidate.UsesZedOAuth() &&
+	return candidate != nil && candidate.Websockets && !candidate.UsesXAIOAuth() &&
 		configCanUseUpstreamProtocol(candidate, protocol.Codex)
 }
 
 func isResponsesWebsocketClientRetryAction(action cooldown.Action) bool {
 	switch action {
-	case cooldown.ActionRetryKey, cooldown.ActionRetryModel, cooldown.ActionRetryChannel:
+	case cooldown.ActionRetryKey, cooldown.ActionRetryModel, cooldown.ActionRetryChannel, cooldown.ActionSkipChannel:
 		return true
 	default:
 		return false
 	}
 }
 
+/**
+ * @brief 终止首轮预热的代理尝试，交由下游 WebSocket 返回本地完成事件。
+ * @return 本地预热结果，不计作上游成功。
+ */
+func localResponsesWebsocketPrewarmResult() *proxyResult {
+	return &proxyResult{status: http.StatusOK, nextAction: cooldown.ActionReturnClient, localResponsesPrewarm: true}
+}
+
+/**
+ * @brief 完成本地预热，关闭旧上游连接，避免下一轮向它发送本地生成的 Response ID。
+ * @param conn 下游连接。
+ * @param upstream 当前执行会话的原生上游。
+ * @param request 归一化后的预热请求。
+ * @return 已发送的响应 ID 与空输出，供会话续接。
+ * @return 响应编码或写入下游失败时返回错误。
+ */
 func writeResponsesWebsocketSyntheticPrewarm(
 	conn *websocket.Conn,
+	upstream *codexUpstreamWebsocketSession,
 	request []byte,
 ) (responsesWebsocketTurnResult, error) {
+	upstream.Close()
 	responseID := "resp_prewarm_" + util.NewUUIDv4()
 	createdAt := time.Now().Unix()
 	modelName := strings.TrimSpace(gjson.GetBytes(request, "model").String())
@@ -892,37 +1198,149 @@ func writeResponsesWebsocketSyntheticPrewarm(
 		return responsesWebsocketTurnResult{}, err
 	}
 	return responsesWebsocketTurnResult{
-		completedOutput: []byte("[]"), completedResponseID: responseID,
+		completedOutput: []byte("[]"), completedResponseID: responseID, localResponseID: true,
 	}, nil
 }
 
+/**
+ * @brief 识别可作为失败回合正文的上游 JSON 事件。
+ * @param payload 上游返回的正文。
+ * @return 正文是合法 JSON 且代表失败时返回 true。
+ */
 func isResponsesWebsocketFailurePayload(payload []byte) bool {
 	if !json.Valid(payload) {
 		return false
 	}
-	switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
-	case "error", "response.failed":
-		return true
-	default:
-		return false
-	}
+	event := parseJSONBytesNoCopy(payload)
+	eventType := strings.TrimSpace(event.Get("type").Str)
+	return eventType == "error" || responsesTerminalType(eventType, event) == "response.failed"
 }
 
-// isResponsesWebsocketTerminalPayload 判断 payload 能否终结客户端的一个回合。
-// response.failed 是协议定义的终结事件；裸 error 事件只有携带上游 HTTP 状态
-// （usage_limit_reached 这类明确裁决，判据同 websocketErrorStatusAndHeaders）时
-// 才是客户端认得出的最终答案。不带状态的裸 error（server_is_overloaded 等）终结
-// 不了回合，客户端收下之后仍在等终结事件，只有连接断开才会重放当前回合。
+/**
+ * @brief 判断上游失败正文能否终结客户端回合。
+ * @param payload 上游失败事件的正文。
+ * @return response.failed 或携带 HTTP 状态的 error 返回 true。
+ * @details 裸 error 缺少 HTTP 状态时客户端会继续等待终态，连接断开后才能重放。
+ */
 func isResponsesWebsocketTerminalPayload(payload []byte) bool {
-	switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
-	case "response.failed":
+	event := parseJSONBytesNoCopy(payload)
+	eventType := strings.TrimSpace(event.Get("type").Str)
+	if responsesTerminalType(eventType, event) == "response.failed" {
 		return true
-	case "error":
+	}
+	if eventType == "error" {
 		status, _ := websocketErrorStatusAndHeaders(payload)
 		return status != 0
-	default:
-		return false
 	}
+	return false
+}
+
+/**
+ * @brief 让结构化凭证额度错误在 Responses WebSocket 中携带可终结回合的状态。
+ * @param payload 响应流中的 JSON 消息。
+ * @return 带 HTTP 429 状态的凭证额度 error 帧；普通失败事件保留原结构。
+ */
+func normalizeResponsesWebsocketAccountQuotaError(payload []byte) []byte {
+	event := gjson.ParseBytes(payload)
+	eventType := event.Get("type").Str
+	reason := util.AccountQuotaErrorReason(payload)
+	if reason == util.CodexSubscriptionSharingQuotaCode &&
+		(eventType == "error" || responsesTerminalType(eventType, event) == "response.failed") {
+		if eventType != "error" {
+			payload, _ = sjson.SetBytes(payload, "type", "error")
+			payload, _ = sjson.DeleteBytes(payload, "response")
+			eventType = "error"
+		}
+		switch {
+		case event.Get("error").IsObject():
+		case event.Get("response.error").IsObject():
+			payload, _ = sjson.SetRawBytes(payload, "error", []byte(event.Get("response.error").Raw))
+		case event.Get("body.error").IsObject():
+			failure := event.Get("body.error")
+			payload, _ = sjson.SetRawBytes(payload, "error", []byte(failure.Raw))
+			payload, _ = sjson.DeleteBytes(payload, "body")
+		default:
+			message := cmp.Or(event.Get("message").Str, "ChatGPT subscription sharing usage limit exceeded")
+			payload, _ = sjson.SetBytes(payload, "error", openAIProxyErrorBody{
+				Type: "rate_limit_error", Code: reason, Message: message,
+			})
+		}
+	}
+	status := event.Get("status")
+	if eventType == "error" && reason != "" && (status.Type != gjson.Number || status.Int() != http.StatusTooManyRequests) {
+		payload, _ = sjson.SetBytes(payload, "status", http.StatusTooManyRequests)
+	}
+	return payload
+}
+
+/**
+ * @brief 从上游 HTTP 错误中提取可放入 WebSocket error 字段的对象。
+ * @param body 上游 HTTP 错误正文，可能使用 Google 单元素数组包装。
+ * @return 结构化错误对象；没有可用对象时返回 nil，由调用方生成通用错误。
+ */
+func responsesWebsocketHTTPErrorObject(body []byte) json.RawMessage {
+	parsed, err := parseOrderedJSON(body)
+	if err != nil {
+		return nil
+	}
+	wrapped := parsed.kind == '[' && len(parsed.array) == 1
+	if wrapped {
+		parsed = parsed.array[0]
+	}
+	_, upstreamError := parsed.objectMember("error")
+	if upstreamError == nil && !wrapped {
+		if _, code := parsed.objectMember("code"); code != nil {
+			upstreamError = parsed
+		}
+	}
+	if upstreamError != nil && upstreamError.kind == '{' {
+		return upstreamError.render()
+	}
+	return nil
+}
+
+/**
+ * @brief 在 Responses WebSocket 下发前把错误码统一为客户端接受的字符串或 null。
+ * @param payload 终态错误帧，分类与重试已基于原始上游错误完成。
+ * @return 归一后的帧，保留已有字符串、null 和其余字段。
+ * @return 上游帧无法解析时返回 JSON 错误。
+ */
+func normalizeResponsesWebsocketErrorCodes(payload []byte) ([]byte, error) {
+	event, err := parseOrderedJSON(payload)
+	if err != nil {
+		return nil, err
+	}
+	_, response := event.objectMember("response")
+	for _, parent := range [...]*orderedJSONNode{event, response} {
+		if parent == nil {
+			continue
+		}
+		_, upstreamError := parent.objectMember("error")
+		if upstreamError == nil {
+			continue
+		}
+		_, rawCode := upstreamError.objectMember("code")
+		if rawCode == nil {
+			continue
+		}
+		code := gjson.Parse(rawCode.raw)
+		if code.Type == gjson.String || code.Type == gjson.Null {
+			continue
+		}
+		var replacement string
+		if _, status := upstreamError.objectMember("status"); status != nil {
+			replacement = strings.TrimSpace(gjson.Parse(status.raw).Str)
+		}
+		if replacement == "" && (code.Type == gjson.Number || code.Type == gjson.True || code.Type == gjson.False) {
+			replacement = code.Raw
+		}
+		if replacement == "" {
+			upstreamError.removePath([]string{"code"})
+		} else {
+			upstreamError.overridePath([]string{"code"}, &orderedJSONNode{kind: 's', raw: jsonEscapedString(replacement)})
+		}
+	}
+	return event.render(), nil
 }
 
 // responsesWebsocketUpstreamErrorMessage 把上游错误事件的原因带进中断提示，
@@ -969,7 +1387,6 @@ type responsesWebsocketBridgeWriter struct {
 	interrupt              *responsesWebsocketInterrupt
 	conn                   *websocket.Conn
 	header                 http.Header
-	status                 int
 	pending                bytes.Buffer
 	completed              bool
 	completedOutput        []byte
@@ -984,9 +1401,6 @@ type responsesWebsocketBridgeWriter struct {
 }
 
 func newResponsesWebsocketBridgeWriter(conn *websocket.Conn, maxBodyBytes int64) *responsesWebsocketBridgeWriter {
-	if maxBodyBytes <= 0 {
-		maxBodyBytes = normalizeMaxBodyBytes(maxBodyBytes)
-	}
 	return &responsesWebsocketBridgeWriter{
 		conn:               conn,
 		header:             make(http.Header),
@@ -999,10 +1413,17 @@ func (w *responsesWebsocketBridgeWriter) Header() http.Header {
 	return w.header
 }
 
-func (w *responsesWebsocketBridgeWriter) WriteHeader(statusCode int) {
-	w.status = statusCode
-}
+/**
+ * @brief 满足 http.ResponseWriter；WebSocket 帧不携带 HTTP 状态码，因此忽略。
+ */
+func (w *responsesWebsocketBridgeWriter) WriteHeader(int) {}
 
+/**
+ * @brief 将上游 SSE 字节写入下游 WebSocket，并收集跨轮续接数据。
+ * @param data 要写入的 SSE 字节，可包含部分事件。
+ * @return 接收的字节数；写入失败或关闭连接时返回 0。
+ * @return 正文超限、事件畸形或 WebSocket 写入失败时返回错误。
+ */
 func (w *responsesWebsocketBridgeWriter) Write(data []byte) (int, error) {
 	if w == nil || w.conn == nil {
 		return 0, errors.New("websocket connection is nil")
@@ -1017,32 +1438,44 @@ func (w *responsesWebsocketBridgeWriter) Write(data []byte) (int, error) {
 		if !ok {
 			break
 		}
-		payload := sseEventData(rawEvent)
+		eventType, payload := parseSSEEventChunk(rawEvent)
 		if len(payload) == 0 || bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
 			continue
 		}
 		if !json.Valid(payload) {
 			return 0, errors.New("invalid JSON in upstream SSE event")
 		}
-		eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+		event := parseJSONBytesNoCopy(payload)
+		payloadType := strings.TrimSpace(event.Get("type").Str)
+		// 缺少 type 的错误帧与 SSE 解析器同样按 error 处理，并补齐 type 再下发。
+		eventType = cmp.Or(payloadType, eventType, codexResponseEventType(payload, false))
+		if payloadType == "" && eventType != "" {
+			var err error
+			payload, err = sjson.SetBytes(payload, "type", eventType)
+			if err != nil {
+				return 0, err
+			}
+		}
 		w.interrupt.observe(payload)
 		if err := w.collectOutputItem(eventType, payload); err != nil {
 			return 0, err
 		}
-		if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
+		terminalType := responsesTerminalType(eventType, event)
+		if isSuccessfulResponsesTerminal(terminalType) {
 			w.completed = true
-			output := gjson.GetBytes(payload, "response.output")
-			if output.Exists() && output.IsArray() && len(output.Array()) > 0 {
+			output := event.Get("response.output")
+			if output.IsArray() && len(output.Array()) > 0 {
 				w.completedOutput = w.reconcileCompletedOutput(output)
-				if !bytes.Equal(w.completedOutput, []byte(output.Raw)) {
-					if reconciled, errSet := sjson.SetRawBytes(payload, "response.output", w.completedOutput); errSet == nil {
-						payload = reconciled
-					}
-				}
 			} else {
 				w.completedOutput = w.collectedOutput()
 			}
-			w.completedResponseID = strings.TrimSpace(gjson.GetBytes(payload, "response.id").String())
+			if (output.IsArray() || !bytes.Equal(w.completedOutput, []byte("[]"))) &&
+				!bytes.Equal(w.completedOutput, []byte(output.Raw)) {
+				if reconciled, errSet := sjson.SetRawBytes(payload, "response.output", w.completedOutput); errSet == nil {
+					payload = reconciled
+				}
+			}
+			w.completedResponseID = strings.Clone(strings.TrimSpace(event.Get("response.id").String()))
 		}
 		if isResponsesWebsocketMessageTooBigPayload(payload) {
 			if err := w.conn.WriteControl(
@@ -1057,15 +1490,19 @@ func (w *responsesWebsocketBridgeWriter) Write(data []byte) (int, error) {
 			w.closedForMessageTooBig = true
 			return 0, nil
 		}
-		if eventType == "error" || eventType == "response.failed" {
+		if eventType == "error" || terminalType == "response.failed" {
+			payload = normalizeResponsesWebsocketAccountQuotaError(payload)
 			w.failed = true
 			w.failedPayload = bytes.Clone(payload)
-		}
-		// 终结不了回合的裸 error 事件不转发：客户端收下之后只会继续等终结事件，
-		// 而网关这时还可能切下一个候选，泄漏出去的错误会污染重试出来的回合。
-		// 回合层把它翻译成 upstream_stream_interrupted + close 1011。
-		if eventType == "error" && !isResponsesWebsocketTerminalPayload(payload) {
-			continue
+			// 裸 error 不能终结回合，由回合层尝试换候选或让客户端重连。
+			if eventType == "error" && !isResponsesWebsocketTerminalPayload(payload) {
+				continue
+			}
+			var err error
+			payload, err = normalizeResponsesWebsocketErrorCodes(payload)
+			if err != nil {
+				return 0, err
+			}
 		}
 		if err := w.conn.SetWriteDeadline(time.Now().Add(responsesWebsocketWriteTimeout)); err != nil {
 			return 0, err
@@ -1187,8 +1624,13 @@ func (w *responsesWebsocketBridgeWriter) reconcileCompletedOutput(output gjson.R
 	return encoded
 }
 
+/**
+ * @brief 提取完整工具调用的 ID，以便在后续回合配对工具结果。
+ * @param output 响应的 output JSON 数组。
+ * @return 按原顺序去重的独立 ID；没有完整工具调用时返回 nil。
+ */
 func responsesWebsocketPendingToolCallIDs(output []byte) []string {
-	result := gjson.ParseBytes(output)
+	result := parseJSONBytesNoCopy(output)
 	if !result.IsArray() {
 		return nil
 	}
@@ -1200,14 +1642,11 @@ func responsesWebsocketPendingToolCallIDs(output []byte) []string {
 			continue
 		}
 		callID := strings.TrimSpace(item.Get("call_id").String())
-		if callID == "" {
-			continue
-		}
 		if _, ok := seen[callID]; ok {
 			continue
 		}
 		seen[callID] = struct{}{}
-		callIDs = append(callIDs, callID)
+		callIDs = append(callIDs, strings.Clone(callID))
 	}
 	return callIDs
 }
@@ -1279,17 +1718,16 @@ func sseEventData(rawEvent []byte) []byte {
 }
 
 func writeResponsesWebsocketError(conn *websocket.Conn, code string, message string) error {
-	return writeResponsesWebsocketErrorPayload(conn, http.StatusBadRequest, responsesWebsocketErrorBody{
+	return writeResponsesWebsocketErrorPayload(conn, http.StatusBadRequest, openAIProxyErrorBody{
 		Type: "invalid_request_error", Code: code, Message: message,
 	})
 }
 
 func writeResponsesWebsocketRateLimit(conn *websocket.Conn, limitErr error) error {
-	body := responsesWebsocketErrorBody{
+	body := openAIProxyErrorBody{
 		Type: "rate_limit_error", Code: "rate_limit", Message: limitErr.Error(),
 	}
-	var executionLimitErr *responsesExecutionLimitError
-	if errors.As(limitErr, &executionLimitErr) {
+	if executionLimitErr, ok := errors.AsType[*responsesExecutionLimitError](limitErr); ok {
 		body.Setting = executionLimitErr.setting
 		body.SettingValue = executionLimitErr.limit
 		body.Current = executionLimitErr.current
@@ -1298,31 +1736,10 @@ func writeResponsesWebsocketRateLimit(conn *websocket.Conn, limitErr error) erro
 	return writeResponsesWebsocketErrorPayload(conn, http.StatusTooManyRequests, body)
 }
 
-func writeResponsesWebsocketClientRetryError(
-	conn *websocket.Conn,
-	retryErr *responsesWebsocketClientRetryError,
-) error {
-	return writeResponsesWebsocketErrorPayload(conn, retryErr.responseStatus(), responsesWebsocketErrorBody{
-		Type: "server_error", Code: retryErr.responseCode(), Message: retryErr.Error(),
-	})
-}
-
-type responsesWebsocketErrorBody struct {
-	RetryAfter   int    `json:"retry_after,omitempty"`
-	Message      string `json:"message"`
-	Type         string `json:"type"`
-	Code         string `json:"code"`
-	Param        string `json:"param,omitempty"`
-	Setting      string `json:"setting,omitempty"`
-	SettingValue int64  `json:"setting_value,omitempty"`
-	Current      int64  `json:"current,omitempty"`
-	Unit         string `json:"unit,omitempty"`
-}
-
 func writeResponsesWebsocketErrorPayload(
 	conn *websocket.Conn,
 	status int,
-	errorBody responsesWebsocketErrorBody,
+	errorBody openAIProxyErrorBody,
 ) error {
 	if err := conn.SetWriteDeadline(time.Now().Add(responsesWebsocketWriteTimeout)); err != nil {
 		return err
@@ -1340,7 +1757,7 @@ func writeResponsesWebsocketPreviousResponseNotFound(conn *websocket.Conn, sessi
 	if minutes == 1 {
 		minuteLabel = "minute"
 	}
-	return writeResponsesWebsocketErrorPayload(conn, http.StatusBadRequest, responsesWebsocketErrorBody{
+	return writeResponsesWebsocketErrorPayload(conn, http.StatusBadRequest, openAIProxyErrorBody{
 		Type:  "invalid_request_error",
 		Code:  "previous_response_not_found",
 		Param: "previous_response_id",

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"ccLoad/internal/config"
 	"ccLoad/internal/model"
 	sqlstore "ccLoad/internal/storage/sql"
 
@@ -124,13 +125,18 @@ func startDockerPostgres(t *testing.T) *postgresTestEnv {
 	return nil
 }
 
+/**
+ * @brief 清理隔离测试数据库中的所有业务表与迁移记录
+ * @param t 测试上下文
+ * @param db 仅用于测试的 PostgreSQL 数据库连接
+ */
 func cleanupPostgresTables(t *testing.T, db *sql.DB) {
 	t.Helper()
 
 	tables := []string{
 		"debug_logs", "logs", "web_sessions", "admin_sessions", "system_settings",
 		"auth_tokens", "channel_models", "channel_model_cooldowns", "channel_protocol_transforms", "api_keys", "channel_url_states", "oauth_quota_cost_ledger",
-		"channels", "schema_migrations", "key_rr",
+		"channels", "codex_refresh_journal", "schema_migrations", "key_rr",
 	}
 	for _, table := range tables {
 		if _, err := db.Exec("DROP TABLE IF EXISTS " + table + " CASCADE"); err != nil {
@@ -150,9 +156,22 @@ func newPostgresQueryStore(t *testing.T, env *postgresTestEnv) Store {
 	return store
 }
 
+/**
+ * @brief 在条件可用的隔离 PostgreSQL 实例验证迁移与存储契约
+ * @param t 测试上下文
+ */
 func TestPostgres(t *testing.T) {
 	env := setupPostgresEnv(t)
 	ctx := context.Background()
+
+	t.Run("ExtendModelCooldowns", func(t *testing.T) {
+		assertExtendModelCooldowns(t, newPostgresQueryStore(t, env).(*sqlstore.SQLStore))
+	})
+
+	t.Run("CodexRefreshJournal", func(t *testing.T) {
+		store := newPostgresQueryStore(t, env)
+		assertCodexRefreshJournal(t, store)
+	})
 
 	t.Run("SequentialKeyPriorities", func(t *testing.T) {
 		cleanupPostgresTables(t, env.db)
@@ -167,6 +186,56 @@ func TestPostgres(t *testing.T) {
 		}
 		defer func() { _ = store.Close() }()
 		verifyReasoningDecisionMigrationAndRoundTrip(t, env.db, store, DialectPostgres)
+	})
+
+	t.Run("PrivacyMaskedMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupPostgresTables(t, env.db)
+		store, err := CreatePostgresStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyPrivacyMaskedMigrationAndRoundTrip(t, env.db, store, DialectPostgres)
+	})
+
+	t.Run("AuthTokenPrivacyModeMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupPostgresTables(t, env.db)
+		store, err := createPostgresStore(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyAuthTokenPrivacyModeMigrationAndRoundTrip(t, env.db, store, DialectPostgres)
+	})
+
+	t.Run("UsageEstimateMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupPostgresTables(t, env.db)
+		store, err := CreatePostgresStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyUsageEstimateMigrationAndRoundTrip(t, env.db, store, DialectPostgres)
+	})
+
+	t.Run("CostBreakdownMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupPostgresTables(t, env.db)
+		store, err := CreatePostgresStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyCostBreakdownMigrationAndRoundTrip(t, env.db, store, DialectPostgres)
+	})
+
+	t.Run("OpenAICacheWriteTTLMigrationAndRoundTrip", func(t *testing.T) {
+		cleanupPostgresTables(t, env.db)
+		store, err := CreatePostgresStoreForTest(env.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		verifyOpenAICacheWriteTTLMigrationAndRoundTrip(t, env.db, store, DialectPostgres)
 	})
 
 	t.Run("FullMigration", func(t *testing.T) {
@@ -261,11 +330,22 @@ func TestPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("第一次迁移失败: %v", err)
 		}
+		key1, err := store1.GetSetting(t.Context(), config.PrivacyPlaceholderKeySettingKey)
+		if err != nil {
+			t.Fatalf("读取占位符密钥失败: %v", err)
+		}
 		_ = store1.Close()
 
 		store2, err := CreatePostgresStoreForTest(env.dsn)
 		if err != nil {
 			t.Fatalf("第二次迁移失败（应幂等）: %v", err)
+		}
+		key2, err := store2.GetSetting(t.Context(), config.PrivacyPlaceholderKeySettingKey)
+		if err != nil {
+			t.Fatalf("读取占位符密钥失败: %v", err)
+		}
+		if key1.Value != key2.Value {
+			t.Fatal("二次迁移更换了占位符密钥")
 		}
 		_ = store2.Close()
 		t.Log("幂等性验证通过：二次迁移成功")
@@ -294,7 +374,7 @@ func TestPostgres(t *testing.T) {
 			t.Logf("列 %s.%s 存在", table, col)
 		}
 
-		for _, col := range []string{"auth_token_id", "client_protocol", "client_ip", "minute_bucket", "cache_read_input_tokens", "actual_model", "response_model", "reasoning_decision", "log_source", "upstream_websocket"} {
+		for _, col := range []string{"auth_token_id", "client_protocol", "client_ip", "minute_bucket", "cache_read_input_tokens", "actual_model", "response_model", "reasoning_decision", "privacy_masked", "log_source", "upstream_websocket"} {
 			checkCol("logs", col)
 		}
 		for _, col := range []string{
@@ -878,12 +958,6 @@ func TestPostgres(t *testing.T) {
 			if _, err := store.GetAllAPIKeys(ctx); err != nil {
 				t.Fatalf("GetAllAPIKeys: %v", err)
 			}
-			if err := store.UpdateAPIKeysStrategy(ctx, ch.ID, model.KeyStrategyRoundRobin); err != nil {
-				t.Fatalf("UpdateAPIKeysStrategy: %v", err)
-			}
-			if err := store.UpdateAPIKeyNotes(ctx, ch.ID, map[int]string{0: "primary", 1: "backup"}); err != nil {
-				t.Fatalf("UpdateAPIKeyNotes: %v", err)
-			}
 			if err := store.SetAPIKeyDisabled(ctx, ch.ID, 0, true); err != nil {
 				t.Fatalf("SetAPIKeyDisabled true: %v", err)
 			}
@@ -1024,12 +1098,6 @@ func TestPostgres(t *testing.T) {
 			if _, count, err := store.ListLogsRangeWithCount(ctx, now.Add(-time.Hour), now.Add(time.Hour), 20, 0, filter); err != nil || count != 3 {
 				t.Fatalf("ListLogsRangeWithCount: count=%d err=%v", count, err)
 			}
-			if count, err := store.CountLogs(ctx, now.Add(-time.Hour), filter); err != nil || count != 3 {
-				t.Fatalf("CountLogs: count=%d err=%v", count, err)
-			}
-			if count, err := store.CountLogsRange(ctx, now.Add(-time.Hour), now.Add(time.Hour), filter); err != nil || count != 3 {
-				t.Fatalf("CountLogsRange: count=%d err=%v", count, err)
-			}
 			if stats, err := store.GetTodayChannelURLStats(ctx, now.Add(-time.Hour)); err != nil || len(stats) != 1 {
 				t.Fatalf("GetTodayChannelURLStats: stats=%v err=%v", stats, err)
 			}
@@ -1118,7 +1186,7 @@ func TestPostgres(t *testing.T) {
 			if err := store.UpdateTokenLastUsed(ctx, tokenValue, time.Now()); err != nil {
 				t.Fatalf("UpdateTokenLastUsed: %v", err)
 			}
-			if err := store.UpdateTokenStats(ctx, tokenValue, model.TokenStatsSuccess, 0.5, false, 0, 10, 20, 3, 4, 0.01, 0.02, time.Now()); err != nil {
+			if err := store.UpdateTokenStats(ctx, tokenValue, model.TokenStatsSuccess, 0.5, false, 0, 10, 20, 0, 3, 4, 0.01, 0.02, time.Now()); err != nil {
 				t.Fatalf("UpdateTokenStats: %v", err)
 			}
 

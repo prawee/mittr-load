@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ccLoad/internal/anthropicauth"
@@ -35,6 +37,7 @@ import (
 	"ccLoad/internal/cursorauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/oauthcost"
+	cliproxyregistry "ccLoad/internal/protocol/cliproxy/registry"
 	"ccLoad/internal/storage"
 	sqlstore "ccLoad/internal/storage/sql"
 	"ccLoad/internal/util"
@@ -238,7 +241,7 @@ func anthropicResetTestResponse(request *http.Request, status int, body string) 
 
 func configureAnthropicResetTestClient(server *Server, store storage.Store, transport oauthUsageRoundTripper) {
 	server.client = &http.Client{Transport: transport}
-	server.cooldownManager = cooldown.NewManager(store, nil)
+	server.cooldownManager = cooldown.NewManager(store)
 	server.anthropicCredentials = newAnthropicCredentialManager(anthropicauth.NewService(server.client), store,
 		func(cfg *model.Config) *http.Client { return server.getClientForChannel(cfg) }, nil)
 }
@@ -455,26 +458,106 @@ func TestHandleAnthropicResetRedeemConcurrentChannelAndOrganization(t *testing.T
 	}
 }
 
-func TestHandleAnthropicResetRedeemRequiresFreshEligibility(t *testing.T) {
-	t.Parallel()
-	server, store, cleanup := setupAdminTestServer(t)
-	defer cleanup()
-	cfg := createAnthropicResetTestChannel(t, store, "preflight-account", nil)
-	var posts, queries int
-	configureAnthropicResetTestClient(server, store, oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
-		if request.Method == http.MethodPost {
-			posts++
-			return anthropicResetTestResponse(request, 200, `{"result":"reset"}`)
-		}
-		queries++
-		if request.URL.Path == "/api/oauth/profile" {
-			return anthropicResetTestResponse(request, 200, `{"organization":{"uuid":"`+anthropicResetTestOrganization+`"}}`)
-		}
-		return anthropicResetTestResponse(request, 200, `{"cedar_ember":{"eligible":true,"at_limit":false,"next_grant_id":"private_grant","grants":[{"id":"private_grant","resets_left":2,"clears":["five_hour"],"usable_now":true}]}}`)
-	}))
-	w, _ := requestAnthropicResetRedeemHTTP(t, server, cfg.ID)
-	if w.Code != 409 || queries != 2 || posts != 0 {
-		t.Fatalf("fresh eligibility = %d queries=%d posts=%d", w.Code, queries, posts)
+/**
+ * @brief 管理员兑换只验证持有券，资格和限制决定由实际 HTTP 上游响应返回
+ * @param t Go 测试上下文
+ */
+func TestHandleAnthropicResetRedeemDefersAvailabilityToUpstream(t *testing.T) {
+	grant := `{"id":"first","label":"First","resets_left":2,"clears":["five_hour"]}`
+	second := `{"id":"second","label":"Second","resets_left":1,"clears":["seven_day"]}`
+	rejected := `{"eligible":false,"at_limit":false,"cooldown_until":"2100-01-01T00:00:00Z","next_grant_id":"first","grants":[{"id":"first","resets_left":2,"clears":["five_hour"],"usable_now":false,"use_requires_limit":true,"blocking":["five_hour"]}]}`
+	for _, test := range []struct {
+		name, block, grantID, reply, outcome, reason string
+	}{
+		{"missing flags", `{"grants":[` + grant + `]}`, "first", `{"result":"not_limited"}`, "not_limited", ""},
+		{"rejected flags", rejected, "first", `{"result":"ineligible","reason":"tenure"}`, "ineligible", "tenure"},
+		{"upstream cooldown", rejected, "first", `{"result":"cooldown","cooldown_until":"2100-01-01T00:00:00Z"}`, "cooldown", ""},
+		{"next grant preferred", `{"next_grant_id":"second","grants":[` + grant + `,` + second + `]}`, "second", `{"result":"not_limited"}`, "not_limited", ""},
+		{"unknown next grant", `{"next_grant_id":"missing","grants":[` + grant + `,` + second + `]}`, "first", `{"result":"ineligible","reason":"not_next_grant"}`, "ineligible", "not_next_grant"},
+		{"expired next grant", `{"next_grant_id":"second","grants":[` + grant + `,{"id":"second","resets_left":1,"clears":["seven_day"],"ends_at":"2000-01-01T00:00:00Z"}]}`, "first", `{"result":"already_used"}`, "already_used", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			cfg := createAnthropicResetTestChannel(t, store, "availability-account", nil)
+			var posts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				if request.Method == http.MethodPost {
+					posts.Add(1)
+					var payload map[string]string
+					if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+						t.Error(err)
+					}
+					if payload["grant_id"] != test.grantID || payload["program"] != "cedar_ember" || request.URL.Path != "/api/organizations/"+anthropicResetTestOrganization+"/reset_rate_limits" {
+						t.Errorf("claim = %s %+v", request.URL, payload)
+					}
+					_, _ = io.WriteString(w, test.reply)
+					return
+				}
+				if request.URL.Path == "/api/oauth/profile" {
+					_, _ = io.WriteString(w, `{"organization":{"uuid":"`+anthropicResetTestOrganization+`"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"cedar_ember":`+test.block+`}`)
+			}))
+			defer upstream.Close()
+			server.configService = newStubConfigService(map[string]string{config.AnthropicBaseURLSettingKey: upstream.URL})
+			configureAnthropicResetTestClient(server, store, oauthUsageRoundTripper(http.DefaultTransport.RoundTrip))
+			w, response := requestAnthropicResetRedeemHTTP(t, server, cfg.ID)
+			if w.Code != http.StatusOK || !response.Success || response.Data.Outcome != test.outcome || response.Data.Reason != test.reason || posts.Load() != 1 {
+				t.Fatalf("upstream availability = %d %+v posts=%d", w.Code, response, posts.Load())
+			}
+			if test.outcome == "cooldown" && (response.Data.CooldownUntil == nil || response.Data.CooldownUntil.Year() != 2100) {
+				t.Fatalf("upstream cooldown = %+v", response.Data)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 无持有券时兑换接口返回未执行错误且不发送兑换 POST
+ * @param t Go 测试上下文
+ */
+func TestHandleAnthropicResetRedeemRequiresHeldCredit(t *testing.T) {
+	for _, test := range []struct {
+		name, body string
+	}{
+		{"absent", `{}`},
+		{"null", `{"cedar_ember":null}`},
+		{"empty", `{"cedar_ember":{"grants":[]}}`},
+		{"used", `{"cedar_ember":{"grants":[{"id":"first","resets_left":0,"clears":["five_hour"]}]}}`},
+		{"paused", `{"cedar_ember":{"grants":[{"id":"first","resets_left":1,"clears":["five_hour"],"paused":true}]}}`},
+		{"future", `{"cedar_ember":{"grants":[{"id":"first","resets_left":1,"clears":["five_hour"],"starts_at":"2100-01-01T00:00:00Z"}]}}`},
+		{"expired", `{"cedar_ember":{"grants":[{"id":"first","resets_left":1,"clears":["five_hour"],"ends_at":"2000-01-01T00:00:00Z"}]}}`},
+		{"invalid ID", `{"cedar_ember":{"grants":[{"id":"INVALID","resets_left":1,"clears":["five_hour"]}]}}`},
+		{"no windows", `{"cedar_ember":{"grants":[{"id":"first","resets_left":1}]}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			cfg := createAnthropicResetTestChannel(t, store, "no-credit-account", nil)
+			posts := 0
+			configureAnthropicResetTestClient(server, store, oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+				if request.Method == http.MethodPost {
+					posts++
+					return anthropicResetTestResponse(request, 200, `{"result":"reset"}`)
+				}
+				if request.URL.Path == "/api/oauth/profile" {
+					return anthropicResetTestResponse(request, 200, `{"organization":{"uuid":"`+anthropicResetTestOrganization+`"}}`)
+				}
+				return anthropicResetTestResponse(request, 200, test.body)
+			}))
+			w, _ := requestAnthropicResetRedeemHTTP(t, server, cfg.ID)
+			var response APIResponse[struct {
+				Code string `json:"code"`
+			}]
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusConflict || response.Data.Code != "reset_not_available" || posts != 0 {
+				t.Fatalf("missing credit = %d %s posts=%d", w.Code, w.Body.String(), posts)
+			}
+		})
 	}
 }
 
@@ -836,38 +919,69 @@ func codeBuddyModelCatalogTestClient() *http.Client {
 
 func TestCodeBuddyCredentialImportUsesLiveModels(t *testing.T) {
 	t.Parallel()
-	for _, unavailable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("unavailable=%v", unavailable), func(t *testing.T) {
-			srv := newInMemoryServer(t)
-			srv.client = codeBuddyModelCatalogTestClient()
-			if unavailable {
+	for _, edition := range []struct {
+		name          string
+		international bool
+		baseURL       string
+		storedBaseURL string
+	}{
+		{name: "domestic", baseURL: codebuddyauth.BaseURL},
+		{name: "international", international: true, baseURL: codebuddyauth.InternationalBaseURL},
+		{name: "legacy-workbuddy", international: true, baseURL: codebuddyauth.InternationalBaseURL, storedBaseURL: codebuddyauth.WorkBuddyBaseURL},
+	} {
+		for _, unavailable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/unavailable=%v", edition.name, unavailable), func(t *testing.T) {
+				srv := newInMemoryServer(t)
+				catalog := codeBuddyModelCatalogTestClient()
 				srv.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
-					return nil, errors.New("catalog unavailable")
+					if r.URL.String() != edition.baseURL+"/v3/config" {
+						return nil, fmt.Errorf("unexpected model URL: %s", r.URL)
+					}
+					if unavailable {
+						return nil, errors.New("catalog unavailable")
+					}
+					return catalog.Transport.RoundTrip(r)
 				})}
-			}
-			c, w := newTestContext(t, httptest.NewRequest(http.MethodPost, "/admin/codebuddy/credentials/import", strings.NewReader(`{"auth":{"accessToken":"access"},"account":{"uid":"uid"}}`)))
-			srv.HandleImportCodeBuddyCredential(c)
-			configs, err := srv.store.ListConfigs(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if unavailable {
-				if w.Code == http.StatusOK || len(configs) != 0 {
-					t.Fatalf("failed discovery persisted channel: status=%d count=%d", w.Code, len(configs))
+				raw := fmt.Sprintf(`{"base_url":%q,"auth":{"accessToken":"access"},"account":{"uid":"uid"}}`, edition.storedBaseURL)
+				c, w := newTestContext(t, httptest.NewRequest(http.MethodPost, "/import", strings.NewReader(raw)))
+				if edition.international {
+					srv.HandleImportCodeBuddyInternationalCredential(c)
+				} else {
+					srv.HandleImportCodeBuddyCredential(c)
 				}
-				return
-			}
-			if w.Code != http.StatusOK || len(configs) != 1 {
-				t.Fatalf("import: %d %s", w.Code, w.Body.String())
-			}
-			response, err := sortOAuthFetchModels(srv.fetchCodeBuddyOAuthModels(context.Background(), configs[0], ""))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(response.Models) != 1 || response.Models[0].Model != "live-model" || !reflect.DeepEqual(configs[0].ModelEntries, response.Models) {
-				t.Fatalf("saved=%+v fetched=%+v", configs[0].ModelEntries, response.Models)
-			}
-		})
+				configs, err := srv.store.ListConfigs(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if unavailable {
+					if w.Code == http.StatusOK || len(configs) != 0 {
+						t.Fatalf("failed discovery persisted channel: status=%d count=%d", w.Code, len(configs))
+					}
+					return
+				}
+				if w.Code != http.StatusOK || len(configs) != 1 {
+					t.Fatalf("import: %d %s", w.Code, w.Body.String())
+				}
+				credential, err := codebuddyauth.ParseCredential([]byte(configs[0].OAuthCredential))
+				wantEndpoint := edition.baseURL
+				if edition.storedBaseURL != "" {
+					wantEndpoint = edition.storedBaseURL
+				}
+				if err != nil || credential.Endpoint() != wantEndpoint {
+					t.Fatalf("saved credential endpoint: %+v, error=%v", credential, err)
+				}
+				if len(configs[0].URLs) != 1 || !configs[0].URLs[0].Exact || configs[0].URLs[0].URL != edition.baseURL+"/v2/chat/completions" {
+					t.Fatalf("saved completion URL: %+v", configs[0].URLs)
+				}
+				response, err := sortOAuthFetchModels(srv.fetchCodeBuddyOAuthModels(context.Background(), configs[0], ""))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(response.Models) != 1 || response.Models[0].Model != "live-model" || !reflect.DeepEqual(configs[0].ModelEntries, response.Models) {
+					t.Fatalf("saved=%+v fetched=%+v", configs[0].ModelEntries, response.Models)
+				}
+			})
+		}
 	}
 }
 
@@ -915,10 +1029,22 @@ func TestCodeBuddyBatchImportWorkbuddyJSON(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证刷新期间完成的重新授权优先于旧请求的成功或失败结果。
+ * @param t 测试上下文。
+ */
 func TestCodeBuddyImportRefreshAndReauthorization(t *testing.T) {
 	t.Parallel()
-	for _, reauthorize := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reauthorize=%v", reauthorize), func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reauthorize   bool
+		refreshFailed bool
+	}{
+		{name: "refresh"},
+		{name: "reauthorize during refresh", reauthorize: true},
+		{name: "reauthorize with same access token during rejected refresh", reauthorize: true, refreshFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			srv := newInMemoryServer(t)
 			srv.client = codeBuddyModelCatalogTestClient()
 			importCredential := func(raw string) int64 {
@@ -948,6 +1074,9 @@ func TestCodeBuddyImportRefreshAndReauthorization(t *testing.T) {
 				case <-r.Context().Done():
 					return nil, r.Context().Err()
 				}
+				if tc.refreshFailed {
+					return jsonResponse(r, `{"code":12153}`)
+				}
 				return jsonResponse(r, `{"code":0,"data":{"accessToken":"rotated","refreshToken":"rotated-refresh","expiresIn":3600}}`)
 			})}
 			c, w := newTestContext(t, httptest.NewRequest(http.MethodPost, "/refresh", nil))
@@ -960,11 +1089,15 @@ func TestCodeBuddyImportRefreshAndReauthorization(t *testing.T) {
 				t.Fatal("refresh did not start")
 			}
 			wantToken, wantRefresh := "rotated", "rotated-refresh"
-			if reauthorize {
-				if updatedID := importCredential(`{"type":"codebuddy","access_token":"new-login","refresh_token":"new-refresh","uid":"uid","enterprise_id":"org"}`); updatedID != id {
+			if tc.reauthorize {
+				wantToken, wantRefresh = "new-login", "new-refresh"
+				if tc.refreshFailed {
+					wantToken = "old"
+				}
+				raw := fmt.Sprintf(`{"type":"codebuddy","access_token":%q,"refresh_token":%q,"uid":"uid","enterprise_id":"org"}`, wantToken, wantRefresh)
+				if updatedID := importCredential(raw); updatedID != id {
 					t.Fatalf("duplicate account channel %d != %d", updatedID, id)
 				}
-				wantToken, wantRefresh = "new-login", "new-refresh"
 			}
 			unblock()
 			select {
@@ -983,6 +1116,12 @@ func TestCodeBuddyImportRefreshAndReauthorization(t *testing.T) {
 			if err != nil || credential.AccessToken != wantToken || credential.RefreshToken != wantRefresh || credential.UID != "uid" {
 				t.Fatalf("unexpected persisted credential: err=%v", err)
 			}
+			result := mustParseAPIResponse[struct {
+				Credential codebuddyauth.Credential `json:"oauth_credential"`
+			}](t, w.Body.Bytes())
+			if !result.Success || result.Data.Credential != *credential {
+				t.Fatal("refresh did not return the stored credential")
+			}
 			configs, err := srv.store.ListConfigs(context.Background())
 			if err != nil || len(configs) != 1 {
 				t.Fatalf("configs=%d err=%v", len(configs), err)
@@ -991,61 +1130,294 @@ func TestCodeBuddyImportRefreshAndReauthorization(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证刷新与额度写入并发时保留最新额度，并报告真实的刷新失败。
+ * @param t 测试上下文。
+ */
+func TestCodeBuddyCredentialRefreshWithConcurrentUsage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		casConflict   bool
+		refreshFailed bool
+	}{
+		{name: "usage updates legacy credential during refresh"},
+		{name: "usage wins first refresh CAS", casConflict: true},
+		{name: "usage updates credential during rejected refresh", refreshFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const raw = `{"auth":{"accessToken":"old-access","refreshToken":"old-refresh","domain":"old-domain"},"account":{"uid":"uid"}}`
+			var winner *concurrentOAuthWinnerStore
+			srv := newInMemoryServerWithCustomStore(t, func(store storage.Store) storage.Store {
+				if !tc.casConflict {
+					return store
+				}
+				winner = &concurrentOAuthWinnerStore{Store: store, authType: model.AuthTypeCodeBuddyOAuth}
+				return winner
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			cfg, err := srv.store.CreateConfig(ctx, newCodeBuddyChannel("codebuddy-refresh", raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if winner != nil {
+				usage := `{"requested_at":"2026-01-01T00:00:00Z","sampled_at":"2026-01-01T00:00:00Z","summary":{"provider":"codebuddy","codebuddy_credits":{"remain":42}}}`
+				winner.winnerJSON = fmt.Sprintf(`{"type":"codebuddy","access_token":"old-access","refresh_token":"old-refresh","domain":"old-domain","uid":"uid","oauth_usage":%q}`, usage)
+			}
+
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var refreshes atomic.Int32
+			srv.client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/v2/plugin/auth/token/refresh":
+					if refreshes.Add(1) != 1 || r.Header.Get("X-Refresh-Token") != "old-refresh" {
+						return nil, errors.New("unexpected refresh grant")
+					}
+					close(started)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					if tc.refreshFailed {
+						return jsonResponse(r, `{"code":12153}`)
+					}
+					return jsonResponse(r, `{"code":0,"data":{"accessToken":"rotated","refreshToken":"rotated-refresh","domain":"rotated-domain","expiresIn":3600}}`)
+				case "/v2/billing/meter/get-user-resource":
+					if r.Header.Get("Authorization") != "Bearer old-access" {
+						return nil, errors.New("unexpected token for usage request")
+					}
+					return jsonResponse(r, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacityRemain":42}]}}}}`)
+				default:
+					return nil, fmt.Errorf("unexpected request %s", r.URL.Path)
+				}
+			})}
+			c, w := newTestContext(t, httptest.NewRequest(http.MethodPost, "/refresh", nil).WithContext(ctx))
+			c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(cfg.ID, 10)}}
+			done := make(chan struct{})
+			go func() { defer close(done); srv.HandleRefreshCodeBuddyCredential(c) }()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("refresh did not start")
+			}
+			if !tc.casConflict {
+				summary, err := srv.refreshOAuthUsage(ctx, cfg.ID)
+				if err != nil || summary.CodeBuddyCredits == nil || summary.CodeBuddyCredits.Remain != 42 {
+					t.Fatalf("refresh usage: %+v, error=%v", summary, err)
+				}
+			}
+			unblock()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("refresh did not finish")
+			}
+			latest, err := srv.store.GetConfig(ctx, cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			credential, err := codebuddyauth.ParseCredential([]byte(latest.OAuthCredential))
+			if err != nil {
+				t.Fatal(err)
+			}
+			usage, _, _ := persistedOAuthUsage([]byte(credential.OAuthUsage), codebuddyauth.ChannelType)
+			if usage == nil || usage.CodeBuddyCredits == nil || usage.CodeBuddyCredits.Remain != 42 {
+				t.Fatalf("persisted usage: %+v, want remaining credits 42", usage)
+			}
+			result := mustParseAPIResponse[struct {
+				Credential codebuddyauth.Credential `json:"oauth_credential"`
+			}](t, w.Body.Bytes())
+			if tc.refreshFailed {
+				if w.Code != http.StatusBadGateway || result.Success || !strings.Contains(result.Error, "code 12153") {
+					t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
+				}
+				if credential.AccessToken != "old-access" || credential.RefreshToken != "old-refresh" {
+					t.Fatal("rejected refresh changed stored tokens")
+				}
+				return
+			}
+			if w.Code != http.StatusOK || !result.Success {
+				t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
+			}
+			if result.Data.Credential != *credential || credential.AccessToken != "rotated" ||
+				credential.RefreshToken != "rotated-refresh" || credential.Domain != "rotated-domain" ||
+				credential.UID != "uid" || credential.ExpiresAt <= time.Now().Unix() || refreshes.Load() != 1 {
+				t.Fatal("refresh did not return and persist the rotated credential with the latest usage")
+			}
+		})
+	}
+}
+
 func TestCodeBuddyOAuthSessionOwnershipAndCancellation(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
-	srv.codeBuddyService.Client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/v2/plugin/auth/state" {
-			return jsonResponse(r, `{"code":0,"data":{"state":"upstream-state","authUrl":"https://www.codebuddy.cn/auth"}}`)
+	for _, edition := range []struct {
+		name          string
+		international bool
+		baseURL       string
+	}{
+		{name: "domestic", baseURL: codebuddyauth.BaseURL},
+		{name: "international", international: true, baseURL: codebuddyauth.InternationalBaseURL},
+	} {
+		t.Run(edition.name, func(t *testing.T) {
+			srv := newInMemoryServer(t)
+			srv.codeBuddyService.Client = &http.Client{Transport: oauthUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Scheme+"://"+r.URL.Host != edition.baseURL {
+					return nil, fmt.Errorf("unexpected authorization URL: %s", r.URL)
+				}
+				if r.URL.Path == "/v2/plugin/auth/state" {
+					return jsonResponse(r, fmt.Sprintf(`{"code":0,"data":{"state":"upstream-state","authUrl":%q}}`, edition.baseURL+"/auth"))
+				}
+				return jsonResponse(r, `{"code":11217}`)
+			})}
+			call := func(owner, method, path, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+				c, w := newTestContext(t, httptest.NewRequest(method, path, strings.NewReader(body)))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set(webIdentityContextKey, WebIdentity{Role: model.WebRoleAdmin, SessionHash: owner})
+				handler(c)
+				return w
+			}
+			start := func() string {
+				t.Helper()
+				handler := srv.HandleStartCodeBuddyOAuth
+				if edition.international {
+					handler = srv.HandleStartCodeBuddyInternationalOAuth
+				}
+				w := call("owner", "POST", "/start", "", handler)
+				if w.Code != 200 {
+					t.Fatalf("start: %d %s", w.Code, w.Body.String())
+				}
+				result := mustParseAPIResponse[struct {
+					State string `json:"state"`
+					URL   string `json:"url"`
+				}](t, w.Body.Bytes())
+				if result.Data.URL != edition.baseURL+"/auth" {
+					t.Fatalf("authorization URL: %s", result.Data.URL)
+				}
+				if result.Data.State == "" || result.Data.State == "upstream-state" {
+					t.Fatal("public state not isolated")
+				}
+				return result.Data.State
+			}
+			oldState := start()
+			state := start()
+			w := call("owner", "GET", "/status?state="+oldState, "", srv.HandleCodeBuddyOAuthStatus)
+			if result := mustParseAPIResponse[codeBuddyLoginStatus](t, w.Body.Bytes()); result.Data.Status != "cancelled" {
+				t.Fatalf("old login status %s", result.Data.Status)
+			}
+			for _, method := range []string{"GET", "POST"} {
+				handler, path, body := srv.HandleCodeBuddyOAuthStatus, "/status?state="+state, ""
+				if method == "POST" {
+					handler, path, body = srv.HandleCancelCodeBuddyOAuth, "/cancel", fmt.Sprintf(`{"state":%q}`, state)
+				}
+				if response := call("other", method, path, body, handler); response.Code != 404 {
+					t.Fatalf("other owner got %d", response.Code)
+				}
+			}
+			w = call("owner", "POST", "/cancel", fmt.Sprintf(`{"state":%q}`, state), srv.HandleCancelCodeBuddyOAuth)
+			if w.Code != 200 {
+				t.Fatalf("cancel: %d", w.Code)
+			}
+			srv.codeBuddyOAuth.close()
+			w = call("owner", "GET", "/status?state="+state, "", srv.HandleCodeBuddyOAuthStatus)
+			if result := mustParseAPIResponse[codeBuddyLoginStatus](t, w.Body.Bytes()); result.Data.Status != "cancelled" {
+				t.Fatalf("cancel overwritten: %s", result.Data.Status)
+			}
+			configs, err := srv.store.ListConfigs(context.Background())
+			if err != nil || len(configs) != 0 {
+				t.Fatalf("cancel created channels=%d err=%v", len(configs), err)
+			}
+		})
+	}
+}
+
+/**
+ * @brief Verify a scoped-only enterprise credential can provision an AICode channel through the import job.
+ * @param t Test context.
+ */
+func TestHandleImportOAuthCredentialsAntigravityAICode(t *testing.T) {
+	server := newInMemoryServerWithSettings(t, map[string]string{config.AntigravityURLSettingKey: antigravityauth.BusinessAICodeAPIBaseURL})
+	server.antigravityService.ClientID = "configured-project-client"
+	server.antigravityService.ClientSecret = "synthetic-key"
+	var oauthCalls, catalogCalls atomic.Int32
+	server.antigravityClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/token":
+			oauthCalls.Add(1)
+			if err := req.ParseForm(); err != nil || req.Form.Get("scope") != antigravityauth.AICodeScope {
+				return nil, errors.New("unexpected broad token request")
+			}
+			return jsonResponse(req, `{"scope":"`+antigravityauth.AICodeScope+`","access_token":"import-scoped-token","expires_in":3600}`)
+		case "/v1alpha:fetchConfig":
+			catalogCalls.Add(1)
+			if req.URL.Host != "businessaicode.googleapis.com" || req.Header.Get("Authorization") != "Bearer import-scoped-token" ||
+				req.Header.Get("X-Goog-User-Project") != "billing-project" {
+				return nil, errors.New("invalid catalog authorization")
+			}
+			return jsonResponse(req, `{"agySurfaceConfig":{"agentExperiences":{"experienceNames":["enterprise-agent"]}},"availableExperiences":[{"name":"enterprise-agent","model":{"modelId":"enterprise-model"},"surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M660"}}]}`)
+		default:
+			return nil, fmt.Errorf("unexpected metadata request %s", req.URL)
 		}
-		return jsonResponse(r, `{"code":11217}`)
 	})}
-	call := func(owner, method, path, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
-		c, w := newTestContext(t, httptest.NewRequest(method, path, strings.NewReader(body)))
-		c.Request.Header.Set("Content-Type", "application/json")
-		c.Set(webIdentityContextKey, WebIdentity{Role: model.WebRoleAdmin, SessionHash: owner})
-		handler(c)
-		return w
+	input := `{"type":"antigravity","auth_mode":"business_licensed_enterprise","quota_project":"projects/billing-project","access_token":"expired-cloud-token","refresh_token":"import-business-grant","expired":"2026-01-01T00:00:00Z"}`
+	legacy := &antigravityauth.Credential{AccessToken: "legacy-cloud-token", RefreshToken: "legacy-cloud-grant", ProjectID: "billing-project", Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
+	legacyJSON, err := legacy.JSON()
+	if err != nil {
+		t.Fatal(err)
 	}
-	start := func() string {
-		t.Helper()
-		w := call("owner", "POST", "/start", "", srv.HandleStartCodeBuddyOAuth)
-		if w.Code != 200 {
-			t.Fatalf("start: %d %s", w.Code, w.Body.String())
-		}
-		result := mustParseAPIResponse[codeBuddyLoginStatus](t, w.Body.Bytes())
-		if result.Data.State == "" || result.Data.State == "upstream-state" {
-			t.Fatal("public state not isolated")
-		}
-		return result.Data.State
+	legacyChannel, err := server.store.CreateConfig(t.Context(), newAntigravityOAuthChannel(antigravityChannelBaseName(legacy), legacyJSON, []string{"legacy-model"}))
+	if err != nil {
+		t.Fatal(err)
 	}
-	oldState := start()
-	state := start()
-	w := call("owner", "GET", "/status?state="+oldState, "", srv.HandleCodeBuddyOAuthStatus)
-	if result := mustParseAPIResponse[codeBuddyLoginStatus](t, w.Body.Bytes()); result.Data.Status != "cancelled" {
-		t.Fatalf("old login status %s", result.Data.Status)
-	}
-	for _, method := range []string{"GET", "POST"} {
-		handler, path, body := srv.HandleCodeBuddyOAuthStatus, "/status?state="+state, ""
-		if method == "POST" {
-			handler, path, body = srv.HandleCancelCodeBuddyOAuth, "/cancel", fmt.Sprintf(`{"state":%q}`, state)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for i, raw := range []string{input, string(setJSONValue([]byte(input), "refresh_token", "different-user-on-shared-project")), input} {
+		part, err := writer.CreateFormFile("files", fmt.Sprintf("enterprise-%d.json", i))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if response := call("other", method, path, body, handler); response.Code != 404 {
-			t.Fatalf("other owner got %d", response.Code)
+		if _, err := io.WriteString(part, raw); err != nil {
+			t.Fatal(err)
 		}
 	}
-	w = call("owner", "POST", "/cancel", fmt.Sprintf(`{"state":%q}`, state), srv.HandleCancelCodeBuddyOAuth)
-	if w.Code != 200 {
-		t.Fatalf("cancel: %d", w.Code)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
 	}
-	srv.codeBuddyOAuth.close()
-	w = call("owner", "GET", "/status?state="+state, "", srv.HandleCodeBuddyOAuthStatus)
-	if result := mustParseAPIResponse[codeBuddyLoginStatus](t, w.Body.Bytes()); result.Data.Status != "cancelled" {
-		t.Fatalf("cancel overwritten: %s", result.Data.Status)
+	request := httptest.NewRequest(http.MethodPost, "/admin/oauth/credentials/import", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response := importOAuthCredentialsViaJob(t, server, request)
+	result := mustParseAPIResponse[oauthCredentialImportSummary](t, response.Body.Bytes())
+	if response.Code != http.StatusOK || !result.Success || result.Data.Created != 2 || result.Data.Skipped != 1 || result.Data.Failed != 0 {
+		t.Fatalf("unexpected import result: %d %s", response.Code, response.Body)
 	}
-	configs, err := srv.store.ListConfigs(context.Background())
-	if err != nil || len(configs) != 0 {
-		t.Fatalf("cancel created channels=%d err=%v", len(configs), err)
+	channels, err := server.store.ListConfigs(t.Context())
+	if err != nil || len(channels) != 3 {
+		t.Fatalf("list imported channels: %v; count=%d", err, len(channels))
+	}
+	grants := map[string]bool{}
+	for _, channel := range channels {
+		if channel.ID == legacyChannel.ID {
+			if channel.OAuthCredential != legacyJSON || !slices.Equal(channel.GetModels(), []string{"legacy-model"}) {
+				t.Fatal("import overwrote the legacy account sharing the billing project name")
+			}
+			continue
+		}
+		credential, err := antigravityauth.ParseCredential([]byte(channel.OAuthCredential))
+		if err != nil || credential.QuotaProject != "billing-project" || credential.AuthMode != antigravityauth.AICodeAuthModeBusinessLicensedEnterprise ||
+			credential.ProjectID != "" || credential.AccessToken != "expired-cloud-token" {
+			t.Fatalf("import did not preserve account billing metadata: %v", err)
+		}
+		if !channel.UsesAntigravityOAuth() || !slices.Equal(channel.GetURLs(), []string{antigravityauth.BusinessAICodeAPIBaseURL}) ||
+			!slices.Equal(channel.GetModels(), []string{"enterprise-model"}) {
+			t.Fatalf("unexpected imported URL or models: URLs=%v models=%v", channel.GetURLs(), channel.GetModels())
+		}
+		grants[credential.RefreshToken] = true
+	}
+	if !grants["import-business-grant"] || !grants["different-user-on-shared-project"] || oauthCalls.Load() != 3 || catalogCalls.Load() != 3 {
+		t.Fatalf("distinct grant count=%d; OAuth requests=%d catalog requests=%d", len(grants), oauthCalls.Load(), catalogCalls.Load())
 	}
 }
 
@@ -1058,7 +1430,7 @@ func TestHandleImportOAuthCredentialsDetectsXAIAndExpandsCredentialsMap(t *testi
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"entitlement_status":"active"}`)), Request: request}, nil
 	})}
-	server := &Server{store: store, client: client}
+	server := newTestServer(&Server{store: store, client: client})
 	expiresAt := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	container := fmt.Sprintf(`{"credentials":{"map-key-secret-b":{"type":"xai","access_token":"access-secret-b","refresh_token":"refresh-secret-b","email":"b@example.com","expired":%q},"map-key-secret-a":{"client_id":%q,"access_token":"access-secret-a","refresh_token":"refresh-secret-a","email":"a@example.com","expired":%q}}}`, expiresAt, xaiauth.ClientID, expiresAt)
 
@@ -1118,7 +1490,7 @@ func TestHandleImportOAuthCredentialsCarriesCLIProxyAPIProxyURL(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"entitlement_status":"active"}`)), Request: request}, nil
 	})}
-	server := &Server{store: store, client: client}
+	server := newTestServer(&Server{store: store, client: client})
 	expiresAt := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	account := func(email, proxyURL string) string {
 		return fmt.Sprintf(`{"type":"xai","access_token":"at-%s","refresh_token":"rt-%s","email":%q,"expired":%q,"proxy_url":%q}`,
@@ -1214,7 +1586,7 @@ func TestXAIOAuthHandlersGenerateLocallyAndExchangeManualCallback(t *testing.T) 
 		func(context.Context, oauthLoginOptions, *xaiauth.Credential) (int64, error) { return 99, nil },
 	)
 	t.Cleanup(manager.close)
-	server := &Server{xaiOAuth: manager}
+	server := newTestServer(&Server{xaiOAuth: manager})
 	engine := gin.New()
 	engine.POST("/admin/xai/oauth/start", auth.RequireAdminAuth(), server.HandleStartXAIOAuth)
 	engine.GET("/admin/xai/oauth/status", auth.RequireAdminAuth(), server.HandleXAIOAuthStatus)
@@ -1498,60 +1870,96 @@ func waitXAICredentialImportTestJob(
 	}
 }
 
+/**
+ * @brief 为大批量导入保留已落库的渠道，避免每次判重都从 SQLite 重读整批凭证。
+ * @note 仅用于空库开始、单个导入任务按顺序创建渠道的测试。
+ */
+type xaiImportTestStore struct {
+	storage.Store
+	created []*model.Config ///< 按创建顺序记录成功写入的渠道。
+}
+
+/**
+ * @brief 提供此批次已创建的渠道供导入去重。
+ * @param ctx 导入上下文。
+ * @return 当前导入已写入的渠道。
+ * @return 上下文取消或超时错误。
+ */
+func (s *xaiImportTestStore) ListConfigs(ctx context.Context) ([]*model.Config, error) {
+	return s.created, ctx.Err()
+}
+
+/**
+ * @brief 将新渠道写入 SQLite，成功后纳入后续去重。
+ * @param ctx 导入上下文。
+ * @param cfg 新渠道。
+ * @return 持久化后的渠道。
+ * @return 创建失败时返回存储错误。
+ */
+func (s *xaiImportTestStore) CreateConfig(ctx context.Context, cfg *model.Config) (*model.Config, error) {
+	created, err := s.Store.CreateConfig(ctx, cfg)
+	if err == nil {
+		s.created = append(s.created, created)
+	}
+	return created, err
+}
+
 func TestXAIRefreshTokenImportAcceptsMoreThanHundredWithBoundedConcurrencyAndRedactsSecrets(t *testing.T) {
 	t.Parallel()
-	store := newCodexAuthTestStore(t)
-	var active atomic.Int32
-	var maximum atomic.Int32
-	client := &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
-		switch request.Method {
-		case http.MethodPost:
-			current := active.Add(1)
-			defer active.Add(-1)
-			for previous := maximum.Load(); current > previous && !maximum.CompareAndSwap(previous, current); previous = maximum.Load() {
+	synctest.Test(t, func(t *testing.T) {
+		store := newCodexAuthTestStore(t)
+		var active atomic.Int32
+		var maximum atomic.Int32
+		client := &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+			switch request.Method {
+			case http.MethodPost:
+				current := active.Add(1)
+				defer active.Add(-1)
+				for previous := maximum.Load(); current > previous && !maximum.CompareAndSwap(previous, current); previous = maximum.Load() {
+				}
+				if err := request.ParseForm(); err != nil {
+					return nil, err
+				}
+				refreshToken := request.Form.Get("refresh_token")
+				time.Sleep(25 * time.Millisecond)
+				index := strings.TrimPrefix(refreshToken, "refresh-secret-")
+				body := fmt.Sprintf(`{"access_token":"access-%s","refresh_token":"rotated-%s","id_token":%q,"expires_in":3600}`, index, index, xaiTestJWT("user-"+index+"@example.com", "subject-"+index))
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+			case http.MethodGet:
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"entitlement_status":"active"}`)), Request: request}, nil
+			default:
+				return nil, fmt.Errorf("unexpected method: %s", request.Method)
 			}
-			if err := request.ParseForm(); err != nil {
-				return nil, err
+		})}
+		server := newTestServer(&Server{store: &xaiImportTestStore{Store: store}, client: client})
+		values := make([]string, 101)
+		for i := range values {
+			values[i] = fmt.Sprintf("refresh-secret-%d", i+1)
+		}
+		started, startBody := startXAICredentialImportTestJob(t, server, "refresh_token", values, 10)
+		view, statusBody := waitXAICredentialImportTestJob(t, server, started.JobID)
+		if view.Created != len(values) || view.Processed != len(values) || view.Failed != 0 {
+			t.Fatalf("completed refresh import=%#v", view)
+		}
+		if maximum.Load() < 2 || maximum.Load() > 5 {
+			t.Fatalf("maximum refresh concurrency = %d, want 2..5", maximum.Load())
+		}
+		for _, secret := range values {
+			if strings.Contains(startBody, secret) || strings.Contains(statusBody, secret) {
+				t.Fatalf("job response leaked refresh token %q", secret)
 			}
-			refreshToken := request.Form.Get("refresh_token")
-			time.Sleep(25 * time.Millisecond)
-			index := strings.TrimPrefix(refreshToken, "refresh-secret-")
-			body := fmt.Sprintf(`{"access_token":"access-%s","refresh_token":"rotated-%s","id_token":%q,"expires_in":3600}`, index, index, xaiTestJWT("user-"+index+"@example.com", "subject-"+index))
-			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
-		case http.MethodGet:
-			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"entitlement_status":"active"}`)), Request: request}, nil
-		default:
-			return nil, fmt.Errorf("unexpected method: %s", request.Method)
 		}
-	})}
-	server := &Server{store: store, client: client}
-	values := make([]string, 101)
-	for i := range values {
-		values[i] = fmt.Sprintf("refresh-secret-%d", i+1)
-	}
-	started, startBody := startXAICredentialImportTestJob(t, server, "refresh_token", values, 10)
-	view, statusBody := waitXAICredentialImportTestJob(t, server, started.JobID)
-	if view.Created != len(values) || view.Processed != len(values) || view.Failed != 0 {
-		t.Fatalf("completed refresh import=%#v", view)
-	}
-	if maximum.Load() < 2 || maximum.Load() > 5 {
-		t.Fatalf("maximum refresh concurrency = %d, want 2..5", maximum.Load())
-	}
-	for _, secret := range values {
-		if strings.Contains(startBody, secret) || strings.Contains(statusBody, secret) {
-			t.Fatalf("job response leaked refresh token %q", secret)
+		channels, err := store.ListConfigs(context.Background())
+		if err != nil || len(channels) != len(values) {
+			t.Fatalf("created channels=%d error=%v", len(channels), err)
 		}
-	}
-	channels, err := store.ListConfigs(context.Background())
-	if err != nil || len(channels) != len(values) {
-		t.Fatalf("created channels=%d error=%v", len(channels), err)
-	}
-	for _, channel := range channels {
-		var index int
-		if _, err := fmt.Sscanf(channel.Name, "xAI-user-%d@example.com", &index); err != nil || channel.Priority != index*10 {
-			t.Fatalf("channel %q priority=%d", channel.Name, channel.Priority)
+		for _, channel := range channels {
+			var index int
+			if _, err := fmt.Sscanf(channel.Name, "xAI-user-%d@example.com", &index); err != nil || channel.Priority != index*10 {
+				t.Fatalf("channel %q priority=%d", channel.Name, channel.Priority)
+			}
 		}
-	}
+	})
 }
 
 func TestXAIOAuthInteractivePersistenceUpdatesStableIdentity(t *testing.T) {
@@ -1734,7 +2142,7 @@ func TestXAIRefreshTokenImportJobSurvivesStartRequestCancellation(t *testing.T) 
 			return nil, fmt.Errorf("unexpected method: %s", request.Method)
 		}
 	})}
-	server := &Server{store: store, client: client}
+	server := newTestServer(&Server{store: store, client: client})
 	values := []string{"refresh-secret-1", "refresh-secret-2", "refresh-secret-3"}
 	requestCtx, cancel := context.WithCancel(context.Background())
 	request := newJSONRequest(t, http.MethodPost, "/admin/xai/credentials/import/stream", map[string]any{
@@ -1759,8 +2167,8 @@ func TestXAIRefreshTokenImportJobSurvivesStartRequestCancellation(t *testing.T) 
 	}
 	var startEvent oauthCredentialImportEvent
 	for line := range strings.SplitSeq(response.Body.String(), "\n") {
-		if strings.HasPrefix(line, "data: ") {
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &startEvent); err != nil {
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			if err := json.Unmarshal([]byte(after), &startEvent); err != nil {
 				t.Fatal(err)
 			}
 			break
@@ -1784,7 +2192,7 @@ func TestXAISSOImportAcceptsMoreThanTenItems(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
 	var upstreamCalls atomic.Int32
-	server := &Server{store: store, client: &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+	server := newTestServer(&Server{store: store, client: &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
 		upstreamCalls.Add(1)
 		return &http.Response{
 			StatusCode: http.StatusUnauthorized,
@@ -1792,7 +2200,7 @@ func TestXAISSOImportAcceptsMoreThanTenItems(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader(`{}`)),
 			Request:    request,
 		}, nil
-	})}}
+	})}})
 	values := make([]string, 11)
 	for i := range values {
 		values[i] = fmt.Sprintf("sso-secret-%d", i)
@@ -1820,7 +2228,7 @@ func TestXAISSOImportReportsErrorsWithBoundedConcurrencyAndRedactsSecrets(t *tes
 		time.Sleep(25 * time.Millisecond)
 		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: request}, nil
 	})}
-	server := &Server{store: store, client: client}
+	server := newTestServer(&Server{store: store, client: client})
 	values := []string{"sso-secret-1", "sso-secret-2", "sso-secret-3", "sso-secret-4"}
 	started, startBody := startXAICredentialImportTestJob(t, server, "sso", values, 0)
 	view, statusBody := waitXAICredentialImportTestJob(t, server, started.JobID)
@@ -1916,6 +2324,14 @@ func TestCodexOAuthCreatesDatabaseChannel(t *testing.T) {
 	}
 }
 
+func antigravityCatalogModels() []string {
+	return cliproxyregistry.CatalogModelIDs(antigravityauth.ChannelType)
+}
+
+/**
+ * @brief 验证 Antigravity 授权新建渠道时使用精简后的上游模型列表。
+ * @param t 测试上下文。
+ */
 func TestAntigravityOAuthCreatesDatabaseChannel(t *testing.T) {
 	t.Parallel()
 	store := newCodexAuthTestStore(t)
@@ -1934,7 +2350,7 @@ func TestAntigravityOAuthCreatesDatabaseChannel(t *testing.T) {
 		case "/v1internal:loadCodeAssist":
 			_, _ = io.WriteString(w, `{"cloudaicompanionProject":"gravity-project","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`)
 		case "/v1internal:fetchAvailableModels":
-			_, _ = io.WriteString(w, `{"models":{"claude-opus-5-5-low":{},"claude-opus-5-5-high":{},"gemini-3-flash":{},"gemini-3.8-flash-medium":{}}}`)
+			_, _ = io.WriteString(w, `{"models":{"claude-opus-5-5-low":{},"claude-opus-5-5-high":{},"gemini-3-flash":{},"gemini-3.8-flash-medium":{},"chat_20706":{}}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1997,8 +2413,10 @@ func TestAntigravityOAuthCreatesDatabaseChannel(t *testing.T) {
 		channel.MaxConcurrency != antigravityOAuthMaxConcurrency {
 		t.Fatalf("created Antigravity channel = %#v", channel)
 	}
-	// The account's listing narrows the catalog; variants outside it stay hidden.
-	wantModels := []model.ModelEntry{{Model: "claude-opus-5-5-high"}, {Model: "gemini-3-flash"}}
+	wantModels := []model.ModelEntry{
+		{Model: "claude-opus-5-5-high"},
+		{Model: "gemini-3-flash"}, {Model: "gemini-3.8-flash-medium"},
+	}
 	wantURLs := []string{antigravityDailyBaseURL}
 	if len(channel.URLs) != len(wantURLs) || !reflect.DeepEqual(channel.ModelEntries, wantModels) ||
 		!strings.Contains(channel.OAuthCredential, `"project_id":"gravity-project"`) ||
@@ -2193,7 +2611,9 @@ func TestOAuthReauthorizationRetriesConcurrentQuotaCostUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		channel, err := baseStore.CreateConfig(context.Background(), newAnthropicOAuthChannel("Anthropic same", payload))
+		cfg := newAnthropicOAuthChannel("Anthropic same", payload)
+		cfg.ModelEntries = []model.ModelEntry{{Model: "custom-model", RedirectModel: "claude-fable-5-2"}}
+		channel, err := baseStore.CreateConfig(context.Background(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2206,9 +2626,12 @@ func TestOAuthReauthorizationRetriesConcurrentQuotaCostUpdate(t *testing.T) {
 		store := &concurrentOAuthWinnerStore{Store: baseStore, authType: model.AuthTypeAnthropicOAuth, winnerJSON: winnerJSON}
 		incoming := *current
 		incoming.AccessToken, incoming.RefreshToken = "new-at", "new-rt"
-		updated, created, err := createOrUpdateAnthropicChannel(context.Background(), store, &incoming, "")
+		updated, created, err := createOrUpdateAnthropicChannel(context.Background(), store, nil, anthropicauth.DefaultUpstreamURL, &incoming, "")
 		if err != nil || created || updated.ID != channel.ID {
 			t.Fatalf("reauthorization = (%#v, %t, %v)", updated, created, err)
+		}
+		if !reflect.DeepEqual(updated.ModelEntries, cfg.ModelEntries) {
+			t.Fatalf("reauthorization replaced models: %+v", updated.ModelEntries)
 		}
 		persisted, err := anthropicauth.ParseCredential([]byte(updated.OAuthCredential))
 		if err != nil || persisted.AccessToken != "new-at" || persisted.RefreshToken != "new-rt" ||
@@ -2304,7 +2727,7 @@ func TestOAuthReauthorizationReactivatesChannel(t *testing.T) {
 		login func(context.Context, storage.Store, string) (*model.Config, error)
 	}{
 		{name: "Anthropic", login: func(ctx context.Context, store storage.Store, token string) (*model.Config, error) {
-			channel, _, err := createOrUpdateAnthropicChannel(ctx, store, &anthropicauth.Credential{
+			channel, _, err := createOrUpdateAnthropicChannel(ctx, store, anthropicCatalogTestClient(t), anthropicauth.DefaultUpstreamURL, &anthropicauth.Credential{
 				Type: anthropicauth.ChannelType, AccessToken: token, RefreshToken: "rt",
 				Expired: expired, AccountUUID: "account", EmailAddress: "same@example.com",
 			}, "")
@@ -2328,7 +2751,7 @@ func TestOAuthReauthorizationReactivatesChannel(t *testing.T) {
 		{name: "Z.ai", login: func(ctx context.Context, store storage.Store, token string) (*model.Config, error) {
 			channel, _, err := createOrUpdateZAIChannel(ctx, store, &zaiauth.Credential{
 				APIKey: token + ".secret", AccessToken: "access", Email: "same@example.com", UserID: "user",
-			}, "", nil, "")
+			}, nil, "", nil)
 			return channel, err
 		}},
 		{name: "Cursor", login: func(ctx context.Context, store storage.Store, token string) (*model.Config, error) {
@@ -2467,7 +2890,7 @@ func TestAntigravityChannelEditorExposesCredentialOnlyInEditor(t *testing.T) {
 func TestHandleImportAntigravityCredentialCreatesSkipsAndDoesNotLeakTokens(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store, antigravityService: newAntigravityPaidTierTestService(t)}
+	server := newTestServer(&Server{store: store, antigravityService: newAntigravityPaidTierTestService(t)})
 	existingCredential := &antigravityauth.Credential{
 		Type: antigravityauth.ChannelType, AccessToken: "at-existing", RefreshToken: "rt-existing",
 		Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339), Email: "duplicate@example.com", ProjectID: "project-existing",
@@ -2538,6 +2961,9 @@ func TestHandleImportAntigravityCredentialCreatesSkipsAndDoesNotLeakTokens(t *te
 		!imported.URLs[0].SupportsProtocol(util.ProtocolGemini) {
 		t.Fatalf("new Antigravity channel was not created with canonical name: %#v", channels)
 	}
+	if len(imported.ModelEntries) != 0 {
+		t.Fatalf("models after failed Antigravity discovery = %v, want none", imported.ModelEntries)
+	}
 	importedCredential, err := antigravityauth.ParseCredential([]byte(imported.OAuthCredential))
 	if err != nil || importedCredential.AccessToken != "at-refreshed-secret" || importedCredential.RefreshToken != "rt-rotated-secret" ||
 		importedCredential.PaidTier == nil || importedCredential.PaidTier.DisplayName() != "Google AI Pro" {
@@ -2555,7 +2981,7 @@ func TestHandleImportAntigravityCredentialCreatesSkipsAndDoesNotLeakTokens(t *te
 func TestHandleImportAnthropicClaudeCredentialUsesEmailIdentity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store}
+	server := newTestServer(&Server{store: store, client: anthropicCatalogTestClient(t)})
 
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -2593,6 +3019,9 @@ func TestHandleImportAnthropicClaudeCredentialUsesEmailIdentity(t *testing.T) {
 		t.Fatalf("channels = (%#v, %v)", channels, err)
 	}
 	channel := channels[0]
+	if !channel.SupportsModel("claude-fable-5-2") {
+		t.Fatal("imported channel is missing the discovered model")
+	}
 	if channel.Name != "Anthropic-user@example.com" {
 		t.Fatalf("channel name = %q", channel.Name)
 	}
@@ -2630,6 +3059,184 @@ func TestHandleImportAnthropicClaudeCredentialUsesEmailIdentity(t *testing.T) {
 	}
 	if identity.DeviceID == "" || identity.SessionID == "" || identity.AccountUUID != "" {
 		t.Fatalf("wire identity = %#v", identity)
+	}
+}
+
+/**
+ * @brief 验证新导入 Anthropic 账号的目录不可用时不保存半成品渠道。
+ * @param t 测试上下文
+ */
+func TestHandleImportAnthropicRejectsUnavailableModelCatalog(t *testing.T) {
+	for _, catalog := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "unavailable", status: http.StatusServiceUnavailable, body: `{}`},
+		{name: "empty", status: http.StatusOK, body: `{"data":[],"has_more":false}`},
+	} {
+		t.Run(catalog.name, func(t *testing.T) {
+			store := newCodexAuthTestStore(t)
+			server := newTestServer(&Server{store: store, client: &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+				return jsonResponseStatus(request, catalog.status, catalog.body)
+			})}})
+			var body bytes.Buffer
+			writer := multipart.NewWriter(&body)
+			part, err := writer.CreateFormFile("files", "claude.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = fmt.Fprintf(part, `{"type":"claude","access_token":"at-catalog-failed","refresh_token":"rt-catalog-failed","email":"catalog-failed@example.com","expired":%q}`, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodPost, "/admin/oauth/credentials/import", &body)
+			request.Header.Set("Content-Type", writer.FormDataContentType())
+			response := importOAuthCredentialsViaJob(t, server, request)
+			result := mustParseAPIResponse[oauthCredentialImportSummary](t, response.Body.Bytes())
+			if result.Data.Created != 0 || result.Data.Failed != 1 {
+				t.Fatalf("import summary = %#v", result.Data)
+			}
+			channels, err := store.ListConfigs(context.Background())
+			if err != nil || len(channels) != 0 {
+				t.Fatalf("failed import saved channels: %v, %v", channels, err)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证导入凭证刷新回执的恢复、未决提交封锁及过期回执继续轮换。
+ * @param t 测试上下文
+ */
+func TestHandleImportAnthropicRetainsRefreshedCredentialAfterCatalogFailure(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"catalog retry", "pending refresh claim", "expired refresh receipt"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := newCodexAuthTestStore(t)
+			var refreshes, modelRequests atomic.Int32
+			var modelsAvailable atomic.Bool
+			modelsAvailable.Store(scenario != "catalog retry")
+			wantRefreshToken := "rt-original-file"
+			if scenario == "expired refresh receipt" {
+				wantRefreshToken = "rt-expired-receipt"
+			}
+			client := &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+				switch request.URL.Path {
+				case "/token":
+					if refreshes.Add(1) > 1 {
+						return jsonResponseStatus(request, http.StatusBadRequest, `{"error":"invalid_grant"}`)
+					}
+					var payload map[string]string
+					if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+						t.Errorf("decode refresh request: %v", err)
+					}
+					if payload["refresh_token"] != wantRefreshToken {
+						t.Errorf("refresh token = %q, want %q", payload["refresh_token"], wantRefreshToken)
+					}
+					return jsonResponse(request, `{"access_token":"at-rotated-file","refresh_token":"rt-rotated-file","expires_in":3600,"scope":"user:inference","account":{"uuid":"catalog-retry","email_address":"catalog-retry@example.com"}}`)
+				case "/v1/models":
+					modelRequests.Add(1)
+					if request.Header.Get("Authorization") != "Bearer at-rotated-file" {
+						t.Errorf("model Authorization = %q", request.Header.Get("Authorization"))
+					}
+					if !modelsAvailable.Load() {
+						return jsonResponseStatus(request, http.StatusServiceUnavailable, `{}`)
+					}
+					return jsonResponse(request, `{"data":[{"id":"claude-fable-5-2"}],"has_more":false}`)
+				default:
+					t.Errorf("unexpected URL %s", request.URL)
+					return jsonResponseStatus(request, http.StatusNotFound, `{}`)
+				}
+			})}
+			service := anthropicauth.NewService(client)
+			service.TokenURL = "https://anthropic-refresh.test/token"
+			server := newTestServer(&Server{store: store, client: client, anthropicService: service})
+			original := &anthropicauth.Credential{
+				Type: anthropicauth.ChannelType, AccessToken: "at-original-file", RefreshToken: "rt-original-file",
+				EmailAddress: "catalog-retry@example.com", AccountUUID: "catalog-retry", Expired: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
+			}
+			if scenario != "catalog retry" {
+				key := codexauth.RefreshGrantKey(service.ClientID, original.RefreshToken)
+				claimed, err := store.RefreshClaim(context.Background(), key, "test-owner")
+				if err != nil || !claimed {
+					t.Fatalf("prepare refresh claim: %t, %v", claimed, err)
+				}
+				if scenario == "expired refresh receipt" {
+					recovered := *original
+					recovered.AccessToken, recovered.RefreshToken = "at-expired-receipt", "rt-expired-receipt"
+					raw, err := recovered.JSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := store.RefreshComplete(context.Background(), key, []byte(raw)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			originalFile, err := original.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			importFile := func() oauthCredentialImportSummary {
+				t.Helper()
+				var body bytes.Buffer
+				writer := multipart.NewWriter(&body)
+				part, err := writer.CreateFormFile("files", "claude.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.WriteString(part, originalFile); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+				request := httptest.NewRequest(http.MethodPost, "/admin/oauth/credentials/import", &body)
+				request.Header.Set("Content-Type", writer.FormDataContentType())
+				response := importOAuthCredentialsViaJob(t, server, request)
+				if response.Code != http.StatusOK {
+					t.Fatalf("import status=%d body=%s", response.Code, response.Body.String())
+				}
+				return mustParseAPIResponse[oauthCredentialImportSummary](t, response.Body.Bytes()).Data
+			}
+			result := importFile()
+			if scenario != "expired refresh receipt" {
+				if result.Created != 0 || result.Failed != 1 {
+					t.Fatalf("first import = %+v", result)
+				}
+				channels, err := store.ListConfigs(context.Background())
+				if err != nil || len(channels) != 0 {
+					t.Fatalf("failed import created channels: %+v, %v", channels, err)
+				}
+				if scenario == "pending refresh claim" {
+					if refreshes.Load() != 0 || modelRequests.Load() != 0 {
+						t.Fatalf("pending grant replayed: refreshes=%d model requests=%d", refreshes.Load(), modelRequests.Load())
+					}
+					return
+				}
+				modelsAvailable.Store(true)
+				result = importFile()
+			}
+			wantModelRequests := int32(1)
+			if scenario == "catalog retry" {
+				wantModelRequests = 2
+			}
+			if result.Created != 1 || result.Failed != 0 || refreshes.Load() != 1 || modelRequests.Load() != wantModelRequests {
+				t.Fatalf("import = %+v refreshes=%d model requests=%d", result, refreshes.Load(), modelRequests.Load())
+			}
+			channels, err := store.ListConfigs(context.Background())
+			if err != nil || len(channels) != 1 {
+				t.Fatalf("import channels: %+v, %v", channels, err)
+			}
+			credential, err := anthropicauth.ParseCredential([]byte(channels[0].OAuthCredential))
+			if err != nil || credential.AccessToken != "at-rotated-file" || credential.RefreshToken != "rt-rotated-file" || !channels[0].SupportsModel("claude-fable-5-2") {
+				t.Fatalf("import did not persist rotated credential and discovered model: %+v, %v", credential, err)
+			}
+		})
 	}
 }
 
@@ -2680,7 +3287,7 @@ func TestHandleImportCodexCredentialUsesAcceptedAccessTokenAndFailsUnusableCrede
 			return nil, fmt.Errorf("unexpected OAuth import request: %s %s", request.Method, request.URL.Host)
 		}
 	})}
-	server := &Server{store: store, client: client}
+	server := newTestServer(&Server{store: store, client: client})
 	expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 	idToken := codexTestIDToken(t, "refreshable@example.com", "account-refreshable")
 	existingCredential := &codexauth.Credential{
@@ -2803,6 +3410,9 @@ func TestHandleImportOAuthCredentialsImportsTextAndAggregateFormats(t *testing.T
 	store := newCodexAuthTestStore(t)
 	codexClient := newAcceptedCodexImportClient()
 	client := &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == "api.anthropic.com" && request.URL.Path == "/v1/models" {
+			return jsonResponse(request, `{"data":[{"id":"claude-fable-5-2"}],"has_more":false}`)
+		}
 		if request.Method == http.MethodGet && request.URL.String() == xaiauth.CLIBaseURL+"/billing" {
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -2813,7 +3423,7 @@ func TestHandleImportOAuthCredentialsImportsTextAndAggregateFormats(t *testing.T
 		}
 		return codexClient.Transport.RoundTrip(request)
 	})}
-	server := &Server{store: store, client: client}
+	server := newTestServer(&Server{store: store, client: client})
 	expiresAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	expiresMillis := expiresAt.UnixMilli()
 
@@ -2965,9 +3575,10 @@ func TestHandleImportOAuthCredentialsImportsTextAndAggregateFormats(t *testing.T
 }
 
 func TestHandleImportOAuthCredentialsRejectsAggregateExpansionOverEntryLimit(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store, client: newAcceptedCodexImportClient()}
+	server := newTestServer(&Server{store: store, client: newAcceptedCodexImportClient()})
 	accounts := make([]map[string]any, maxOAuthCredentialImportEntries+1)
 	for index := range accounts {
 		accounts[index] = map[string]any{
@@ -3027,10 +3638,10 @@ func TestHandleImportOAuthCredentialsRejectsAggregateExpansionOverEntryLimit(t *
 func TestHandleImportOAuthCredentialsSortsPriorityByCredentialFileName(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{
+	server := newTestServer(&Server{
 		store: store, client: newAcceptedCodexImportClient(),
 		antigravityService: newAntigravityPaidTierTestService(t),
-	}
+	})
 	existingAntigravity := newAntigravityOAuthChannel("Antigravity-existing", `{}`, antigravityCatalogModels())
 	existingAntigravity.Priority = 40
 	existingCodex := newCodexOAuthChannel("Codex-existing", `{}`, "plus")
@@ -3199,7 +3810,7 @@ func TestHandleImportOAuthCredentialsValidatesConcurrentlyAndContinuesAfterNetwo
 			Request:    request,
 		}, nil
 	})}
-	server := &Server{store: store, client: client}
+	server := newTestServer(&Server{store: store, client: client})
 	expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 
 	var body bytes.Buffer
@@ -3276,7 +3887,7 @@ func TestHandleImportOAuthCredentialsValidatesConcurrentlyAndContinuesAfterNetwo
 func TestHandleImportOAuthCredentialsImportsArchivesByCredentialPriorityThenFileName(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store, client: newAcceptedCodexImportClient()}
+	server := newTestServer(&Server{store: store, client: newAcceptedCodexImportClient()})
 	expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 	credential := func(account, fileName string, priority any) archiveCredentialTestEntry {
 		priorityJSON, err := json.Marshal(priority)
@@ -3398,7 +4009,7 @@ func TestOAuthCredentialImportJobSurvivesUploadRequestCancellation(t *testing.T)
 		}
 	})}
 	manager := newOAuthCredentialImportJobManager(context.Background(), 2)
-	server := &Server{store: store, client: client, oauthCredentialImportJobs: manager}
+	server := newTestServer(&Server{store: store, client: client, oauthCredentialImportJobs: manager})
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -3478,7 +4089,7 @@ func TestOAuthCredentialImportJobSurvivesUploadRequestCancellation(t *testing.T)
 func TestHandleImportOAuthCredentialsAcceptsMoreThanDefaultMultipartLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store, client: newAcceptedCodexImportClient()}
+	server := newTestServer(&Server{store: store, client: newAcceptedCodexImportClient()})
 
 	const fileCount = 1506
 	var body bytes.Buffer
@@ -3509,6 +4120,7 @@ func TestHandleImportOAuthCredentialsAcceptsMoreThanDefaultMultipartLimit(t *tes
 }
 
 func TestHandleImportOAuthCredentialsRejectsUnsafeOrOversizedArchives(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
 		name      string
@@ -3541,8 +4153,9 @@ func TestHandleImportOAuthCredentialsRejectsUnsafeOrOversizedArchives(t *testing
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			store := newCodexAuthTestStore(t)
-			server := &Server{store: store, client: newAcceptedCodexImportClient()}
+			server := newTestServer(&Server{store: store, client: newAcceptedCodexImportClient()})
 			archive := tt.archive(t)
 			var body bytes.Buffer
 			writer := multipart.NewWriter(&body)
@@ -3631,7 +4244,7 @@ func makeCredentialTarGz(t *testing.T, entries []archiveCredentialTestEntry) byt
 func TestHandleImportOAuthCredentialsRejectsInvalidOptions(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store}
+	server := newTestServer(&Server{store: store})
 	expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 	tests := []struct {
 		name              string
@@ -3712,7 +4325,7 @@ func TestCodexOAuthManualCallbackCreatesDatabaseChannel(t *testing.T) {
 		t.Fatalf("parse auth URL: %v", err)
 	}
 	redirectURI := parsed.Query().Get("redirect_uri")
-	server := &Server{codexOAuth: manager}
+	server := newTestServer(&Server{codexOAuth: manager})
 
 	invalidRequest := newJSONRequest(t, http.MethodPost, "/admin/codex/oauth/callback", map[string]any{
 		"callback_url": "https://attacker.example/auth/callback?code=stolen&state=" + url.QueryEscape(state),
@@ -3785,7 +4398,7 @@ func TestCodexOAuthCancelStopsPendingSessionAndAllowsRestart(t *testing.T) {
 		t.Fatalf("parse auth URL: %v", err)
 	}
 	callbackURL := parsed.Query().Get("redirect_uri") + "?code=cancelled-code&state=" + url.QueryEscape(state)
-	server := &Server{codexOAuth: manager}
+	server := newTestServer(&Server{codexOAuth: manager})
 
 	request := newJSONRequest(t, http.MethodPost, "/admin/codex/oauth/cancel", map[string]any{"state": state})
 	cancelContext, response := newTestContext(t, request)
@@ -4361,6 +4974,10 @@ func TestReauthorizationStartsQuotaEpochOnIdentityChange(t *testing.T) {
 	assertNewEpoch(got, "account-plan-change-2|business", before, after)
 }
 
+/**
+ * @brief 验证 Codex 凭证导入按订阅计划暴露可用模型
+ * @param t 测试上下文
+ */
 func TestImportedOAuthCredentialModelsFollowPlanType(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -4390,7 +5007,7 @@ func TestImportedOAuthCredentialModelsFollowPlanType(t *testing.T) {
 			if channel.SupportsModel("gpt-5.5") {
 				t.Fatalf("plan %q includes retired model gpt-5.5", tt.plan)
 			}
-			for _, name := range []string{"gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-image-2", "gpt-image-2.5"} {
+			for _, name := range []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-image-2", "gpt-image-2.5", "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
 				if channel.SupportsModel(name) != tt.paidModelsAllowed {
 					t.Fatalf("plan %q allows %q = %v, want %v", tt.plan, name, channel.SupportsModel(name), tt.paidModelsAllowed)
 				}
@@ -4405,7 +5022,7 @@ func TestImportedOAuthCredentialModelsFollowPlanType(t *testing.T) {
 func TestHandleImportCodexCredentialCreatesSkipsAndReportsFilesWithoutLeakingTokens(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := newCodexAuthTestStore(t)
-	server := &Server{store: store, client: newAcceptedCodexImportClient()}
+	server := newTestServer(&Server{store: store, client: newAcceptedCodexImportClient()})
 	expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 	existing, _, err := createOrUpdateCodexChannel(context.Background(), store, &codexauth.Credential{
 		Type: "codex", AccessToken: "at-existing", RefreshToken: "rt-existing", Expired: expiresAt,
@@ -4602,7 +5219,7 @@ func TestCodexChannelKeyMutationEndpointsAreReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("createOrUpdateCodexChannel() error = %v", err)
 	}
-	server := &Server{store: store}
+	server := newTestServer(&Server{store: store})
 	engine := gin.New()
 	engine.PUT("/channels/:id", server.HandleChannelByID)
 	engine.DELETE("/channels/:id/keys/:keyIndex", server.HandleDeleteAPIKey)
@@ -4695,14 +5312,12 @@ func TestOAuthCredentialRefreshIsSingleflightAndPersistsToDatabase(t *testing.T)
 	results := make(chan *codexauth.Credential, 16)
 	errs := make(chan error, 16)
 	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			got, getErr := manager.credential(context.Background(), channel, false)
 			results <- got
 			errs <- getErr
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -4738,7 +5353,11 @@ func TestOAuthCredentialRefreshIsSingleflightAndPersistsToDatabase(t *testing.T)
 	}
 }
 
-func TestCodexEarlyRefreshFailureBacksOffWhileTokenIsValid(t *testing.T) {
+/**
+ * @brief 验证不确定刷新保留 access token 供实际验证，不会在 401 或到期后重放 grant
+ * @param t 测试上下文
+ */
+func TestCodexUnknownRefreshRetainsAccessWithoutReplayingGrant(t *testing.T) {
 	t.Parallel()
 	start := time.Now().UTC()
 	store := newCodexAuthTestStore(t)
@@ -4763,20 +5382,93 @@ func TestCodexEarlyRefreshFailureBacksOffWhileTokenIsValid(t *testing.T) {
 	manager.now = func() time.Time { return now }
 
 	got, err := manager.credential(context.Background(), channel, false)
-	if err == nil || got == nil || got.AccessToken != "at-old" || refreshCount.Load() != 1 {
+	if !codexauth.IsRefreshOutcomeUnknown(err) || got == nil || got.AccessToken != "at-old" || refreshCount.Load() != 1 {
 		t.Fatalf("first early refresh: credential=%#v err=%v refreshes=%d", got, err, refreshCount.Load())
 	}
 	now = start.Add(time.Minute)
 	got, err = manager.credential(context.Background(), channel, false)
-	if err != nil || got == nil || got.AccessToken != "at-old" || refreshCount.Load() != 1 {
+	if !codexauth.IsRefreshOutcomeUnknown(err) || got == nil || got.AccessToken != "at-old" || refreshCount.Load() != 1 {
 		t.Fatalf("backing off: credential=%#v err=%v refreshes=%d, want old token without refresh", got, err, refreshCount.Load())
 	}
-	if _, err = manager.credentialAfterUnauthorized(context.Background(), channel, "at-old"); err == nil || refreshCount.Load() != 2 {
-		t.Fatalf("401 refresh: err=%v refreshes=%d, want forced refresh despite backoff", err, refreshCount.Load())
+	if _, err = manager.credentialAfterUnauthorized(context.Background(), channel, "at-old"); !codexauth.IsRefreshOutcomeUnknown(err) || refreshCount.Load() != 1 {
+		t.Fatalf("401 refresh replayed unknown grant: err=%v refreshes=%d", err, refreshCount.Load())
 	}
 	now = start.Add(3 * time.Minute)
-	if _, err = manager.credential(context.Background(), channel, false); err == nil || refreshCount.Load() != 3 {
-		t.Fatalf("expired token: err=%v refreshes=%d, want refresh despite backoff", err, refreshCount.Load())
+	got, err = manager.credential(context.Background(), channel, false)
+	if !codexauth.IsRefreshOutcomeUnknown(err) || got == nil || got.AccessToken != "at-old" || refreshCount.Load() != 1 {
+		t.Fatalf("expired access replayed unknown grant: credential=%v err=%v refreshes=%d", got, err, refreshCount.Load())
+	}
+}
+
+/**
+ * @brief 验证发送前故障保留可用凭据、按现有退避重试且不在管理列表提示重新授权
+ * @param t 测试上下文
+ */
+func TestCodexPreSendRefreshRetriesWithoutReauthorization(t *testing.T) {
+	t.Parallel()
+	for _, forced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("forced=%v", forced), func(t *testing.T) {
+			ctx := context.Background()
+			start := time.Now().UTC()
+			store := newCodexAuthTestStore(t)
+			credential := &codexauth.Credential{
+				Type: codexauth.ChannelType, AccessToken: "old-access", RefreshToken: "retry-grant",
+				Expired: start.Add(time.Hour).Format(time.RFC3339), AccountID: "presend-account",
+			}
+			channel, _, err := createOrUpdateCodexChannel(ctx, store, credential, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			var unavailable atomic.Bool
+			unavailable.Store(true)
+			client := &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				if unavailable.Load() {
+					return nil, &net.DNSError{Err: "no such host", Name: "private-host", IsNotFound: true}
+				}
+				return jsonResponse(request, `{"access_token":"new-access","refresh_token":"rotated-grant","expires_in":604800}`)
+			})}
+			service := codexauth.NewService(client)
+			manager := newCodexCredentialManager(service, store, nil, nil)
+			now := start
+			manager.now = func() time.Time { return now }
+			got, err := manager.credential(ctx, channel, false)
+			if !codexauth.IsRefreshPreSendError(err) || codexauth.IsTerminalRefreshError(err) || got == nil || got.AccessToken != "old-access" || calls.Load() != 1 {
+				t.Fatalf("pre-send refresh credential=%v err=%v calls=%d", got, err, calls.Load())
+			}
+			got, err = manager.credential(ctx, channel, false)
+			if err != nil || got == nil || got.AccessToken != "old-access" || calls.Load() != 1 {
+				t.Fatalf("backoff credential=%v err=%v calls=%d", got, err, calls.Load())
+			}
+			server, _, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			server.store = store
+			server.codexCredentials = manager
+			c, response := newTestContext(t, newRequest(http.MethodGet, "/admin/channels", nil))
+			server.HandleChannels(c)
+			if response.Code != http.StatusOK {
+				t.Fatalf("list status=%d body=%s", response.Code, response.Body.String())
+			}
+			listed := mustParseAPIResponse[[]ChannelWithCooldown](t, response.Body.Bytes())
+			if len(listed.Data) != 1 || listed.Data[0].CodexRequiresReauthorization {
+				t.Fatalf("pre-send recovery projection=%+v", listed.Data)
+			}
+			unavailable.Store(false)
+			if forced {
+				got, err = manager.credentialAfterUnauthorized(ctx, channel, "old-access")
+			} else {
+				now = start.Add(codexCredentialRefreshRetryBackoff)
+				got, err = manager.credential(ctx, channel, false)
+			}
+			if err != nil || got == nil || got.AccessToken != "new-access" || got.RefreshToken != "rotated-grant" || calls.Load() != 2 {
+				t.Fatalf("recovered refresh credential=%v err=%v calls=%d", got, err, calls.Load())
+			}
+			persisted, err := store.GetConfig(ctx, channel.ID)
+			if err != nil || !persisted.Enabled {
+				t.Fatalf("pre-send failure disabled channel: channel=%v err=%v", persisted, err)
+			}
+		})
 	}
 }
 
@@ -4934,7 +5626,7 @@ func TestCodexPassiveUsageKeepsLatestResultPerQuotaGroup(t *testing.T) {
 		SampledAt: olderTime.Format(time.RFC3339Nano),
 		Windows: []codexauth.PassiveUsageWindow{
 			window("codex", "codex", 10, olderTime),
-			window("bengalfox", "GPT-5.3-Codex-Spark", 25, olderTime),
+			window("base-model-inference", "gpt-reserve", 25, olderTime),
 		},
 	}); err != nil || !updated {
 		t.Fatalf("merge older independent quota group = (%v, %v)", updated, err)
@@ -4957,7 +5649,7 @@ func TestCodexPassiveUsageKeepsLatestResultPerQuotaGroup(t *testing.T) {
 	if updated, err := manager.updatePassiveUsage(context.Background(), channel, codexPassiveUsageUpdate{
 		SampledAt: sseTime.Format(time.RFC3339Nano),
 		Windows: []codexauth.PassiveUsageWindow{
-			window("gpt-5.3-codex-spark", "GPT-5.3-Codex-Spark", 30, sseTime),
+			window("gpt-reserve", "gpt-reserve", 30, sseTime),
 		},
 	}); err != nil || !updated {
 		t.Fatalf("merge SSE quota with header quota = (%v, %v)", updated, err)
@@ -4968,7 +5660,7 @@ func TestCodexPassiveUsageKeepsLatestResultPerQuotaGroup(t *testing.T) {
 	}
 	persistedCredential, err = codexauth.ParseCredential([]byte(persisted.OAuthCredential))
 	if err != nil || persistedCredential.PassiveUsage == nil || len(persistedCredential.PassiveUsage.Windows) != 2 ||
-		persistedCredential.PassiveUsage.Windows[1].Scope != "gpt-5.3-codex-spark" ||
+		persistedCredential.PassiveUsage.Windows[1].Scope != "gpt-reserve" ||
 		persistedCredential.PassiveUsage.Windows[1].UsedPercent != 30 {
 		t.Fatalf("header and SSE quota were not merged by limit name: (%#v, %v)", persistedCredential, err)
 	}
@@ -4977,7 +5669,7 @@ func TestCodexPassiveUsageKeepsLatestResultPerQuotaGroup(t *testing.T) {
 	coldManager := newCodexCredentialManager(nil, countingStore, nil, nil)
 	duplicate := codexPassiveUsageUpdate{
 		SampledAt: sseTime.Format(time.RFC3339Nano),
-		Windows:   []codexauth.PassiveUsageWindow{window("gpt-5.3-codex-spark", "GPT-5.3-Codex-Spark", 30, sseTime)},
+		Windows:   []codexauth.PassiveUsageWindow{window("gpt-reserve", "gpt-reserve", 30, sseTime)},
 	}
 	for range 2 {
 		if updated, err := coldManager.updatePassiveUsage(context.Background(), channel, duplicate); err != nil || updated {
@@ -4988,7 +5680,7 @@ func TestCodexPassiveUsageKeepsLatestResultPerQuotaGroup(t *testing.T) {
 		t.Fatalf("duplicate sample caused %d reads, want 1", reads)
 	}
 	// 完整作用域重复携带同一窗口时，去重不能把该窗口当成缺失。
-	duplicate.ReplaceScopes = []string{"gpt-5.3-codex-spark"}
+	duplicate.ReplaceScopes = []string{"gpt-reserve"}
 	duplicate.SampledAt = sseTime.Add(time.Second).Format(time.RFC3339Nano)
 	if _, err := coldManager.updatePassiveUsage(context.Background(), channel, duplicate); err != nil {
 		t.Fatal(err)
@@ -5001,7 +5693,7 @@ func TestCodexPassiveUsageKeepsLatestResultPerQuotaGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(persistedCredential.PassiveUsage.Windows) != 2 || oauthcost.Find(persistedCredential.QuotaCostUsage, oauthcost.Key("GPT-5.3-Codex-Spark", "primary")) == nil {
+	if len(persistedCredential.PassiveUsage.Windows) != 2 || oauthcost.Find(persistedCredential.QuotaCostUsage, oauthcost.Key("gpt-reserve", "primary")) == nil {
 		t.Fatal("deduplication removed a window present in the complete scope")
 	}
 }
@@ -5043,7 +5735,7 @@ func TestCodexPassiveUsageDoesNotResetCostFromStaleMergedWindow(t *testing.T) {
 	updated, err := manager.updatePassiveUsage(context.Background(), channel, codexPassiveUsageUpdate{
 		SampledAt: secondarySampledAt.Format(time.RFC3339Nano),
 		Windows: []codexauth.PassiveUsageWindow{{
-			Scope: "codex-spark", LimitName: "codex-spark", Kind: "primary", UsedPercent: 30,
+			Scope: "gpt-reserve", LimitName: "gpt-reserve", Kind: "primary", UsedPercent: 30,
 			LimitWindowSeconds: 7 * 24 * 60 * 60, ResetAt: resetAt,
 			SampledAt: secondarySampledAt.Format(time.RFC3339Nano),
 		}},
@@ -5066,33 +5758,37 @@ func TestCodexPassiveUsageDoesNotResetCostFromStaleMergedWindow(t *testing.T) {
 	}
 }
 
-func TestCodexPassiveSparkRollbackDoesNotResetCodexWeeklyCost(t *testing.T) {
+/**
+ * @brief Reserve 额度使用率回退只截断 Reserve 周期内的成本。
+ * @param t Go 测试上下文
+ */
+func TestCodexPassiveReserveRollbackDoesNotResetCodexWeeklyCost(t *testing.T) {
 	t.Parallel()
 	store := newCodexAuthTestStore(t)
 	base := time.Date(2030, time.January, 1, 12, 0, 0, 0, time.UTC)
 	mainUsed := 70.0
-	sparkUsed := 80.0
+	reserveUsed := 80.0
 	mainResetAt := base.Add(6 * 24 * time.Hour)
-	sparkResetAt := base.Add(4 * time.Hour)
+	reserveResetAt := base.Add(4 * time.Hour)
 	credential := &codexauth.Credential{
-		Type: "codex", AccessToken: "at-spark-reset", RefreshToken: "rt-spark-reset",
-		Expired: base.Add(time.Hour).Format(time.RFC3339), AccountID: "account-spark-reset", PlanType: "pro",
+		Type: "codex", AccessToken: "at-reserve-reset", RefreshToken: "rt-reserve-reset",
+		Expired: base.Add(time.Hour).Format(time.RFC3339), AccountID: "account-reserve-reset", PlanType: "pro",
 		PassiveUsage: &codexauth.PassiveUsage{
 			SampledAt: base.Format(time.RFC3339Nano),
 			Windows: []codexauth.PassiveUsageWindow{
 				{Scope: "codex", LimitName: "codex", Kind: "secondary", UsedPercent: mainUsed,
 					LimitWindowSeconds: 7 * 24 * 60 * 60, ResetAt: mainResetAt.Unix(), SampledAt: base.Format(time.RFC3339Nano)},
-				{Scope: "bengalfox", LimitName: "GPT-5.3-Codex-Spark", Kind: "primary", UsedPercent: sparkUsed,
-					LimitWindowSeconds: 5 * 60 * 60, ResetAt: sparkResetAt.Unix(), SampledAt: base.Format(time.RFC3339Nano)},
+				{Scope: "base-model-inference", LimitName: "gpt-reserve", Kind: "primary", UsedPercent: reserveUsed,
+					LimitWindowSeconds: 5 * 60 * 60, ResetAt: reserveResetAt.Unix(), SampledAt: base.Format(time.RFC3339Nano)},
 			},
 		},
 		QuotaCostUsage: &oauthcost.Usage{Windows: []*oauthcost.Window{
 			{Key: "codex|secondary", Family: oauthcost.FamilyCodex, WindowSeconds: 7 * 24 * 60 * 60,
 				StartedAt: base.Add(-time.Hour).Unix(), ResetAt: mainResetAt.Unix(),
 				SampledUpstreamUsedPercent: &mainUsed, SampledUpstreamAtUnixNano: base.UnixNano()},
-			{Key: "gpt-5.3-codex-spark|primary", Family: oauthcost.FamilySpark, WindowSeconds: 5 * 60 * 60,
-				StartedAt: base.Add(-time.Hour).Unix(), ResetAt: sparkResetAt.Unix(),
-				SampledUpstreamUsedPercent: &sparkUsed, SampledUpstreamAtUnixNano: base.UnixNano()},
+			{Key: "gpt-reserve|primary", Family: oauthcost.FamilyCodexReserve, WindowSeconds: 5 * 60 * 60,
+				StartedAt: base.Add(-time.Hour).Unix(), ResetAt: reserveResetAt.Unix(),
+				SampledUpstreamUsedPercent: &reserveUsed, SampledUpstreamAtUnixNano: base.UnixNano()},
 		}},
 	}
 	channel, _, err := createOrUpdateCodexChannel(context.Background(), store, credential, "")
@@ -5100,18 +5796,18 @@ func TestCodexPassiveSparkRollbackDoesNotResetCodexWeeklyCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedQuotaLedger(t, store, channel.ID, base.Add(-30*time.Minute), "gpt-5.6-sol", 7_000_000)
-	seedQuotaLedger(t, store, channel.ID, base.Add(-30*time.Minute), "gpt-5.3-codex-spark", 900_000)
+	seedQuotaLedger(t, store, channel.ID, base.Add(-30*time.Minute), "gpt-reserve", 900_000)
 	manager := newCodexCredentialManager(codexauth.NewService(nil), store, nil, nil)
 	sampledAt := base.Add(time.Hour)
 	updated, err := manager.updatePassiveUsage(context.Background(), channel, codexPassiveUsageUpdate{
-		SampledAt: sampledAt.Format(time.RFC3339Nano), ReplaceScopes: []string{"bengalfox"},
+		SampledAt: sampledAt.Format(time.RFC3339Nano), ReplaceScopes: []string{"base-model-inference"},
 		Windows: []codexauth.PassiveUsageWindow{{
-			Scope: "bengalfox", LimitName: "GPT-5.3-Codex-Spark", Kind: "primary", UsedPercent: 5,
+			Scope: "base-model-inference", LimitName: "gpt-reserve", Kind: "primary", UsedPercent: 5,
 			LimitWindowSeconds: 5 * 60 * 60, ResetAt: sampledAt.Add(3 * time.Hour).Unix(), SampledAt: sampledAt.Format(time.RFC3339Nano),
 		}},
 	})
 	if err != nil || !updated {
-		t.Fatalf("persist Spark rollback = (%t, %v)", updated, err)
+		t.Fatalf("persist Reserve rollback = (%t, %v)", updated, err)
 	}
 	persisted, err := store.GetConfig(context.Background(), channel.ID)
 	if err != nil {
@@ -5119,16 +5815,16 @@ func TestCodexPassiveSparkRollbackDoesNotResetCodexWeeklyCost(t *testing.T) {
 	}
 	persistedCredential, err := codexauth.ParseCredential([]byte(persisted.OAuthCredential))
 	main := oauthcost.Find(persistedCredential.QuotaCostUsage, "codex|secondary")
-	spark := oauthcost.Find(persistedCredential.QuotaCostUsage, "gpt-5.3-codex-spark|primary")
+	reserve := oauthcost.Find(persistedCredential.QuotaCostUsage, "gpt-reserve|primary")
 	view := quotaCostViewAt(t, store, channel.ID, sampledAt.Add(time.Second))
-	mainCost, sparkCost := view.FindWindow("codex|secondary"), view.FindWindow("gpt-5.3-codex-spark|primary")
+	mainCost, reserveCost := view.FindWindow("codex|secondary"), view.FindWindow("gpt-reserve|primary")
 	if err != nil || main == nil || mainCost == nil || mainCost.StandardCostMicroUSD != 7_000_000 ||
 		main.SampledUpstreamUsedPercent == nil || *main.SampledUpstreamUsedPercent != mainUsed {
-		t.Fatalf("Spark rollback reset Codex weekly cost: main=%#v err=%v", main, err)
+		t.Fatalf("Reserve rollback reset Codex weekly cost: main=%#v err=%v", main, err)
 	}
-	if spark == nil || sparkCost == nil || sparkCost.StandardCostMicroUSD != 0 || spark.CountFromAt != sampledAt.Unix() ||
-		spark.SampledUpstreamUsedPercent == nil || *spark.SampledUpstreamUsedPercent != 5 {
-		t.Fatalf("Spark quota did not reset independently: %#v", spark)
+	if reserve == nil || reserveCost == nil || reserveCost.StandardCostMicroUSD != 0 || reserve.CountFromAt != sampledAt.Unix() ||
+		reserve.SampledUpstreamUsedPercent == nil || *reserve.SampledUpstreamUsedPercent != 5 {
+		t.Fatalf("Reserve quota did not reset independently: %#v", reserve)
 	}
 }
 
@@ -5153,14 +5849,14 @@ func TestCodexReserveResponsePreservesMainQuotaCost(t *testing.T) {
 				QuotaCostUsage: &oauthcost.Usage{Windows: []*oauthcost.Window{
 					{Key: "codex|primary", Family: oauthcost.FamilyCodex, WindowSeconds: 18000,
 						StartedAt: now.Add(-time.Hour).Unix(), ResetAt: now.Add(4 * time.Hour).Unix(),
-						SampledUpstreamUsedPercent: float64Pointer(99), SampledUpstreamAtUnixNano: base.UnixNano()},
+						SampledUpstreamUsedPercent: new(99.0), SampledUpstreamAtUnixNano: base.UnixNano()},
 					{Key: "codex|secondary", Family: oauthcost.FamilyCodex, WindowSeconds: 604800,
 						StartedAt: now.Add(-24 * time.Hour).Unix(), ResetAt: now.Add(6 * 24 * time.Hour).Unix(),
-						SampledUpstreamUsedPercent: float64Pointer(31), SampledUpstreamAtUnixNano: base.UnixNano()},
+						SampledUpstreamUsedPercent: new(31.0), SampledUpstreamAtUnixNano: base.UnixNano()},
 					// Legacy credentials may still label the reserve window as codex.
 					{Key: "gpt-reserve|primary", Family: oauthcost.FamilyCodex, WindowSeconds: 604800,
 						StartedAt: now.Add(-time.Hour).Unix(), ResetAt: now.Add(167 * time.Hour).Unix(),
-						SampledUpstreamUsedPercent: float64Pointer(0), SampledUpstreamAtUnixNano: base.UnixNano()},
+						SampledUpstreamUsedPercent: new(0.0), SampledUpstreamAtUnixNano: base.UnixNano()},
 				}},
 			}
 			channel, _, err := createOrUpdateCodexChannel(ctx, store, credential, "")
@@ -5169,7 +5865,7 @@ func TestCodexReserveResponsePreservesMainQuotaCost(t *testing.T) {
 			}
 			seedQuotaLedger(t, store, channel.ID, now.Add(-30*time.Minute), "gpt-5.6-sol", 15_000_000)
 			seedQuotaLedger(t, store, channel.ID, now.Add(-2*time.Hour), "gpt-5.6-sol", 16_000_000)
-			s := &Server{store: store, codexCredentials: newCodexCredentialManager(nil, store, nil, nil)}
+			s := newTestServer(&Server{store: store, codexCredentials: newCodexCredentialManager(nil, store, nil, nil)})
 			headers := http.Header{}
 			headers.Set("X-Codex-Active-Limit", test.headerIdentity)
 			headers.Set("X-Codex-Primary-Used-Percent", "2")
@@ -5265,13 +5961,13 @@ func TestCodexWeeklyRoleChangePersistsCost(t *testing.T) {
 				QuotaCostUsage: &oauthcost.Usage{Windows: []*oauthcost.Window{
 					{Key: "codex|primary", Family: oauthcost.FamilyCodex, WindowSeconds: 18000,
 						StartedAt: base.Add(-time.Hour).Unix(), ResetAt: base.Add(4 * time.Hour).Unix(),
-						SampledUpstreamUsedPercent: float64Pointer(80), SampledUpstreamAtUnixNano: latest.UnixNano()},
+						SampledUpstreamUsedPercent: new(80.0), SampledUpstreamAtUnixNano: latest.UnixNano()},
 					{Key: "codex|secondary", Family: oauthcost.FamilyCodex, WindowSeconds: 604800,
 						StartedAt: base.Add(-24 * time.Hour).Unix(), ResetAt: weeklyResetAt, CountFromAt: base.Unix(),
-						SampledUpstreamUsedPercent: float64Pointer(5), SampledUpstreamAtUnixNano: base.UnixNano()},
-					{Key: "codex-spark|secondary", Family: oauthcost.FamilySpark, WindowSeconds: 604800,
+						SampledUpstreamUsedPercent: new(5.0), SampledUpstreamAtUnixNano: base.UnixNano()},
+					{Key: "gpt-reserve|primary", Family: oauthcost.FamilyCodexReserve, WindowSeconds: 604800,
 						StartedAt: base.Add(-24 * time.Hour).Unix(), ResetAt: weeklyResetAt,
-						SampledUpstreamUsedPercent: float64Pointer(30), SampledUpstreamAtUnixNano: base.UnixNano()},
+						SampledUpstreamUsedPercent: new(30.0), SampledUpstreamAtUnixNano: base.UnixNano()},
 				}},
 			}
 			channel, _, err := createOrUpdateCodexChannel(ctx, store, credential, "")
@@ -5280,9 +5976,9 @@ func TestCodexWeeklyRoleChangePersistsCost(t *testing.T) {
 			}
 			seedQuotaLedger(t, store, channel.ID, base.Add(-30*time.Minute), "gpt-5.6-sol", 100_000)
 			seedQuotaLedger(t, store, channel.ID, base.Add(30*time.Second), "gpt-5.6-sol", 900_000)
-			seedQuotaLedger(t, store, channel.ID, base.Add(-2*time.Hour), "gpt-5.3-codex-spark", 700_000)
+			seedQuotaLedger(t, store, channel.ID, base.Add(-2*time.Hour), "gpt-reserve", 700_000)
 			manager := newCodexCredentialManager(nil, store, nil, nil)
-			server := &Server{store: store, codexCredentials: manager}
+			server := newTestServer(&Server{store: store, codexCredentials: manager})
 			sampledAt := base.Add(3 * time.Minute)
 			if test.stale {
 				sampledAt = base.Add(time.Minute)
@@ -5300,7 +5996,7 @@ func TestCodexWeeklyRoleChangePersistsCost(t *testing.T) {
 				_, err := server.persistOAuthUsage(ctx, channel, &oauthUsageSummary{
 					Provider: codexauth.ChannelType, Windows: []oauthUsageWindow{
 						{LimitName: "codex", Kind: "primary", UsedPercent: 5, LimitWindowSeconds: 604800, ResetAt: weeklyResetAt, SampledAt: sampledAt},
-						{LimitName: "codex-spark", Kind: "secondary", UsedPercent: 40, LimitWindowSeconds: 604800, ResetAt: weeklyResetAt, SampledAt: sampledAt},
+						{LimitName: "gpt-reserve", Kind: "primary", UsedPercent: 40, LimitWindowSeconds: 604800, ResetAt: weeklyResetAt, SampledAt: sampledAt},
 					},
 				}, sampledAt, sampledAt)
 				if err != nil {
@@ -5326,20 +6022,20 @@ func TestCodexWeeklyRoleChangePersistsCost(t *testing.T) {
 				weeklyKey, wantWindows = "codex|secondary", 3
 			}
 			weekly := oauthcost.Find(actual.QuotaCostUsage, weeklyKey)
-			spark := oauthcost.Find(actual.QuotaCostUsage, "codex-spark|secondary")
+			reserve := oauthcost.Find(actual.QuotaCostUsage, "gpt-reserve|primary")
 			view := quotaCostViewAt(t, store, channel.ID, latest.Add(2*time.Minute))
-			weeklyCost, sparkCost := view.FindWindow(weeklyKey), view.FindWindow("codex-spark|secondary")
+			weeklyCost, reserveCost := view.FindWindow(weeklyKey), view.FindWindow("gpt-reserve|primary")
 			if len(actual.QuotaCostUsage.Windows) != wantWindows || weekly == nil ||
 				weeklyCost == nil || weeklyCost.StandardCostMicroUSD != 1_400_000 || weekly.CountFromAt != base.Unix() ||
-				spark == nil || sparkCost == nil || sparkCost.StandardCostMicroUSD != 700_000 {
+				reserve == nil || reserveCost == nil || reserveCost.StandardCostMicroUSD != 700_000 {
 				t.Fatalf("persisted quota cost after role change = %#v view = %#v", actual.QuotaCostUsage, view)
 			}
-			wantSparkUsed := 40.0
+			wantReserveUsed := 40.0
 			if test.passive {
-				wantSparkUsed = 30
+				wantReserveUsed = 30
 			}
-			if spark.SampledUpstreamUsedPercent == nil || *spark.SampledUpstreamUsedPercent != wantSparkUsed {
-				t.Fatalf("Codex layout change interfered with independent Spark sample: %#v", spark)
+			if reserve.SampledUpstreamUsedPercent == nil || *reserve.SampledUpstreamUsedPercent != wantReserveUsed {
+				t.Fatalf("Codex layout change interfered with independent Reserve sample: %#v", reserve)
 			}
 		})
 	}
@@ -5871,7 +6567,7 @@ func TestHandleCreateCodexPersonalAccessTokenPersistsStaticCredential(t *testing
 
 	server, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
-	server.cooldownManager = cooldown.NewManager(store, server)
+	server.cooldownManager = cooldown.NewManager(store)
 	service := codexauth.NewService(whoami.Client())
 	service.WhoAmIURL = whoami.URL
 	server.codexService = service
@@ -5967,11 +6663,11 @@ func TestHandleOAuthUsageReconcilesCostsAfterWindowChange(t *testing.T) {
 			seconds := int64(duration / time.Second)
 			key := "codex|primary"
 			sample := oauthcost.Sample{Key: key, Family: oauthcost.FamilyCodex, WindowSeconds: seconds,
-				ResetAt: resetAt, UsedPercent: float64Pointer(8.89), SampledAt: now}
+				ResetAt: resetAt, UsedPercent: new(8.89), SampledAt: now}
 			start := time.Unix(oauthcost.Find(oauthcost.Reconcile(nil, []oauthcost.Sample{sample}, now), key).StartedAt, 0)
 			oldSample := sample
 			oldSample.ResetAt = resetAt.Add(-duration * 3 / 5)
-			oldSample.UsedPercent = float64Pointer(5)
+			oldSample.UsedPercent = new(5.0)
 			oldSample.SampledAt = start.Add(-time.Minute)
 			credential := &codexauth.Credential{
 				Type: "codex", AccessToken: "quota-window", RefreshToken: "quota-window-refresh",
@@ -5982,14 +6678,14 @@ func TestHandleOAuthUsageReconcilesCostsAfterWindowChange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Include the exact start, exclude the previous period and Spark, and
+			// Include the exact start, exclude the previous period and Reserve, and
 			// round every log before summing, just as the incremental writer does.
 			for _, entry := range []*model.LogEntry{
 				{Time: model.JSONTime{Time: start.Add(-time.Millisecond)}, Model: "gpt-5.6-sol", Cost: 2},
 				{Time: model.JSONTime{Time: start}, Model: "alias", ActualModel: "gpt-5.6-sol", Cost: 1.574479},
 				{Time: model.JSONTime{Time: now.Add(-time.Minute)}, Model: "gpt-5.6-sol", Cost: 0.0000006},
 				{Time: model.JSONTime{Time: now.Add(-time.Minute)}, Model: "gpt-5.6-sol", Cost: 0.0000006},
-				{Time: model.JSONTime{Time: now.Add(-time.Minute)}, Model: "gpt-5.6-sol", ActualModel: "gpt-5.3-codex-spark", Cost: 3},
+				{Time: model.JSONTime{Time: now.Add(-time.Minute)}, Model: "gpt-5.6-sol", ActualModel: "gpt-reserve", Cost: 3},
 			} {
 				entry.ChannelID, entry.StatusCode, entry.CostMultiplier = channel.ID, http.StatusOK, 9
 				if err := store.AddLog(ctx, entry); err != nil {
@@ -6038,6 +6734,10 @@ func TestHandleOAuthUsageReconcilesCostsAfterWindowChange(t *testing.T) {
 	}
 }
 
+/**
+ * @brief Codex 额度与旧格式重置券可查询且不暴露凭证
+ * @param t 测试上下文
+ */
 func TestHandleOAuthUsageReturnsCodexQuotaWithoutLeakingCredential(t *testing.T) {
 	t.Parallel()
 	server, store, cleanup := setupAdminTestServer(t)
@@ -6099,7 +6799,7 @@ func TestHandleOAuthUsageReturnsCodexQuotaWithoutLeakingCredential(t *testing.T)
 			"rate_limit_reset_credits":{"available_count":3},
 			"rate_limit":{"primary_window":{"used_percent":29,"limit_window_seconds":604800,"reset_at":1786163635}},
 			"additional_rate_limits":[{
-				"limit_name":"codex-spark",
+				"limit_name":"gpt-reserve",
 				"rate_limit":{
 					"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":1786000000},
 					"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":1786500000}
@@ -6140,17 +6840,18 @@ func TestHandleOAuthUsageReturnsCodexQuotaWithoutLeakingCredential(t *testing.T)
 	}
 	if response.Data.RateLimitResetCredits == nil || response.Data.RateLimitResetCredits.AvailableCount != 2 ||
 		len(response.Data.RateLimitResetCredits.Credits) != 2 ||
-		response.Data.RateLimitResetCredits.Credits[1].ExpiresAt != "2030-01-03T04:05:06Z" {
+		response.Data.RateLimitResetCredits.Credits[1].ExpiresAt == nil ||
+		!response.Data.RateLimitResetCredits.Credits[1].ExpiresAt.Equal(time.Date(2030, 1, 3, 4, 5, 6, 0, time.UTC)) {
 		t.Fatalf("reset credits = %#v", response.Data.RateLimitResetCredits)
 	}
 	windows := response.Data.Windows
 	if windows[0].LimitName != "codex" || windows[0].Kind != "primary" || windows[0].UsedPercent != 29 || windows[0].RemainingPercent != 71 {
 		t.Fatalf("primary window = %#v", windows[0])
 	}
-	if windows[1].LimitName != "codex-spark" || windows[1].Kind != "primary" || windows[1].RemainingPercent != 90 {
+	if windows[1].LimitName != "gpt-reserve" || windows[1].Kind != "primary" || windows[1].RemainingPercent != 90 {
 		t.Fatalf("additional primary window = %#v", windows[1])
 	}
-	if windows[2].LimitName != "codex-spark" || windows[2].Kind != "secondary" || windows[2].RemainingPercent != 0 {
+	if windows[2].LimitName != "gpt-reserve" || windows[2].Kind != "secondary" || windows[2].RemainingPercent != 0 {
 		t.Fatalf("additional secondary window = %#v", windows[2])
 	}
 	listContext, listResponse := newTestContext(t, newRequest(http.MethodGet, "/admin/channels", nil))
@@ -6165,7 +6866,11 @@ func TestHandleOAuthUsageReturnsCodexQuotaWithoutLeakingCredential(t *testing.T)
 	}
 }
 
-func TestCodexPassiveUsageSimulationMatchesUpstreamEvent(t *testing.T) {
+/**
+ * @brief Codex SSE 同时采集主额度和附加额度窗口。
+ * @param t Go 测试上下文
+ */
+func TestCodexPassiveUsageParsesAdditionalRateLimits(t *testing.T) {
 	t.Parallel()
 	sampledAt := time.Date(2026, time.August, 29, 13, 34, 37, 0, time.UTC)
 	payload := []byte(`{
@@ -6179,7 +6884,7 @@ func TestCodexPassiveUsageSimulationMatchesUpstreamEvent(t *testing.T) {
 		},
 		"code_review_rate_limits":null,
 		"additional_rate_limits":{
-			"GPT-5.3-Codex-Spark":{
+			"gpt-reserve":{
 				"allowed":true,
 				"limit_reached":false,
 				"primary":{"used_percent":3,"window_minutes":300,"reset_after_seconds":11794,"reset_at":1788023956},
@@ -6200,9 +6905,9 @@ func TestCodexPassiveUsageSimulationMatchesUpstreamEvent(t *testing.T) {
 		windowSeconds int64
 		usedPercent   float64
 	}{
-		"codex|primary":                 {604800, 16},
-		"gpt-5.3-codex-spark|primary":   {18000, 3},
-		"gpt-5.3-codex-spark|secondary": {604800, 2},
+		"codex|primary":         {604800, 16},
+		"gpt-reserve|primary":   {18000, 3},
+		"gpt-reserve|secondary": {604800, 2},
 	}
 	for _, window := range update.Windows {
 		key := strings.ToLower(strings.TrimSpace(window.LimitName)) + "|" + strings.ToLower(strings.TrimSpace(window.Kind))
@@ -6224,32 +6929,32 @@ func TestCodexPassiveUsageActiveLimitHeaderDropsDuplicateFields(t *testing.T) {
 	t.Parallel()
 	sampledAt := time.Date(2026, time.August, 29, 14, 5, 25, 0, time.UTC)
 	headers := http.Header{
-		"X-Codex-Active-Limit":                       []string{"codex_bengalfox"},
-		"X-Codex-Bengalfox-Limit-Name":               []string{"GPT-5.3-Codex-Spark"},
-		"X-Codex-Primary-Used-Percent":               []string{"3"},
-		"X-Codex-Primary-Window-Minutes":             []string{"300"},
-		"X-Codex-Primary-Reset-At":                   []string{"1788023956"},
-		"X-Codex-Secondary-Used-Percent":             []string{"2"},
-		"X-Codex-Secondary-Window-Minutes":           []string{"10080"},
-		"X-Codex-Secondary-Reset-At":                 []string{"1788532795"},
-		"X-Codex-Bengalfox-Primary-Used-Percent":     []string{"3"},
-		"X-Codex-Bengalfox-Primary-Window-Minutes":   []string{"300"},
-		"X-Codex-Bengalfox-Primary-Reset-At":         []string{"1788023956"},
-		"X-Codex-Bengalfox-Secondary-Used-Percent":   []string{"2"},
-		"X-Codex-Bengalfox-Secondary-Window-Minutes": []string{"10080"},
-		"X-Codex-Bengalfox-Secondary-Reset-At":       []string{"1788532795"},
+		"X-Codex-Active-Limit":                                  []string{"base_model_inference"},
+		"X-Codex-Base-Model-Inference-Limit-Name":               []string{"gpt-reserve"},
+		"X-Codex-Primary-Used-Percent":                          []string{"3"},
+		"X-Codex-Primary-Window-Minutes":                        []string{"300"},
+		"X-Codex-Primary-Reset-At":                              []string{"1788023956"},
+		"X-Codex-Secondary-Used-Percent":                        []string{"2"},
+		"X-Codex-Secondary-Window-Minutes":                      []string{"10080"},
+		"X-Codex-Secondary-Reset-At":                            []string{"1788532795"},
+		"X-Codex-Base-Model-Inference-Primary-Used-Percent":     []string{"3"},
+		"X-Codex-Base-Model-Inference-Primary-Window-Minutes":   []string{"300"},
+		"X-Codex-Base-Model-Inference-Primary-Reset-At":         []string{"1788023956"},
+		"X-Codex-Base-Model-Inference-Secondary-Used-Percent":   []string{"2"},
+		"X-Codex-Base-Model-Inference-Secondary-Window-Minutes": []string{"10080"},
+		"X-Codex-Base-Model-Inference-Secondary-Reset-At":       []string{"1788532795"},
 	}
 	update, ok := sampleCodexPassiveUsage(headers, sampledAt, "")
 	if !ok || len(update.Windows) != 2 {
-		t.Fatalf("header usage = (%#v, %t), want one Spark primary and one secondary window", update, ok)
+		t.Fatalf("header usage = (%#v, %t), want one Reserve primary and one secondary window", update, ok)
 	}
 	for _, window := range update.Windows {
-		if window.LimitName != "GPT-5.3-Codex-Spark" {
+		if window.LimitName != "gpt-reserve" {
 			t.Fatalf("header usage created phantom limit group: %#v", window)
 		}
 	}
-	if len(update.ReplaceScopes) != 1 || update.ReplaceScopes[0] != "bengalfox" {
-		t.Fatalf("header replacement scopes = %#v, want only bengalfox", update.ReplaceScopes)
+	if len(update.ReplaceScopes) != 1 || update.ReplaceScopes[0] != "base-model-inference" {
+		t.Fatalf("header replacement scopes = %#v, want only base-model-inference", update.ReplaceScopes)
 	}
 	current := &codexauth.PassiveUsage{
 		SampledAt: sampledAt.Add(-time.Minute).Format(time.RFC3339Nano),
@@ -6261,7 +6966,7 @@ func TestCodexPassiveUsageActiveLimitHeaderDropsDuplicateFields(t *testing.T) {
 	}
 	merged, changed := mergeCodexPassiveUsageWithScopes(current, update.Windows, sampledAt, update.ReplaceScopes)
 	if !changed || len(merged.Windows) != 3 {
-		t.Fatalf("Spark-only header removed main Codex window: (changed=%t, %#v)", changed, merged)
+		t.Fatalf("Reserve-only header removed main Codex window: (changed=%t, %#v)", changed, merged)
 	}
 	if merged.Windows[0].LimitName != "codex" || merged.Windows[0].Kind != "primary" {
 		t.Fatalf("main Codex window was not retained: %#v", merged.Windows)
@@ -6340,11 +7045,11 @@ func TestCodexPassiveUsageCompleteEventRemovesMissingWindow(t *testing.T) {
 		Windows: []codexauth.PassiveUsageWindow{
 			{Scope: "codex", LimitName: "codex", Kind: "primary", UsedPercent: 15, LimitWindowSeconds: 604800, ResetAt: 1788504406, SampledAt: oldSampledAt.Format(time.RFC3339Nano)},
 			{Scope: "codex", LimitName: "codex", Kind: "secondary", UsedPercent: 2, LimitWindowSeconds: 604800, ResetAt: 1788532795, SampledAt: oldSampledAt.Format(time.RFC3339Nano)},
-			{Scope: "gpt-5.3-codex-spark", LimitName: "GPT-5.3-Codex-Spark", Kind: "primary", UsedPercent: 2, LimitWindowSeconds: 18000, ResetAt: 1788023956, SampledAt: oldSampledAt.Format(time.RFC3339Nano)},
-			{Scope: "gpt-5.3-codex-spark", LimitName: "GPT-5.3-Codex-Spark", Kind: "secondary", UsedPercent: 1, LimitWindowSeconds: 604800, ResetAt: 1788532795, SampledAt: oldSampledAt.Format(time.RFC3339Nano)},
+			{Scope: "gpt-reserve", LimitName: "gpt-reserve", Kind: "primary", UsedPercent: 2, LimitWindowSeconds: 18000, ResetAt: 1788023956, SampledAt: oldSampledAt.Format(time.RFC3339Nano)},
+			{Scope: "gpt-reserve", LimitName: "gpt-reserve", Kind: "secondary", UsedPercent: 1, LimitWindowSeconds: 604800, ResetAt: 1788532795, SampledAt: oldSampledAt.Format(time.RFC3339Nano)},
 		},
 	}
-	update, ok := sampleCodexPassiveUsageEvent([]byte(`{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":16,"window_minutes":10080,"reset_at":1788504406},"secondary":null},"additional_rate_limits":{"GPT-5.3-Codex-Spark":{"primary":{"used_percent":3,"window_minutes":300,"reset_at":1788023956},"secondary":{"used_percent":2,"window_minutes":10080,"reset_at":1788532795}}}}`), newSampledAt, "")
+	update, ok := sampleCodexPassiveUsageEvent([]byte(`{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":16,"window_minutes":10080,"reset_at":1788504406},"secondary":null},"additional_rate_limits":{"gpt-reserve":{"primary":{"used_percent":3,"window_minutes":300,"reset_at":1788023956},"secondary":{"used_percent":2,"window_minutes":10080,"reset_at":1788532795}}}}`), newSampledAt, "")
 	if !ok {
 		t.Fatal("complete Codex event should produce an update")
 	}
@@ -6368,16 +7073,16 @@ func TestLatestCodexOAuthUsageIgnoresPassiveOnlyWindows(t *testing.T) {
 		PlanType: "pro",
 		Windows: []oauthUsageWindow{
 			{LimitName: "codex", Kind: "primary", UsedPercent: 14, RemainingPercent: 86, LimitWindowSeconds: 604800, ResetAt: 1788504406},
-			{LimitName: "GPT-5.3-Codex-Spark", Kind: "primary", UsedPercent: 0, RemainingPercent: 100, LimitWindowSeconds: 18000, ResetAt: 1788023956},
-			{LimitName: "GPT-5.3-Codex-Spark", Kind: "secondary", UsedPercent: 1, RemainingPercent: 99, LimitWindowSeconds: 604800, ResetAt: 1788532795},
+			{LimitName: "gpt-reserve", Kind: "primary", UsedPercent: 0, RemainingPercent: 100, LimitWindowSeconds: 18000, ResetAt: 1788023956},
+			{LimitName: "gpt-reserve", Kind: "secondary", UsedPercent: 1, RemainingPercent: 99, LimitWindowSeconds: 604800, ResetAt: 1788532795},
 		},
 	}
 	passive := &oauthUsageSummary{
 		Provider: codexauth.ChannelType,
 		Windows: []oauthUsageWindow{
 			{LimitName: "codex", Kind: "primary", UsedPercent: 15, RemainingPercent: 85, LimitWindowSeconds: 3600, ResetAt: 99},
-			{LimitName: "GPT-5.3-Codex-Spark", Kind: "primary", UsedPercent: 3, RemainingPercent: 97, LimitWindowSeconds: 18000, ResetAt: 1788023956},
-			{LimitName: "GPT-5.3-Codex-Spark", Kind: "secondary", UsedPercent: 2, RemainingPercent: 98, LimitWindowSeconds: 604800, ResetAt: 1788532795},
+			{LimitName: "gpt-reserve", Kind: "primary", UsedPercent: 3, RemainingPercent: 97, LimitWindowSeconds: 18000, ResetAt: 1788023956},
+			{LimitName: "gpt-reserve", Kind: "secondary", UsedPercent: 2, RemainingPercent: 98, LimitWindowSeconds: 604800, ResetAt: 1788532795},
 			{LimitName: "codex", Kind: "secondary", UsedPercent: 2, RemainingPercent: 98, LimitWindowSeconds: 604800, ResetAt: 1788532795},
 		},
 	}
@@ -6387,9 +7092,9 @@ func TestLatestCodexOAuthUsageIgnoresPassiveOnlyWindows(t *testing.T) {
 	}
 	weekly := 0
 	want := map[string]float64{
-		"codex|primary":                 14,
-		"gpt-5.3-codex-spark|primary":   3,
-		"gpt-5.3-codex-spark|secondary": 2,
+		"codex|primary":         14,
+		"gpt-reserve|primary":   3,
+		"gpt-reserve|secondary": 2,
 	}
 	for _, window := range merged.Windows {
 		if window.LimitWindowSeconds == 7*24*60*60 {
@@ -6406,6 +7111,48 @@ func TestLatestCodexOAuthUsageIgnoresPassiveOnlyWindows(t *testing.T) {
 	}
 	if weekly != 2 || len(want) != 0 {
 		t.Fatalf("merged Codex weekly windows=%d missing=%#v", weekly, want)
+	}
+}
+
+/**
+ * @brief 官方快照已移除的 Anthropic 窗口不能被更早采样的被动读数复活，更新的被动独有窗口仍追加。
+ * @param t Go 测试上下文
+ */
+func TestLatestAnthropicOAuthUsageDropsPassiveOnlyWindowsOlderThanActive(t *testing.T) {
+	t.Parallel()
+	activeSampledAt := time.Date(2026, time.November, 19, 8, 47, 0, 0, time.UTC)
+	active := &oauthUsageSummary{Provider: anthropicauth.ChannelType, Windows: []oauthUsageWindow{
+		{Kind: "five_hour", UsedPercent: 0, RemainingPercent: 100, LimitWindowSeconds: 18000},
+		{Kind: "seven_day", UsedPercent: 42, RemainingPercent: 58, LimitWindowSeconds: 604800},
+	}}
+	for _, tc := range []struct {
+		name           string
+		fableSampledAt time.Time
+		wantFable      bool
+	}{
+		{name: "older than active snapshot", fableSampledAt: activeSampledAt.Add(-3 * 24 * time.Hour)},
+		{name: "stale utilization", fableSampledAt: time.Time{}},
+		{name: "newer than active snapshot", fableSampledAt: activeSampledAt.Add(time.Minute), wantFable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			passiveSampledAt := activeSampledAt.Add(time.Hour)
+			passive := &oauthUsageSummary{Provider: anthropicauth.ChannelType, Windows: []oauthUsageWindow{
+				{Kind: "five_hour", UsedPercent: 10, RemainingPercent: 90, LimitWindowSeconds: 18000, SampledAt: passiveSampledAt},
+				{LimitName: "Claude Fable", Kind: "seven_day_fable", UsedPercent: 1, RemainingPercent: 99, LimitWindowSeconds: 604800, SampledAt: tc.fableSampledAt},
+			}}
+			merged := latestOAuthUsage(active, activeSampledAt, passive, passiveSampledAt.Format(time.RFC3339Nano), nil)
+			got := map[string]float64{}
+			for _, window := range merged.Windows {
+				got[oauthcost.Key(window.LimitName, window.Kind)] = window.UsedPercent
+			}
+			want := map[string]float64{"|five_hour": 10, "|seven_day": 42}
+			if tc.wantFable {
+				want["claude fable|seven_day_fable"] = 1
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("merged Anthropic windows = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -6747,7 +7494,7 @@ func TestHandleChannelsCodexQuotaFollowsDurationChanges(t *testing.T) {
 		{name: "expired period", activeDuration: 30 * day, passiveDuration: 7 * day, resetOffset: -time.Second},
 		{name: "unknown duration", activeDuration: 30 * day, resetOffset: 6 * day},
 		{name: "weekly slot migration needs a complete layout", activeDuration: 5 * time.Hour, passiveDuration: 7 * day, resetOffset: 6 * day, siblingName: "codex"},
-		{name: "independent Spark week does not block main change", activeDuration: 30 * day, passiveDuration: 7 * day, resetOffset: 6 * day, siblingName: "GPT-5.3-Codex-Spark", wantPassive: true},
+		{name: "independent Reserve week does not block main change", activeDuration: 30 * day, passiveDuration: 7 * day, resetOffset: 6 * day, siblingName: "gpt-reserve", wantPassive: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, store, cleanup := setupAdminTestServer(t)
@@ -6859,51 +7606,59 @@ func TestAttachOAuthQuotaCostUsageMatchesResetJitter(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 额度采样时间在重置额度查询完成前确定，不包含后者的等待时间
+ * @param t 测试上下文
+ */
 func TestRequestCodexUsageSamplesBeforeResetCreditLookupCompletes(t *testing.T) {
 	t.Parallel()
-	creditsStarted := make(chan struct{})
-	releaseCredits := make(chan struct{})
-	client := &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
-		body := `{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":604800,"reset_at":1894060800}}}`
-		if request.URL.String() == codexResetCreditsURL {
-			close(creditsStarted)
-			<-releaseCredits
-			body = `[]`
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Request:    request,
-		}, nil
-	})}
-	result := make(chan *oauthUsageSummary, 1)
-	errors := make(chan error, 1)
-	go func() {
-		summary, err := requestCodexUsage(context.Background(), client, &codexauth.Credential{
-			Type: codexauth.ChannelType, AccessToken: "at-sampled-before-credits",
-		})
-		if err != nil {
-			errors <- err
-			return
-		}
-		result <- summary
-	}()
-	<-creditsStarted
-	creditsStillBlockedAt := time.Now().UTC()
-	close(releaseCredits)
+	synctest.Test(t, func(t *testing.T) {
+		creditsStarted := make(chan struct{})
+		releaseCredits := make(chan struct{})
+		client := &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+			body := `{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":604800,"reset_at":1894060800}}}`
+			if request.URL.String() == codexResetCreditsURL {
+				close(creditsStarted)
+				<-releaseCredits
+				body = `[]`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    request,
+			}, nil
+		})}
+		result := make(chan *oauthUsageSummary, 1)
+		errors := make(chan error, 1)
+		go func() {
+			summary, err := requestCodexUsage(context.Background(), client, &codexauth.Credential{
+				Type: codexauth.ChannelType, AccessToken: "at-sampled-before-credits",
+			})
+			if err != nil {
+				errors <- err
+				return
+			}
+			result <- summary
+		}()
+		<-creditsStarted
+		// 在查询阻塞期间推进虚拟时钟，不依赖宿主机墙钟精度来区分先后。
+		time.Sleep(time.Second)
+		creditsStillBlockedAt := time.Now().UTC()
+		close(releaseCredits)
 
-	select {
-	case err := <-errors:
-		t.Fatal(err)
-	case summary := <-result:
-		if len(summary.Windows) != 1 || summary.Windows[0].SampledAt.IsZero() ||
-			!summary.Windows[0].SampledAt.Before(creditsStillBlockedAt) {
-			t.Fatalf("usage sample time includes reset credit latency: %#v", summary.Windows)
+		select {
+		case err := <-errors:
+			t.Fatal(err)
+		case summary := <-result:
+			if len(summary.Windows) != 1 || summary.Windows[0].SampledAt.IsZero() ||
+				!summary.Windows[0].SampledAt.Before(creditsStillBlockedAt) {
+				t.Fatalf("usage sample time includes reset credit latency: %#v", summary.Windows)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Codex usage request did not finish")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Codex usage request did not finish")
-	}
+	})
 }
 
 func TestHandleOAuthUsageSilentlyFallsBackWhenCodexResetCreditDetailsAreUnavailable(t *testing.T) {
@@ -6955,6 +7710,10 @@ func TestHandleOAuthUsageSilentlyFallsBackWhenCodexResetCreditDetailsAreUnavaila
 	}
 }
 
+/**
+ * @brief 管理端兑换实际最早到期的可用券，刷新额度并清理成本和冷却，不暴露券 ID
+ * @param t 测试上下文
+ */
 func TestHandleResetCodexQuotaConsumesOnceAndRefreshesUsage(t *testing.T) {
 	t.Parallel()
 	server, store, cleanup := setupAdminTestServer(t)
@@ -6986,24 +7745,23 @@ func TestHandleResetCodexQuotaConsumesOnceAndRefreshesUsage(t *testing.T) {
 	if err := store.SetModelCooldown(context.Background(), channel.ID, "gpt-5.4", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	server.cooldownManager = cooldown.NewManager(store, server)
+	server.cooldownManager = cooldown.NewManager(store)
 
+	const earliestCreditID = "private-reset-credit-earliest"
+	const remainingCredits = `
+		{"id":"private-reset-credit-later","reset_type":"codex_rate_limits","status":"available","granted_at":"2026-06-17T00:00:00Z","expires_at":"2100-01-03T04:05:06Z"},
+		{"id":"private-reset-credit-permanent","reset_type":"codex_rate_limits","status":"available","granted_at":"2026-06-18T00:00:00Z","expires_at":null},
+		{"id":"private-reset-credit-used","reset_type":"codex_rate_limits","status":"redeemed","granted_at":"2026-06-19T00:00:00Z","expires_at":"2100-01-02T00:00:00Z"}
+	`
 	var detailRequests, consumeRequests atomic.Int32
 	server.client = &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
-		response := func(body string) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(body)),
-				Request:    request,
-			}, nil
-		}
 		switch request.URL.String() {
 		case codexResetCreditsURL:
 			if detailRequests.Add(1) == 1 {
-				return response(`[{"reset_type":"codex_rate_limits","status":"available","expires_at":"2030-01-03T04:05:06Z"}]`)
+				return jsonResponse(request, `{"available_count":3,"credits":[`+remainingCredits+`,
+					{"id":"`+earliestCreditID+`","reset_type":"codex_rate_limits","status":"available","granted_at":"2026-06-20T00:00:00Z","expires_at":"2100-01-03T05:05:06+02:00"}]}`)
 			}
-			return response(`[]`)
+			return jsonResponse(request, `{"available_count":2,"credits":[`+remainingCredits+`]}`)
 		case codexResetCreditConsumeURL:
 			consumeRequests.Add(1)
 			if request.Method != http.MethodPost {
@@ -7017,12 +7775,15 @@ func TestHandleResetCodexQuotaConsumesOnceAndRefreshesUsage(t *testing.T) {
 			if len(requestID) != 36 || strings.Count(requestID, "-") != 4 {
 				t.Errorf("redeem_request_id = %q", requestID)
 			}
-			return response(`{"code":"success","windows_reset":2}`)
+			if payload["credit_id"] != earliestCreditID {
+				t.Errorf("credit_id = %q, want %q", payload["credit_id"], earliestCreditID)
+			}
+			return jsonResponse(request, `{"code":"reset","windows_reset":2}`)
 		case codexUsageURL:
-			return response(`{
+			return jsonResponse(request, `{
 				"plan_type":"pro",
 				"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":1786163635}},
-				"rate_limit_reset_credits":{"available_count":0}
+				"rate_limit_reset_credits":{"available_count":2}
 			}`)
 		default:
 			t.Fatalf("unexpected Codex reset request: %s %s", request.Method, request.URL)
@@ -7034,20 +7795,31 @@ func TestHandleResetCodexQuotaConsumesOnceAndRefreshesUsage(t *testing.T) {
 		func(cfg *model.Config) *http.Client { return server.getClientForChannel(cfg) }, nil,
 	)
 
-	path := fmt.Sprintf("/admin/channels/%d/codex-quota-reset", channel.ID)
-	c, response := newTestContext(t, newRequest(http.MethodPost, path, nil))
-	c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(channel.ID, 10)}}
-	server.HandleResetCodexQuota(c)
+	const adminToken = "test-admin-quota-reset"
+	server.authService = newTestAuthService(t)
+	injectAdminToken(server.authService, adminToken, time.Now().Add(time.Hour))
+	router := gin.New()
+	server.SetupRoutes(router)
+	request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/admin/channels/%d/codex-quota-reset", channel.ID), nil)
+	request.Header.Set("Authorization", "Bearer "+adminToken)
+	response := serveHTTP(t, router, request)
 
 	if response.Code != http.StatusOK {
 		t.Fatalf("reset status=%d body=%s", response.Code, response.Body.String())
 	}
 	result := mustParseAPIResponse[codexQuotaResetResponse](t, response.Body.Bytes())
-	if !result.Data.Reset || result.Data.Usage == nil || len(result.Data.Usage.Windows) != 1 ||
+	if !result.Success || !result.Data.Reset || result.Data.Usage == nil || len(result.Data.Usage.Windows) != 1 ||
 		result.Data.Usage.Windows[0].RemainingPercent != 100 ||
-		result.Data.Usage.RateLimitResetCredits == nil ||
-		result.Data.Usage.RateLimitResetCredits.AvailableCount != 0 || len(result.Data.Warnings) != 0 {
+		len(result.Data.Warnings) != 0 {
 		t.Fatalf("reset response = %#v", result.Data)
+	}
+	remaining := result.Data.Usage.RateLimitResetCredits
+	if remaining == nil || remaining.AvailableCount != 2 || len(remaining.Credits) != 2 ||
+		!slices.ContainsFunc(remaining.Credits, func(credit codexQuotaResetCredit) bool { return credit.ExpiresAt == nil }) {
+		t.Fatalf("remaining reset credits = %#v", remaining)
+	}
+	if strings.Contains(response.Body.String(), "private-reset-credit-") {
+		t.Fatalf("reset response leaked a credit ID: %s", response.Body.String())
 	}
 	resultPrimary := result.Data.Usage.QuotaCostUsage.FindWindow("codex|primary")
 	if resultPrimary == nil || len(result.Data.Usage.QuotaCostUsage.Windows) != 1 ||
@@ -7065,6 +7837,9 @@ func TestHandleResetCodexQuotaConsumesOnceAndRefreshesUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if bytes.Contains(persistedCredential.OAuthUsage, []byte("private-reset-credit-")) {
+		t.Fatalf("persisted usage leaked a credit ID: %s", persistedCredential.OAuthUsage)
+	}
 	persistedPrimary := oauthcost.Find(persistedCredential.QuotaCostUsage, "codex|primary")
 	if persistedPrimary == nil || len(persistedCredential.QuotaCostUsage.Windows) != 1 {
 		t.Fatalf("quota cost usage after reset = %#v", persistedCredential.QuotaCostUsage)
@@ -7081,6 +7856,129 @@ func TestHandleResetCodexQuotaConsumesOnceAndRefreshesUsage(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 仅在能明确选择券且上游确认重置成功时清理本地状态
+ * @param t 测试上下文
+ */
+func TestHandleResetCodexQuotaChecksCreditDetailsAndConsumeResult(t *testing.T) {
+	t.Parallel()
+	const creditID = "private-reset-credit-only"
+	const permanentCredit = `{"available_count":1,"credits":[{"id":"` + creditID + `","reset_type":"codex_rate_limits","status":"available","granted_at":"2026-06-17T00:00:00Z","expires_at":null}]}`
+	tests := []struct {
+		name, credits, consumeResponse, wantID string
+		wantStatus                             int
+	}{
+		{"permanent credit", permanentCredit, `{"code":"reset"}`, creditID, http.StatusOK},
+		{"legacy count only", `{"available_count":1}`, `{"code":"success"}`, "", http.StatusOK},
+		{"legacy count only with multiple credits", `{"available_count":2}`, "", "", http.StatusConflict},
+		{"truncated details", `{"available_count":2,"credits":[{"id":"` + creditID + `","status":"available","expires_at":"2100-01-03T00:00:00Z"}]}`, "", "", http.StatusConflict},
+		{"earliest credit missing ID", `{"available_count":2,"credits":[{"id":"` + creditID + `","status":"available","expires_at":"2100-01-03T00:00:00Z"},{"status":"available","expires_at":"2100-01-02T00:00:00Z"}]}`, "", "", http.StatusConflict},
+		{"no credit", permanentCredit, `{"code":"no_credit"}`, creditID, http.StatusConflict},
+		{"nothing to reset", permanentCredit, `{"code":"nothing_to_reset"}`, creditID, http.StatusConflict},
+		{"already redeemed", permanentCredit, `{"code":"already_redeemed"}`, creditID, http.StatusConflict},
+		{"unrecognized result", permanentCredit, `{"code":"` + creditID + `"}`, creditID, http.StatusBadGateway},
+		{"missing result", permanentCredit, `{"windows_reset":2}`, creditID, http.StatusBadGateway},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			ctx := context.Background()
+			now := time.Now()
+			credential := &codexauth.Credential{
+				Type: codexauth.ChannelType, AccessToken: "at-reset-test", RefreshToken: "rt-reset-test",
+				Expired: now.Add(7 * 24 * time.Hour).Format(time.RFC3339), AccountID: "account-reset-result",
+				QuotaCostUsage: &oauthcost.Usage{Windows: []*oauthcost.Window{{
+					Key: "codex|primary", WindowSeconds: 5 * 3600,
+					StartedAt: now.Add(-time.Hour).Unix(), ResetAt: now.Add(4 * time.Hour).Unix(),
+				}}},
+			}
+			channel, _, err := createOrUpdateCodexChannel(ctx, store, credential, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cooldownUntil := now.Add(time.Hour)
+			if err := store.SetChannelCooldown(ctx, channel.ID, cooldownUntil); err != nil {
+				t.Fatal(err)
+			}
+			server.cooldownManager = cooldown.NewManager(store)
+
+			var posts, usageQueries int
+			server.client = &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+				var body string
+				switch request.URL.String() {
+				case codexResetCreditsURL:
+					body = test.credits
+					if usageQueries > 0 {
+						body = `{"available_count":0,"credits":[]}`
+					}
+				case codexResetCreditConsumeURL:
+					posts++
+					var payload map[string]string
+					if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+						t.Fatalf("decode consume request: %v", err)
+					}
+					if id, present := payload["credit_id"]; id != test.wantID || present != (test.wantID != "") {
+						t.Errorf("credit_id = %q, present=%t, want %q", id, present, test.wantID)
+					}
+					body = test.consumeResponse
+				case codexUsageURL:
+					usageQueries++
+					body = fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":%d}}}`,
+						now.Add(4*time.Hour).Unix())
+				default:
+					t.Fatalf("unexpected Codex reset request: %s %s", request.Method, request.URL)
+				}
+				return jsonResponse(request, body)
+			})}
+			server.codexCredentials = newCodexCredentialManager(
+				codexauth.NewService(server.client), store,
+				func(cfg *model.Config) *http.Client { return server.getClientForChannel(cfg) }, nil,
+			)
+
+			path := fmt.Sprintf("/admin/channels/%d/codex-quota-reset", channel.ID)
+			c, response := newTestContext(t, newRequest(http.MethodPost, path, nil))
+			c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(channel.ID, 10)}}
+			server.HandleResetCodexQuota(c)
+
+			result := mustParseAPIResponse[codexQuotaResetResponse](t, response.Body.Bytes())
+			wantSuccess := test.wantStatus == http.StatusOK
+			if response.Code != test.wantStatus || result.Success != wantSuccess || result.Data.Reset != wantSuccess {
+				t.Fatalf("reset status=%d body=%s, want %d", response.Code, response.Body.String(), test.wantStatus)
+			}
+			wantPosts, wantUsageQueries := 0, 0
+			if test.consumeResponse != "" {
+				wantPosts = 1
+			}
+			if wantSuccess {
+				wantUsageQueries = 1
+			}
+			if posts != wantPosts || usageQueries != wantUsageQueries {
+				t.Fatalf("reset requests: consume=%d usage=%d", posts, usageQueries)
+			}
+			if strings.Contains(response.Body.String(), creditID) {
+				t.Fatalf("reset response leaked a credit ID: %s", response.Body.String())
+			}
+			if wantSuccess {
+				return
+			}
+			persisted, err := store.GetConfig(ctx, channel.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if persisted.CooldownUntil != cooldownUntil.Unix() || persisted.OAuthCredential != channel.OAuthCredential {
+				t.Fatalf("failed reset changed cooldown or quota state: cooldown=%d, credential changed=%t",
+					persisted.CooldownUntil, persisted.OAuthCredential != channel.OAuthCredential)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 同渠道并发兑换只发送一次上游请求，兼容不带 ID 的旧版单券
+ * @param t 测试上下文
+ */
 func TestHandleResetCodexQuotaRejectsConcurrentConsume(t *testing.T) {
 	t.Parallel()
 	server, store, cleanup := setupAdminTestServer(t)
@@ -7103,6 +8001,13 @@ func TestHandleResetCodexQuotaRejectsConcurrentConsume(t *testing.T) {
 			body = `[{"status":"available","expires_at":"2030-01-03T04:05:06Z"}]`
 		case codexResetCreditConsumeURL:
 			consumeRequests.Add(1)
+			var payload map[string]string
+			if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+				t.Errorf("decode legacy consume request: %v", err)
+			}
+			if _, hasID := payload["credit_id"]; hasID {
+				t.Errorf("legacy consume request includes credit_id: %v", payload)
+			}
 			close(consumeStarted)
 			select {
 			case <-releaseConsume:
@@ -7256,7 +8161,7 @@ func TestHandleOAuthUsageBatchStreamUsesBoundedConcurrencyAndEmitsPerChannelResu
 	}
 
 	events := make([]oauthUsageBatchEvent, 0, len(channelIDs)+2)
-	for _, block := range strings.Split(response.Body.String(), "\n\n") {
+	for block := range strings.SplitSeq(response.Body.String(), "\n\n") {
 		if strings.TrimSpace(block) == "" {
 			continue
 		}
@@ -7400,16 +8305,16 @@ func TestPersistOAuthUsageKeepsNewerPassiveQuotaAfterCASConflict(t *testing.T) {
 	winner := *credential
 	used := 30.0
 	winner.QuotaCostUsage = oauthcost.ReconcilePartial(credential.QuotaCostUsage, []oauthcost.Sample{{
-		Key: "codex-spark|primary", Family: oauthcost.FamilySpark, WindowSeconds: 18000,
+		Key: "gpt-reserve|primary", Family: oauthcost.FamilyCodexReserve, WindowSeconds: 18000,
 		ResetAt: base.Add(time.Hour), UsedPercent: &used, SampledAt: passiveAt,
 	}}, passiveAt)
-	seedQuotaLedger(t, store, channel.ID, passiveAt, "gpt-5.3-codex-spark", 2_000_000)
+	seedQuotaLedger(t, store, channel.ID, passiveAt, "gpt-reserve", 2_000_000)
 	winnerJSON, err := winner.JSON()
 	if err != nil {
 		t.Fatal(err)
 	}
 	raceStore := &concurrentOAuthWinnerStore{Store: store, authType: model.AuthTypeCodexOAuth, winnerJSON: winnerJSON}
-	server := &Server{store: raceStore}
+	server := newTestServer(&Server{store: raceStore})
 	if _, err := server.persistOAuthUsage(ctx, channel, active, base, completedAt); err != nil {
 		t.Fatal(err)
 	}
@@ -7421,13 +8326,17 @@ func TestPersistOAuthUsageKeepsNewerPassiveQuotaAfterCASConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spark := oauthcost.Find(got.QuotaCostUsage, "codex-spark|primary"); spark == nil ||
-		quotaCostViewAt(t, store, channel.ID, passiveAt.Add(time.Second)).FindWindow("codex-spark|primary").StandardCostMicroUSD != 2_000_000 ||
-		spark.SampledUpstreamAtUnixNano != passiveAt.UnixNano() {
-		t.Fatalf("active CAS retry deleted newer passive Spark cost: %+v", spark)
+	if reserve := oauthcost.Find(got.QuotaCostUsage, "gpt-reserve|primary"); reserve == nil ||
+		quotaCostViewAt(t, store, channel.ID, passiveAt.Add(time.Second)).FindWindow("gpt-reserve|primary").StandardCostMicroUSD != 2_000_000 ||
+		reserve.SampledUpstreamAtUnixNano != passiveAt.UnixNano() {
+		t.Fatalf("active CAS retry deleted newer passive Reserve cost: %+v", reserve)
 	}
 }
 
+/**
+ * @brief 主动额度查询与持久化及被动采样合并保留脱敏持有重置券
+ * @param t Go 测试上下文
+ */
 func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -7441,7 +8350,7 @@ func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 		wantWarning      bool
 		scope            string
 		resetBody        string
-		wantResetCount   int
+		wantResetCredits int
 		wantResetWarning bool
 	}{
 		{
@@ -7484,8 +8393,8 @@ func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 			name:        "reset credits share usage request",
 			profileBody: `{"organization":{"organization_type":"claude_pro"}}`,
 			wantPlan:    "Pro", scope: "user:inference user:profile",
-			resetBody:      `,"cedar_ember":{"eligible":true,"at_limit":true,"next_grant_id":"private-grant","grants":[{"id":"private-grant","label":"Weekly","resets_left":2,"clears":["seven_day"],"usable_now":true}]}`,
-			wantResetCount: 2,
+			resetBody:        `,"cedar_ember":{"eligible":true,"at_limit":true,"next_grant_id":"private-grant","grants":[{"id":"private-grant","label":"Weekly","resets_left":2,"clears":["seven_day"],"usable_now":true}]}`,
+			wantResetCredits: 1,
 		},
 		{
 			name:        "missing reset block keeps quota",
@@ -7517,7 +8426,7 @@ func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 				Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339), AccountUUID: "account-anthropic-quota", EmailAddress: "quota@example.com",
 				PlanType: test.initialPlan, ClaudeCodeTrialEndsAt: test.initialTrial, Scope: test.scope,
 			}
-			channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, credential, "")
+			channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, anthropicCatalogTestClient(t), anthropicauth.DefaultUpstreamURL, credential, "")
 			if err != nil {
 				t.Fatalf("createOrUpdateAnthropicChannel() error = %v", err)
 			}
@@ -7533,7 +8442,7 @@ func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 				}
 				wantUserAgent := anthropicUsageUserAgent
 				if request.URL.String() == expectedUsageURL && test.scope != "" {
-					wantUserAgent = "claude-cli/" + anthropicEffectiveCLIVersion() + " (external, cli)"
+					wantUserAgent = "claude-cli/" + anthropicCLIVersion + " (external, cli)"
 					if request.Header.Get("x-app") != "cli" {
 						t.Error("reset usage request missing CLI header")
 					}
@@ -7601,16 +8510,21 @@ func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 			}
 			credits := response.Data.AnthropicResetCredits
 			wantCredits := test.scope != "" && !test.wantResetWarning
-			if (credits != nil) != wantCredits || credits != nil && (credits.AvailableCount != test.wantResetCount || credits.FetchedAt.IsZero()) {
+			if (credits != nil) != wantCredits || credits != nil && (len(credits.Credits) != test.wantResetCredits || credits.FetchedAt.IsZero()) {
 				t.Fatalf("reset credits = %#v", credits)
+			}
+			if test.wantResetCredits > 0 && credits.Credits[0].ResetsLeft != 2 {
+				t.Fatalf("held credit count = %+v", credits.Credits)
 			}
 			var responseFields map[string]any
 			if err := json.Unmarshal(w.Body.Bytes(), &responseFields); err != nil {
 				t.Fatal(err)
 			}
 			if resetFields, ok := responseFields["data"].(map[string]any)["anthropic_reset_credits"].(map[string]any); ok {
-				if _, leaked := resetFields["next_grant_id"]; leaked {
-					t.Fatal("reset response leaked next grant ID")
+				for _, field := range []string{"next_grant_id", "available_count"} {
+					if _, present := resetFields[field]; present {
+						t.Fatalf("reset response contains %s", field)
+					}
 				}
 				for _, credit := range resetFields["credits"].([]any) {
 					if _, leaked := credit.(map[string]any)["id"]; leaked {
@@ -7639,13 +8553,13 @@ func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 				t.Fatalf("Anthropic channel list metadata = %+v", list.Data)
 			}
 			listedCredits := list.Data[0].OAuthUsage.AnthropicResetCredits
-			if (listedCredits != nil) != wantCredits || listedCredits != nil && listedCredits.AvailableCount != test.wantResetCount {
+			if !reflect.DeepEqual(listedCredits, credits) {
 				t.Fatalf("persisted reset credits = %#v", listedCredits)
 			}
 			if wantCredits {
-				passive := &oauthUsageSummary{Provider: anthropicauth.ChannelType, Windows: []oauthUsageWindow{{Kind: "five_hour", UsedPercent: 80}}}
+				passive := &oauthUsageSummary{Provider: anthropicauth.ChannelType, Windows: []oauthUsageWindow{{Kind: "five_hour", UsedPercent: 80, SampledAt: time.Now().Add(time.Minute)}}}
 				merged := latestOAuthUsage(list.Data[0].OAuthUsage, time.Now(), passive, time.Now().Add(time.Minute).Format(time.RFC3339Nano), nil)
-				if merged.AnthropicResetCredits == nil || merged.AnthropicResetCredits.AvailableCount != test.wantResetCount || merged.Windows[0].UsedPercent != 80 {
+				if !reflect.DeepEqual(merged.AnthropicResetCredits, credits) || merged.Windows[0].UsedPercent != 80 {
 					t.Fatalf("passive merged usage = %#v", merged)
 				}
 			}
@@ -7663,6 +8577,10 @@ func TestHandleOAuthUsageReturnsAnthropicQuotaAndSubscription(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 重置券查询只返回持有券和上游元数据，不派生本地可用性结论或写入凭证
+ * @param t Go 测试上下文
+ */
 func TestHandleAnthropicResetCreditsReadOnlyWire(t *testing.T) {
 	t.Parallel()
 	server, store, cleanup := setupAdminTestServer(t)
@@ -7672,7 +8590,7 @@ func TestHandleAnthropicResetCreditsReadOnlyWire(t *testing.T) {
 		Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339), Scope: "user:inference user:profile",
 		AccountUUID: "reset-account", EmailAddress: "reset@example.com",
 	}
-	channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, credential, "")
+	channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, anthropicCatalogTestClient(t), anthropicauth.DefaultUpstreamURL, credential, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7687,7 +8605,7 @@ func TestHandleAnthropicResetCreditsReadOnlyWire(t *testing.T) {
 		if request.URL.String() != "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1" ||
 			request.Method != http.MethodGet || request.Header.Get("Authorization") != "Bearer reset-access-secret" ||
 			request.Header.Get("anthropic-beta") != "oauth-2025-04-20" || request.Header.Get("x-app") != "cli" ||
-			request.Header.Get("User-Agent") != "claude-cli/"+anthropicEffectiveCLIVersion()+" (external, cli)" {
+			request.Header.Get("User-Agent") != "claude-cli/"+anthropicCLIVersion+" (external, cli)" {
 			t.Errorf("reset request = %s %s %v", request.Method, request.URL, request.Header)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(upstreamBody)), Request: request}, nil
@@ -7701,19 +8619,26 @@ func TestHandleAnthropicResetCreditsReadOnlyWire(t *testing.T) {
 	if w.Code != http.StatusOK || calls != 1 {
 		t.Fatalf("status=%d calls=%d body=%s", w.Code, calls, w.Body.String())
 	}
-	var response struct {
-		Success bool `json:"success"`
-		Data    struct {
-			Eligible       bool `json:"eligible"`
-			AvailableCount int  `json:"available_count"`
-			Credits        []struct {
-				Redeemable bool `json:"redeemable"`
-			} `json:"credits"`
-		} `json:"data"`
+	response := mustParseAPIResponse[anthropicResetCredits](t, w.Body.Bytes())
+	if !response.Success || response.Data.Eligible == nil || !*response.Data.Eligible ||
+		len(response.Data.Credits) != 1 || response.Data.Credits[0].ResetsLeft != 2 || response.Data.Credits[0].UseRequiresLimit != nil {
+		t.Fatalf("reset response = %+v", response)
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || !response.Success || !response.Data.Eligible ||
-		response.Data.AvailableCount != 2 || len(response.Data.Credits) != 1 || !response.Data.Credits[0].Redeemable {
-		t.Fatalf("reset response = %+v, %v", response, err)
+	var fields APIResponse[map[string]json.RawMessage]
+	if err := json.Unmarshal(w.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := fields.Data["available_count"]; present {
+		t.Fatal("query still derives an available count")
+	}
+	var creditFields []map[string]json.RawMessage
+	if err := json.Unmarshal(fields.Data["credits"], &creditFields); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"redeemable", "use_requires_limit"} {
+		if _, present := creditFields[0][field]; present {
+			t.Fatalf("query derives missing %s metadata", field)
+		}
 	}
 	if strings.Contains(w.Body.String(), "grant_1") || strings.Contains(w.Body.String(), "reset-access-secret") {
 		t.Fatalf("reset response leaked private data: %s", w.Body.String())
@@ -7723,40 +8648,50 @@ func TestHandleAnthropicResetCreditsReadOnlyWire(t *testing.T) {
 		t.Fatalf("read-only query changed credential: %v", err)
 	}
 	baseGrant := `"id":"grant_1","label":"Weekly reset","resets_left":2,"clears":["weekly"],"usable_now":true`
+	requiresLimit := false
 	for _, test := range []struct {
 		name, blockFields, grantFields string
-		wantCredits, wantAvailable     int
+		wantCredits                    int
+		wantRequiresLimit              *bool
 	}{
-		{"paused", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"paused":true`, 0, 0},
-		{"expired", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"ends_at":"2000-01-01T00:00:00Z"`, 0, 0},
-		{"future", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"starts_at":"2100-01-01T00:00:00Z"`, 0, 0},
-		{"cooldown", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1","cooldown_until":"2100-01-01T00:00:00Z"`, baseGrant, 1, 0},
-		{"requires limit", `"eligible":true,"at_limit":false,"next_grant_id":"grant_1"`, baseGrant, 1, 0},
-		{"blocking", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"blocking":["some_limit"]`, 1, 0},
-		{"ineligible", `"eligible":false,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant, 1, 0},
-		{"not next", `"eligible":true,"at_limit":true,"next_grant_id":"other"`, baseGrant, 1, 0},
-		{"no limit required", `"eligible":true,"at_limit":false,"next_grant_id":"grant_1"`, baseGrant + `,"use_requires_limit":false`, 1, 2},
+		{"paused", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"paused":true`, 0, nil},
+		{"expired", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"ends_at":"2000-01-01T00:00:00Z"`, 0, nil},
+		{"future", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"starts_at":"2100-01-01T00:00:00Z"`, 0, nil},
+		{"cooldown", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1","cooldown_until":"2100-01-01T00:00:00Z"`, baseGrant, 1, nil},
+		{"requires limit", `"eligible":true,"at_limit":false,"next_grant_id":"grant_1"`, baseGrant, 1, nil},
+		{"blocking", `"eligible":true,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant + `,"blocking":["some_limit"]`, 1, nil},
+		{"ineligible", `"eligible":false,"at_limit":true,"next_grant_id":"grant_1"`, baseGrant, 1, nil},
+		{"not next", `"eligible":true,"at_limit":true,"next_grant_id":"other"`, baseGrant, 1, nil},
+		{"no limit required", `"eligible":true,"at_limit":false,"next_grant_id":"grant_1"`, baseGrant + `,"use_requires_limit":false`, 1, &requiresLimit},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstreamBody = `{"cedar_ember":{` + test.blockFields + `,"grants":[{` + test.grantFields + `}]}}`
 			c, response := newTestContext(t, newRequest(http.MethodGet, path, nil))
 			c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(channel.ID, 10)}}
 			server.HandleAnthropicResetCredits(c)
-			var result struct {
-				Success bool `json:"success"`
-				Data    struct {
-					AvailableCount int               `json:"available_count"`
-					Credits        []json.RawMessage `json:"credits"`
-				} `json:"data"`
+			result := mustParseAPIResponse[anthropicResetCredits](t, response.Body.Bytes())
+			if response.Code != http.StatusOK || !result.Success || len(result.Data.Credits) != test.wantCredits {
+				t.Fatalf("status=%d result=%+v", response.Code, result)
 			}
-			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK || !result.Success ||
-				len(result.Data.Credits) != test.wantCredits || result.Data.AvailableCount != test.wantAvailable {
-				t.Fatalf("status=%d result=%+v err=%v", response.Code, result, err)
+			if test.wantCredits > 0 && !reflect.DeepEqual(result.Data.Credits[0].UseRequiresLimit, test.wantRequiresLimit) {
+				t.Fatalf("limit metadata = %v want %v", result.Data.Credits[0].UseRequiresLimit, test.wantRequiresLimit)
 			}
 		})
 	}
+	upstreamBody = `{"cedar_ember":{"next_grant_id":"second","grants":[{"id":"first","label":"First","resets_left":2,"clears":["weekly"]},{"id":"second","label":"Second","resets_left":1,"clears":["weekly"]},{"id":"third","label":"Third","resets_left":3,"clears":["weekly"]}]}}`
+	c, orderedResponse := newTestContext(t, newRequest(http.MethodGet, path, nil))
+	c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(channel.ID, 10)}}
+	server.HandleAnthropicResetCredits(c)
+	ordered := mustParseAPIResponse[anthropicResetCredits](t, orderedResponse.Body.Bytes())
+	if ordered.Data.Eligible != nil || len(ordered.Data.Credits) != 3 || ordered.Data.Credits[0].Label != "Second" || ordered.Data.Credits[1].Label != "First" || ordered.Data.Credits[2].Label != "Third" {
+		t.Fatalf("next-grant ordering or missing metadata = %+v", ordered.Data)
+	}
 }
 
+/**
+ * @brief 查询拒绝缺少 scope 或无效上游数据；缺失券集合返回空持有券视图
+ * @param t Go 测试上下文
+ */
 func TestHandleAnthropicResetCreditsRejectsMissingScopeAndMalformedUpstream(t *testing.T) {
 	t.Parallel()
 	server, store, cleanup := setupAdminTestServer(t)
@@ -7766,7 +8701,7 @@ func TestHandleAnthropicResetCreditsRejectsMissingScopeAndMalformedUpstream(t *t
 		Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339), Scope: "user:inference",
 		AccountUUID: "reset-error-account", EmailAddress: "reset-error@example.com",
 	}
-	channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, credential, "")
+	channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, anthropicCatalogTestClient(t), anthropicauth.DefaultUpstreamURL, credential, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7792,7 +8727,7 @@ func TestHandleAnthropicResetCreditsRejectsMissingScopeAndMalformedUpstream(t *t
 	credential.Scope = "user:profile"
 	credential.AccountUUID = "reset-error-account-with-scope"
 	credential.EmailAddress = "reset-error-with-scope@example.com"
-	channel, _, err = createOrUpdateAnthropicChannel(context.Background(), store, credential, "")
+	channel, _, err = createOrUpdateAnthropicChannel(context.Background(), store, anthropicCatalogTestClient(t), anthropicauth.DefaultUpstreamURL, credential, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7805,13 +8740,12 @@ func TestHandleAnthropicResetCreditsRejectsMissingScopeAndMalformedUpstream(t *t
 		var result struct {
 			Success bool `json:"success"`
 			Data    struct {
-				Eligible       bool              `json:"eligible"`
-				AvailableCount int               `json:"available_count"`
-				Credits        []json.RawMessage `json:"credits"`
+				Eligible *bool             `json:"eligible"`
+				Credits  []json.RawMessage `json:"credits"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK || !result.Success ||
-			result.Data.Eligible || result.Data.AvailableCount != 0 || len(result.Data.Credits) != 0 {
+			result.Data.Eligible != nil || len(result.Data.Credits) != 0 {
 			t.Fatalf("absent reset %s status=%d body=%s err=%v", upstream, response.Code, response.Body.String(), err)
 		}
 	}
@@ -7837,7 +8771,7 @@ func TestHandleAnthropicResetCreditsRefreshesOnceAfterUnauthorized(t *testing.T)
 		Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339), Scope: "user:profile",
 		AccountUUID: "reset-retry-account", EmailAddress: "reset-retry@example.com",
 	}
-	channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, credential, "")
+	channel, _, err := createOrUpdateAnthropicChannel(context.Background(), store, anthropicCatalogTestClient(t), anthropicauth.DefaultUpstreamURL, credential, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7880,7 +8814,11 @@ func TestHandleAnthropicResetCreditsRefreshesOnceAfterUnauthorized(t *testing.T)
 	}
 }
 
-func TestHandleOAuthUsageReturnsRawCredentialRefreshResponse(t *testing.T) {
+/**
+ * @brief Verifies provider-specific OAuth quota refresh diagnostics.
+ * @param t Test context.
+ */
+func TestHandleOAuthUsageCredentialRefreshResponse(t *testing.T) {
 	t.Parallel()
 	const upstreamBody = "  {\"error\":\"invalid_grant\",\"error_description\":\"refresh token expired\"}\n"
 	tests := []struct {
@@ -7912,7 +8850,7 @@ func TestHandleOAuthUsageReturnsRawCredentialRefreshResponse(t *testing.T) {
 					Type: anthropicauth.ChannelType, AccessToken: "expired-anthropic-access", RefreshToken: "expired-anthropic-refresh",
 					Expired: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), AccountUUID: "expired-anthropic-account",
 				}
-				channel, _, err := createOrUpdateAnthropicChannel(context.Background(), server.store, credential, "")
+				channel, _, err := createOrUpdateAnthropicChannel(context.Background(), server.store, anthropicCatalogTestClient(t), anthropicauth.DefaultUpstreamURL, credential, "")
 				if err != nil {
 					t.Fatalf("create Anthropic channel: %v", err)
 				}
@@ -7977,13 +8915,17 @@ func TestHandleOAuthUsageReturnsRawCredentialRefreshResponse(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server, _, cleanup := setupAdminTestServer(t)
 			defer cleanup()
+			body := upstreamBody
+			if test.name == "Antigravity" {
+				body = `{"error":"invalid_grant","error_description":"unexpected private-token-value"}`
+			}
 			server.client = &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
 				if request.Method != http.MethodPost {
 					t.Errorf("token request method = %s", request.Method)
 				}
 				return &http.Response{
 					StatusCode: http.StatusBadRequest,
-					Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+					Body:       io.NopCloser(strings.NewReader(body)),
 					Request:    request,
 				}, nil
 			})}
@@ -7999,6 +8941,12 @@ func TestHandleOAuthUsageReturnsRawCredentialRefreshResponse(t *testing.T) {
 				t.Fatalf("usage status=%d body=%s", w.Code, w.Body.String())
 			}
 			response := mustParseAPIResponse[any](t, w.Body.Bytes())
+			if test.name == "Antigravity" {
+				if strings.Contains(response.Error, "private-token-value") || !strings.Contains(response.Error, "HTTP 400") {
+					t.Fatalf("unsafe or missing Antigravity refresh diagnostic: %q", response.Error)
+				}
+				return
+			}
 			if response.Error != upstreamBody {
 				t.Fatalf("usage error = %q, want raw upstream body %q", response.Error, upstreamBody)
 			}
@@ -8136,11 +9084,83 @@ func TestAnthropicModelResponsePersistsPassiveQuotaInCredentialAndChannelList(t 
 	}
 }
 
+/**
+ * @brief 超额 429 必须更新耗尽的 5h 额度，并保留独立的总周和 Fable 周读数。
+ * @param t 测试上下文
+ */
+func TestAnthropicOverLimitResponseUpdatesChannelQuota(t *testing.T) {
+	t.Parallel()
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			now := time.Now().UTC()
+			reset5h := now.Add(3 * time.Hour).Unix()
+			reset7d := now.Add(3 * 24 * time.Hour).Unix()
+			credential := &anthropicauth.Credential{
+				Type: anthropicauth.ChannelType, AccessToken: "overlimit-access", RefreshToken: "overlimit-refresh",
+				Expired: now.Add(time.Hour).Format(time.RFC3339), AccountUUID: "overlimit-account",
+			}
+			if cached {
+				previous := 0.22
+				credential.PassiveUsage = &anthropicauth.PassiveUsage{
+					FiveHour:  &anthropicauth.PassiveUsageWindow{Utilization: &previous, ResetAt: &reset5h},
+					SampledAt: now.Add(-time.Minute).Format(time.RFC3339Nano),
+				}
+			}
+			payload, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			channel, err := store.CreateConfig(context.Background(), newAnthropicOAuthChannel("Anthropic-overlimit", payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.anthropicCredentials = newAnthropicCredentialManager(anthropicauth.NewService(server.client), store, nil, nil)
+			response := &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header)}
+			response.Header.Set(anthropicRateLimit5hStatus, "rejected")
+			response.Header.Set(anthropicRateLimit5hUtilization, "1.05")
+			response.Header.Set(anthropicRateLimit5hReset, strconv.FormatInt(reset5h, 10))
+			response.Header.Set(anthropicRateLimit7dUtilization, "0.69")
+			response.Header.Set(anthropicRateLimit7dReset, strconv.FormatInt(reset7d, 10))
+			response.Header.Set(anthropicRateLimit7dOIUsage, "0.22")
+			response.Header.Set(anthropicRateLimit7dOIReset, strconv.FormatInt(reset7d, 10))
+			server.persistDetectionAnthropicPassiveUsage(context.Background(), channel, response)
+
+			c, w := newTestContext(t, newRequest(http.MethodGet, "/admin/channels", nil))
+			server.HandleChannels(c)
+			list := mustParseAPIResponse[[]ChannelWithCooldown](t, w.Body.Bytes())
+			if len(list.Data) != 1 || list.Data[0].OAuthUsage == nil {
+				t.Fatalf("missing channel usage: %#v", list.Data)
+			}
+			windows := list.Data[0].OAuthUsage.Windows
+			if len(windows) != 3 {
+				t.Fatalf("expected 5h, total weekly and Fable weekly windows, got %#v", windows)
+			}
+			want := map[string]float64{"|five_hour": 100, "|seven_day": 69, "claude fable|seven_day_fable": 22}
+			for _, window := range windows {
+				key := oauthcost.Key(window.LimitName, window.Kind)
+				used, ok := want[key]
+				if !ok || math.Abs(window.UsedPercent-used) > 1e-9 || math.Abs(window.RemainingPercent-(100-used)) > 1e-9 {
+					t.Errorf("window %s: used=%g remaining=%g, want used=%g remaining=%g", key, window.UsedPercent, window.RemainingPercent, used, 100-used)
+				}
+				wantReset := reset7d
+				if window.Kind == "five_hour" {
+					wantReset = reset5h
+				}
+				if window.ResetAt != wantReset {
+					t.Errorf("window %s reset=%d, want %d", key, window.ResetAt, wantReset)
+				}
+			}
+		})
+	}
+}
+
 func TestHandleOAuthUsageReturnsAntigravityQuotaWithoutLeakingCredential(t *testing.T) {
 	t.Parallel()
 	server, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
-	const discoveredUserAgent = "antigravity/hub/9.8.7 (aidev_client; os_type=darwin; arch=arm64)"
+	const hubUserAgent = "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
 	const quotaURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 	credential := &antigravityauth.Credential{
 		Type: antigravityauth.ChannelType, AccessToken: "at-gravity-quota-secret", RefreshToken: "rt-gravity-quota-secret",
@@ -8171,12 +9191,12 @@ func TestHandleOAuthUsageReturnsAntigravityQuotaWithoutLeakingCredential(t *test
 		responseBody := ""
 		switch request.URL.String() {
 		case antigravityauth.DefaultDailyAPIBaseURL + "/v1internal:loadCodeAssist":
-			if got := request.Header.Get("User-Agent"); got != discoveredUserAgent {
+			if got := request.Header.Get("User-Agent"); got != hubUserAgent {
 				t.Errorf("loadCodeAssist User-Agent = %q", got)
 			}
 			responseBody = `{"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro","availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"25.5","minimumCreditAmountForUsage":"1"}]}}`
 		case quotaURL:
-			if got := request.Header.Get("User-Agent"); got != discoveredUserAgent {
+			if got := request.Header.Get("User-Agent"); got != hubUserAgent {
 				t.Errorf("quota User-Agent = %q", got)
 			}
 			var body struct {
@@ -8211,7 +9231,6 @@ func TestHandleOAuthUsageReturnsAntigravityQuotaWithoutLeakingCredential(t *test
 	})}
 	server.antigravityClient = server.client
 	server.antigravityService = antigravityauth.NewService(server.client)
-	server.antigravityService.UserAgent = discoveredUserAgent
 	server.antigravityCredentials = newAntigravityCredentialManager(
 		server.antigravityService, store,
 		func(cfg *model.Config) *http.Client { return server.getClientForChannel(cfg) }, nil,
@@ -8265,6 +9284,217 @@ func TestHandleOAuthUsageReturnsAntigravityQuotaWithoutLeakingCredential(t *test
 	}
 }
 
+/**
+ * @brief 验证 Antigravity 重置后读到旧副本时，额度快照和成本账本都沿用已确认的新窗口。
+ * @param t Go 测试上下文。
+ */
+func TestPersistOAuthUsageKeepsAntigravityWindowAfterStaleReplica(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	server, store, cleanup := setupAdminTestServer(t)
+	defer cleanup()
+	credential := &antigravityauth.Credential{
+		Type: antigravityauth.ChannelType, AccessToken: "test-access", RefreshToken: "test-refresh",
+		Expired: "2026-12-31T00:00:00Z", ProjectID: "quota-project",
+	}
+	payload, err := credential.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel, err := store.CreateConfig(ctx, newAntigravityOAuthChannel("Antigravity replica quota", payload, antigravityCatalogModels()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parseTime := func(raw string) time.Time {
+		t.Helper()
+		value, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	const name, kind = "Gemini Models", "gemini-weekly"
+	key := oauthcost.Key(name, kind)
+	oldReset := parseTime("2026-11-21T00:00:17Z")
+	newReset := parseTime("2026-11-24T23:28:31Z")
+	seedQuotaLedger(t, store, channel.ID, parseTime("2026-11-17T09:00:00Z"), "gemini-3.8-flash", 5_000_000)
+
+	// 前三次刷新使用 Google 旧副本重现的读取顺序，第二个额度桶独立刷新。
+	for _, step := range []struct {
+		name        string
+		at          string
+		resetAt     time.Time
+		left        float64
+		wantReset   time.Time
+		wantLeft    float64
+		wantSibling float64
+		wantCost    int64
+	}{
+		{"before reset", "2026-11-17T09:44:06Z", oldReset, 7.32, oldReset, 7.32, 80, 5_000_000},
+		{"new window", "2026-11-17T23:28:31Z", newReset, 100, newReset, 100, 78, 0},
+		{"old replica", "2026-11-17T23:30:55Z", oldReset, 5.05, newReset, 100, 76, 7_000_000},
+		{"small reset correction", "2026-11-17T23:34:31Z", newReset.Add(-time.Minute), 95, newReset.Add(-time.Minute), 95, 74, 7_000_000},
+		{"expired old replica", "2026-11-21T00:01:00Z", oldReset, 5.05, newReset.Add(-time.Minute), 95, 73, 7_000_000},
+		{"following period", "2026-11-25T00:00:00Z", newReset.AddDate(0, 0, 7), 99, newReset.AddDate(0, 0, 7), 99, 72, 0},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			if step.name == "old replica" {
+				seedQuotaLedger(t, store, channel.ID, parseTime("2026-11-17T23:29:00Z"), "gemini-3.8-flash", 7_000_000)
+			}
+			at := parseTime(step.at)
+			incoming := &oauthUsageSummary{
+				Provider: antigravityauth.ChannelType,
+				Windows: []oauthUsageWindow{
+					{LimitName: name, Kind: kind, LimitWindowSeconds: weeklyUsageWindowSeconds,
+						ResetAt: step.resetAt.Unix(), UsedPercent: 100 - step.left, RemainingPercent: step.left, SampledAt: at},
+					{LimitName: "Claude and GPT models", Kind: kind, LimitWindowSeconds: weeklyUsageWindowSeconds,
+						ResetAt: at.Add(7 * 24 * time.Hour).Unix(), UsedPercent: 100 - step.wantSibling, RemainingPercent: step.wantSibling, SampledAt: at},
+				},
+			}
+			cfg, err := store.GetConfig(ctx, channel.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := server.persistOAuthUsage(ctx, cfg, incoming, at.Add(-time.Second), at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertWindows := func(windows []oauthUsageWindow) {
+				t.Helper()
+				if len(windows) != 2 || windows[0].ResetAt != step.wantReset.Unix() ||
+					windows[0].RemainingPercent != step.wantLeft || windows[0].UsedPercent != 100-step.wantLeft ||
+					windows[1].RemainingPercent != step.wantSibling {
+					t.Fatalf("windows = %+v, want Gemini reset %s, Gemini remaining %g, and sibling remaining %g", windows, step.wantReset, step.wantLeft, step.wantSibling)
+				}
+			}
+			assertWindows(got.Windows)
+			if got.Windows[0].StandardCostMicroUSD == nil || *got.Windows[0].StandardCostMicroUSD != step.wantCost {
+				t.Fatalf("returned Gemini cost = %+v, want %d", got.QuotaCostUsage.FindWindow(key), step.wantCost)
+			}
+			cfg, err = store.GetConfig(ctx, channel.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := parseOAuthUsageCredentialState(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			persisted, _, _ := persistedOAuthUsage(state.oauthUsage, antigravityauth.ChannelType)
+			if persisted == nil {
+				t.Fatal("no persisted quota snapshot")
+			}
+			assertWindows(persisted.Windows)
+			if window := quotaCostViewAt(t, store, channel.ID, at).FindWindow(key); window == nil ||
+				window.ResetAt != step.wantReset.Unix() || window.StandardCostMicroUSD != step.wantCost {
+				t.Fatalf("persisted Gemini cost window = %+v, want reset %s and cost %d", window, step.wantReset, step.wantCost)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证 Antigravity 元数据明确返回 TOS 拒绝时仅停用实际被拒账号，并中止额度查询。
+ * @param t 测试上下文。
+ */
+func TestHandleOAuthUsageAntigravityMetadataTOS(t *testing.T) {
+	t.Parallel()
+	const tosBody = `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`
+	const ordinaryForbidden = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"TOS_VIOLATION"}}`
+	for _, tc := range []struct {
+		name         string
+		project      string
+		response     string
+		renewAccount bool
+		replacement  bool
+		wantDisabled bool
+		wantQuota    bool
+	}{
+		{name: "project discovery", response: tosBody, wantDisabled: true},
+		{name: "subscription", project: "project", response: tosBody, wantDisabled: true},
+		{name: "access token renewed", project: "project", response: tosBody, renewAccount: true, wantDisabled: true},
+		{name: "account replaced", project: "project", response: tosBody, renewAccount: true, replacement: true},
+		{name: "ordinary forbidden", project: "project", response: ordinaryForbidden, wantQuota: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := newCodexAuthTestStore(t)
+			server := NewServer(store)
+			t.Cleanup(func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if err := server.Shutdown(shutdownCtx); err != nil {
+					t.Errorf("shutdown: %v", err)
+				}
+			})
+			credential := &antigravityauth.Credential{
+				Type: antigravityauth.ChannelType, AccessToken: "original-at", RefreshToken: "original-rt",
+				Expired: time.Now().Add(time.Hour).Format(time.RFC3339), ProjectID: tc.project,
+			}
+			original, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			channel, err := store.CreateConfig(ctx, newAntigravityOAuthChannel("Antigravity metadata", original, antigravityCatalogModels()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := original
+			if tc.renewAccount {
+				credential.AccessToken = "new-at"
+				if tc.replacement {
+					credential.RefreshToken = "new-rt"
+				}
+				expected, err = credential.JSON()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var metadataCalls, quotaCalls atomic.Int32
+			server.antigravityClient = &http.Client{Transport: oauthUsageRoundTripper(func(req *http.Request) (*http.Response, error) {
+				status, body := http.StatusForbidden, tc.response
+				switch req.URL.Path {
+				case "/v1internal:loadCodeAssist":
+					metadataCalls.Add(1)
+					if auth := req.Header.Get("Authorization"); auth != "Bearer original-at" {
+						return nil, fmt.Errorf("unexpected metadata authorization %q", auth)
+					}
+					if tc.renewAccount {
+						ok, err := store.CompareAndSwapOAuthCredential(req.Context(), channel.ID, model.AuthTypeAntigravityOAuth, original, expected)
+						if err != nil || !ok {
+							return nil, fmt.Errorf("replacing credential: swapped=%v err=%w", ok, err)
+						}
+					}
+				case antigravityUsagePath:
+					quotaCalls.Add(1)
+					status, body = http.StatusOK, `{"groups":[{"buckets":[{"remainingFraction":0.5}]}]}`
+				default:
+					return nil, fmt.Errorf("unexpected Antigravity path %s", req.URL.Path)
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+
+			summary, err := server.refreshOAuthUsage(ctx, channel.ID)
+			if tc.wantQuota {
+				if err != nil || summary == nil || quotaCalls.Load() != 1 {
+					t.Fatalf("ordinary 403: summary=%+v err=%v quota calls=%d", summary, err, quotaCalls.Load())
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "TOS_VIOLATION") || quotaCalls.Load() != 0 {
+				t.Fatalf("TOS denial: err=%v quota calls=%d", err, quotaCalls.Load())
+			}
+			if metadataCalls.Load() != 1 {
+				t.Fatalf("metadata calls=%d, want 1", metadataCalls.Load())
+			}
+			persisted, err := store.GetConfig(ctx, channel.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if persisted.Enabled == tc.wantDisabled || (tc.renewAccount && persisted.OAuthCredential != expected) {
+				t.Fatalf("channel enabled=%v, want %v, credential matches latest=%v", persisted.Enabled, !tc.wantDisabled, persisted.OAuthCredential == expected)
+			}
+		})
+	}
+}
+
 func TestHandleOAuthUsageAntigravityQuotaFollowsChannelEndpoint(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -8289,6 +9519,12 @@ func TestHandleOAuthUsageAntigravityQuotaFollowsChannelEndpoint(t *testing.T) {
 			overrideURL:  "https://gravity-global.example.test",
 			wantQuotaURL: "https://gravity-global.example.test/v1internal:retrieveUserQuotaSummary",
 			wantLoadURL:  "https://gravity-global.example.test/v1internal:loadCodeAssist",
+		},
+		{
+			name: "AICode keeps broad quota grant on Cloud Code", configuredURL: antigravityauth.AICodeAPIBaseURL,
+			overrideURL:  antigravityauth.AICodePreprodAPIBaseURL,
+			wantQuotaURL: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+			wantLoadURL:  "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -8384,10 +9620,29 @@ func TestHandleOAuthUsageRejectsUnsupportedChannel(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 为不涉及模型发现的账号测试提供可用的上游目录响应。
+ * @param t 测试上下文
+ * @return 仅接受模型目录查询的 HTTP 客户端
+ */
+func anthropicCatalogTestClient(t *testing.T) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path != "/v1/models" {
+			t.Errorf("unexpected catalog URL %s", request.URL)
+		}
+		return jsonResponse(request, `{"data":[{"id":"claude-fable-5-2"}],"has_more":false}`)
+	})}
+}
+
 func TestAnthropicOAuthManagerValidatesCombinedCodeStateAndCreatesChannel(t *testing.T) {
 	t.Parallel()
 	var exchangedState string
 	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"claude-fable-5-2"},{"id":"claude-opus-5-5"}],"has_more":false}`)
+			return
+		}
 		var payload map[string]string
 		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
 			t.Errorf("decode token request: %v", err)
@@ -8400,7 +9655,7 @@ func TestAnthropicOAuthManagerValidatesCombinedCodeStateAndCreatesChannel(t *tes
 	service.TokenURL = tokenServer.URL
 	_, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
-	manager := newAnthropicOAuthManager(service, store, nil)
+	manager := newAnthropicOAuthManager(service, store, tokenServer.URL, nil)
 	defer manager.close()
 
 	_, state, err := manager.start(oauthLoginOptions{})
@@ -8424,9 +9679,9 @@ func TestAnthropicOAuthManagerValidatesCombinedCodeStateAndCreatesChannel(t *tes
 				t.Fatalf("status=%+v exchanged state=%q", status, exchangedState)
 			}
 			channel, getErr := store.GetConfig(context.Background(), status.ChannelID)
-			if getErr != nil || !channel.UsesAnthropicOAuth() || !channel.SupportsModel("claude-fable-5-1") ||
+			if getErr != nil || !channel.UsesAnthropicOAuth() || !channel.SupportsModel("claude-fable-5-2") ||
 				!channel.SupportsModel("claude-opus-5-5") ||
-				len(channel.ModelEntries) != len(anthropicOAuthDefaultModels) {
+				len(channel.ModelEntries) != 2 {
 				t.Fatalf("created channel=%+v err=%v", channel, getErr)
 			}
 			break
@@ -8441,15 +9696,72 @@ func TestAnthropicOAuthManagerValidatesCombinedCodeStateAndCreatesChannel(t *tes
 	}
 }
 
+/**
+ * @brief 验证首次 OAuth 登录在实时目录失败时不创建渠道。
+ * @param t 测试上下文
+ */
+func TestAnthropicOAuthManagerCatalogFailureDoesNotCreateChannel(t *testing.T) {
+	t.Parallel()
+	for _, catalog := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "unavailable", status: http.StatusServiceUnavailable, body: `{}`},
+		{name: "empty", status: http.StatusOK, body: `{"data":[],"has_more":false}`},
+	} {
+		t.Run(catalog.name, func(t *testing.T) {
+			store := newCodexAuthTestStore(t)
+			service := anthropicauth.NewService(&http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+				if request.URL.Path == "/v1/models" {
+					return jsonResponseStatus(request, catalog.status, catalog.body)
+				}
+				return jsonResponse(request, `{"access_token":"at-login","refresh_token":"rt-login","expires_in":3600,"account":{"uuid":"failed-models","email_address":"models-failed@example.com"}}`)
+			})})
+			manager := newAnthropicOAuthManager(service, store, anthropicauth.DefaultUpstreamURL, nil)
+			defer manager.close()
+			_, state, err := manager.start(oauthLoginOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.submitAuthorizationCode(state, "code#"+state); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				status, ok := manager.status(state)
+				if !ok {
+					t.Fatal("OAuth session disappeared")
+				}
+				if status.Status == "error" {
+					break
+				}
+				if status.Status == "complete" || time.Now().After(deadline) {
+					t.Fatalf("expected login failure: %+v", status)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			channels, err := store.ListConfigs(context.Background())
+			if err != nil || len(channels) != 0 {
+				t.Fatalf("failed login saved channels: %v, %v", channels, err)
+			}
+		})
+	}
+}
+
 func TestAnthropicOAuthLoginEgressesThroughSessionProxy(t *testing.T) {
 	t.Parallel()
 	const tokenResponse = `{"access_token":"anthropic-access","refresh_token":"anthropic-refresh","token_type":"Bearer","expires_in":3600,"scope":"user:inference","organization":{"uuid":"org-1"},"account":{"uuid":"account-1","email_address":"user@example.com"}}`
 	newProxy := func(hits *atomic.Int32) *httptest.Server {
 		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			hits.Add(1)
+			if request.Host == "anthropic-models.invalid" && request.URL.Path == "/v1/models" {
+				_, _ = io.WriteString(w, `{"data":[{"id":"claude-fable-5-2"}],"has_more":false}`)
+				return
+			}
 			if request.Host != "anthropic-token.invalid" {
 				t.Errorf("proxy forwarded host %q", request.Host)
 			}
-			hits.Add(1)
 			_, _ = io.WriteString(w, tokenResponse)
 		}))
 		t.Cleanup(proxy.Close)
@@ -8467,7 +9779,7 @@ func TestAnthropicOAuthLoginEgressesThroughSessionProxy(t *testing.T) {
 	service.TokenURL = "http://anthropic-token.invalid/v1/oauth/token"
 	server, store, cleanup := setupAdminTestServer(t)
 	defer cleanup()
-	server.anthropicOAuth = newAnthropicOAuthManager(service, store, nil)
+	server.anthropicOAuth = newAnthropicOAuthManager(service, store, "http://anthropic-models.invalid", nil)
 	defer server.anthropicOAuth.close()
 
 	start := func(body any) *httptest.ResponseRecorder {
@@ -8517,7 +9829,7 @@ func TestAnthropicOAuthLoginEgressesThroughSessionProxy(t *testing.T) {
 	}
 
 	created := login(map[string]string{"proxy_url": " " + firstProxy.URL + " "})
-	if created.ProxyURL != firstProxy.URL || firstHits.Load() != 1 || directHits.Load() != 0 {
+	if created.ProxyURL != firstProxy.URL || firstHits.Load() != 2 || directHits.Load() != 0 {
 		t.Fatalf("created proxy=%q proxy hits=%d direct hits=%d", created.ProxyURL, firstHits.Load(), directHits.Load())
 	}
 	kept := login(nil)
@@ -8655,6 +9967,70 @@ func TestHandleRefreshAnthropicCredentialReturnsUpstreamErrorDetails(t *testing.
 	want := fmt.Sprintf("refresh Anthropic credential for channel %d: anthropic token endpoint returned HTTP 400: %s", channel.ID, upstreamBody)
 	if response.Success || response.Error != want {
 		t.Fatalf("refresh response=%+v, want error %q", response, want)
+	}
+}
+
+/**
+ * @brief 验证显式账号冻结后，管理端刷新会禁用当时的凭证快照，并保留并发重新授权。
+ * @param t 当前测试上下文。
+ */
+func TestHandleRefreshAnthropicCredentialAccountOnHold(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		reauthorize bool
+	}{
+		{name: "disable matching credential"},
+		{name: "preserve concurrent reauthorization", reauthorize: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			credential := &anthropicauth.Credential{
+				Type: anthropicauth.ChannelType, AccessToken: "old-access", RefreshToken: "old-refresh",
+				Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), AccountUUID: "account-1",
+			}
+			raw, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			channel, err := store.CreateConfig(t.Context(), newAnthropicOAuthChannel("Anthropic-account-hold", raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			credential.AccessToken, credential.RefreshToken = "new-access", "new-refresh"
+			winner, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.client = &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+				if tt.reauthorize {
+					updated, err := store.CompareAndSwapOAuthCredential(request.Context(), channel.ID, model.AuthTypeAnthropicOAuth, raw, winner)
+					if err != nil || !updated {
+						t.Errorf("persist concurrent winner: updated=%v err=%v", updated, err)
+					}
+				}
+				return jsonResponseStatus(request, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"account_on_hold"}`)
+			})}
+			c, recorder := newTestContext(t, newRequest(http.MethodPost, fmt.Sprintf("/admin/channels/%d/anthropic-credential/refresh", channel.ID), nil))
+			c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(channel.ID, 10)}}
+			server.HandleRefreshAnthropicCredential(c)
+
+			wantStatus, wantCredential := http.StatusBadGateway, raw
+			if tt.reauthorize {
+				wantStatus, wantCredential = http.StatusOK, winner
+			}
+			if recorder.Code != wantStatus || (!tt.reauthorize && !strings.Contains(recorder.Body.String(), "account_on_hold")) {
+				t.Fatalf("refresh status=%d, want %d, body=%s", recorder.Code, wantStatus, recorder.Body.String())
+			}
+			stored, err := store.GetConfig(t.Context(), channel.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.Enabled != tt.reauthorize || stored.OAuthCredential != wantCredential {
+				t.Fatalf("stored enabled=%v, credential matches expected=%v", stored.Enabled, stored.OAuthCredential == wantCredential)
+			}
+		})
 	}
 }
 
@@ -8803,7 +10179,6 @@ func TestTrackedOAuthProvidersResetOnlyRolledBackCostWindows(t *testing.T) {
 		xaiauth.ChannelType,
 	}
 	for _, provider := range providers {
-		provider := provider
 		t.Run(provider, func(t *testing.T) {
 			t.Parallel()
 			now := time.Date(2026, time.August, 24, 2, 0, 0, 0, time.UTC)
@@ -8950,10 +10325,13 @@ func TestRequestAnthropicUsageSamplesBeforeProfileLookupCompletes(t *testing.T) 
 	}
 }
 
+/**
+ * @brief 拒绝非法额度值；Anthropic 响应头中的有限超额比例由耗尽额度回归覆盖。
+ * @param t 测试上下文
+ */
 func TestOAuthQuotaNormalizersRejectInvalidUsagePercent(t *testing.T) {
 	t.Parallel()
 	for _, value := range []float64{-1, 101, math.NaN(), math.Inf(1)} {
-		value := value
 		t.Run(fmt.Sprintf("value_%v", value), func(t *testing.T) {
 			if summary, err := normalizeAnthropicUsage(&anthropicUsagePayload{
 				FiveHour: &anthropicUsageRawWindow{Utilization: &value, ResetsAt: "2030-01-02T00:00:00Z"},
@@ -8985,15 +10363,16 @@ func TestOAuthQuotaNormalizersRejectInvalidUsagePercent(t *testing.T) {
 			}, "weekly credits"); ok {
 				t.Fatalf("xAI accepted invalid usage %v: %#v", value, window)
 			}
-
-			headers := http.Header{}
-			headers.Set(anthropicRateLimit5hUtilization, strconv.FormatFloat(value/100, 'g', -1, 64))
-			headers.Set(anthropicRateLimit5hReset, "1893542400")
-			update, ok := sampleAnthropicPassiveUsage(headers, time.Now().UTC())
-			if !ok || update.FiveHour == nil || update.FiveHour.Utilization != nil {
-				t.Fatalf("Anthropic passive invalid utilization was not rejected: %#v, %t", update, ok)
-			}
 		})
+	}
+	for _, value := range []string{"-0.01", "NaN", "+Inf", "-Inf", "invalid"} {
+		headers := http.Header{}
+		headers.Set(anthropicRateLimit5hUtilization, value)
+		headers.Set(anthropicRateLimit5hReset, "1893542400")
+		update, ok := sampleAnthropicPassiveUsage(headers, time.Now().UTC())
+		if !ok || update.FiveHour == nil || update.FiveHour.Utilization != nil {
+			t.Fatalf("Anthropic passive invalid utilization %q was not rejected: %#v, %t", value, update, ok)
+		}
 	}
 
 	negative := -1.0
@@ -9103,7 +10482,7 @@ func TestPersistOAuthUsageRestartsQuotaEpochOnUpstreamPlanChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := newCodexCredentialManager(nil, store, nil, nil)
-	server := &Server{store: store, codexCredentials: manager}
+	server := newTestServer(&Server{store: store, codexCredentials: manager})
 	poll := func(at time.Time, upstreamPlan string) {
 		t.Helper()
 		if _, err := server.persistOAuthUsage(ctx, channel, &oauthUsageSummary{
@@ -9308,7 +10687,7 @@ func TestCodexQuotaEpochRejectsSamplesAfterCASConflict(t *testing.T) {
 					t.Fatalf("fresh passive response updated=%v err=%v", fresh, err)
 				}
 			} else {
-				server := &Server{store: raceStore}
+				server := newTestServer(&Server{store: raceStore})
 				_, err := server.persistOAuthUsage(ctx, channel, &oauthUsageSummary{
 					Provider: "codex", UpstreamPlanType: "free", codexAccountID: credential.AccountID,
 					Windows: []oauthUsageWindow{{LimitName: "codex", Kind: "primary", UsedPercent: 5,
@@ -9396,4 +10775,591 @@ func TestHandleCreateCodexPersonalAccessTokenEgressesThroughProxy(t *testing.T) 
 	if kept.ID != created.ID || kept.ProxyURL != proxy.URL || directHits.Load() != 1 {
 		t.Fatalf("reimport channel=%d proxy=%q direct hits=%d", kept.ID, kept.ProxyURL, directHits.Load())
 	}
+}
+
+/**
+ * @brief 验证已拒绝 grant 不再刷新，访问令牌仅在真实拒绝或到期后禁用
+ * @param t 测试上下文
+ */
+func TestCodexTerminalRefreshRetainsAccessUntilRejectedOrExpired(t *testing.T) {
+	t.Parallel()
+	for _, forced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unauthorized=%v", forced), func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			start := time.Now().UTC().Truncate(time.Second)
+			credential := &codexauth.Credential{
+				Type: codexauth.ChannelType, AccessToken: "at-terminal", RefreshToken: "rt-terminal",
+				Expired: start.Add(time.Hour).Format(time.RFC3339), AccountID: "account-terminal", PlanType: "plus",
+			}
+			channel, _, err := createOrUpdateCodexChannel(context.Background(), store, credential, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var refreshes atomic.Int32
+			tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				refreshes.Add(1)
+				http.Error(w, `{"error":{"code":"refresh_token_reused"}}`, http.StatusBadRequest)
+			}))
+			defer tokens.Close()
+			service := codexauth.NewService(tokens.Client())
+			service.TokenURL = tokens.URL
+			manager := newCodexCredentialManager(service, store, nil, func(int64) { server.InvalidateChannelListCache() })
+			server.codexCredentials = manager
+			manager.clientFor = func(*model.Config) *http.Client { return tokens.Client() }
+			now := start
+			manager.now = func() time.Time { return now }
+			got, err := manager.credential(context.Background(), channel, false)
+			if err != nil || got == nil || got.AccessToken != credential.AccessToken || !codexRecoveryRequired(t, manager, channel) {
+				t.Fatalf("first permanent failure: credential=%v err=%v", got, err)
+			}
+			for _, elapsed := range []time.Duration{time.Minute, 10 * time.Minute, 30 * time.Minute} {
+				now = start.Add(elapsed)
+				got, err = manager.credential(context.Background(), channel, false)
+				if err != nil || got == nil || got.AccessToken != credential.AccessToken || refreshes.Load() != 1 {
+					t.Fatalf("retained token after %v: credential=%v err=%v refreshes=%d", elapsed, got, err, refreshes.Load())
+				}
+			}
+			detail, err := server.buildChannelDetail(context.Background(), channel.Clone(), nil)
+			if err != nil || !detail.CodexRequiresReauthorization {
+				t.Fatalf("admin recovery state=%v err=%v", detail.CodexRequiresReauthorization, err)
+			}
+			payload, err := json.Marshal(detail)
+			if err != nil || bytes.Contains(payload, []byte("rt-terminal")) || bytes.Contains(payload, []byte("refresh_token_reused")) {
+				t.Fatalf("unsafe admin renewal projection: %s err=%v", payload, err)
+			}
+			if forced {
+				_, err = manager.credentialAfterUnauthorized(context.Background(), channel, credential.AccessToken)
+			} else {
+				now = start.Add(2 * time.Hour)
+				got, err = manager.credential(context.Background(), channel, false)
+				if got != nil {
+					t.Fatalf("expired credential returned: %v", got)
+				}
+			}
+			if err == nil || !server.disableTerminalOAuthCredential(context.Background(), channel, "Codex", err) || refreshes.Load() != 1 {
+				t.Fatalf("terminal rejection: err=%v refreshes=%d", err, refreshes.Load())
+			}
+			persisted, err := store.GetConfig(context.Background(), channel.ID)
+			if err != nil || persisted.Enabled {
+				t.Fatalf("terminal credential was not disabled: %v %v", persisted, err)
+			}
+			if !codexRecoveryRequired(t, manager, persisted) {
+				t.Fatal("disabled channel lost its reauthorization warning")
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证重新授权的 grant 解除旧终态并采用新凭据
+ * @param t 测试上下文
+ */
+func TestCodexTerminalRefreshAdoptsReauthorizedGrant(t *testing.T) {
+	t.Parallel()
+	store := newCodexAuthTestStore(t)
+	start := time.Now().UTC()
+	credential := &codexauth.Credential{Type: "codex", AccessToken: "at-unchanged", RefreshToken: "rt-rejected",
+		Expired: start.Add(time.Hour).Format(time.RFC3339), AccountID: "account-reauth", ChatGPTUserID: "user-reauth", PlanType: "plus"}
+	channel, _, err := createOrUpdateCodexChannel(context.Background(), store, credential, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refreshes atomic.Int32
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		if err := parseTokenRequestForm(r); err != nil {
+			t.Error(err)
+		}
+		if r.Form.Get("refresh_token") == "rt-rejected" {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(w, `{"access_token":"at-renewed","refresh_token":"rt-renewed","expires_in":604800}`)
+	}))
+	defer tokens.Close()
+	service := codexauth.NewService(tokens.Client())
+	service.TokenURL = tokens.URL
+	manager := newCodexCredentialManager(service, store, nil, nil)
+	if _, err := manager.credential(context.Background(), channel, false); err != nil || !codexRecoveryRequired(t, manager, channel) {
+		t.Fatalf("expected renewal warning while access remains valid: %v", err)
+	}
+	fresh := *credential
+	fresh.RefreshToken = "rt-reauthorized"
+	updated, _, err := createOrUpdateCodexChannel(context.Background(), store, &fresh, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even before the reauthorization callback invalidates caches, an unchanged
+	// access token with a new grant must escape the old terminal state.
+	if updated.ID != channel.ID || codexRecoveryRequired(t, manager, updated) {
+		t.Fatal("reauthorization duplicated the channel or old rejection marked new grant")
+	}
+	got, err := manager.credential(context.Background(), channel, false)
+	if err != nil || got == nil || got.AccessToken != "at-renewed" || refreshes.Load() != 2 {
+		t.Fatalf("reauthorized grant: credential=%v err=%v refreshes=%d", got, err, refreshes.Load())
+	}
+	manager.invalidate(channel.ID)
+	if codexRecoveryRequired(t, manager, updated) {
+		t.Fatal("reauthorization left a stale recovery warning")
+	}
+}
+
+// Observe the public context cancellation boundary after a caller joins the
+// refresh flight, without scheduling sleeps or reaching into singleflight.
+type codexRefreshWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *codexRefreshWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+type codexRefreshReadBarrierStore struct {
+	storage.Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *codexRefreshReadBarrierStore) GetConfig(ctx context.Context, id int64) (*model.Config, error) {
+	close(s.entered)
+	<-s.release
+	return s.Store.GetConfig(ctx, id)
+}
+
+func TestCodexTerminalRefreshConcurrentUnauthorizedRetainsError(t *testing.T) {
+	t.Parallel()
+	store := newCodexAuthTestStore(t)
+	credential := &codexauth.Credential{Type: "codex", AccessToken: "at-shared", RefreshToken: "rt-shared",
+		Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), AccountID: "account-shared"}
+	channel, _, err := createOrUpdateCodexChannel(context.Background(), store, credential, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refreshes atomic.Int32
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refreshes.Add(1)
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+	}))
+	defer tokens.Close()
+	service := codexauth.NewService(tokens.Client())
+	service.TokenURL = tokens.URL
+	manager := newCodexCredentialManager(service, store, nil, nil)
+	if _, err := manager.credential(context.Background(), channel, false); err != nil {
+		t.Fatal(err)
+	}
+	barrier := &codexRefreshReadBarrierStore{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
+	manager.store = barrier
+	earlyResult := make(chan error, 1)
+	go func() {
+		got, err := manager.credential(context.Background(), channel, false)
+		if got == nil || got.AccessToken != credential.AccessToken {
+			err = fmt.Errorf("early request lost usable access token: %v", got)
+		}
+		earlyResult <- err
+	}()
+	<-barrier.entered
+	waiting := &codexRefreshWaitContext{Context: context.Background(), waiting: make(chan struct{})}
+	forcedResult := make(chan error, 1)
+	go func() {
+		_, err := manager.credentialAfterUnauthorized(waiting, channel, credential.AccessToken)
+		forcedResult <- err
+	}()
+	<-waiting.waiting
+	close(barrier.release)
+	if err := <-earlyResult; err != nil {
+		t.Fatalf("early refresh: %v", err)
+	}
+	if err := <-forcedResult; err == nil || !oauthRefreshTokenRejected(err) {
+		t.Fatalf("real 401 lost its terminal failure: %v", err)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("terminal grant retried %d times", refreshes.Load())
+	}
+}
+
+/**
+ * @brief 验证迟到的永久刷新失败不会污染并发重新授权结果
+ * @param t 测试上下文
+ */
+func TestCodexTerminalRefreshFailureDoesNotPoisonConcurrentReauthorization(t *testing.T) {
+	t.Parallel()
+	store := newCodexAuthTestStore(t)
+	credential := &codexauth.Credential{Type: "codex", AccessToken: "at-before", RefreshToken: "rt-before",
+		Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), AccountID: "account-concurrent-reauth", ChatGPTUserID: "user-concurrent-reauth"}
+	channel, _, err := createOrUpdateCodexChannel(context.Background(), store, credential, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var refreshes atomic.Int32
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refreshes.Add(1)
+		close(entered)
+		<-release
+		http.Error(w, `{"error":"refresh_token_reused"}`, http.StatusBadRequest)
+	}))
+	defer tokens.Close()
+	service := codexauth.NewService(tokens.Client())
+	service.TokenURL = tokens.URL
+	manager := newCodexCredentialManager(service, store, nil, nil)
+	result := make(chan error, 1)
+	go func() {
+		got, err := manager.credentialAfterUnauthorized(context.Background(), channel, credential.AccessToken)
+		if got == nil || got.AccessToken != "at-after" {
+			err = fmt.Errorf("did not adopt concurrent reauthorization: %v", got)
+		}
+		result <- err
+	}()
+	<-entered
+	fresh := *credential
+	fresh.AccessToken, fresh.RefreshToken = "at-after", "rt-after"
+	updated, _, err := createOrUpdateCodexChannel(context.Background(), store, &fresh, "")
+	if err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	manager.invalidate(channel.ID)
+	close(release)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if updated.ID != channel.ID || codexRecoveryRequired(t, manager, updated) || refreshes.Load() != 1 {
+		t.Fatalf("old failure polluted reauthorization: channel=%d warning=%v refreshes=%d", updated.ID, codexRecoveryRequired(t, manager, updated), refreshes.Load())
+	}
+}
+
+/**
+ * @brief 读取渠道恢复提示并保留查询失败的测试证据
+ * @param t 测试上下文
+ * @param manager 当前凭据管理器
+ * @param cfg 当前渠道快照
+ * @return 是否需要恢复凭据
+ */
+func codexRecoveryRequired(t *testing.T, manager *codexCredentialManager, cfg *model.Config) bool {
+	t.Helper()
+	required, err := manager.requiresReauthorization(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return required
+}
+
+/**
+ * @brief 通过管理接口执行一次显式 Codex 刷新
+ * @param t 测试上下文
+ * @param server 当前服务器实例
+ * @param channelID 待刷新的渠道 ID
+ * @return 管理接口的完整 HTTP 响应
+ */
+func requestCodexRefresh(t *testing.T, server *Server, channelID int64) *httptest.ResponseRecorder {
+	t.Helper()
+	path := fmt.Sprintf("/admin/channels/%d/codex-credential/refresh", channelID)
+	c, w := newTestContext(t, newRequest(http.MethodPost, path, nil))
+	c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(channelID, 10)}}
+	server.HandleRefreshCodexCredential(c)
+	return w
+}
+
+/**
+ * @brief 验证 SQL 重开与渠道删除重导入不能绕过 pending 或丢失响应的 grant
+ * @param t 测试上下文
+ */
+func TestCodexRefreshUnknownSurvivesRestartAndReimport(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"pending", "response_lost"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := context.Background()
+			database := filepath.Join(t.TempDir(), "credentials.db")
+			store, err := storage.CreateSQLiteStore(database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			credential := &codexauth.Credential{
+				Type: "codex", AccessToken: "old-access", RefreshToken: "unresolved-grant",
+				AccountID: "original-account", Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			}
+			channel, _, err := createOrUpdateCodexChannel(ctx, store, credential, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return nil, io.ErrUnexpectedEOF
+			})}
+			service := codexauth.NewService(client)
+			if failure == "pending" {
+				if claimed, err := store.RefreshClaim(ctx, codexauth.RefreshGrantKey(service.ClientID, credential.RefreshToken), "test-owner"); err != nil || !claimed {
+					t.Fatalf("claim=%v err=%v", claimed, err)
+				}
+			} else if _, err := service.Refresh(ctx, credential.RefreshToken, store); !codexauth.IsRefreshOutcomeUnknown(err) {
+				t.Fatalf("lost response=%v", err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := storage.CreateSQLiteStore(database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = reopened.Close() }()
+			server, _, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			server.store = reopened
+			server.codexCredentials = newCodexCredentialManager(service, reopened, nil, nil)
+			c, response := newTestContext(t, newRequest(http.MethodGet, "/admin/channels", nil))
+			server.HandleChannels(c)
+			if response.Code != http.StatusOK {
+				t.Fatalf("list status=%d body=%s", response.Code, response.Body.String())
+			}
+			listed := mustParseAPIResponse[[]ChannelWithCooldown](t, response.Body.Bytes())
+			if len(listed.Data) != 1 || !listed.Data[0].CodexRequiresReauthorization {
+				t.Fatalf("restart recovery projection=%+v", listed.Data)
+			}
+			if response := requestCodexRefresh(t, server, channel.ID); response.Code != http.StatusBadGateway {
+				t.Fatalf("unknown refresh status=%d body=%s", response.Code, response.Body.String())
+			}
+			persisted, err := reopened.GetConfig(ctx, channel.ID)
+			if err != nil || !persisted.Enabled {
+				t.Fatalf("unknown outcome disabled channel: %v %v", persisted, err)
+			}
+			if err := reopened.DeleteConfig(ctx, channel.ID); err != nil {
+				t.Fatal(err)
+			}
+			credential.AccountID = "reimported-account"
+			credential.Expired = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+			if _, err := completeImportedCodexCredential(ctx, service, credential, reopened); err == nil || !strings.Contains(err.Error(), "refresh outcome unknown") {
+				t.Fatalf("reimport escaped journal: %v", err)
+			}
+			wantCalls := int32(1)
+			if failure == "pending" {
+				wantCalls = 0
+			}
+			if calls.Load() != wantCalls {
+				t.Fatalf("grant replayed: calls=%d want=%d", calls.Load(), wantCalls)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 在成功交换后注入渠道凭据落库失败，保留已持久化回执
+ */
+type codexRefreshPersistenceFailureStore struct {
+	storage.Store ///< 实际权威存储
+}
+
+/**
+ * @brief 模拟刷新后渠道凭据写入不可用
+ * @param ctx 写入上下文
+ * @param channelID 渠道 ID
+ * @param expectedAuthType 期望的提供商
+ * @param expectedCredential 期望的旧凭据
+ * @param nextCredential 新凭据
+ * @return 始终返回 false
+ * @return 始终返回存储故障
+ */
+func (*codexRefreshPersistenceFailureStore) CompareAndSwapOAuthCredential(ctx context.Context, channelID int64, expectedAuthType, expectedCredential, nextCredential string) (bool, error) {
+	return false, errors.New("credential storage unavailable")
+}
+
+/**
+ * @brief 验证跨管理器 pending 调用者可在 owner 保存回执后恢复，且渠道写失败不重放 grant
+ * @param t 测试上下文
+ */
+func TestCodexRefreshPendingCallerRecoversPersistedReceipt(t *testing.T) {
+	t.Parallel()
+	store := newCodexAuthTestStore(t)
+	credential := &codexauth.Credential{
+		Type: "codex", AccessToken: "old-access", RefreshToken: "old-grant", AccountID: "shared-account",
+		Expired: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+	channel, _, err := createOrUpdateCodexChannel(context.Background(), store, credential, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var calls atomic.Int32
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		close(entered)
+		<-release
+		_, _ = io.WriteString(w, `{"access_token":"new-access","refresh_token":"new-grant","expires_in":604800}`)
+	}))
+	defer tokens.Close()
+	defer once.Do(func() { close(release) })
+	service := codexauth.NewService(tokens.Client())
+	service.TokenURL = tokens.URL
+	failing := &codexRefreshPersistenceFailureStore{Store: store}
+	owner := newTestServer(&Server{store: failing, codexCredentials: newCodexCredentialManager(service, failing, nil, nil)})
+	loser := newTestServer(&Server{store: store, codexCredentials: newCodexCredentialManager(service, store, nil, nil)})
+	finished := make(chan *httptest.ResponseRecorder, 1)
+	go func() { finished <- requestCodexRefresh(t, owner, channel.ID) }()
+	<-entered
+	if response := requestCodexRefresh(t, loser, channel.ID); response.Code != http.StatusBadGateway {
+		t.Fatalf("pending caller status=%d body=%s", response.Code, response.Body.String())
+	}
+	once.Do(func() { close(release) })
+	if response := <-finished; response.Code != http.StatusBadGateway {
+		t.Fatalf("owner persistence status=%d body=%s", response.Code, response.Body.String())
+	}
+	response := requestCodexRefresh(t, loser, channel.ID)
+	if response.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("receipt recovery status=%d calls=%d body=%s", response.Code, calls.Load(), response.Body.String())
+	}
+	result := mustParseAPIResponse[struct {
+		Credential codexauth.Credential `json:"oauth_credential"`
+	}](t, response.Body.Bytes())
+	if result.Data.Credential.AccessToken != "new-access" || result.Data.Credential.RefreshToken != "new-grant" {
+		t.Fatalf("recovered credential=%+v", result.Data.Credential)
+	}
+}
+
+/**
+ * @brief 管理端刷新新额度格式后展示 Fable，并在后续普通响应头采样中保留其窗口。
+ * @param t 测试上下文
+ */
+func TestHandleOAuthUsageAnthropicLimitsRetainsFableAfterPassiveSample(t *testing.T) {
+	t.Parallel()
+	reset := time.Now().UTC().Add(7 * 24 * time.Hour).Truncate(time.Second)
+	resetText := reset.Format(time.RFC3339)
+	limits := fmt.Sprintf(`"limits":[
+		{"kind":"session","percent":1,"resets_at":%q},
+		{"kind":"weekly_all","percent":56,"resets_at":%q},
+		{"kind":"weekly_scoped","percent":0,"resets_at":%q,"scope":{"model":{"id":null,"display_name":"Fable"}},"is_active":false},
+		{"kind":"weekly_scoped","percent":20,"scope":null},
+		{"kind":"weekly_scoped","percent":20,"scope":{"model":{"display_name":"Other"}}}
+	]`, resetText, resetText, resetText)
+	legacy := fmt.Sprintf(`"five_hour":{"utilization":1,"resets_at":%q},"seven_day":{"utilization":56,"resets_at":%q},"seven_day_overage_included":{"utilization":0,"resets_at":%q}`, resetText, resetText, resetText)
+	for _, test := range []struct {
+		name            string
+		body            string
+		oldPassiveFable bool
+	}{
+		{name: "limits only", body: `{` + limits + `}`},
+		{name: "limits override legacy without duplicates", body: fmt.Sprintf(`{"five_hour":{"utilization":90},"seven_day":{"utilization":90},"seven_day_overage_included":{"utilization":90},%s}`, limits), oldPassiveFable: true},
+		{name: "invalid modern percentages preserve valid legacy", body: `{` + legacy + `,"limits":[{"kind":"session","percent":null},{"kind":"weekly_all","percent":-1},{"kind":"weekly_scoped","percent":101,"scope":{"model":{"display_name":"Fable"}}}]}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, store, cleanup := setupAdminTestServer(t)
+			defer cleanup()
+			credential := &anthropicauth.Credential{
+				Type: anthropicauth.ChannelType, AccessToken: "limits-access", RefreshToken: "limits-refresh",
+				Expired: time.Now().UTC().Add(time.Hour).Format(time.RFC3339), AccountUUID: "limits-account", PlanType: "Pro",
+			}
+			payload, err := credential.JSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			channel, err := store.CreateConfig(context.Background(), newAnthropicOAuthChannel("Anthropic-limits", payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.client = &http.Client{Transport: oauthUsageRoundTripper(func(request *http.Request) (*http.Response, error) {
+				body := `{}`
+				if request.URL.Path == "/api/oauth/usage" {
+					body = test.body
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+			})}
+			server.anthropicCredentials = newAnthropicCredentialManager(
+				anthropicauth.NewService(server.client), store,
+				func(cfg *model.Config) *http.Client { return server.getClientForChannel(cfg) }, nil,
+			)
+			if test.oldPassiveFable {
+				older := &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header)}
+				older.Header.Set(anthropicRateLimit7dOIUsage, "0.75")
+				older.Header.Set(anthropicRateLimit7dOIReset, strconv.FormatInt(reset.Unix(), 10))
+				server.persistDetectionAnthropicPassiveUsage(context.Background(), channel, older)
+			}
+			path := fmt.Sprintf("/admin/channels/%d/oauth-usage", channel.ID)
+			c, w := newTestContext(t, newRequest(http.MethodPost, path, nil))
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", channel.ID)}}
+			server.HandleOAuthUsage(c)
+			if w.Code != http.StatusOK {
+				t.Fatalf("refresh status=%d body=%s", w.Code, w.Body.String())
+			}
+			usage := mustParseAPIResponse[oauthUsageSummary](t, w.Body.Bytes()).Data
+			if len(usage.Windows) != 3 {
+				t.Fatalf("expected three distinct windows, got %#v", usage.Windows)
+			}
+			want := map[string]float64{"|five_hour": 1, "|seven_day": 56, "claude fable|seven_day_fable": 0}
+			for _, window := range usage.Windows {
+				key := oauthcost.Key(window.LimitName, window.Kind)
+				used, ok := want[key]
+				if !ok || window.UsedPercent != used || window.RemainingPercent != 100-used || window.ResetAt != reset.Unix() {
+					t.Fatalf("unexpected window %s: %#v", key, window)
+				}
+			}
+			persisted, err := store.GetConfig(context.Background(), channel.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := anthropicauth.ParseCredential([]byte(persisted.OAuthCredential))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fable := oauthcost.Find(stored.QuotaCostUsage, "claude fable|seven_day_fable")
+			if fable == nil || fable.Family != oauthcost.FamilyFable || fable.ResetAt != reset.Unix() {
+				t.Fatalf("Fable ledger identity missing: %#v", fable)
+			}
+
+			passive := &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header)}
+			passive.Header.Set(anthropicRateLimit5hUtilization, "0.12")
+			passive.Header.Set(anthropicRateLimit5hReset, strconv.FormatInt(reset.Unix(), 10))
+			passive.Header.Set(anthropicRateLimit7dUtilization, "0.57")
+			passive.Header.Set(anthropicRateLimit7dReset, strconv.FormatInt(reset.Unix(), 10))
+			server.persistDetectionAnthropicPassiveUsage(context.Background(), channel, passive)
+			listContext, listResponse := newTestContext(t, newRequest(http.MethodGet, "/admin/channels", nil))
+			server.HandleChannels(listContext)
+			list := mustParseAPIResponse[[]ChannelWithCooldown](t, listResponse.Body.Bytes())
+			if len(list.Data) != 1 || list.Data[0].OAuthUsage == nil || len(list.Data[0].OAuthUsage.Windows) != 3 {
+				t.Fatalf("passive sample removed Fable: %#v", list.Data)
+			}
+			want["|five_hour"], want["|seven_day"] = 12, 57
+			for _, window := range list.Data[0].OAuthUsage.Windows {
+				if math.Abs(window.UsedPercent-want[oauthcost.Key(window.LimitName, window.Kind)]) > 1e-9 {
+					t.Fatalf("incorrect merged window: %#v", window)
+				}
+			}
+		})
+	}
+}
+
+/**
+ * @brief 在模型状态快照提交前注入一次并发编辑的测试存储
+ */
+type modelStateEditStore struct {
+	storage.Store
+	edit func(context.Context) error ///< 首次提交前执行一次的并发编辑；执行后清空
+}
+
+/**
+ * @brief 先执行一次注入的并发编辑，再委托底层存储按快照条件提交模型状态
+ * @param ctx 请求上下文
+ * @param expected 调用方读取时的渠道快照
+ * @param entries 待写入的模型条目
+ * @param scheduledCheckModel 定时检测模型
+ * @param maxConcurrency 最大并发数；nil 表示不修改
+ * @return 快照仍匹配并写入时为 true
+ * @return 注入编辑或底层存储失败时的错误
+ */
+func (s *modelStateEditStore) UpdateModelStateIfSnapshotMatches(
+	ctx context.Context, expected *model.Config,
+	entries []model.ModelEntry, scheduledCheckModel string, maxConcurrency *int,
+) (bool, error) {
+	if s.edit != nil {
+		edit := s.edit
+		s.edit = nil
+		if err := edit(ctx); err != nil {
+			return false, err
+		}
+	}
+	return s.Store.UpdateModelStateIfSnapshotMatches(ctx, expected, entries, scheduledCheckModel, maxConcurrency)
 }

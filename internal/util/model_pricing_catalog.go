@@ -1,6 +1,7 @@
 package util
 
 import (
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -11,8 +12,12 @@ import (
 // 一次成功调用 = 1 search_call = $0.01。
 const BillingModelSearchCall = "search_call"
 
-// ModelPricing AI模型定价（单位：美元/百万tokens）
+/**
+ * @brief 模型计费价目（美元/百万 token），显式价格标志区分默认值与免费。
+ */
 type ModelPricing struct {
+	isCustom           bool    ///< 当前价目来自全局自定义覆盖；不对外序列化。
+	tierThreshold      int     ///< 特定提供商的分档阈值；零表示沿用模型默认阈值。
 	InputPrice         float64 // 基础输入token价格（$/1M tokens, ≤200k context for Gemini）
 	OutputPrice        float64 // 输出token价格（$/1M tokens, ≤200k context for Gemini）
 	TokenPricingTiers  []TokenPricingTier
@@ -27,7 +32,11 @@ type ModelPricing struct {
 	CacheWritePriceHigh float64
 	HasCacheWritePrice  bool // 是否使用显式 5 分钟缓存创建价格；false 时按缓存时长倍率回退计算
 	// HasCacheWritePriceHigh 区分高上下文缓存创建价「未配置」与「显式为 0」。
-	HasCacheWritePriceHigh bool
+	HasCacheWritePriceHigh    bool
+	CacheWrite12hPrice        float64 ///< OpenAI 12h 写入单价（美元/百万 token）。
+	CacheWrite12hPriceHigh    float64 ///< 高上下文 OpenAI 12h 写入单价。
+	HasCacheWrite12hPrice     bool    ///< 区分未配置和显式免费。
+	HasCacheWrite12hPriceHigh bool    ///< 区分高上下文价未配置和显式免费。
 
 	// 缓存 token（读与写）是否参与高/低档选择。
 	// Claude 长上下文按「input + cache_read + cache_creation」判定 200K；OpenAI context tiers、
@@ -74,6 +83,11 @@ type ImageGenerationPricing struct {
 type ImageGenerationFallbackPricing map[string]map[string]float64
 
 var (
+	gpt62And63AstraPricing = ModelPricing{
+		InputPrice: 8.00, OutputPrice: 40.00, CacheReadPrice: 0.40, HasCacheReadPrice: true,
+		InputPriceHigh: 16.00, OutputPriceHigh: 60.00, CacheReadPriceHigh: 0.80,
+		CacheReadCountsTowardTier: true,
+	}
 	qwen3MaxTiers = []TokenPricingTier{
 		{MaxInputTokens: 32_000, InputPrice: 1.20, OutputPrice: 6.00},
 		{MaxInputTokens: 128_000, InputPrice: 2.40, OutputPrice: 12.00},
@@ -153,11 +167,20 @@ var (
 // - Claude: https://docs.claude.com/en/docs/about-claude/pricing
 // - OpenAI: https://openai.com/api/pricing/
 // - Gemini: https://ai.google.dev/gemini-api/docs/pricing
+/**
+ * @brief 基础模型费率目录，单位为美元每百万 token
+ */
 var basePricing = map[string]ModelPricing{
 	// ========== Claude 模型 ==========
 	// https://platform.claude.com/docs/en/about-claude/pricing （2026-10-08）
 	// Sonnet 5.5 缓存读取降至输入价的 5%；Sonnet 5 仍为 10%。
 	"claude-sonnet-5-5": {
+		InputPrice: 2.00, OutputPrice: 10.00,
+		CacheReadPrice: 0.10, HasCacheReadPrice: true,
+		CacheWritePrice: 2.50, HasCacheWritePrice: true,
+	},
+	// https://platform.claude.com/docs/en/about-claude/pricing （2026-12-22）
+	"claude-sonnet-5-6": {
 		InputPrice: 2.00, OutputPrice: 10.00,
 		CacheReadPrice: 0.10, HasCacheReadPrice: true,
 		CacheWritePrice: 2.50, HasCacheWritePrice: true,
@@ -194,8 +217,22 @@ var basePricing = map[string]ModelPricing{
 		CacheReadPrice: 0.20, HasCacheReadPrice: true,
 		CacheWritePrice: 5.00, HasCacheWritePrice: true,
 	},
+	// https://platform.claude.com/docs/en/about-claude/pricing （2026-12-22）
+	"claude-opus-5-6": {
+		InputPrice: 4.00, OutputPrice: 20.00,
+		CacheReadPrice: 0.20, HasCacheReadPrice: true,
+		CacheWritePrice: 5.00, HasCacheWritePrice: true,
+	},
+	// https://platform.claude.com/docs/en/about-claude/pricing （2026-11-10）
+	"claude-fable-5-2": {
+		InputPrice: 8.00, OutputPrice: 40.00, CacheReadPrice: 0.20, HasCacheReadPrice: true,
+	},
 	"claude-fable-5-1": {
 		InputPrice: 10.00, OutputPrice: 50.00, CacheReadPrice: 0.25, HasCacheReadPrice: true,
+	},
+	// https://platform.claude.com/docs/en/about-claude/pricing （2026-11-13）
+	"claude-mythos-5-2": {
+		InputPrice: 8.00, OutputPrice: 40.00, CacheReadPrice: 0.20, HasCacheReadPrice: true,
 	},
 	"claude-mythos-5-1": {
 		InputPrice: 10.00, OutputPrice: 50.00, CacheReadPrice: 0.25, HasCacheReadPrice: true,
@@ -222,6 +259,17 @@ var basePricing = map[string]ModelPricing{
 	"gpt-6-astra": {
 		InputPrice: 10.00, OutputPrice: 50.00, CacheReadPrice: 1.00, HasCacheReadPrice: true,
 		InputPriceHigh: 20.00, OutputPriceHigh: 75.00, CacheReadPriceHigh: 2.00, // >272K context
+		CacheReadCountsTowardTier: true,
+	},
+	// 用户于 2026-11-07 确认的内部参考价，非 OpenAI 官方定价；不加长上下文溢价。
+	"gpt-6-chat-thinking": {
+		InputPrice: 4.00, OutputPrice: 20.00, CacheReadPrice: 0.40, HasCacheReadPrice: true,
+	},
+	"gpt-6.3-astra": gpt62And63AstraPricing,
+	"gpt-6.2-astra": gpt62And63AstraPricing,
+	"gpt-6.2-sol": {
+		InputPrice: 2.00, OutputPrice: 10.00, CacheReadPrice: 0.10, HasCacheReadPrice: true,
+		InputPriceHigh: 4.00, OutputPriceHigh: 15.00, CacheReadPriceHigh: 0.20, // >272K context
 		CacheReadCountsTowardTier: true,
 	},
 	// GPT-6.1 Sol 官方价格：缓存读为输入价格的 5%，>272K 整段按高价计费。
@@ -346,10 +394,15 @@ var basePricing = map[string]ModelPricing{
 	"gpt-4o-mini-audio-preview":    {InputPrice: 0.15, OutputPrice: 0.60},
 
 	// ========== OpenAI Image ==========
-	"gpt-image-1.5":        {InputPrice: 5.00, OutputPrice: 10.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
-	"chatgpt-image-latest": {InputPrice: 5.00, OutputPrice: 10.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
-	"gpt-image-1":          {InputPrice: 5.00, OutputPrice: 0.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
-	"gpt-image-1-mini":     {InputPrice: 2.00, OutputPrice: 0.00, CacheReadPrice: 0.20, HasCacheReadPrice: true},
+	// 文本输入费率；图像 token 使用 cost_calculator.go 中的专项费率。
+	// https://developers.openai.com/api/docs/models/gpt-image-2.6-flare
+	// https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst
+	"gpt-image-2.6-flare":    {InputPrice: 5.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
+	"gpt-image-2.6-sunburst": {InputPrice: 5.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
+	"gpt-image-1.5":          {InputPrice: 5.00, OutputPrice: 10.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
+	"chatgpt-image-latest":   {InputPrice: 5.00, OutputPrice: 10.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
+	"gpt-image-1":            {InputPrice: 5.00, OutputPrice: 0.00, CacheReadPrice: 1.25, HasCacheReadPrice: true},
+	"gpt-image-1-mini":       {InputPrice: 2.00, OutputPrice: 0.00, CacheReadPrice: 0.20, HasCacheReadPrice: true},
 
 	// ========== OpenAI o系列 ==========
 	"o1":                    {InputPrice: 15.00, OutputPrice: 60.00},
@@ -369,10 +422,14 @@ var basePricing = map[string]ModelPricing{
 	"babbage-002":          {InputPrice: 0.40, OutputPrice: 0.40},
 
 	// ========== Gemini 模型 ==========
-	// 官方 2026-10-14 核实（Global，无长上下文分档）：Argon 优惠价至 2026-11-30，
-	// 2026-12-01 起为 $4/$20/$0.20；Cyber Permissive 不享受优惠价。
-	"gemini-4-argon":                  {InputPrice: 2.00, OutputPrice: 10.00, CacheReadPrice: 0.10, HasCacheReadPrice: true},
+	// https://aistudio.google.com/docs/pricing#gemini-decision-2：两代均仅输入计费，不支持缓存。
+	"gemini-decision-2": {InputPrice: 0.10, OutputPrice: 0.00},
+	"gemini-decision-1": {InputPrice: 0.10, OutputPrice: 0.00},
+	// 官方 2026-12-08 核实（Global，无长上下文分档）：Argon 优惠价已于 2026-11-30 结束，
+	// 与 Carbon 同为 $4/$20/$0.20；2026-12-15 起 Argon 请求由上游改路由到 Carbon 并按 Carbon 计费。
+	"gemini-4-argon":                  {InputPrice: 4.00, OutputPrice: 20.00, CacheReadPrice: 0.20, HasCacheReadPrice: true},
 	"gemini-4-argon-cyber-permissive": {InputPrice: 4.00, OutputPrice: 20.00, CacheReadPrice: 0.20, HasCacheReadPrice: true},
+	"gemini-4-carbon":                 {InputPrice: 4.00, OutputPrice: 20.00, CacheReadPrice: 0.20, HasCacheReadPrice: true},
 	"gemini-3.5-flash":                {InputPrice: 1.50, OutputPrice: 9.00, CacheReadPrice: 0.15, HasCacheReadPrice: true},
 	"gemini-3-5-flash":                {InputPrice: 1.50, OutputPrice: 9.00, CacheReadPrice: 0.15, HasCacheReadPrice: true},
 	"gemini-3.1-pro": {
@@ -462,6 +519,9 @@ var basePricing = map[string]ModelPricing{
 	"kimi-vl-a3b-thinking:free":    {InputPrice: 0.00, OutputPrice: 0.00},
 
 	// ========== Qwen 模型 ==========
+	// https://www.alibabacloud.com/help/en/model-studio/decision-model-stable
+	"decision-model": {InputPrice: 0.042, OutputPrice: 0},
+
 	// 来源: 阿里云 Model Studio 官方价格页 International 部分
 	// https://www.alibabacloud.com/help/en/model-studio/model-pricing
 	"qwen3-max":            {TokenPricingTiers: qwen3MaxTiers},
@@ -709,6 +769,9 @@ var basePricing = map[string]ModelPricing{
 	"minimax-m2.5":   {InputPrice: 0.15, OutputPrice: 0.90, CacheReadPrice: 0.027, HasCacheReadPrice: true},
 	"minimax-m2.7":   {InputPrice: 0.279, OutputPrice: 1.20, CacheReadPrice: 0.059, HasCacheReadPrice: true},
 	// 来源: https://platform.minimax.io/docs/pricing/overview.md
+	"minimax-m4": {
+		InputPrice: 0.80, OutputPrice: 3.10, CacheReadPrice: 0.05, HasCacheReadPrice: true,
+	},
 	"minimax-m3.1-flash": {
 		InputPrice: 0.15, OutputPrice: 0.60, CacheReadPrice: 0.015, HasCacheReadPrice: true,
 	},
@@ -754,16 +817,29 @@ var basePricing = map[string]ModelPricing{
 	"gpt-oss-safeguard-20b": {InputPrice: 0.075, OutputPrice: 0.30, CacheReadPrice: 0.037, HasCacheReadPrice: true},
 
 	// ========== System One 模型（只按输入 token 计费，输出免费） ==========
-	// 前缀匹配覆盖别名与版本号（jev-latest、jev-1.13.0、drex-latest、drex-v1.5 等）
-	// 来源: https://typesafe.ai/blog/introducing-system-one-models-and-jev（$42/十亿输入 token）
+	// https://docs.typesafe.ai/models（Jev 1.13 与 1.14 同价）
 	"jev": {InputPrice: 0.042, OutputPrice: 0},
-	// 来源: Nace Drex 文档 /docs/drex/reference/pricing（50 nUSD/输入 token；退役版本按 drex-v1.5 计价）
-	"drex": {InputPrice: 0.05, OutputPrice: 0},
+	// https://console.nace.ai/docs/drex/reference/pricing（退役 ID 按接替版本收费）
+	"drex":             {InputPrice: 0.04, OutputPrice: 0},
+	"drex-max-finance": {InputPrice: 0.03, OutputPrice: 0},
+	// https://subq.ai/snap（按常规文本输入价估算）
+	"subq-snap-1.3": {InputPrice: 0.04, OutputPrice: 0},
+	// https://app.vllm-sr.ai/terms（官方托管的研究评估 API 免费，受配额限制）
+	"vllm-sr/d3":    {InputPrice: 0, OutputPrice: 0},
+	"vllm-sr/vela3": {InputPrice: 0, OutputPrice: 0},
 }
 
 // modelAliases 模型别名映射（多对一）
 // key: 别名, value: basePricing中的基础模型名
 var modelAliases = map[string]string{
+	// https://console.nace.ai/docs/drex/reference/models
+	"nacedm-latest": "drex",
+	// https://docs.subq.ai/using-the-api/release-notes/
+	"subq-snap-latest":  "subq-snap-1.3",
+	"subq-snap-1.2":     "subq-snap-1.3",
+	"subq-snap-1.1":     "subq-snap-1.3",
+	"subq-snap-preview": "subq-snap-1.3",
+
 	// Claude别名
 	"claude-sonnet-4-5-20250929": "claude-sonnet-4-5",
 	"claude-haiku-4-5-20251001":  "claude-haiku-4-5",
@@ -907,9 +983,7 @@ func buildModelPricingSnapshot(catalog *ModelCatalogSnapshot, custom map[string]
 	}
 
 	systemAliases := make(map[string]string, len(modelAliases))
-	for alias, target := range modelAliases {
-		systemAliases[alias] = target
-	}
+	maps.Copy(systemAliases, modelAliases)
 
 	metadata := make(map[string]ModelCatalogEntry)
 	remoteETag := ""
@@ -926,14 +1000,13 @@ func buildModelPricingSnapshot(catalog *ModelCatalogSnapshot, custom map[string]
 	}
 	systemPrefixBuckets := buildPrefixBuckets(systemPricing, systemAliases)
 	aliases := make(map[string]string, len(systemAliases))
-	for alias, target := range systemAliases {
-		aliases[alias] = target
-	}
+	maps.Copy(aliases, systemAliases)
 	pricing := make(map[string]ModelPricing, len(systemPricing)+len(custom))
 	for id, entry := range systemPricing {
 		pricing[id] = cloneModelPricing(entry)
 	}
 	for id, entry := range custom {
+		entry.isCustom = true
 		// 目录可能在自定义价格保存后才新增该模型或新增分层。最终快照必须仍让
 		// 系统分层价格胜出，不能让历史覆盖静默抹掉中间档。
 		if systemEntry, ok := lookupModelPricingWithFallback(systemPricing, systemAliases, systemPrefixBuckets, id); ok {
@@ -1034,12 +1107,25 @@ func cloneModelPricing(pricing ModelPricing) ModelPricing {
 	return pricing
 }
 
+/**
+ * @brief 为允许按前缀匹配的模型价格建立索引。
+ * @param pricing 模型价格目录。
+ * @param aliases 模型别名与价格条目的映射。
+ * @return 按首字节分组且优先匹配长前缀的索引。
+ */
 func buildPrefixBuckets(pricing map[string]ModelPricing, aliases map[string]string) map[byte][]modelPrefixMatch {
 	matches := make([]modelPrefixMatch, 0, len(pricing)+len(aliases))
 	for id := range pricing {
+		// 阿里云正式版与 SubQ Snap 1.3 的内置价格适用于明确登记的模型名。
+		if (id == "decision-model" || id == "subq-snap-1.3") && !pricing[id].isCustom {
+			continue
+		}
 		matches = append(matches, modelPrefixMatch{prefix: id, target: id})
 	}
 	for alias, target := range aliases {
+		if target == "subq-snap-1.3" {
+			continue
+		}
 		matches = append(matches, modelPrefixMatch{prefix: alias, target: target})
 	}
 	sort.Slice(matches, func(i, j int) bool {
@@ -1140,9 +1226,12 @@ func lookupModelPricingWithFallback(
 	return ModelPricing{}, false
 }
 
-// withEffectiveSystemDefaults expands implicit system cache prices for editing.
-// The runtime calculator still keeps the original implicit multipliers; these
-// values are only returned to the admin editor as useful defaults.
+/**
+ * @brief 展开编辑器使用的隐式缓存价，保持保存前后的实际计费一致。
+ * @param model 已归一化的模型 ID。
+ * @param pricing 当前生效价格。
+ * @return 可直接预填的价格副本。
+ */
 func withEffectiveSystemDefaults(model string, pricing ModelPricing) ModelPricing {
 	pricing = cloneModelPricing(pricing)
 	cacheMultiplier := cacheReadMultiplierClaude
@@ -1173,12 +1262,28 @@ func withEffectiveSystemDefaults(model string, pricing ModelPricing) ModelPricin
 	// keeps the correct duration multiplier instead of being flattened to one
 	// base price in the editor.
 	if len(pricing.TokenPricingTiers) == 0 {
-		if !pricing.HasCacheWritePrice {
+		hasCacheWrite12hPrice := pricing.HasCacheWrite12hPrice
+		if !hasCacheWrite12hPrice {
+			pricing.CacheWrite12hPrice = pricing.InputPrice * cacheWrite12hMultiplier
+			pricing.HasCacheWrite12hPrice = true
+		}
+		if (pricing.HasInputPriceHigh || pricing.InputPriceHigh > 0) && !pricing.HasCacheWrite12hPriceHigh {
+			if hasCacheWrite12hPrice {
+				pricing.CacheWrite12hPriceHigh = pricing.CacheWrite12hPrice
+			} else {
+				pricing.CacheWrite12hPriceHigh = pricing.InputPriceHigh * cacheWrite12hMultiplier
+			}
+			pricing.HasCacheWrite12hPriceHigh = true
+		}
+		hasCacheWritePrice := pricing.HasCacheWritePrice
+		if !hasCacheWritePrice {
 			pricing.CacheWritePrice = pricing.InputPrice * cacheWrite5mMultiplier
 			pricing.HasCacheWritePrice = true
 		}
 		if (pricing.HasInputPriceHigh || pricing.InputPriceHigh > 0) && !pricing.HasCacheWritePriceHigh {
-			if pricing.CacheWritePriceHigh == 0 {
+			if hasCacheWritePrice {
+				pricing.CacheWritePriceHigh = pricing.CacheWritePrice
+			} else if pricing.CacheWritePriceHigh == 0 {
 				pricing.CacheWritePriceHigh = pricing.InputPriceHigh * cacheWrite5mMultiplier
 			}
 			pricing.HasCacheWritePriceHigh = true

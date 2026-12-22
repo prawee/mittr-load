@@ -2,8 +2,76 @@ package util
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
+	"time"
 )
+
+/**
+ * @brief 验证同一个 HTTP 请求的固定费只取一次。
+ * @param t 测试上下文。
+ */
+func TestCalculateIncrementalCostBreakdownChargesFixedCostOnce(t *testing.T) {
+	breakdown := CalculateIncrementalCostBreakdownWithPrice("grok-2-image-1212", "", OpenAIRateCardAPI, time.Time{}, nil,
+		[]TokenCostUsage{{InputTokens: 100}, {InputTokens: 200, OutputTokens: 50}})
+	if breakdown.Total != 0.07 || breakdown.Input.Quantity != 300 || breakdown.Output.Quantity != 50 {
+		t.Fatalf("incremental breakdown=%+v, want a single $0.07 fee and aggregate tokens", breakdown)
+	}
+}
+
+/**
+ * @brief 按 Cursor 价目验证不同速度、256K 档位与渠道价格覆盖。
+ * @param t 测试上下文。
+ */
+func TestCalculateCursorCostBreakdown(t *testing.T) {
+	usage := TokenCostUsage{InputTokens: 1_000, OutputTokens: 1_000, CacheReadTokens: 1_000}
+	for _, tc := range []struct {
+		model string
+		want  float64
+	}{
+		{"composer-2.5-slow", 0.0032},
+		{"composer-2.5-fast", 0.0185},
+		{"grok-4.6", 0.0085},
+		{"grok-4.6-fast", 0.017},
+		{"grok-4.7@500k-slow", 0.0085},
+		{"Grok-4.7@500k-Fast", 0.017},
+		{"grok-4.7-fast@500k", 0.017},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			got, ok := CalculateCursorCostBreakdown(tc.model, CursorPricingModel(tc.model), nil, []TokenCostUsage{usage})
+			if !ok || math.Abs(got.Total-tc.want) > 1e-12 {
+				t.Fatalf("Cursor cost=%g, found=%v, want %g", got.Total, ok, tc.want)
+			}
+		})
+	}
+	short := TokenCostUsage{InputTokens: 220_000, CacheReadTokens: 36_000, OutputTokens: 1_000}
+	long := short
+	long.CacheReadTokens++
+	got, ok := CalculateCursorCostBreakdown("grok-4.7@500k", "grok-4.7-fast", nil, []TokenCostUsage{short, long})
+	want := (220_000*4.0 + 36_000*1.0 + 1_000*12.0 + 220_000*6.0 + 36_001*1.5 + 1_000*18.0) / 1_000_000
+	if !ok || math.Abs(got.Total-want) > 1e-12 {
+		t.Fatalf("Cursor incremental cost=%g, found=%v, want %g", got.Total, ok, want)
+	}
+	input, output, cache := 0.4, 1.2, 0.0
+	custom := &CustomModelPrice{InputPrice: &input, OutputPrice: &output, CacheReadPrice: &cache}
+	got, ok = CalculateCursorCostBreakdown("grok-4.7@500k-fast", "grok-4.7-fast", custom, []TokenCostUsage{usage})
+	if !ok || math.Abs(got.Total-0.0016) > 1e-12 || got.CacheRead.Cost != 0 {
+		t.Fatalf("Cursor channel override=%+v, found=%v, want $0.0016 with free cache read", got, ok)
+	}
+	if _, ok := CalculateCursorCostBreakdown("gpt-6-luna", "gpt-6-luna", nil, []TokenCostUsage{usage}); ok {
+		t.Fatal("Cursor reference pricing matched a third-party model")
+	}
+	if err := InstallCustomModelPricing(map[string]ModelPricing{"composer-2.5": {
+		InputPrice: 0.70, OutputPrice: 0.80, HasCacheReadPrice: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = InstallCustomModelPricing(nil) })
+	got, ok = CalculateCursorCostBreakdown("composer-2.5", "composer-2.5-fast", nil, []TokenCostUsage{usage})
+	if !ok || math.Abs(got.Total-0.0015) > 1e-12 {
+		t.Fatalf("Cursor global override=%+v, found=%v, want $0.0015", got, ok)
+	}
+}
 
 // ============================================================================
 // 成本计算器测试
@@ -30,8 +98,8 @@ func TestCalculateCost_Sonnet45(t *testing.T) {
 
 func TestCalculateStandardCostBreakdown_ExposesFormulaComponents(t *testing.T) {
 	breakdown := CalculateStandardCostBreakdownWithPrice(
-		"claude-sonnet-4-5-20250929", "", OpenAIRateCardAPI, nil,
-		12, 73, 17_558, 278, 100,
+		"claude-sonnet-4-5-20250929", "", OpenAIRateCardAPI, time.Time{}, nil,
+		12, 73, 17_558, 278, 100, 0, 0,
 	)
 
 	tests := []struct {
@@ -80,20 +148,44 @@ func TestCalculateCost_Haiku45(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 决策模型仅收输入费用，免费模型仍能查到已知系统价格
+ * @param t 测试上下文
+ */
 func TestCalculateCost_SystemOneInputOnly(t *testing.T) {
-	// System One 模型只按输入计费，输出免费；别名与版本号都按前缀命中
+	// System One 模型只按输入计费，输出免费。
 	for model, expected := range map[string]float64{
-		"jev-latest": 0.042, "jev-preview": 0.042, "jev-1.13.0": 0.042,
-		"drex-latest": 0.05, "drex-v1.5": 0.05, "drex-v1.1": 0.05,
+		"jev-latest": 0.042, "jev-preview": 0.042, "jev-1.13.0": 0.042, "jev-1.14.0": 0.042,
+		"drex-latest": 0.04, "nacedm-latest": 0.04, "drex-max-v2": 0.04, "drex-max-v1.2": 0.04,
+		"drex-max-finance": 0.03, "drex-v1.5": 0.04, "drex-v1.1": 0.04,
+		"subq-snap-1.3": 0.04, "subq-snap-latest": 0.04, "subq-snap-1.2": 0.04,
+		"subq-snap-1.1": 0.04, "subq-snap-preview": 0.04,
+		"gemini-decision-2": 0.10,
+		"gemini-decision-1": 0.10, "gemini-decision-1-preview": 0.10,
+		"decision-model":   0.042,
+		"vllm-sr/d3-ultra": 0, "vllm-sr/d3-turbo": 0, "vllm-sr/d3": 0,
+		"vllm-sr/d3-flash": 0, "vllm-sr/vela3-turbo": 0, "vllm-sr/vela3-flash": 0,
 	} {
+		pricing, found := LookupSystemModelPricing(model)
+		if !found || pricing.InputPrice != expected || pricing.OutputPrice != 0 {
+			t.Errorf("%s 系统价格 = %+v, found = %t, 期望输入 %.3f、输出免费", model, pricing, found, expected)
+		}
 		cost := CalculateCostDetailed(model, 1_000_000, 500_000, 0, 0, 0)
 		if !floatEquals(cost, expected, 0.0000001) {
 			t.Errorf("%s 成本 = %.7f, 期望 %.3f", model, cost, expected)
 		}
 	}
-	// Drex 文档示例：106 输入 token × 50 nUSD = $0.0000053
-	if cost := CalculateCostDetailed("drex-v1.5", 106, 212, 0, 0, 0); !floatEquals(cost, 0.0000053, 1e-12) {
-		t.Errorf("drex 示例成本 = %.10f, 期望 0.0000053", cost)
+	if _, found := LookupSystemModelPricing("decision-model-other"); found || HasModelPricing("decision-model-other") {
+		t.Error("未定价的阿里云决策模型不应套用正式版价格")
+	}
+	for _, model := range []string{"subq-snap-1.30", "subq-snap-1.4", "subq-snap-preview-other"} {
+		if _, found := LookupSystemModelPricing(model); found || HasModelPricing(model) {
+			t.Errorf("未定价的 %s 不应套用 SubQ Snap 1.3 价格", model)
+		}
+	}
+	// Drex 文档示例：106 输入 token × 40 nUSD = $0.00000424
+	if cost := CalculateCostDetailed("drex-max-v2", 106, 212, 0, 0, 0); !floatEquals(cost, 0.00000424, 1e-12) {
+		t.Errorf("drex 示例成本 = %.10f, 期望 0.00000424", cost)
 	}
 }
 
@@ -118,7 +210,7 @@ func TestCalculateCost_Haiku55(t *testing.T) {
 					input, output, read, five, hour = 0.50, 2.50, 0.05, 0.625, 1.00
 				}
 				// 输出不参与阈值；缓存读和两种时长的缓存写均参与。
-				got := CalculateStandardCostBreakdownWithPrice(model, "", OpenAIRateCardAPI, nil, tc.input, 2_000, tc.read, tc.five, tc.hour)
+				got := CalculateStandardCostBreakdownWithPrice(model, "", OpenAIRateCardAPI, time.Time{}, nil, tc.input, 2_000, tc.read, tc.five, tc.hour, 0, 0)
 				wantInput := float64(tc.input) * input / 1_000_000
 				wantOutput := 2_000 * output / 1_000_000
 				wantRead := float64(tc.read) * read / 1_000_000
@@ -137,8 +229,8 @@ func TestCalculateCost_Haiku55(t *testing.T) {
 
 func TestCalculateCost_Fable51(t *testing.T) {
 	breakdown := CalculateStandardCostBreakdownWithPrice(
-		"claude-fable-5-1", "", OpenAIRateCardAPI, nil,
-		1_000, 2_000, 4_000, 500, 250,
+		"claude-fable-5-1", "", OpenAIRateCardAPI, time.Time{}, nil,
+		1_000, 2_000, 4_000, 500, 250, 0, 0,
 	)
 	for _, test := range []struct {
 		name      string
@@ -161,7 +253,40 @@ func TestCalculateCost_Fable51(t *testing.T) {
 	}
 }
 
-func TestCalculateCost_Opus55(t *testing.T) {
+/**
+ * @brief 验证 Fable/Mythos 5.2 标准及 fast 价格，包括长上下文和两种缓存写入时长。
+ * @param t 测试上下文。
+ */
+func TestCalculateCost_FableMythos52(t *testing.T) {
+	for _, name := range []string{
+		"claude-fable-5-2", "claude-fable-5-2-high",
+		"claude-mythos-5-2", "claude-mythos-5-2-high", "claude-mythos-5-2-20261109",
+	} {
+		for _, tier := range []string{"", "fast"} {
+			t.Run(name+"/"+tier, func(t *testing.T) {
+				multiplier := 1.0
+				if tier == "fast" {
+					multiplier = 2
+				}
+				got := CalculateStandardCostBreakdownWithPrice(name, tier, OpenAIRateCardAPI, time.Time{}, nil, 250_000, 2_000, 4_000, 500, 250, 0, 0)
+				for _, component := range []struct {
+					got  float64
+					want float64
+				}{
+					{got.Input.Cost, 2}, {got.Output.Cost, 0.08},
+					{got.CacheRead.Cost, 0.0008}, {got.CacheWrite.Cost, 0.009},
+					{got.Total, 2.0898},
+				} {
+					if !floatEquals(component.got, component.want*multiplier, 1e-12) {
+						t.Fatalf("cost=%v, want %v; breakdown=%+v", component.got, component.want*multiplier, got)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCalculateCost_Opus55And56(t *testing.T) {
 	for _, test := range []struct {
 		name                  string
 		serviceTier           string
@@ -174,16 +299,18 @@ func TestCalculateCost_Opus55(t *testing.T) {
 		{name: "standard", wantInputPrice: 4, wantOutputPrice: 20, wantCacheReadPrice: 0.2, wantCacheWritePrice: 5},
 		{name: "fast", serviceTier: "fast", wantInputPrice: 8, wantOutputPrice: 40, wantCacheReadPrice: 0.4, wantCacheWritePrice: 10, wantServiceMultiplier: 2},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			breakdown := CalculateStandardCostBreakdownWithPrice("claude-opus-5-5", test.serviceTier, OpenAIRateCardAPI, nil, 1_000, 1_000, 1_000, 1_000, 0)
-			if breakdown.Input.PricePerMillion != test.wantInputPrice ||
-				breakdown.Output.PricePerMillion != test.wantOutputPrice ||
-				breakdown.CacheRead.PricePerMillion != test.wantCacheReadPrice ||
-				breakdown.CacheWrite.PricePerMillion != test.wantCacheWritePrice ||
-				breakdown.ServiceTierMultiplier != test.wantServiceMultiplier {
-				t.Fatalf("breakdown=%#v", breakdown)
-			}
-		})
+		for _, modelName := range []string{"claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-6-20261221"} {
+			t.Run(modelName+"/"+test.name, func(t *testing.T) {
+				breakdown := CalculateStandardCostBreakdownWithPrice(modelName, test.serviceTier, OpenAIRateCardAPI, time.Time{}, nil, 1_000, 1_000, 1_000, 1_000, 0, 0, 0)
+				if breakdown.Input.PricePerMillion != test.wantInputPrice ||
+					breakdown.Output.PricePerMillion != test.wantOutputPrice ||
+					breakdown.CacheRead.PricePerMillion != test.wantCacheReadPrice ||
+					breakdown.CacheWrite.PricePerMillion != test.wantCacheWritePrice ||
+					breakdown.ServiceTierMultiplier != test.wantServiceMultiplier {
+					t.Fatalf("breakdown=%#v", breakdown)
+				}
+			})
+		}
 	}
 }
 
@@ -192,13 +319,15 @@ func TestCalculateCost_Sonnet5Pricing(t *testing.T) {
 		model          string
 		cacheReadPrice float64
 	}{
+		{model: "claude-sonnet-5-6", cacheReadPrice: 0.1},
+		{model: "claude-sonnet-5-6-20261221", cacheReadPrice: 0.1},
 		{model: "claude-sonnet-5-5", cacheReadPrice: 0.1},
 		{model: "claude-sonnet-5-5-20260928", cacheReadPrice: 0.1},
 		{model: "claude-sonnet-5", cacheReadPrice: 0.2},
 		{model: "claude-sonnet-5-20260827", cacheReadPrice: 0.2},
 	} {
 		t.Run(test.model, func(t *testing.T) {
-			breakdown := CalculateStandardCostBreakdownWithPrice(test.model, "", OpenAIRateCardAPI, nil, 1_000, 1_000, 1_000, 1_000, 0)
+			breakdown := CalculateStandardCostBreakdownWithPrice(test.model, "", OpenAIRateCardAPI, time.Time{}, nil, 1_000, 1_000, 1_000, 1_000, 0, 0, 0)
 			if breakdown.Input.PricePerMillion != 2 ||
 				breakdown.Output.PricePerMillion != 10 ||
 				breakdown.CacheRead.PricePerMillion != test.cacheReadPrice ||
@@ -226,20 +355,6 @@ func TestCalculateCost_Opus41(t *testing.T) {
 	expected := 0.165
 	if !floatEquals(cost, expected, 0.000001) {
 		t.Errorf("Opus 4.1成本 = %.6f, 期望 %.6f", cost, expected)
-	}
-}
-
-func TestCalculateCost_Opus46(t *testing.T) {
-	// 场景：Claude Opus 4.6 标准上下文（<=200k）
-	cost := CalculateCostDetailed("claude-opus-4-6", 1000, 2000, 0, 0, 0)
-
-	// 预期计算：
-	// Input: 1000 × $5.00 / 1M = $0.005
-	// Output: 2000 × $25.00 / 1M = $0.050
-	// Total: $0.055
-	expected := 0.055
-	if !floatEquals(cost, expected, 0.000001) {
-		t.Errorf("Opus 4.6 标准上下文成本 = %.6f, 期望 %.6f", cost, expected)
 	}
 }
 
@@ -338,7 +453,7 @@ func TestCalculateCost_GPTOSSColonAlias(t *testing.T) {
 	if base <= 0 {
 		t.Fatalf("canonical gpt-oss-120b 应有定价, got %v", base)
 	}
-	for _, model := range []string{"gpt-oss:120b", "GPT-OSS:120b", "gpt-oss:20b"} {
+	for _, model := range []string{"GPT-OSS:120b", "gpt-oss:20b"} {
 		cost := CalculateCostDetailed(model, 156, 131, 0, 0, 0)
 		if cost <= 0 {
 			t.Errorf("%s 应继承连字符定价, got %v", model, cost)
@@ -346,8 +461,8 @@ func TestCalculateCost_GPTOSSColonAlias(t *testing.T) {
 	}
 	// 120b 冒号变体与 canonical 同价
 	got := CalculateCostDetailed("gpt-oss:120b", 156, 131, 0, 0, 0)
-	if !floatEquals(got, base, 1e-12) {
-		t.Fatalf("gpt-oss:120b cost=%v want same as gpt-oss-120b %v", got, base)
+	if got <= 0 || !floatEquals(got, base, 1e-12) {
+		t.Fatalf("gpt-oss:120b cost=%v want positive and same as gpt-oss-120b %v", got, base)
 	}
 	// 精确条目 gpt-oss-120b:exacto 不得被冒号归一化破坏
 	exacto := CalculateCostDetailed("gpt-oss-120b:exacto", 1000, 1000, 0, 0, 0)
@@ -393,11 +508,6 @@ func TestCalculateCost_ChannelRedirectModelAliases(t *testing.T) {
 		canonical string
 	}{
 		{
-			name:      "gpt-oss-120b",
-			variants:  []string{"gpt-oss-120b", "gpt-oss:120b"},
-			canonical: "gpt-oss-120b",
-		},
-		{
 			name:      "qwen3-vl-235b",
 			variants:  []string{"qwen3-vl-235b", "qwen3-vl:235b"},
 			canonical: "qwen3-vl-235b-a22b-instruct",
@@ -434,14 +544,6 @@ func TestCalculateCost_ChannelRedirectModelAliases(t *testing.T) {
 	}
 }
 
-func TestCalculateCost_UnknownModel(t *testing.T) {
-	// 未知模型应返回0
-	cost := CalculateCostDetailed("unknown-model-xyz", 1000, 1000, 0, 0, 0)
-	if cost != 0.0 {
-		t.Errorf("未知模型应返回0，实际 = %.6f", cost)
-	}
-}
-
 func TestCalculateCost_FuzzyMatch(t *testing.T) {
 	// 测试模糊匹配
 	testCases := []struct {
@@ -475,6 +577,32 @@ func TestCalculateCost_ZeroTokens(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 GPT-6 Chat Thinking 使用确认的内部参考价且不增加长上下文费用
+ * @param t 测试上下文
+ */
+func TestCalculateCost_GPT6ChatThinkingReferencePricing(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		input, output, cache int
+		want                 float64
+	}{
+		{name: "input", input: 1000, want: 0.004},
+		{name: "output", output: 1000, want: 0.020},
+		{name: "cached input", cache: 1000, want: 0.0004},
+		{name: "272K boundary", input: 272000, output: 1000, want: 1.108},
+		{name: "above 272K", input: 272001, output: 1000, want: 1.108004},
+		{name: "cache crosses 272K", input: 100000, output: 1000, cache: 200000, want: 0.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CalculateCostDetailed("gpt-6-chat-thinking", tc.input, tc.output, tc.cache, 0, 0)
+			if !floatEquals(got, tc.want, 0.000000001) {
+				t.Fatalf("cost = %.9f, want %.9f", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCalculateCost_OpenAIModels(t *testing.T) {
 	// 测试OpenAI模型费用计算
 	// [INFO] 重构后：inputTokens应为归一化后的可计费token（已由解析层扣除缓存）
@@ -488,8 +616,11 @@ func TestCalculateCost_OpenAIModels(t *testing.T) {
 		// OpenAI GPT 系列（Standard 层级 - 官方定价）
 		// inputTokens已归一化: 原始10309-缓存6016=4293
 		// 2025-12更新: OpenAI缓存改为90%折扣（0.1倍，不是50%折扣）
+		{"gpt-6.3-astra", 1000, 1000, 1000, 0.0484},
 		{"gpt-6-astra", 1000, 1000, 0, 0.06},                // $10.00/1M input, $50.00/1M output
 		{"gpt-6-astra", 1000, 1000, 1000, 0.061},            // 缓存读取 $1.00/1M
+		{"gpt-6.2-astra", 1000, 1000, 1000, 0.0484},         // $8.00/1M input, $40.00/1M output, 缓存读取 $0.40/1M
+		{"gpt-6.2-sol", 1000, 1000, 1000, 0.0121},           // 与 gpt-6.1-sol 同价
 		{"gpt-6.1-sol", 1000, 1000, 0, 0.012},               // $2.00/1M input, $10.00/1M output
 		{"gpt-6.1-sol", 1000, 1000, 1000, 0.0121},           // 缓存读取 $0.10/1M
 		{"gpt-6.1-terra", 1000, 1000, 0, 0.006},             // $1.00/1M input, $5.00/1M output
@@ -618,6 +749,8 @@ func TestCalculateCost_OpenAIContextTieredPricing(t *testing.T) {
 		{name: "sol boundary", model: "gpt-5.6-sol", inputTokens: 272_000, outputTokens: 1_000, expected: 1.108},
 		{name: "sol above boundary", model: "gpt-5.6", inputTokens: 272_001, outputTokens: 1_000, expected: 2.206008},
 		{name: "bare name boundary", model: "gpt-5.6", inputTokens: 272_000, outputTokens: 1_000, expected: 1.108},
+		{name: "gpt-6.2 astra above boundary", model: "gpt-6.2-astra", inputTokens: 272_001, outputTokens: 1_000, expected: 4.412016},
+		{name: "gpt-6.3 astra cache crosses boundary", model: "gpt-6.3-astra", inputTokens: 100_000, outputTokens: 1_000, cacheRead: 200_000, cacheWrite: 1_000, expected: 1.84},
 		{name: "astra base row", model: "gpt-6-astra", inputTokens: 1000, outputTokens: 1000, expected: 0.06},
 		{name: "gpt-6 sol boundary", model: "gpt-6-sol", inputTokens: 272_000, outputTokens: 1_000, expected: 0.554},
 		{name: "gpt-6 sol above boundary", model: "gpt-6-sol", inputTokens: 272_001, outputTokens: 1_000, expected: 1.103004},
@@ -685,7 +818,7 @@ func TestCalculateCostOpenAIFastPrices(t *testing.T) {
 	} {
 		t.Run(test.model, func(t *testing.T) {
 			for _, tier := range []string{"fast", "priority", "auto"} {
-				got := CalculateStandardCostBreakdownWithPrice(test.model, tier, OpenAIRateCardAPI, nil, 1000, 1000, 1000, 0, 0)
+				got := CalculateStandardCostBreakdownWithPrice(test.model, tier, OpenAIRateCardAPI, time.Time{}, nil, 1000, 1000, 1000, 0, 0, 0, 0)
 				want := (test.input + test.output + test.cache) / 1000
 				if !floatEquals(got.Total, want, 1e-12) || !floatEquals(got.CacheRead.PricePerMillion, test.cache, 1e-12) {
 					t.Fatalf("tier=%s breakdown=%+v, want total %v", tier, got, want)
@@ -733,6 +866,7 @@ func TestOpenAIServiceTierMultiplier(t *testing.T) {
 		multiplier float64
 	}{
 		{"gpt-6-astra", "fast", 2.0},
+		{"gpt-6.3-astra", "priority", 2.0},
 		{"gpt-6-astra", "ultrafast", 6.0},
 		{"gpt-6-astra-2026-09-24", "ultrafast", 6.0},
 		{"GPT-6-ASTRA", " ULTRAFAST ", 6.0},
@@ -775,7 +909,7 @@ func TestOpenAIServiceTierMultiplier(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		m := OpenAIServiceTierMultiplier(tc.model, tc.tier, OpenAIRateCardAPI)
+		m := OpenAIServiceTierMultiplier(tc.model, tc.tier, OpenAIRateCardAPI, time.Time{})
 		if m != tc.multiplier {
 			t.Errorf("model=%q tier=%q: multiplier = %.1f, 期望 %.1f", tc.model, tc.tier, m, tc.multiplier)
 		}
@@ -788,6 +922,7 @@ func TestOpenAIServiceTierMultiplier(t *testing.T) {
 	}{
 		{"gpt-5-pro", "priority"},
 		{"gpt-6-astra-pro", "ultrafast"},
+		{"gpt-6.3-astra-pro", "ultrafast"},
 		{"gpt-6-astra-preview", "ultrafast"},
 		{"gpt-5-nano", "priority"},
 		{"gpt-5.4-pro", "priority"},
@@ -800,13 +935,13 @@ func TestOpenAIServiceTierMultiplier(t *testing.T) {
 		{"deepseek-r1", "priority"},
 	}
 	for _, tc := range unsupportedCases {
-		m := OpenAIServiceTierMultiplier(tc.model, tc.tier, OpenAIRateCardAPI)
+		m := OpenAIServiceTierMultiplier(tc.model, tc.tier, OpenAIRateCardAPI, time.Time{})
 		if m != 1.0 {
 			t.Errorf("不支持的model=%q tier=%q: multiplier = %.1f, 期望 1.0", tc.model, tc.tier, m)
 		}
 	}
 
-	// Codex 订阅额度与购买积分使用各自统一倍率，不沿用模型 API 倍率。
+	// Codex 订阅额度与购买积分按各自价目计费。
 	codexCases := []struct {
 		model      string
 		tier       string
@@ -814,6 +949,10 @@ func TestOpenAIServiceTierMultiplier(t *testing.T) {
 		multiplier float64
 	}{
 		{"gpt-6-astra", "fast", OpenAIRateCardCodexAllowance, 2.5},
+		{"gpt-6.2-astra", "fast", OpenAIRateCardCodexAllowance, 2.0},
+		{"GPT-6.3-ASTRA-2026-12-12", "fast", OpenAIRateCardCodexAllowance, 2.0},
+		{"gpt-6.2-sol", "auto", OpenAIRateCardCodexAllowance, 2.0},
+		{"GPT-6.2-ASTRA-2026-11-18", "priority", OpenAIRateCardCodexAllowance, 2.0},
 		{"gpt-5.6-sol", "auto", OpenAIRateCardCodexAllowance, 2.5},
 		{"gpt-6-astra", "priority", OpenAIRateCardCodexCredits, 2.0},
 		{"gpt-5.5", "priority", OpenAIRateCardCodexCredits, 2.0},
@@ -823,21 +962,51 @@ func TestOpenAIServiceTierMultiplier(t *testing.T) {
 		{"gpt-5-pro", "priority", OpenAIRateCardCodexAllowance, 1.0},
 	}
 	for _, tc := range codexCases {
-		m := OpenAIServiceTierMultiplier(tc.model, tc.tier, tc.rateCard)
+		m := OpenAIServiceTierMultiplier(tc.model, tc.tier, tc.rateCard, time.Time{})
 		if m != tc.multiplier {
 			t.Errorf("model=%q tier=%q rateCard=%d: multiplier = %.1f, 期望 %.1f", tc.model, tc.tier, tc.rateCard, m, tc.multiplier)
 		}
 	}
 
+	// GPT-6.2 API Ultrafast 至 2027-02-28（UTC）为 3x，之后恢复 6x；Codex 价目不受影响。
+	promoEnd := time.Date(2027, time.March, 1, 0, 0, 0, 0, time.UTC)
+	promoCases := []struct {
+		model      string
+		rateCard   OpenAIRateCard
+		billedAt   time.Time
+		multiplier float64
+	}{
+		{"gpt-6.2-sol", OpenAIRateCardAPI, promoEnd.Add(-time.Nanosecond), 3.0},
+		{"gpt-6.2-astra", OpenAIRateCardAPI, promoEnd.Add(-time.Nanosecond), 3.0},
+		{"gpt-6.2-astra", OpenAIRateCardAPI, promoEnd, 6.0},
+		{"gpt-6.3-astra", OpenAIRateCardAPI, promoEnd.Add(-time.Nanosecond), 3.0},
+		{"gpt-6.3-astra", OpenAIRateCardAPI, promoEnd, 6.0},
+		{"gpt-6.3-astra", OpenAIRateCardCodexAllowance, promoEnd.Add(-time.Nanosecond), 6.0},
+		{"gpt-6.3-astra", OpenAIRateCardCodexCredits, promoEnd.Add(-time.Nanosecond), 6.0},
+		{"gpt-6.1-sol", OpenAIRateCardAPI, promoEnd.Add(-time.Nanosecond), 6.0},
+		{"gpt-6.2-sol", OpenAIRateCardCodexCredits, promoEnd.Add(-time.Nanosecond), 6.0},
+		{"gpt-6.2-sol", OpenAIRateCardCodexAllowance, promoEnd.Add(-time.Nanosecond), 6.0},
+		{"gpt-6.2-astra", OpenAIRateCardCodexAllowance, promoEnd, 6.0},
+	}
+	for _, tc := range promoCases {
+		if m := OpenAIServiceTierMultiplier(tc.model, "ultrafast", tc.rateCard, tc.billedAt); m != tc.multiplier {
+			t.Errorf("model=%q rateCard=%d billedAt=%s: multiplier = %.1f, 期望 %.1f", tc.model, tc.rateCard, tc.billedAt, m, tc.multiplier)
+		}
+	}
+	promo := CalculateStandardCostBreakdownWithPrice("gpt-6.2-sol", "ultrafast", OpenAIRateCardAPI, promoEnd.Add(-time.Hour), nil, 1000, 1000, 0, 0, 0, 0, 0)
+	if math.Abs(promo.Total-0.036) > 1e-9 || promo.ServiceTierMultiplier != 3.0 {
+		t.Errorf("gpt-6.2-sol ultrafast promo breakdown = %+v, 期望 Total 0.036 与倍率 3", promo)
+	}
+
 	// 验证 gpt-5 priority 具体数值: input $2.50/1M, output $20/1M
-	priorityCost := baseCost * OpenAIServiceTierMultiplier("gpt-5", "priority", OpenAIRateCardAPI)
+	priorityCost := baseCost * OpenAIServiceTierMultiplier("gpt-5", "priority", OpenAIRateCardAPI, time.Time{})
 	expectedPriority := (2.50*1000 + 20.0*1000) / 1_000_000
 	if !floatEquals(priorityCost, expectedPriority, 0.000001) {
 		t.Errorf("gpt-5 priority: cost = %.6f, 期望 %.6f", priorityCost, expectedPriority)
 	}
 
 	// 验证 gpt-5 flex 具体数值: input $0.625/1M, output $5/1M
-	flexCost := baseCost * OpenAIServiceTierMultiplier("gpt-5", "flex", OpenAIRateCardAPI)
+	flexCost := baseCost * OpenAIServiceTierMultiplier("gpt-5", "flex", OpenAIRateCardAPI, time.Time{})
 	expectedFlex := (0.625*1000 + 5.0*1000) / 1_000_000
 	if !floatEquals(flexCost, expectedFlex, 0.000001) {
 		t.Errorf("gpt-5 flex: cost = %.6f, 期望 %.6f", flexCost, expectedFlex)
@@ -862,7 +1031,7 @@ func TestCalculateCost_UltrafastWithCustomPrices(t *testing.T) {
 		{name: "channel", price: price, want: 6 * (3 + 5 + 0.3 + 4 + 6) / 1000},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			got := CalculateStandardCostBreakdownWithPrice("gpt-5.6-sol", "ultrafast", OpenAIRateCardAPI, scenario.price, 1000, 1000, 1000, 1000, 1000)
+			got := CalculateStandardCostBreakdownWithPrice("gpt-5.6-sol", "ultrafast", OpenAIRateCardAPI, time.Time{}, scenario.price, 1000, 1000, 1000, 1000, 1000, 0, 0)
 			if !floatEquals(got.Total, scenario.want, 1e-12) || got.ServiceTierMultiplier != 6 ||
 				!floatEquals(got.Input.Cost+got.Output.Cost+got.CacheRead.Cost+got.CacheWrite.Cost, got.Total, 1e-12) {
 				t.Fatalf("Ultrafast breakdown = %+v, want total %v and 6x", got, scenario.want)
@@ -971,8 +1140,12 @@ func TestCalculateCost_MimoModels(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证已核实 GPT Image 模型的文字、图片及缓存 token 分项费率
+ * @param t 测试上下文
+ */
 func TestCalculateImageGenerationToolCost_GPTImage2(t *testing.T) {
-	for _, model := range []string{"gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08"} {
+	for _, model := range []string{"gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
 		cost := CalculateImageGenerationToolCost(model, ImageGenerationToolUsage{
 			TextInputTokens:   10,
 			TextCachedTokens:  4,
@@ -988,6 +1161,25 @@ func TestCalculateImageGenerationToolCost_GPTImage2(t *testing.T) {
 		if !floatEquals(cost, expected, 0.000001) {
 			t.Errorf("%s tool成本 = %.6f, 期望 %.6f", model, cost, expected)
 		}
+	}
+}
+
+/**
+ * @brief 验证 GPT Image 2.6 文本价格可查询且未发布基础模型专项费率
+ * @param t 测试上下文
+ */
+func TestCalculateImageGenerationToolCost_GPTImage26Catalog(t *testing.T) {
+	for _, model := range []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
+		price, ok := LookupSystemModelPricing(model)
+		if !ok || price.InputPrice != 5 || !price.HasCacheReadPrice || price.CacheReadPrice != 1.25 {
+			t.Errorf("%s text pricing=%+v, found=%v", model, price, ok)
+		}
+	}
+	if HasModelPricing("gpt-image-2.6") {
+		t.Fatal("unpublished base model unexpectedly has token pricing")
+	}
+	if cost := CalculateImageGenerationToolCost("gpt-image-2.6", ImageGenerationToolUsage{ImageOutputTokens: 1_000_000}); cost != 0 {
+		t.Fatalf("unpublished base model image price=%g", cost)
 	}
 }
 
@@ -1172,7 +1364,11 @@ func TestCalculateCost_QwenInternationalOfficialPricing(t *testing.T) {
 	}
 }
 
-func TestCalculateCost_QwenFreeVariants(t *testing.T) {
+/**
+ * @brief 验证带 :free 后缀的模型按零费用计价
+ * @param t 测试上下文
+ */
+func TestCalculateCost_FreeVariants(t *testing.T) {
 	// 免费模型必须是0，且不能被前缀模糊匹配误计费
 	testCases := []string{
 		"qwen3-8b:free",
@@ -1180,6 +1376,11 @@ func TestCalculateCost_QwenFreeVariants(t *testing.T) {
 		"qwen2.5-vl-72b-instruct:free",
 		"qwen3-next-80b-a3b-instruct:free",
 		"qwq-32b:free",
+		"qwen3.6-plus:free",
+		"qwen3.6-plus-preview:free",
+		"kimi-dev-72b:free",
+		"kimi-k2:free",
+		"kimi-vl-a3b-thinking:free",
 	}
 
 	for _, model := range testCases {
@@ -1276,20 +1477,6 @@ func TestCalculateCost_Qwen36PlusTieredPricingFromProviderCard(t *testing.T) {
 	}
 }
 
-func TestCalculateCost_Qwen36PlusFreeVariants(t *testing.T) {
-	testCases := []string{
-		"qwen3.6-plus:free",
-		"qwen3.6-plus-preview:free",
-	}
-
-	for _, model := range testCases {
-		cost := CalculateCostDetailed(model, 1_000_000, 1_000_000, 0, 0, 0)
-		if cost != 0 {
-			t.Errorf("%s: 免费模型成本应为0，实际 %.6f", model, cost)
-		}
-	}
-}
-
 func TestCalculateCost_MoonshotModelsFromPricePerToken(t *testing.T) {
 	// 来源: https://api.pricepertoken.com/api/provider-pricing-history/?provider=moonshotai
 	testCases := []struct {
@@ -1337,21 +1524,6 @@ func TestCalculateCost_MoonshotModelsFromPricePerToken(t *testing.T) {
 		cost := CalculateCostDetailed(tc.model, tc.inputTokens, tc.outputTokens, tc.cacheTokens, 0, 0)
 		if !floatEquals(cost, tc.expected, 0.000001) {
 			t.Errorf("%s: 成本 = %.6f, 期望 %.6f", tc.model, cost, tc.expected)
-		}
-	}
-}
-
-func TestCalculateCost_MoonshotFreeVariants(t *testing.T) {
-	testCases := []string{
-		"kimi-dev-72b:free",
-		"kimi-k2:free",
-		"kimi-vl-a3b-thinking:free",
-	}
-
-	for _, model := range testCases {
-		cost := CalculateCostDetailed(model, 1_000_000, 1_000_000, 0, 0, 0)
-		if cost != 0 {
-			t.Errorf("%s: 免费模型成本应为0，实际 %.6f", model, cost)
 		}
 	}
 }
@@ -1631,6 +1803,10 @@ func TestCalculateCost_MiniMaxModels(t *testing.T) {
 		}
 	}
 
+	if got := CalculateCostDetailed("MiniMax-M4", 1_000_000, 2_000_000, 3_000_000, 0, 0); !floatEquals(got, 7.15, 0.000001) {
+		t.Errorf("MiniMax-M4 input, output and cache read cost = %v, want 7.15", got)
+	}
+
 	// 模糊匹配测试
 	cost := CalculateCostDetailed("minimax-m2-20260101", 1_000_000, 1_000_000, 0, 0, 0)
 	expected := 0.255 + 1.00
@@ -1861,7 +2037,7 @@ func TestFastModeCost_WithCache(t *testing.T) {
 	} {
 		t.Run(test.model, func(t *testing.T) {
 			// 缓存读、5m 写、1h 写均叠加 fast 倍率；Opus 5.5 读缓存按输入价的 5%。
-			got := CalculateStandardCostBreakdownWithPrice(test.model, "fast", OpenAIRateCardAPI, nil, 1000, 500, 5000, 2000, 1000)
+			got := CalculateStandardCostBreakdownWithPrice(test.model, "fast", OpenAIRateCardAPI, time.Time{}, nil, 1000, 500, 5000, 2000, 1000, 0, 0)
 			if !floatEquals(got.Total, test.want, 1e-12) {
 				t.Fatalf("fast cost=%v, want %v", got.Total, test.want)
 			}
@@ -1879,7 +2055,7 @@ func TestCalculateCost_Mythos(t *testing.T) {
 		{"claude-mythos-5-1-20261001", 0.25},
 	} {
 		t.Run(test.model, func(t *testing.T) {
-			got := CalculateStandardCostBreakdownWithPrice(test.model, "", OpenAIRateCardAPI, nil, 250_000, 1_000, 100_000, 1_000, 1_000)
+			got := CalculateStandardCostBreakdownWithPrice(test.model, "", OpenAIRateCardAPI, time.Time{}, nil, 250_000, 1_000, 100_000, 1_000, 1_000, 0, 0)
 			want := 2.5 + 0.05 + 0.1*test.cacheReadPrice + 0.0125 + 0.02
 			if got.Input.PricePerMillion != 10 || got.Output.PricePerMillion != 50 ||
 				got.CacheRead.PricePerMillion != test.cacheReadPrice || !floatEquals(got.Total, want, 1e-12) {
@@ -1896,7 +2072,7 @@ func TestFastModeCost_VsStandard(t *testing.T) {
 	inputTokens := 250000
 
 	standardCost := CalculateCostDetailed("claude-opus-5", inputTokens, 1000, 0, 0, 0)
-	fastCost := CalculateStandardCostBreakdownWithPrice("claude-opus-5", "fast", OpenAIRateCardAPI, nil, inputTokens, 1000, 0, 0, 0).Total
+	fastCost := CalculateStandardCostBreakdownWithPrice("claude-opus-5", "fast", OpenAIRateCardAPI, time.Time{}, nil, inputTokens, 1000, 0, 0, 0, 0, 0).Total
 
 	// 标准: 250000×$5/1M + 1000×$25/1M = $1.275
 	expectedStandard := 1.275
@@ -1916,6 +2092,10 @@ func TestFastModeCost_VsStandard(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 fast 倍率仅应用于支持的模型，不扩展到旧版 Fable/Mythos。
+ * @param t 测试上下文。
+ */
 func TestCalculateStandardCostBreakdown_FastModeEligibility(t *testing.T) {
 	tests := []struct {
 		model           string
@@ -1927,10 +2107,12 @@ func TestCalculateStandardCostBreakdown_FastModeEligibility(t *testing.T) {
 		{model: "claude-opus-4-8", wantInputPrice: 10, wantOutputPrice: 50},
 		{model: "claude-opus-4-6", wantInputPrice: 5, wantOutputPrice: 25},
 		{model: "claude-sonnet-4-6", wantInputPrice: 3, wantOutputPrice: 15},
+		{model: "claude-fable-5-1", wantInputPrice: 10, wantOutputPrice: 50},
+		{model: "claude-mythos-5-1", wantInputPrice: 10, wantOutputPrice: 50},
 	}
 	for _, tt := range tests {
 		t.Run(tt.model, func(t *testing.T) {
-			breakdown := CalculateStandardCostBreakdownWithPrice(tt.model, "fast", OpenAIRateCardAPI, nil, 1_000, 1_000, 0, 0, 0)
+			breakdown := CalculateStandardCostBreakdownWithPrice(tt.model, "fast", OpenAIRateCardAPI, time.Time{}, nil, 1_000, 1_000, 0, 0, 0, 0, 0)
 			if breakdown.Input.PricePerMillion != tt.wantInputPrice || breakdown.Output.PricePerMillion != tt.wantOutputPrice {
 				t.Fatalf("fast pricing for %q = input %.2f/output %.2f, want %.2f/%.2f", tt.model,
 					breakdown.Input.PricePerMillion, breakdown.Output.PricePerMillion, tt.wantInputPrice, tt.wantOutputPrice)
@@ -1940,16 +2122,9 @@ func TestCalculateStandardCostBreakdown_FastModeEligibility(t *testing.T) {
 }
 
 func TestFastModeCost_NegativeTokens(t *testing.T) {
-	cost := CalculateStandardCostBreakdownWithPrice("claude-opus-5", "fast", OpenAIRateCardAPI, nil, -1, 100, 0, 0, 0).Total
+	cost := CalculateStandardCostBreakdownWithPrice("claude-opus-5", "fast", OpenAIRateCardAPI, time.Time{}, nil, -1, 100, 0, 0, 0, 0, 0).Total
 	if cost != 0.0 {
 		t.Errorf("负数token应返回0, 实际 %.6f", cost)
-	}
-}
-
-func TestFastModeCost_ZeroTokens(t *testing.T) {
-	cost := CalculateStandardCostBreakdownWithPrice("claude-opus-5", "fast", OpenAIRateCardAPI, nil, 0, 0, 0, 0, 0).Total
-	if cost != 0.0 {
-		t.Errorf("零token应返回0, 实际 %.6f", cost)
 	}
 }
 

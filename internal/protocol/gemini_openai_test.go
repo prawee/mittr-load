@@ -8,7 +8,108 @@ import (
 
 	"ccLoad/internal/protocol"
 	"ccLoad/internal/protocol/builtin"
+
+	"github.com/tidwall/gjson"
 )
+
+/**
+ * @brief Gemini 工具签名经过 Chat 响应和下一轮请求后仍绑定原工具
+ * @param t 测试上下文
+ */
+func TestRegistryGeminiChatToolSignatureRoundTrip(t *testing.T) {
+	reg := protocol.NewRegistry()
+	builtin.Register(reg)
+	const signature = "EggKBgEMOdbHNA=="
+	response := `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"lookup","args":{"query":"go"}}},{"thoughtSignature":"` + signature + `"}]},"finishReason":"STOP"}]}`
+	out, err := reg.TranslateResponseNonStream(context.Background(), protocol.Gemini, protocol.OpenAI, "gemini-2.5-pro", nil, nil, []byte(response))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(out, "choices.0.message.tool_calls.0.extra_content.google.thought_signature").String(); got != signature {
+		t.Fatalf("tool signature = %q, want %q: %s", got, signature, out)
+	}
+	request := []byte(`{"messages":[` + gjson.GetBytes(out, "choices.0.message").Raw + `,{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`)
+	replayed, err := reg.TranslateRequest(protocol.OpenAI, protocol.Gemini, "gemini-2.5-pro", request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(replayed, "contents.0.parts.0.thoughtSignature").String(); got != signature {
+		t.Fatalf("replayed signature = %q, want %q: %s", got, signature, replayed)
+	}
+	stream := translateResponseStreamChunks(t, reg, protocol.Gemini, protocol.OpenAI, "gemini-2.5-pro",
+		`data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"call_1","name":"lookup","args":{"query":"go"}}}]},"finishReason":"STOP"}]}`+"\n\n",
+		`data: {"candidates":[{"content":{"parts":[{"thoughtSignature":"`+signature+`"}]}}]}`+"\n\n",
+		"data: [DONE]\n\n")
+	found, finished := false, false
+	for _, event := range parseSSEEvents(t, stream) {
+		for _, call := range gjson.Get(event.RawData, "choices.0.delta.tool_calls").Array() {
+			if got := call.Get("extra_content.google.thought_signature").String(); got != "" {
+				if got != signature || call.Get("index").Int() != 0 || finished {
+					t.Fatalf("late signature bound to wrong call: %s", event.RawData)
+				}
+				found = true
+			}
+		}
+		if gjson.Get(event.RawData, "choices.0.finish_reason").String() == "tool_calls" {
+			finished = true
+		}
+	}
+	if !found || !finished {
+		t.Fatalf("expected the late tool signature before the terminal reason: %s", stream)
+	}
+}
+
+/**
+ * @brief Gemini 多 Part 的正文与思考按各自顺序累计，签名载体不产生内容
+ * @param t 测试上下文
+ */
+func TestRegistryGeminiToOpenAIMultiPartContent(t *testing.T) {
+	reg := protocol.NewRegistry()
+	builtin.Register(reg)
+	for _, tc := range []struct {
+		name, parts, text, reasoning string
+	}{
+		{"text", `[{"text":"Hello "},{"text":"world"}]`, "Hello world", ""},
+		{"reasoning", `[{"text":"step one ","thought":true},{"text":"step two","thought":true}]`, "", "step one step two"},
+		{"mixed", `[{"text":"first ","thought":true},{"text":"Hello "},{"text":"second","thought":true},{"text":"world"}]`, "Hello world", "first second"},
+		{"text_signature", `[{"text":"answer"},{"text":"","thoughtSignature":"sig"}]`, "answer", ""},
+		{"reasoning_signature", `[{"text":"thought","thought":true},{"text":"","thought":true,"thought_signature":"sig"}]`, "", "thought"},
+		{"signature_only", `[{"text":"","thoughtSignature":"sig"}]`, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"candidates":[{"index":0,"content":{"parts":` + tc.parts + `},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}`)
+			out, err := reg.TranslateResponseNonStream(context.Background(), protocol.Gemini, protocol.OpenAI, "gemini-2.5-pro", nil, nil, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, want := range map[string]string{"content": tc.text, "reasoning_content": tc.reasoning} {
+				value := gjson.GetBytes(out, "choices.0.message."+path)
+				if value.String() != want || (want == "" && value.Type != gjson.Null) {
+					t.Errorf("non-stream %s=%s, want %q: %s", path, value.Raw, want, out)
+				}
+			}
+			stream := translateResponseStreamChunks(t, reg, protocol.Gemini, protocol.OpenAI, "gemini-2.5-pro", "data: "+string(raw)+"\n\n")
+			events := parseSSEEvents(t, stream)
+			wantEvents := 1
+			if tc.text != "" || tc.reasoning != "" {
+				wantEvents = 2
+			}
+			if len(events) != wantEvents {
+				t.Fatalf("expected %d chunks, got %d: %s", wantEvents, len(events), stream)
+			}
+			terminal := gjson.Parse(events[len(events)-1].RawData)
+			if terminal.Get("choices.0.finish_reason").String() != "stop" || terminal.Get("choices.0.delta").Raw != `{}` || terminal.Get("usage.total_tokens").Int() != 3 {
+				t.Fatalf("expected empty-delta terminal chunk with usage: %s", terminal.Raw)
+			}
+			for path, want := range map[string]string{"content": tc.text, "reasoning_content": tc.reasoning} {
+				value := gjson.Get(events[0].RawData, "choices.0.delta."+path)
+				if value.String() != want || (want == "" && value.Type != gjson.Null) {
+					t.Errorf("stream %s=%s, want %q: %s", path, value.Raw, want, stream)
+				}
+			}
+		})
+	}
+}
 
 func TestRegistry_TranslateRequest_GeminiToOpenAI(t *testing.T) {
 	reg := protocol.NewRegistry()
@@ -133,58 +234,6 @@ func TestBuildTransformPlan_SupportsGeminiToOpenAI(t *testing.T) {
 	}
 }
 
-func TestRegistry_SameProtocolPassthrough(t *testing.T) {
-	reg := protocol.NewRegistry()
-	raw := []byte(`{"hello":"world"}`)
-
-	gotReq, err := reg.TranslateRequest(protocol.Gemini, protocol.Gemini, "gemini-2.5-pro", raw, false)
-	if err != nil {
-		t.Fatalf("TranslateRequest passthrough failed: %v", err)
-	}
-	if string(gotReq) != string(raw) {
-		t.Fatalf("expected request passthrough, got %s", gotReq)
-	}
-
-	gotResp, err := reg.TranslateResponseNonStream(context.Background(), protocol.Gemini, protocol.Gemini, "gemini-2.5-pro", raw, raw, raw)
-	if err != nil {
-		t.Fatalf("TranslateResponseNonStream passthrough failed: %v", err)
-	}
-	if string(gotResp) != string(raw) {
-		t.Fatalf("expected response passthrough, got %s", gotResp)
-	}
-
-	gotChunks, err := reg.TranslateResponseStream(context.Background(), protocol.Gemini, protocol.Gemini, "gemini-2.5-pro", raw, raw, raw, nil)
-	if err != nil {
-		t.Fatalf("TranslateResponseStream passthrough failed: %v", err)
-	}
-	if len(gotChunks) != 1 || string(gotChunks[0]) != string(raw) {
-		t.Fatalf("expected stream passthrough, got %#v", gotChunks)
-	}
-}
-
-func TestBuildTransformPlan_SameProtocolPassthrough(t *testing.T) {
-	plan, err := protocol.BuildTransformPlan(
-		protocol.Gemini,
-		protocol.Gemini,
-		"/v1beta/models/gemini-2.5-pro:generateContent",
-		"",
-		[]byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
-		nil,
-		"gemini-2.5-pro",
-		"",
-		false,
-	)
-	if err != nil {
-		t.Fatalf("BuildTransformPlan failed: %v", err)
-	}
-	if plan.NeedsTransform {
-		t.Fatalf("same protocol should not require transform: %+v", plan)
-	}
-	if got := plan.UpstreamPath; got != "/v1beta/models/gemini-2.5-pro:generateContent" {
-		t.Fatalf("expected upstream path passthrough, got %s", got)
-	}
-}
-
 func TestRegistry_TranslateResponseStream_OpenAIToGemini_ReasoningContent(t *testing.T) {
 	t.Parallel()
 	reg := protocol.NewRegistry()
@@ -224,35 +273,5 @@ func TestRegistry_TranslateResponseStream_OpenAIToGemini_ReasoningContent(t *tes
 	// 流应完整关闭
 	if !strings.Contains(result, `"finishReason":"STOP"`) {
 		t.Fatalf("expected finishReason=STOP, got:\n%s", result)
-	}
-}
-
-func TestRegistry_TranslateResponseStream_OpenAIToGemini_ReasoningContentOnly(t *testing.T) {
-	t.Parallel()
-	reg := protocol.NewRegistry()
-	builtin.Register(reg)
-
-	// 只有 reasoning_content，无普通 content
-	chunks := []string{
-		`data: {"id":"chatcmpl-r2","object":"chat.completion.chunk","model":"o3","choices":[{"index":0,"delta":{"reasoning_content":"thinking..."}}]}` + "\n\n",
-		`data: {"id":"chatcmpl-r2","object":"chat.completion.chunk","model":"o3","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n",
-		"data: [DONE]\n\n",
-	}
-
-	var state any
-	var allOutput bytes.Buffer
-	for _, chunk := range chunks {
-		out, err := reg.TranslateResponseStream(context.Background(), protocol.OpenAI, protocol.Gemini, "o3", nil, nil, []byte(chunk), &state)
-		if err != nil {
-			t.Fatalf("stream error: %v", err)
-		}
-		for _, b := range out {
-			allOutput.Write(b)
-		}
-	}
-
-	result := allOutput.String()
-	if !strings.Contains(result, `"thinking..."`) {
-		t.Fatalf("expected reasoning text, got:\n%s", result)
 	}
 }

@@ -53,6 +53,7 @@ type antigravityReplay struct {
 	protocol   protocol.Protocol
 	scopeState *antigravityReplayScope
 	generation uint64
+	sequence   uint64 ///< Newest cache entry visible at begin or restored by this attempt.
 	pending    map[string]string
 	blocks     map[int]string
 	bytes      int
@@ -73,6 +74,16 @@ func antigravityReplayHash(parts ...string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+/**
+ * @brief Acquires the replay scope and snapshots its cache visibility for an upstream attempt.
+ * @param cfg Selected upstream channel and account.
+ * @param modelName Actual upstream model.
+ * @param baseURL Selected upstream origin.
+ * @param headers Caller and session headers.
+ * @param body Original client request.
+ * @param client Client wire protocol.
+ * @return Replay state, or nil without a supported protocol and stable identity.
+ */
 func (c *antigravityReplayCache) begin(cfg *model.Config, modelName, baseURL string, headers http.Header, body []byte, client protocol.Protocol) *antigravityReplay {
 	if client != protocol.Anthropic && client != protocol.Codex {
 		return nil
@@ -98,6 +109,14 @@ func (c *antigravityReplayCache) begin(cfg *model.Config, modelName, baseURL str
 		return nil
 	}
 	scope := antigravityReplayHash(fmt.Sprint(cfg.ID), antigravityCredentialPoolScope(cfg), modelName, baseURL, caller, session, string(client))
+	if client == protocol.Anthropic {
+		if agentID := strings.TrimSpace(anthropicHeaderValue(headers, "X-Claude-Code-Agent-Id")); agentID != "" && agentID != "main" {
+			scope = antigravityReplayHash(scope, "agent", agentID)
+		}
+		if anthropicIsTitleHelperRequest(body) {
+			scope = antigravityReplayHash(scope, "title")
+		}
+	}
 	c.mu.Lock()
 	if c.scopes == nil {
 		c.scopes = make(map[string]*antigravityReplayScope)
@@ -108,9 +127,12 @@ func (c *antigravityReplayCache) begin(cfg *model.Config, modelName, baseURL str
 		c.scopes[scope] = state
 	}
 	state.active++
-	generation := state.generation
+	generation, sequence := state.generation, c.sequence
 	c.mu.Unlock()
-	return &antigravityReplay{cache: c, scope: scope, scopeState: state, protocol: client, generation: generation, pending: make(map[string]string), blocks: make(map[int]string)}
+	return &antigravityReplay{
+		cache: c, scope: scope, scopeState: state, protocol: client, generation: generation, sequence: sequence,
+		pending: make(map[string]string), blocks: make(map[int]string),
+	}
 }
 
 func (r *antigravityReplay) close() {
@@ -129,6 +151,13 @@ func (r *antigravityReplay) key(kind, text string) string {
 	return antigravityReplayHash(r.scope, kind, text)
 }
 
+/**
+ * @brief Restores an unexpired entry and records its version for a possible upstream rejection.
+ * @param kind Cache entry kind.
+ * @param text Exact client history covered by the entry.
+ * @return Cached value, or empty on a miss or expiration.
+ * @note A hit renews the entry for the full protocol TTL.
+ */
 func (r *antigravityReplay) lookup(kind, text string) string {
 	c := r.cache
 	c.mu.Lock()
@@ -143,7 +172,22 @@ func (r *antigravityReplay) lookup(kind, text string) string {
 		delete(c.entries, key)
 		return ""
 	}
+	r.sequence = max(r.sequence, entry.sequence)
+	// 长会话每轮都会回放早期签名；从写入算固定有效期会让它们在会话中途过期。
+	entry.expires = c.clock().Add(r.ttl())
+	c.entries[key] = entry
 	return entry.value
+}
+
+/**
+ * @brief 返回当前入口协议的签名缓存有效期
+ * @return Anthropic thinking 为 3 小时，其余为 1 小时；写入与命中续期共用
+ */
+func (r *antigravityReplay) ttl() time.Duration {
+	if r.protocol == protocol.Anthropic {
+		return 3 * time.Hour
+	}
+	return time.Hour
 }
 
 func antigravityReasoningText(item gjson.Result) string {
@@ -357,6 +401,12 @@ func (r *antigravityReplay) captureStream(chunks [][]byte) {
 	}
 }
 
+/**
+ * @brief 在成功终态保存签名，签名拒绝只失效本次尝试可见的作用域条目。
+ * @param result 当前上游结果；nil 时不处理。
+ * @param err 转发错误；非 nil 时不保存本轮签名。
+ * @note 持有缓存锁更新作用域和缓存条目。
+ */
 func (r *antigravityReplay) finish(result *fwResult, err error) {
 	if r == nil || result == nil {
 		return
@@ -364,13 +414,19 @@ func (r *antigravityReplay) finish(result *fwResult, err error) {
 	c := r.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if result.Status == http.StatusBadRequest && strings.Contains(strings.ToLower(gjson.GetBytes(result.Body, "error.message").String()), "signature") {
-		r.scopeState.generation++
+	errorBody, status := forwardResultErrorPayload(result)
+	if status == http.StatusBadRequest && strings.Contains(strings.ToLower(gjson.GetBytes(errorBody, "error.message").String()), "signature") {
+		removed := false
 		for key, entry := range c.entries {
-			if entry.scope == r.scope {
+			if entry.scope == r.scope && entry.sequence <= r.sequence {
 				c.bytes -= len(entry.value)
 				delete(c.entries, key)
+				removed = true
 			}
+		}
+		// A delayed duplicate rejection must not block writes that started after invalidation.
+		if removed || r.scopeState.generation == r.generation {
+			r.scopeState.generation++
 		}
 		return
 	}
@@ -387,10 +443,7 @@ func (r *antigravityReplay) finish(result *fwResult, err error) {
 			delete(c.entries, key)
 		}
 	}
-	ttl := time.Hour
-	if r.protocol == protocol.Anthropic {
-		ttl = 3 * time.Hour
-	}
+	ttl := r.ttl()
 	for key, value := range r.pending {
 		c.bytes -= len(c.entries[key].value)
 		c.sequence++

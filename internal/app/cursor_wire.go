@@ -3,28 +3,46 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/cursorauth"
 	"ccLoad/internal/model"
+	"ccLoad/internal/privacy"
 	"ccLoad/internal/protocol"
+	chatresponses "ccLoad/internal/protocol/cliproxy/openai/openai/responses"
+	"ccLoad/internal/protocol/cliproxy/thinking"
 	"ccLoad/internal/util"
 
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
 
 const cursorSDKBridgeRequestURL = "http://cursor-sdk-bridge/sdk.v1.SdkAgentService/CreateAgent+Send"
 
-// tryCursorOAuthChannel runs inference through the managed Cursor SDK bridge.
-// Built-in tools stay disabled. Client tools are registered as native Cursor
-// custom tools; their callbacks suspend inside ccLoad until the client returns
-// tool_result / role=tool on the next turn.
+/**
+ * @brief 表示客户端可通过缩短输入解决的模型上下文超限。
+ */
+const cursorContextLengthExceeded = "context_length_exceeded"
+
+/**
+ * @brief 转发至 Cursor SDK，并在实时请求被拒绝时恢复渠道凭证。
+ * @param ctx 当前代理请求上下文。
+ * @param cfg 当前 Cursor 渠道配置。
+ * @param reqCtx 请求协议、模型、日志与路由状态。
+ * @param w 客户端响应写入器。
+ * @return 当前渠道的响应或后续路由动作。
+ * @return 转发失败且无法形成代理结果时的错误，否则为 nil。
+ * @note 当前请求已提交 SSE 或收到旧工具轮结果时，禁止在此重新推理。
+ */
 func (s *Server) tryCursorOAuthChannel(
 	ctx context.Context,
 	cfg *model.Config,
@@ -38,33 +56,45 @@ func (s *Server) tryCursorOAuthChannel(
 			body: []byte(`{"error":{"message":"Cursor OAuth supports Anthropic messages, OpenAI chat completions, OpenAI responses, and Gemini generateContent","type":"invalid_request_error"}}`),
 		}, nil
 	}
-	if s.cursorCredentials == nil {
-		return oauthCredentialUnavailableResult(cfg, "Cursor"), nil
-	}
 	credential, err := s.cursorCredentials.credential(ctx, cfg, false)
+	cooldownCredential := func(refreshErr error) {
+		expected := cfg.OAuthCredential
+		if credential != nil {
+			payload, _ := json.Marshal(credential)
+			expected = string(payload)
+		}
+		duration := oauthCredentialRetryAfterDuration(refreshErr, time.Now())
+		if duration == 0 {
+			duration = rejectedOAuthCredentialCooldown
+		}
+		s.applyOAuthCredentialCooldown(ctx, cfg.ID, "Cursor", cfg.GetAuthType(), expected, http.StatusUnauthorized, duration, oauthCooldownCredential)
+	}
+	// 请求取消本身不施加凭证冷却；后台 re-mint 仍会继续并落库新凭证。
 	if credential == nil {
-		if err != nil {
-			s.cooldownRejectedOAuthCredential(ctx, cfg, "Cursor")
+		if err != nil && ctx.Err() == nil {
+			cooldownCredential(nil)
 		}
 		return oauthCredentialUnavailableResult(cfg, "Cursor"), nil
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		result, forwardErr := s.forwardCursorAgent(ctx, cfg, credential, reqCtx, w)
 		if forwardErr != nil || result == nil {
 			return result, forwardErr
 		}
-		credentialRejected := result.status == http.StatusUnauthorized &&
+		credentialRejected := !result.cursorRunReplayed && result.status == http.StatusUnauthorized &&
 			(result.nextAction == cooldown.ActionRetryChannel || result.succeeded)
 		if !credentialRejected {
 			return result, nil
 		}
 		if attempt == 1 {
-			s.cooldownRejectedOAuthCredential(ctx, cfg, "Cursor")
+			cooldownCredential(nil)
 			return result, nil
 		}
 		refreshed, refreshErr := s.cursorCredentials.credentialAfterUnauthorized(ctx, cfg, credential.AccessToken)
 		if refreshErr != nil {
-			s.cooldownRejectedOAuthCredential(ctx, cfg, "Cursor")
+			if ctx.Err() == nil {
+				cooldownCredential(refreshErr)
+			}
 			return result, nil
 		}
 		credential = refreshed
@@ -80,6 +110,38 @@ func (s *Server) tryCursorOAuthChannel(
 	return nil, errors.New("cursor credential retry loop exhausted")
 }
 
+/**
+ * @brief 路由预判与 SDK 交付共用同一转换，保留待恢复工具回调的内联截图。
+ * @param ctx 当前请求上下文。
+ * @param client 客户端协议。
+ * @param model 客户端请求的模型。
+ * @param body 已恢复历史的请求正文。
+ * @param stream 是否请求流式响应。
+ * @return SDK 可解析的 Chat 消息。
+ * @return 客户端请求无法转换时的协议错误。
+ */
+func (s *Server) translateCursorRequest(ctx context.Context, client protocol.Protocol, model string, body []byte, stream bool) ([]byte, error) {
+	if client == protocol.Codex {
+		ctx = chatresponses.WithInlineToolMedia(ctx)
+	}
+	return s.protocolRegistry.TranslateRequestWithContext(ctx, client, protocol.OpenAI, model, body, stream)
+}
+
+/**
+ * @brief 执行一轮 Cursor 请求，向客户端报告当前轮用量并累计真实增量计费。
+ * @param ctx 请求上下文；取消时停止当前附着请求。
+ * @param cfg 当前 Cursor 渠道配置。
+ * @param credential 经过验证的 Cursor 凭证。
+ * @param reqCtx 代理请求与计费上下文。
+ * @param w 客户端响应写入器。
+ * @return 当前轮代理结果，包含成功响应或可分类的上游失败。
+ * @return 已分类失败通过代理结果返回，此处始终为 nil。
+ * @details 普通轮优先展示独立 usage；没有独立报告时使用非零终态补差。全零补差不代表当前轮已有报告。
+ * SDK 独立 usage 和终态补差都可能包含历史工具轮；恢复轮的客户端用量始终按本次请求估算。
+ * 没有可归账的真实用量时，日志与客户端共用当前轮估算。
+ * @details 使用 Chat 线协议的超时配置。首内容耗时至少记为 1ns；提交前的心跳仅重置空闲计时。
+ * @note 写入客户端响应、代理日志和令牌统计；旧工具轮重放不重复记账、冷却或切换渠道。
+ */
 func (s *Server) forwardCursorAgent(
 	ctx context.Context,
 	cfg *model.Config,
@@ -87,51 +149,110 @@ func (s *Server) forwardCursorAgent(
 	reqCtx *proxyRequestContext,
 	w http.ResponseWriter,
 ) (*proxyResult, error) {
-	// The SDK only reads chat-shaped requests. Always translate from the client
-	// body: proxy setup seeds translatedBody with the untranslated request.
-	translatedClient := cursorTranslatedClientProtocol(reqCtx.requestPath)
-	if translatedClient != "" {
-		if s.protocolRegistry == nil {
-			return cursorErrorResult(
-				cfg,
-				http.StatusServiceUnavailable,
-				"protocol registry is unavailable for Cursor "+string(translatedClient)+" requests",
-				cooldown.ActionReturnClient,
-			), nil
-		}
-		translatedBody, err := s.protocolRegistry.TranslateRequest(
-			translatedClient,
-			protocol.OpenAI,
-			reqCtx.originalModel,
-			reqCtx.body,
-			reqCtx.isStreaming,
-		)
-		if err != nil {
-			return cursorClientErrorResult(cfg, http.StatusBadRequest, err.Error()), nil
-		}
-		reqCtx.translatedBody = translatedBody
-	}
-	body := reqCtx.body
-	if len(reqCtx.translatedBody) > 0 {
-		body = reqCtx.translatedBody
-	}
-	originalResponseBody := reqCtx.body
-	request := cursorauth.ParseRequest(body)
-	request.InputTokenEstimate = estimateCursorInputTokens(request)
-	if request.Prompt == "" && len(request.ToolResults) == 0 {
-		return cursorClientErrorResult(cfg, http.StatusBadRequest, "cursor prompt is required"), nil
-	}
-	requested := request.Model
-	if requested == "" {
-		requested = reqCtx.originalModel
-	}
+	format := cursorResponseFormat(reqCtx)
 	selected := reqCtx.attemptModel
-	if selected.logicalModel == "" && requested != "" {
-		selected, _ = s.firstModelRow(cfg, requested)
+	if selected.logicalModel == "" && reqCtx.originalModel != "" {
+		selected, _ = s.firstModelRow(cfg, reqCtx.originalModel)
 	}
 	modelID := s.resolveFinalUpstreamModel(cfg, selected, string(reqCtx.clientProtocol))
+	requestedModel := reqCtx.requestedModel
+	if requestedModel == "" {
+		requestedModel = reqCtx.originalModel
+	}
+	translatedClient := cursorTranslatedClientProtocol(reqCtx.requestPath)
+	originalResponseBody := reqCtx.body
+	clientBody := reqCtx.body
+	streaming := reqCtx.isStreaming
+	var compaction *responsesCompactionRequest
+	if translatedClient == protocol.Codex {
+		var err error
+		clientBody, compaction, err = prepareCursorResponsesRequest(ctx, reqCtx)
+		if err != nil {
+			if isPrivacyRequestError(err) {
+				result := cursorErrorResult(cfg, http.StatusBadRequest, s.rejectPrivacyRequest(reqCtx, err).Error(), cooldown.ActionReturnClient, format, "")
+				result.proxyLogWritten = !reqCtx.skipProxyLog
+				return result, nil
+			}
+			result := cursorErrorResult(cfg, http.StatusBadRequest, err.Error(), cooldown.ActionRetryChannel, format, "")
+			result.protocolCapabilityMissing, result.requestScopedProtocolMiss = true, true
+			return result, nil
+		}
+		if compaction != nil {
+			originalResponseBody = clientBody
+			streaming = false
+		}
+	}
+	clientBody = applyThinkingSuffixForModel(clientBody, reqCtx.clientProtocol, protocol.OpenAI, requestedModel, modelID)
+	var levels []string
+	var knownLevels bool
+	if reqCtx.reasoning != nil {
+		levels, knownLevels = cursorCatalogEffortLevels(credential, modelID)
+		if !knownLevels {
+			clientBody = applyAutomaticReasoning(clientBody, reqCtx, protocol.OpenAI, modelID)
+		}
+	}
+	if attachment := cursorUnsupportedAttachment(translatedClient, clientBody); attachment != "" {
+		message := fmt.Sprintf("Cursor Local Agent cannot read %s; use text or inline base64 images", attachment)
+		if reqCtx.cursorToolRoute.channelID != 0 {
+			return cursorErrorResult(cfg, http.StatusBadRequest, message, cooldown.ActionReturnClient, format, ""), nil
+		}
+		result := cursorErrorResult(cfg, http.StatusBadRequest, message, cooldown.ActionSkipChannel, format, "")
+		result.candidateSkipped, result.header = true, nil
+		return result, nil
+	}
+
+	body := clientBody
+	// The SDK only reads chat-shaped requests. Start from the client protocol
+	// body (full replay for a locally known Responses continuation).
+	if translatedClient != "" {
+		translatedBody, err := s.translateCursorRequest(ctx, translatedClient, reqCtx.originalModel, clientBody, streaming)
+		if err != nil {
+			return cursorErrorResult(cfg, http.StatusBadRequest, err.Error(), cooldown.ActionReturnClient, format, ""), nil
+		}
+		// The translators omit empty tool declarations. On a live Cursor Run an
+		// explicit empty set revokes tools, while an omitted set inherits them.
+		source := gjson.ParseBytes(clientBody)
+		if !gjson.GetBytes(translatedBody, "tools").Exists() && (source.Get("tools").IsArray() ||
+			(translatedClient == protocol.Codex && source.Get(`input.#(type=="additional_tools").tools`).IsArray())) {
+			translatedBody = setJSONRaw(translatedBody, "tools", "[]")
+		}
+		if translatedClient == protocol.Codex && !gjson.GetBytes(translatedBody, "tool_choice").Exists() {
+			choice := source.Get("tool_choice")
+			if choice.IsObject() && (choice.Get("namespace").Str != "" || choice.Get("function.namespace").Str != "" || choice.Get("custom.namespace").Str != "") {
+				return cursorErrorResult(cfg, http.StatusBadRequest, "namespaced tool_choice requires tool definitions", cooldown.ActionReturnClient, format, ""), nil
+			}
+			if choice.IsObject() || choice.Str == "none" || choice.Str == "required" {
+				translatedBody = setJSONRaw(translatedBody, "tool_choice", choice.Raw)
+			}
+		}
+		if translatedClient == protocol.Codex {
+			parallel := source.Get("parallel_tool_calls")
+			if parallel.Type == gjson.True || parallel.Type == gjson.False {
+				translatedBody = setJSONRaw(translatedBody, "parallel_tool_calls", parallel.Raw)
+			}
+		}
+		reqCtx.translatedBody = translatedBody
+		body = translatedBody
+	}
+	request := cursorauth.ParseRequest(body)
+	// 部分客户端协议以删除等级字段表达 (none)，SDK 需要显式关闭。
+	if _, suffix, ok := model.ParseThinkingSuffix(requestedModel); ok && suffix.Mode == thinking.ModeNone {
+		request.Effort = "none"
+	}
+	if knownLevels {
+		if effort := automaticReasoningEffort(reqCtx, protocol.OpenAI, modelID, levels, true); effort != "" {
+			request.Effort, reqCtx.reasoningExpected = effort, effort
+		}
+	}
+	request.SessionScope = reqCtx.cursorSessionScope(cfg.ID)
+	if compaction != nil {
+		request.SessionScope = cursorauth.SessionScope{}
+	}
+	if request.Prompt == "" && len(request.ToolResults) == 0 {
+		return cursorErrorResult(cfg, http.StatusBadRequest, "cursor prompt is required", cooldown.ActionReturnClient, format, ""), nil
+	}
 	started := time.Now()
-	reqCtx.attemptStartTime = started
+	reqCtx.attemptStartTime, reqCtx.privacyMasked = started, privacy.Counts{}
 	if s.activeRequests != nil {
 		reqCtx.activeReqID = s.activeRequests.BeginAttempt(reqCtx.activeReqID, activeRequestAttempt{
 			StartTime:        started,
@@ -152,40 +273,53 @@ func (s *Server) forwardCursorAgent(
 		defer s.activeRequests.Remove(activeReqID)
 	}
 	debugCapture := s.captureCursorSDKRequest(reqCtx, modelID, request.Prompt)
-	if debugCapture != nil {
-		w = debugCapture.wrapTranslatedResponseWriter(w)
-	}
 	if s.activeRequests != nil {
 		s.activeRequests.SetDebugCapture(reqCtx.activeReqID, debugCapture)
 	}
+	finishStartFailure := func(result *proxyResult, err error) *proxyResult {
+		status := result.status
+		result.duration = time.Since(started).Seconds()
+		result.isClientCanceled = status == StatusClientClosedRequest
+		result.proxyLogWritten = !reqCtx.skipProxyLog
+		finishCursorSDKDebug(reqCtx, debugCapture, status, result.body, err)
+		failed := &fwResult{Status: status, Header: result.header, Body: result.body}
+		result.forwarded = failed
+		if !reqCtx.skipProxyLog {
+			s.logProxyResult(reqCtx, cfg, modelID, "cursor-oauth", status, result.duration, failed, err.Error())
+			s.updateTokenStatsForProxy(reqCtx, failureTokenStatsOutcome(status), result.duration, failed, modelID)
+		}
+		return result
+	}
 	runner := s.cursorRunnerSnapshot()
 	if runner == nil {
-		result := cursorErrorResult(
-			cfg,
-			http.StatusServiceUnavailable,
-			"cursor SDK runner is unavailable",
-			cooldown.ActionReturnClient,
-		)
-		finishCursorSDKDebug(reqCtx, debugCapture, result.status, result.body, errors.New("cursor SDK runner is unavailable"))
-		return result, nil
+		err := errors.New("cursor SDK runner is unavailable")
+		result := cursorErrorResult(cfg, http.StatusServiceUnavailable, err.Error(), cooldown.ActionSkipChannel, format, "")
+		result.candidateSkipped = true
+		return finishStartFailure(result, err), nil
 	}
 
-	streaming := reqCtx.isStreaming
-	timeoutCtx := newRequestContextForStreaming(ctx, streaming, protocolTimeoutConfig{
-		FirstByteTimeout: s.firstByteTimeout,
-		StreamTimeout:    s.streamTimeout,
-		NonStreamTimeout: s.nonStreamTimeout,
-	})
+	timeouts := s.resolveProtocolTimeouts(protocol.TransformPlan{UpstreamProtocol: protocol.OpenAI})
+	timeoutCtx := newRequestContextForStreaming(ctx, streaming, timeouts)
 	defer timeoutCtx.cleanup()
-	classifyTimeout := func(runErr error) (int, error, bool) {
+	classifyFailure := func(runErr error, replayed bool) (*proxyResult, error) {
 		timedOut := timeoutCtx.firstByteTimeoutTriggered() || timeoutCtx.streamTimeoutTriggered() ||
 			(!streaming && timeoutCtx.ctx.Err() != nil &&
 				errors.Is(context.Cause(timeoutCtx.ctx), context.DeadlineExceeded))
-		if !timedOut {
-			return 0, runErr, false
+		if timedOut && ctx.Err() == nil {
+			failed, _, timeoutErr := s.handleRequestError(timeoutCtx, cfg, runErr)
+			code := ""
+			if failed.Status == util.StatusStreamIncomplete {
+				code = responsesWebsocketInterruptedCode
+			}
+			result := cursorErrorResult(cfg, failed.Status, timeoutErr.Error(), cooldown.ActionRetryChannel, format, code)
+			if !replayed && !reqCtx.deferCursorCooldown {
+				input := cooldownInputForModel(networkErrorInput(cfg.ID, cooldown.NoKeyIndex, failed.Status), modelID)
+				input.ModelScoped = util.IsModelScopedNetworkError(timeoutErr)
+				result.nextAction = s.applyCooldownDecision(ctx, cfg, input)
+			}
+			return result, timeoutErr
 		}
-		failed, _, timeoutErr := s.handleRequestError(timeoutCtx, cfg, runErr)
-		return failed.Status, timeoutErr, true
+		return s.cursorFailureResult(ctx, cfg, modelID, started, runErr, replayed, reqCtx.deferCursorCooldown, format), runErr
 	}
 	runBaseCtx := timeoutCtx.ctx
 	if debugCapture != nil {
@@ -194,63 +328,82 @@ func (s *Server) forwardCursorAgent(
 	runCtx, cancelRun := context.WithCancel(runBaseCtx)
 	defer cancelRun()
 	request.Model = modelID
-	events, err := runner.Run(runCtx, credential, request)
-	if err != nil {
-		status := http.StatusBadGateway
-		action := cooldown.ActionRetryChannel
-		if timeoutStatus, timeoutErr, timedOut := classifyTimeout(err); timedOut {
-			status = timeoutStatus
-			err = timeoutErr
-		} else if isClientDisconnectError(err) {
-			status = StatusClientClosedRequest
-			action = cooldown.ActionReturnClient
-		} else if errors.Is(err, cursorauth.ErrAgentMissing) {
-			status = http.StatusServiceUnavailable
-			action = cooldown.ActionReturnClient
-		} else if errors.Is(err, cursorauth.ErrMissingAPIKey) {
-			status = http.StatusUnauthorized
-			action = cooldown.ActionReturnClient
-		} else if cursorauth.IsCredentialRejected(err) {
-			status = http.StatusUnauthorized
-		}
-		result := cursorErrorResult(cfg, status, err.Error(), action)
-		result.duration = time.Since(started).Seconds()
-		result.isClientCanceled = status == StatusClientClosedRequest
+	if err := privacySessionFromContext(ctx).CommitMappings(nil); err != nil {
+		result := cursorErrorResult(cfg, http.StatusBadRequest, s.rejectPrivacyRequest(reqCtx, err).Error(), cooldown.ActionReturnClient, format, "")
 		result.proxyLogWritten = !reqCtx.skipProxyLog
-		finishCursorSDKDebug(reqCtx, debugCapture, status, result.body, err)
-		if !reqCtx.skipProxyLog {
-			failed := &fwResult{
-				Status: status, Body: result.body,
-			}
-			duration := time.Since(started).Seconds()
-			s.logProxyResult(reqCtx, cfg, modelID, "cursor-oauth", status, duration, failed, err.Error())
-			s.updateTokenStatsForProxy(reqCtx, failureTokenStatsOutcome(status), duration, failed, modelID)
-		}
 		return result, nil
 	}
-
-	format := cursorResponseFormat(reqCtx)
-	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	var responseTransformState any
-	var responseTransformErr error
-	if streaming && translatedClient != "" && s.protocolRegistry != nil {
-		_, responseTransformErr = s.protocolRegistry.TranslateResponseStream(ctx, protocol.OpenAI, translatedClient,
-			modelID, originalResponseBody, body, nil, &responseTransformState)
+	events, err := runner.Run(runCtx, credential, request)
+	if errors.Is(err, cursorauth.ErrURLImageUnsupported) {
+		result := cursorErrorResult(cfg, http.StatusBadRequest, err.Error(), cooldown.ActionSkipChannel, format, "")
+		result.candidateSkipped = true
+		result.header = nil
+		return result, nil
 	}
-	var out bytes.Buffer
+	if session := privacySessionFromContext(ctx); session != nil && session.Enabled() {
+		sent, _ := json.Marshal(request)
+		reqCtx.privacyMasked = session.CountSent(sent)
+	}
+	if err != nil {
+		result, failureErr := classifyFailure(err, false)
+		return finishStartFailure(result, failureErr), nil
+	}
+
+	clientWriter := w
+	if reqCtx.isStreaming {
+		// The upstream timer stops the run; the client can still receive the
+		// terminal SSE error. A client cancellation interrupts downstream writes.
+		cancelableWriter, stopWrites := newCancelableResponseWriter(ctx, w)
+		defer stopWrites()
+		w = cancelableWriter
+	}
+	w = debugCapture.wrapTranslatedResponseWriter(w)
+
+	id := strings.ReplaceAll(uuid.NewString(), "-", "")
+	msgID := "msg_" + id
+	openAIID := "chatcmpl-" + msgID
+	if translatedClient == protocol.Codex {
+		openAIID = cursorResponsesIDPrefix + id
+	}
+	var responseTransformState any
+	var responseErr error
+	var responsesCursor responsesStreamCursor
+	if streaming && translatedClient != "" {
+		_, responseErr = s.protocolRegistry.TranslateResponseStream(ctx, protocol.OpenAI, translatedClient,
+			modelID, originalResponseBody, body, nil, &responseTransformState)
+		if responseErr != nil {
+			cancelRun()
+		}
+	}
+	var thinking strings.Builder
+	var content []map[string]any
+	var anthropicStream cursorAnthropicStream
 	full := ""
 	firstByte := time.Duration(0)
 	wroteHeader := false
 	streamedPlain := 0
 	var calls []cursorauth.ToolCall
-	flush := func() {
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+	flush := func() error {
+		if err := context.Cause(ctx); err != nil {
+			return fmt.Errorf("client disconnected: %w", err)
 		}
+		if err := http.NewResponseController(clientWriter).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return fmt.Errorf("client disconnected: %w", err)
+		}
+		return nil
 	}
-	ensureStream := func() {
-		if !streaming || wroteHeader {
-			return
+	writePayload := func(payload []byte) error {
+		if _, err := w.Write(payload); err != nil {
+			return fmt.Errorf("client disconnected: %w", err)
+		}
+		return nil
+	}
+	ensureStream := func() error {
+		if cause := context.Cause(timeoutCtx.ctx); cause != nil {
+			return cause
+		}
+		if wroteHeader {
+			return nil
 		}
 		disableResponseWriteTimeout(w, "Cursor SDK stream")
 		header := w.Header()
@@ -258,58 +411,102 @@ func (s *Server) forwardCursorAgent(
 		header.Set("Cache-Control", "no-cache")
 		header.Set("Connection", "keep-alive")
 		w.WriteHeader(http.StatusOK)
+		if err := responseHeaderWriteError(w); err != nil {
+			return fmt.Errorf("client disconnected: %w", err)
+		}
 		wroteHeader = true
 		if format == "anthropic" {
-			_, _ = w.Write(cursorAnthropicStart(msgID, modelID))
+			return writePayload(cursorAnthropicStart(msgID, modelID))
 		}
+		return nil
 	}
-	writeStream := func(chunk string) {
-		if !streaming || chunk == "" || responseTransformErr != nil {
-			return
+	writeStream := func(chunk, kind string) error {
+		if err := ensureStream(); err != nil {
+			return err
 		}
-		ensureStream()
-		payload := cursorOpenAIChunk(msgID, modelID, chunk, "", nil)
+		var payload []byte
 		if format == "anthropic" {
-			payload = cursorAnthropicDelta(chunk)
+			payload = anthropicStream.delta(chunk, kind)
+		} else if kind == "thinking" {
+			payload = cursorOpenAIChunk(openAIID, modelID, "", chunk, "", nil)
+		} else {
+			payload = cursorOpenAIChunk(openAIID, modelID, chunk, "", "", nil)
 		}
 		if translatedClient != "" {
-			responseTransformErr = writeCursorTranslatedStream(
+			if err := writeCursorTranslatedStream(
 				ctx, s.protocolRegistry, w, translatedClient, modelID, originalResponseBody, body, payload, &responseTransformState,
-			)
-			if responseTransformErr != nil {
-				cancelRun()
+				&responsesCursor,
+			); err != nil {
+				return err
 			}
-		} else {
-			_, _ = w.Write(payload)
+		} else if err := writePayload(payload); err != nil {
+			return err
 		}
-		flush()
+		return flush()
 	}
-	writePing := func() {
-		if !streaming || responseTransformErr != nil {
+
+	appendContent := func(chunk, kind string) {
+		if streaming || format != "anthropic" || chunk == "" {
 			return
 		}
-		ensureStream()
-		// Registry translation swallows SSE comments; write the keepalive
-		// directly so clients still see traffic before the first token.
-		_, _ = w.Write(cursorStreamPing(format))
-		flush()
+		if last := len(content) - 1; last >= 0 && content[last]["type"] == kind {
+			content[last][kind] = content[last][kind].(string) + chunk
+		} else {
+			content = append(content, map[string]any{"type": kind, kind: chunk})
+		}
 	}
 
 	var runErr error
+	done := false
 	var usage *cursorauth.Usage
-	resumedToolRun := len(request.ToolResults) > 0
-	if resumedToolRun {
-		usage = estimatedCursorResponseUsage(request.InputTokenEstimate, "", nil)
-	}
-	var billableUsage *cursorauth.Usage
+	var turnUsage, billableUsage cursorauth.Usage
+	var usageIncrements []util.TokenCostUsage
+	billingModel := util.CursorPricingModel(modelID)
 	replayed := false
 	for event := range events {
+		timeoutCtx.touchStreamIdle()
+		if event.SentEffort != nil && reqCtx.reasoning != nil && ctx.Err() == nil {
+			reqCtx.commitSentReasoning(*event.SentEffort, "unsupported_model_effort")
+		}
 		if debugCapture != nil && debugCapture.respBuf != nil && len(event.RawResponse) > 0 {
 			_, _ = debugCapture.respBuf.Write(event.RawResponse)
 			_, _ = debugCapture.respBuf.Write([]byte("\n"))
 		}
-		if firstByte == 0 && (event.Delta != "" || event.Text != "" || event.ToolCall != nil || (event.Done && event.Err == nil)) {
-			firstByte = time.Since(started)
+		if event.Usage != nil && *event.Usage != (cursorauth.Usage{}) {
+			if !event.Replayed {
+				if event.BillingModel != "" {
+					billingModel = event.BillingModel
+				}
+				billableUsage.Add(event.Usage)
+				increments := event.UsageIncrements
+				if len(increments) == 0 {
+					increments = []cursorauth.Usage{*event.Usage}
+				}
+				for _, increment := range increments {
+					usageIncrements = append(usageIncrements, util.TokenCostUsage{
+						InputTokens: increment.InputTokens, OutputTokens: increment.OutputTokens,
+						CacheReadTokens: increment.CacheReadTokens, CacheWriteTokens: increment.CacheWriteTokens,
+					})
+				}
+			}
+			if !event.Done {
+				turnUsage.Add(event.Usage)
+				usage = &turnUsage
+			} else if usage == nil {
+				usage = event.Usage
+			}
+		}
+		replayed = replayed || event.Replayed
+		done = done || event.Done
+		if runErr == nil {
+			runErr = event.Err
+		}
+		// Drain reported usage after cancellation, including the terminal increment.
+		if runErr != nil || responseErr != nil || timeoutCtx.ctx.Err() != nil {
+			continue
+		}
+		if firstByte == 0 && (event.Delta != "" || event.ThinkingDelta != "" || event.Text != "" || event.ToolCall != nil || event.Done) {
+			firstByte = positiveDuration(time.Since(started))
 			timeoutCtx.stopFirstByteTimer()
 			if s.activeRequests != nil {
 				s.activeRequests.SetClientFirstByteTime(reqCtx.activeReqID, firstByte)
@@ -319,90 +516,105 @@ func (s *Server) forwardCursorAgent(
 		if event.Text != "" {
 			full = event.Text
 		} else if event.Delta != "" {
-			out.WriteString(event.Delta)
-			full = out.String()
+			full += event.Delta
 		}
+		thinking.WriteString(event.ThinkingDelta)
+		appendContent(event.ThinkingDelta, "thinking")
+		textDelta := event.Delta
+		if textDelta == "" && strings.HasPrefix(full, previousFull) {
+			textDelta = full[len(previousFull):]
+		}
+		appendContent(textDelta, "text")
 		if s.activeRequests != nil {
-			received := len(event.Delta)
-			if received == 0 && event.Text != "" && strings.HasPrefix(event.Text, previousFull) {
-				received = len(event.Text) - len(previousFull)
-			}
-			s.activeRequests.AddBytes(reqCtx.activeReqID, int64(received))
+			s.activeRequests.AddBytes(reqCtx.activeReqID, int64(len(textDelta)+len(event.ThinkingDelta)))
 		}
-		if event.Err != nil {
-			runErr = event.Err
-		}
-		if event.Usage != nil {
-			if event.Done && !event.UsageEstimated && !event.Replayed {
-				billableUsage = event.Usage
-			}
-			// A terminal Cursor SDK usage value is cumulative for the whole native
-			// run, which may span many Chat Completions requests. It is valid for
-			// billing once, but invalid as this request's context usage.
-			if !resumedToolRun || event.UsageEstimated {
-				usage = event.Usage
-			}
-		}
-		replayed = replayed || event.Replayed
 		if event.ToolCall != nil {
 			calls = append(calls, *event.ToolCall)
 		}
-		if event.Ping {
-			timeoutCtx.stopFirstByteTimer()
-			writePing()
+		// A heartbeat before the first output preserves the option to fail over.
+		if event.Ping && wroteHeader {
+			responseErr = writePayload(cursorStreamPing(format))
+			if responseErr == nil {
+				responseErr = flush()
+			}
 		}
-		if streaming && event.Delta != "" {
-			writeStream(event.Delta)
+		if streaming && event.ThinkingDelta != "" && responseErr == nil {
+			responseErr = writeStream(event.ThinkingDelta, "thinking")
+		}
+		if streaming && event.Delta != "" && responseErr == nil {
+			responseErr = writeStream(event.Delta, "text")
 			streamedPlain += len(event.Delta)
 		}
-		if responseTransformErr != nil {
-			break
+		if responseErr != nil {
+			cancelRun()
 		}
 	}
 	duration := time.Since(started).Seconds()
+	var estimatedUsage *cursorauth.Usage
+	if usage == nil || len(request.ToolResults) > 0 {
+		estimatedUsage = estimatedCursorResponseUsage(estimateCursorInputTokens(request), full, thinking.String(), calls)
+		usage = estimatedUsage
+	}
+	recordUsage := func(result *fwResult, outcome model.TokenStatsOutcome, errMsg string) {
+		applyCursorUsage(result, billableUsage, estimatedUsage)
+		result.cursorUsageIncrements = usageIncrements
+		result.cursorBillingModel = billingModel
+		if strings.HasSuffix(billingModel, "-fast") {
+			result.ServiceTier = "fast"
+		}
+		if !reqCtx.skipProxyLog && !replayed {
+			entry := buildProxyLogEntry(reqCtx, cfg, modelID, "cursor-oauth", result.Status, duration, result, errMsg)
+			cost := entry.Cost
+			s.addProxyLog(reqCtx, entry)
+			s.updateTokenStatsAsync(reqCtx.tokenHash, reqCtx.attemptCostMultiplier, reqCtx.attemptModelPrice,
+				outcome, duration, reqCtx.isStreaming, result, modelID, &cost)
+		}
+	}
 	finishRunFailure := func(runErr error) (*proxyResult, error) {
-		status := http.StatusBadGateway
-		action := cooldown.ActionRetryChannel
-		timeoutStatus, timeoutErr, timedOut := classifyTimeout(runErr)
-		if timedOut {
-			status = timeoutStatus
-			runErr = timeoutErr
+		result, runErr := classifyFailure(runErr, replayed)
+		if replayed {
+			result.cursorRunReplayed = true
+			result.nextAction = cooldown.ActionReturnClient
 		}
-		clientDisconnected := !timedOut && isClientDisconnectError(runErr)
-		if clientDisconnected {
-			status = StatusClientClosedRequest
-			action = cooldown.ActionReturnClient
-		} else if cursorauth.IsCredentialRejected(runErr) {
-			status = http.StatusUnauthorized
-		}
+		status := result.status
+		clientDisconnected := status == StatusClientClosedRequest
 		if streaming && wroteHeader && !clientDisconnected {
-			if format == "responses" {
+			var writeErr error
+			switch format {
+			case "responses":
 				// Preserve the run failure; EOF validation would replace it with a
 				// missing-terminator error. Conversion failures were already emitted.
 				if protocol.ResponseToolInputError(responseTransformState) == nil {
-					_, _ = w.Write(cursorResponsesStreamError(runErr))
+					code := gjson.GetBytes(result.body, "error.code").String()
+					writeErr = writePayload(cursorResponsesStreamError(runErr.Error(), code, responsesCursor.nextSequence))
 				}
-			} else {
-				_, _ = w.Write([]byte("data: {\"error\":{\"message\":" + jsonString(runErr.Error()) + "}}\n\n"))
+			case "anthropic":
+				writeErr = writePayload(fmt.Appendf(nil, "event: error\ndata: %s\n\n", result.body))
+			default:
+				writeErr = writePayload(fmt.Appendf(nil, "data: %s\n\n", result.body))
 			}
-			flush()
+			if writeErr == nil {
+				writeErr = flush()
+			}
+			if writeErr != nil {
+				runErr = writeErr
+				result = s.cursorFailureResult(ctx, cfg, modelID, started, writeErr, replayed, reqCtx.deferCursorCooldown, format)
+				result.cursorRunReplayed = replayed
+				status, clientDisconnected = result.status, true
+			}
 		}
-		result := cursorErrorResult(cfg, status, runErr.Error(), action)
 		result.duration = duration
 		result.firstByteTime = firstByte.Seconds()
 		finishCursorSDKDebug(reqCtx, debugCapture, status, result.body, runErr)
-		if !reqCtx.skipProxyLog && !replayed {
-			failed := &fwResult{
-				Status: status, Body: result.body, FirstByteTime: firstByte.Seconds(),
-				ResponseCommitted: wroteHeader,
-			}
-			applyCursorUsage(failed, billableUsage)
-			s.logProxyResult(reqCtx, cfg, modelID, "cursor-oauth", status, duration, failed, runErr.Error())
-			s.updateTokenStatsForProxy(reqCtx, failureTokenStatsOutcome(status), duration, failed, modelID)
+		failed := &fwResult{
+			Status: status, Header: result.header, Body: result.body, FirstByteTime: firstByte.Seconds(),
+			ResponseCommitted: wroteHeader,
 		}
+		recordUsage(failed, failureTokenStatsOutcome(status), runErr.Error())
+		result.forwarded = failed
 		result.proxyLogWritten = !reqCtx.skipProxyLog && !replayed
 		result.isClientCanceled = clientDisconnected
-		if streaming && wroteHeader && !clientDisconnected {
+		if wroteHeader {
 			// The SSE envelope is already on the wire; the attempt loop must not
 			// write a second JSON body.
 			result.succeeded = true
@@ -410,91 +622,168 @@ func (s *Server) forwardCursorAgent(
 		}
 		return result, nil
 	}
-	if responseTransformErr != nil {
-		runErr = responseTransformErr
+	if responseErr != nil {
+		runErr = responseErr
 	}
 	if runErr == nil && timeoutCtx.ctx.Err() != nil {
 		runErr = context.Cause(timeoutCtx.ctx)
+	}
+	// Tool batch delivery is also a valid end to a single attached request.
+	if runErr == nil && !done && len(calls) == 0 {
+		runErr = fmt.Errorf("cursor run stream closed before terminal event: %w", io.ErrUnexpectedEOF)
 	}
 	if runErr != nil {
 		return finishRunFailure(runErr)
 	}
 
 	plain := full
-	if resumedToolRun {
-		usage = estimatedCursorResponseUsage(request.InputTokenEstimate, plain, calls)
-	}
 
 	var responseBody []byte
 	var header http.Header
+	var responsesTurn responsesWebsocketTurnResult
+	var hasResponsesTurn bool
 	if streaming {
+		if err := ensureStream(); err != nil {
+			return finishRunFailure(err)
+		}
+		if len(plain) > streamedPlain {
+			if err := writeStream(plain[streamedPlain:], "text"); err != nil {
+				return finishRunFailure(err)
+			}
+			streamedPlain = len(plain)
+		}
 		if format == "anthropic" {
-			ensureStream()
-			if streamedPlain == 0 && plain != "" {
-				writeStream(plain)
-			}
-			_, _ = w.Write(cursorAnthropicStreamFinish(calls, usage))
+			responseErr = writePayload(anthropicStream.finish(calls, usage))
 		} else {
-			ensureStream()
-			if len(plain) > streamedPlain {
-				writeStream(plain[streamedPlain:])
-				streamedPlain = len(plain)
-			}
-			finish := cursorOpenAIFinish(msgID, modelID, plain, calls, streamedPlain > 0, usage)
-			if translatedClient != "" {
-				responseTransformErr = writeCursorTranslatedStream(
-					ctx, s.protocolRegistry, w, translatedClient, modelID, originalResponseBody, body, finish, &responseTransformState,
-				)
-				if responseTransformErr == nil {
-					responseTransformErr = writeCursorTranslatedStream(
-						ctx, s.protocolRegistry, w, translatedClient, modelID, originalResponseBody, body,
-						[]byte("data: [DONE]\n\n"), &responseTransformState,
-					)
-				}
+			finish := cursorOpenAIFinish(openAIID, modelID, plain, calls, streamedPlain > 0, usage)
+			finish = append(finish, "data: [DONE]\n\n"...)
+			if translatedClient == "" {
+				responseErr = writePayload(finish)
 			} else {
-				_, _ = w.Write(finish)
-				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+				responseErr = writeCursorTranslatedStream(
+					ctx, s.protocolRegistry, w, translatedClient, modelID, originalResponseBody, body, finish, &responseTransformState,
+					&responsesCursor,
+				)
 			}
 		}
-		if responseTransformErr != nil {
-			return finishRunFailure(responseTransformErr)
+		if responseErr == nil {
+			responseErr = flush()
 		}
-		flush()
+		if responseErr != nil {
+			return finishRunFailure(responseErr)
+		}
 		responseBody = []byte(plain)
 		header = w.Header()
+		responsesTurn = responsesCursor.turn
+		hasResponsesTurn = responsesTurn.completedResponseID != ""
 	} else {
 		if format == "anthropic" {
-			responseBody = cursorAnthropicMessage(msgID, modelID, plain, calls, usage)
+			responseBody = cursorAnthropicMessage(msgID, modelID, content, calls, usage)
 		} else {
-			responseBody = cursorOpenAIMessage(msgID, modelID, plain, calls, usage)
+			responseBody = cursorOpenAIMessage(openAIID, modelID, plain, thinking.String(), calls, usage)
 		}
 		if translatedClient != "" {
-			responseBody, responseTransformErr = s.protocolRegistry.TranslateResponseNonStream(
+			responseBody, responseErr = s.protocolRegistry.TranslateResponseNonStream(
 				ctx, protocol.OpenAI, translatedClient, modelID, originalResponseBody, body, responseBody,
 			)
 		}
-		if responseTransformErr != nil {
-			return finishRunFailure(responseTransformErr)
+		if responseErr != nil {
+			return finishRunFailure(responseErr)
 		}
-		header = make(http.Header)
+		header = w.Header()
 		header.Set("Content-Type", "application/json")
-		writeResponseWithHeaders(w, http.StatusOK, header, responseBody)
+		if compaction != nil {
+			responseBody, responseErr = buildResponsesCompactionResponse(responseBody, compaction.compactEndpoint)
+			if responseErr != nil {
+				return finishRunFailure(responseErr)
+			}
+		}
+		if translatedClient == protocol.Codex {
+			responsesTurn, hasResponsesTurn = responsesHTTPJSONTurn(responseBody)
+		}
+		if compaction != nil && compaction.stream {
+			frames, err := responsesCompactionStream(responseBody)
+			if err != nil {
+				return finishRunFailure(err)
+			}
+			responseBody = bytes.Join(frames, nil)
+			header.Set("Content-Type", "text/event-stream")
+		}
+		disableResponseWriteTimeout(w, "Cursor SDK response")
+		w.WriteHeader(http.StatusOK)
+		if err := responseHeaderWriteError(w); err != nil {
+			return finishRunFailure(fmt.Errorf("client disconnected: %w", err))
+		}
+		wroteHeader = true
+		if err := writePayload(responseBody); err != nil {
+			return finishRunFailure(err)
+		}
+		if compaction != nil && compaction.stream {
+			if err := flush(); err != nil {
+				return finishRunFailure(err)
+			}
+		}
 	}
 
 	channelID := cfg.ID
+	responsesTurn.localResponseID = hasResponsesTurn
+	if replay := reqCtx.cursorHTTPToolReplay; replay != nil && hasResponsesTurn && modelID != "" {
+		replay.channelID = channelID
+		replay.key = sha256.Sum256([]byte(credential.APIKey))
+		replay.actualModel = modelID
+		responsesTurn.cursorHTTPToolReplay = replay
+	}
 	finishCursorSDKDebug(reqCtx, debugCapture, http.StatusOK, responseBody, nil)
 	forwarded := &fwResult{
 		Status: http.StatusOK, Header: header, Body: responseBody, FirstByteTime: firstByte.Seconds(),
+		ResponseCommitted: wroteHeader, ResponsesTurnResult: responsesTurn, HasResponsesTurnResult: hasResponsesTurn,
 	}
-	applyCursorUsage(forwarded, billableUsage)
-	if !reqCtx.skipProxyLog && !replayed {
-		s.logProxyResult(reqCtx, cfg, modelID, "cursor-oauth", http.StatusOK, duration, forwarded, "")
-		s.updateTokenStatsForProxy(reqCtx, model.TokenStatsSuccess, duration, forwarded, modelID)
-	}
+	recordUsage(forwarded, model.TokenStatsSuccess, "")
 	return &proxyResult{
 		status: http.StatusOK, header: header, body: responseBody, channelID: &channelID,
-		duration: duration, firstByteTime: firstByte.Seconds(), succeeded: true,
+		forwarded: forwarded,
+		duration:  duration, firstByteTime: firstByte.Seconds(), succeeded: true,
 		nextAction: cooldown.ActionReturnClient, proxyLogWritten: !reqCtx.skipProxyLog && !replayed,
+		responsesTurn: forwarded.ResponsesTurnResult, hasResponsesTurn: forwarded.HasResponsesTurnResult,
+	}, nil
+}
+
+/**
+ * @brief 恢复 Responses 历史并生成 Cursor 所需的无工具摘要请求。
+ * @param ctx 当前代理上下文，含请求的隐私脱敏会话。
+ * @param reqCtx 当前 HTTP 或 WebSocket 轮次；已有的完整历史由执行会话提供。
+ * @return 可转换为 Chat 的完整 Responses 请求，输入无效时为 nil。
+ * @return 压缩响应需要恢复的客户端传输设置；正常请求为 nil。
+ * @return 续接历史不可用、外部压缩无法恢复或请求无效时返回错误。
+ */
+func prepareCursorResponsesRequest(ctx context.Context, reqCtx *proxyRequestContext) ([]byte, *responsesCompactionRequest, error) {
+	body := cursorClientRequestBody(reqCtx)
+	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+		return nil, nil, errResponsesPreviousResponseUnavailable
+	}
+	expanded, err := expandResponsesCompaction(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if hasForeignResponsesCompaction(expanded) {
+		return nil, nil, errForeignResponsesCompaction
+	}
+	if !bytes.Equal(expanded, body) {
+		expanded, err = privacySessionFromContext(ctx).MaskJSON(expanded)
+		if err != nil {
+			return nil, nil, privacyRequestError(err)
+		}
+	}
+	if !responsesCompactionRequested(reqCtx.requestPath, reqCtx.body) {
+		return expanded, nil, nil
+	}
+	summary, err := prepareResponsesCompactionSummary(expanded)
+	if err != nil {
+		return nil, nil, err
+	}
+	return summary, &responsesCompactionRequest{
+		stream:          reqCtx.isStreaming,
+		compactEndpoint: strings.HasSuffix(strings.TrimRight(reqCtx.requestPath, "/"), "/responses/compact"),
 	}, nil
 }
 
@@ -502,9 +791,6 @@ func (s *Server) captureCursorSDKRequest(
 	reqCtx *proxyRequestContext,
 	modelID, prompt string,
 ) *debugCapture {
-	if s == nil || s.configService == nil || reqCtx == nil {
-		return nil
-	}
 	payload, _ := json.Marshal(map[string]any{
 		"create_agent": map[string]any{
 			"model": map[string]any{"id": modelID},
@@ -555,12 +841,20 @@ func finishCursorSDKDebug(
 	reqCtx.debugData = capture.buildEntry(response)
 }
 
+/**
+ * @brief 确定 Cursor 返回成功或失败时使用的下游协议。
+ * @param reqCtx 代理请求，缺省使用 OpenAI Chat。
+ * @return 下游协议名称。
+ */
 func cursorResponseFormat(reqCtx *proxyRequestContext) string {
 	if reqCtx == nil {
 		return "openai"
 	}
-	if protocol.DetectRequestFamily(reqCtx.requestPath) == protocol.RequestFamilyResponses {
+	switch protocol.DetectRequestFamily(reqCtx.requestPath) {
+	case protocol.RequestFamilyResponses:
 		return "responses"
+	case protocol.RequestFamilyGenerateContent:
+		return "gemini"
 	}
 	if util.NormalizeProtocol(string(reqCtx.clientProtocol)) == util.ProtocolAnthropic ||
 		strings.Contains(reqCtx.requestPath, "/messages") {
@@ -569,15 +863,115 @@ func cursorResponseFormat(reqCtx *proxyRequestContext) string {
 	return "openai"
 }
 
-func cursorClientErrorResult(cfg *model.Config, status int, message string) *proxyResult {
-	return cursorErrorResult(cfg, status, message, cooldown.ActionReturnClient)
+/**
+ * @brief 分类 Cursor 启动或流中的失败，保留上游业务拒绝的作用域。
+ * @param ctx 当前请求上下文；公共冷却管道负责断开写入的取消链。
+ * @param cfg 当前 Cursor 渠道。
+ * @param modelID 实际发送给 Cursor 的模型名。
+ * @param startedAt 本次运行的开始时间；此后已恢复时忽略限流给出的恢复时间。
+ * @param err Cursor Runner 返回的失败。
+ * @param replayed 是否为已处理的旧工具轮；重放不续期冷却。
+ * @param deferCooldown 是否由管理测试在外层统一处理持久化。
+ * @param format 下游协议名称。
+ * @return 含代理状态、响应正文和后续路由动作的失败结果。
+ * @details 缺终态的 EOF 按流中断冷却模型。仅临时限流使用 SDK 结构化恢复时间；用量上限按现有指数退避。
+ */
+func (s *Server) cursorFailureResult(ctx context.Context, cfg *model.Config, modelID string, startedAt time.Time, err error, replayed, deferCooldown bool, format string) *proxyResult {
+	now := time.Now()
+	retryAt, rateLimited := cursorauth.RateLimitRetryTime(err, now)
+	status, action, skipped := http.StatusBadGateway, cooldown.ActionRetryChannel, false
+	accountCapabilityMissing := false
+	code := ""
+	switch {
+	case isClientDisconnectError(err):
+		status, action = StatusClientClosedRequest, cooldown.ActionReturnClient
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		status, code = util.StatusStreamIncomplete, responsesWebsocketInterruptedCode
+	case errors.Is(err, cursorauth.ErrAgentMissing):
+		status, action, skipped = http.StatusServiceUnavailable, cooldown.ActionSkipChannel, true
+	case errors.Is(err, cursorauth.ErrMissingAPIKey):
+		status, skipped = http.StatusUnauthorized, true
+	case cursorauth.IsCredentialRejected(err):
+		status = http.StatusUnauthorized
+	case cursorauth.IsAccountCapabilityUnavailable(err):
+		status, action, accountCapabilityMissing = http.StatusForbidden, cooldown.ActionSkipChannel, true
+	case cursorauth.IsInvalidModel(err):
+		status, action = http.StatusBadRequest, cooldown.ActionSkipChannel
+	case rateLimited, cursorauth.IsUsageLimitExceeded(err):
+		status = http.StatusTooManyRequests
+	case cursorauth.IsContextLengthExceeded(err):
+		status, action, code = http.StatusBadRequest, cooldown.ActionReturnClient, cursorContextLengthExceeded
+	case errors.Is(err, cursorauth.ErrToolTurnInProgress):
+		status, action, code = http.StatusConflict, cooldown.ActionReturnClient, "tool_turn_in_progress"
+	case errors.Is(err, cursorauth.ErrInvalidRequest):
+		status, action = http.StatusBadRequest, cooldown.ActionReturnClient
+	}
+	result := cursorErrorResult(cfg, status, err.Error(), action, format, code)
+	result.candidateSkipped = skipped
+	result.protocolCapabilityMissing = accountCapabilityMissing
+	if replayed || (status != http.StatusTooManyRequests && status != util.StatusStreamIncomplete) {
+		return result
+	}
+	in := cooldownInputForModel(httpErrorInputFromParts(cfg.ID, cooldown.NoKeyIndex, status, result.body, nil), modelID)
+	in.StartedAt = startedAt
+	in.ModelScoped = true
+	if !retryAt.IsZero() {
+		// 持久化以 Unix 秒记录截止时间，向上取整以免提前重试。
+		in.ModelCooldownUntil = retryAt
+		if nanos := retryAt.Nanosecond(); nanos != 0 {
+			in.ModelCooldownUntil = retryAt.Add(time.Second - time.Duration(nanos))
+		}
+		if deferCooldown {
+			result.header.Set("Retry-After", in.ModelCooldownUntil.UTC().Format(http.TimeFormat))
+		} else {
+			result.header.Set("Retry-After", strconv.FormatInt(int64((retryAt.Sub(now)-1)/time.Second)+1, 10))
+		}
+	}
+	if !deferCooldown {
+		result.nextAction = s.applyCooldownDecision(ctx, cfg, in)
+	}
+	return result
 }
 
-func cursorErrorResult(cfg *model.Config, status int, message string, action cooldown.Action) *proxyResult {
+/**
+ * @brief 构造下游协议可解析的 Cursor JSON 错误，可复用于对应的 SSE 错误帧。
+ * @param cfg 当前渠道。
+ * @param status 代理判定的 HTTP 或内部状态。
+ * @param message 可公开的错误说明。
+ * @param action 后续路由动作。
+ * @param format 下游协议名称。
+ * @param code 客户端可识别的错误原因，空值省略。
+ * @return 含协议错误正文和路由动作的失败结果。
+ */
+func cursorErrorResult(cfg *model.Config, status int, message string, action cooldown.Action, format, code string) *proxyResult {
 	channelID := cfg.ID
-	body, _ := json.Marshal(map[string]any{
-		"error": map[string]any{"message": message, "type": "api_error"},
-	})
+	var body []byte
+	switch format {
+	case "anthropic":
+		if code != "" && !strings.Contains(message, code) {
+			message = code + ": " + message
+		}
+		body, _ = json.Marshal(anthropicErrorBody(status, message))
+	case "gemini":
+		body = cursorGeminiErrorBody(status, message, code)
+	default:
+		kind := "api_error"
+		switch status {
+		case http.StatusBadRequest, http.StatusConflict:
+			kind = "invalid_request_error"
+		case http.StatusForbidden:
+			kind = "permission_error"
+		case http.StatusTooManyRequests:
+			kind = "rate_limit_error"
+		case util.StatusStreamIncomplete:
+			kind = "server_error"
+		}
+		detail := map[string]any{"message": message, "type": kind}
+		if code != "" {
+			detail["code"] = code
+		}
+		body, _ = json.Marshal(map[string]any{"error": detail})
+	}
 	header := make(http.Header)
 	header.Set("Content-Type", "application/json")
 	return &proxyResult{
@@ -586,6 +980,12 @@ func cursorErrorResult(cfg *model.Config, status int, message string, action coo
 	}
 }
 
+/**
+ * @brief 开始 Anthropic 消息，内容块等到首个正文或思考增量时创建。
+ * @param id 消息标识。
+ * @param modelID 上游模型标识。
+ * @return message_start SSE。
+ */
 func cursorAnthropicStart(id, modelID string) []byte {
 	start, _ := json.Marshal(map[string]any{
 		"type": "message_start",
@@ -595,20 +995,56 @@ func cursorAnthropicStart(id, modelID string) []byte {
 			"usage": map[string]any{"input_tokens": 0, "output_tokens": 0},
 		},
 	})
-	block, _ := json.Marshal(map[string]any{
-		"type": "content_block_start", "index": 0,
-		"content_block": map[string]any{"type": "text", "text": ""},
-	})
-	return []byte("event: message_start\ndata: " + string(start) + "\n\n" +
-		"event: content_block_start\ndata: " + string(block) + "\n\n")
+	return []byte("event: message_start\ndata: " + string(start) + "\n\n")
 }
 
-func cursorAnthropicDelta(text string) []byte {
+/**
+ * @brief 跟踪 Cursor Anthropic 流当前内容块，按上游顺序切换思考与正文。
+ */
+type cursorAnthropicStream struct {
+	index int    ///< 当前内容块或下一个待创建块的索引。
+	kind  string ///< 当前打开块的类型；空字符串表示没有打开的块。
+}
+
+/**
+ * @brief 结束当前块并推进索引；尚未打开内容块时不输出事件。
+ * @return 当前块的停止事件；没有打开的块时为 nil。
+ * @note 修改流的块索引与类型。
+ */
+func (s *cursorAnthropicStream) closeBlock() []byte {
+	if s.kind == "" {
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{"type": "content_block_stop", "index": s.index})
+	s.index++
+	s.kind = ""
+	return []byte("event: content_block_stop\ndata: " + string(payload) + "\n\n")
+}
+
+/**
+ * @brief 按内容类型创建或切换块，并输出增量；不为 SDK 未提供的思考签名生成占位值。
+ * @param text 非空内容增量。
+ * @param kind 内容类型，仅为 text 或 thinking。
+ * @return 顺序排列的块边界与增量 SSE。
+ * @note 修改流的块索引与类型。
+ */
+func (s *cursorAnthropicStream) delta(text, kind string) []byte {
+	var b bytes.Buffer
+	if s.kind != kind {
+		b.Write(s.closeBlock())
+		start, _ := json.Marshal(map[string]any{
+			"type": "content_block_start", "index": s.index,
+			"content_block": map[string]any{"type": kind, kind: ""},
+		})
+		b.WriteString("event: content_block_start\ndata: " + string(start) + "\n\n")
+		s.kind = kind
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"type": "content_block_delta", "index": 0,
-		"delta": map[string]any{"type": "text_delta", "text": text},
+		"type": "content_block_delta", "index": s.index,
+		"delta": map[string]any{"type": kind + "_delta", kind: text},
 	})
-	return []byte("event: content_block_delta\ndata: " + string(payload) + "\n\n")
+	b.WriteString("event: content_block_delta\ndata: " + string(payload) + "\n\n")
+	return b.Bytes()
 }
 
 func cursorStreamPing(format string) []byte {
@@ -626,14 +1062,19 @@ func normalizedCursorToolArguments(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(bytes.Clone(raw))
 }
 
-func cursorAnthropicStreamFinish(calls []cursorauth.ToolCall, usage *cursorauth.Usage) []byte {
+/**
+ * @brief 关闭当前内容块，输出工具调用及本轮终态。
+ * @param calls 当前轮工具调用，按接收顺序排列。
+ * @param usage 当前轮用量；nil 时输出零计数。
+ * @return 工具内容块及消息结束 SSE。
+ * @note 修改流索引，调用后当前轮已结束。
+ */
+func (s *cursorAnthropicStream) finish(calls []cursorauth.ToolCall, usage *cursorauth.Usage) []byte {
 	var b bytes.Buffer
-	stop, _ := json.Marshal(map[string]any{"type": "content_block_stop", "index": 0})
-	b.WriteString("event: content_block_stop\ndata: ")
-	b.Write(stop)
-	b.WriteString("\n\n")
-	for i, call := range calls {
-		blockIndex := i + 1
+	b.Write(s.closeBlock())
+	for _, call := range calls {
+		blockIndex := s.index
+		s.index++
 		input := normalizedCursorToolArguments(call.Arguments)
 		start, _ := json.Marshal(map[string]any{
 			"type": "content_block_start", "index": blockIndex,
@@ -673,10 +1114,18 @@ func cursorAnthropicStreamFinish(calls []cursorauth.ToolCall, usage *cursorauth.
 	return b.Bytes()
 }
 
-func cursorAnthropicMessage(id, modelID, text string, calls []cursorauth.ToolCall, usage *cursorauth.Usage) []byte {
-	content := make([]any, 0, 1+len(calls))
-	if text != "" || len(calls) == 0 {
-		content = append(content, map[string]any{"type": "text", "text": text})
+/**
+ * @brief 生成保留思考与正文顺序的 Anthropic 非流响应。
+ * @param id 消息标识。
+ * @param modelID 上游模型标识。
+ * @param content 当前轮按顺序累计的思考与正文块。
+ * @param calls 当前轮工具调用。
+ * @param usage 当前轮用量；nil 时输出零计数。
+ * @return Anthropic 消息 JSON。
+ */
+func cursorAnthropicMessage(id, modelID string, content []map[string]any, calls []cursorauth.ToolCall, usage *cursorauth.Usage) []byte {
+	if len(content) == 0 && len(calls) == 0 {
+		content = append(content, map[string]any{"type": "text", "text": ""})
 	}
 	for _, call := range calls {
 		input := normalizedCursorToolArguments(call.Arguments)
@@ -696,17 +1145,30 @@ func cursorAnthropicMessage(id, modelID, text string, calls []cursorauth.ToolCal
 	return body
 }
 
-func cursorOpenAIChunk(id, modelID, content, finish string, usage *cursorauth.Usage) []byte {
+/**
+ * @brief 编码独立的 OpenAI 正文与思考增量，以及可选终态和用量。
+ * @param id 消息标识。
+ * @param modelID 上游模型标识。
+ * @param content 正文增量；空字符串时省略。
+ * @param thinking 思考增量；空字符串时省略。
+ * @param finish 结束原因；空字符串时表示未结束。
+ * @param usage 当前轮用量；nil 时省略。
+ * @return OpenAI chat completion SSE。
+ */
+func cursorOpenAIChunk(id, modelID, content, thinking, finish string, usage *cursorauth.Usage) []byte {
 	delta := map[string]any{}
 	var finishReason any
 	if content != "" {
 		delta["content"] = content
 	}
+	if thinking != "" {
+		delta["reasoning_content"] = thinking
+	}
 	if finish != "" {
 		finishReason = finish
 	}
 	payloadObject := map[string]any{
-		"id": "chatcmpl-" + id, "object": "chat.completion.chunk",
+		"id": id, "object": "chat.completion.chunk",
 		"created": time.Now().Unix(), "model": modelID,
 		"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finishReason}},
 	}
@@ -717,10 +1179,20 @@ func cursorOpenAIChunk(id, modelID, content, finish string, usage *cursorauth.Us
 	return []byte("data: " + string(payload) + "\n\n")
 }
 
+/**
+ * @brief 输出尚未发送的正文、当前轮工具调用和 OpenAI 终态。
+ * @param id 消息标识。
+ * @param modelID 上游模型标识。
+ * @param text 当前轮正文。
+ * @param calls 当前轮工具调用。
+ * @param textAlreadyStreamed 正文是否已通过增量发送。
+ * @param usage 当前轮用量；nil 时省略。
+ * @return 不含 DONE 标记的 OpenAI 收尾 SSE。
+ */
 func cursorOpenAIFinish(id, modelID, text string, calls []cursorauth.ToolCall, textAlreadyStreamed bool, usage *cursorauth.Usage) []byte {
 	var b bytes.Buffer
 	if !textAlreadyStreamed && text != "" && len(calls) == 0 {
-		b.Write(cursorOpenAIChunk(id, modelID, text, "", nil))
+		b.Write(cursorOpenAIChunk(id, modelID, text, "", "", nil))
 	}
 	for i, call := range calls {
 		args := "{}"
@@ -734,7 +1206,7 @@ func cursorOpenAIFinish(id, modelID, text string, calls []cursorauth.ToolCall, t
 			}},
 		}
 		payload, _ := json.Marshal(map[string]any{
-			"id": "chatcmpl-" + id, "object": "chat.completion.chunk",
+			"id": id, "object": "chat.completion.chunk",
 			"created": time.Now().Unix(), "model": modelID,
 			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}},
 		})
@@ -746,12 +1218,25 @@ func cursorOpenAIFinish(id, modelID, text string, calls []cursorauth.ToolCall, t
 	if len(calls) > 0 {
 		finish = "tool_calls"
 	}
-	b.Write(cursorOpenAIChunk(id, modelID, "", finish, usage))
+	b.Write(cursorOpenAIChunk(id, modelID, "", "", finish, usage))
 	return b.Bytes()
 }
 
-func cursorOpenAIMessage(id, modelID, text string, calls []cursorauth.ToolCall, usage *cursorauth.Usage) []byte {
+/**
+ * @brief 生成正文与思考分离的 OpenAI 非流响应。
+ * @param id 消息标识。
+ * @param modelID 上游模型标识。
+ * @param text 当前轮正文。
+ * @param thinking 当前轮思考；为空时省略 reasoning_content。
+ * @param calls 当前轮工具调用。
+ * @param usage 当前轮用量；nil 时输出零计数。
+ * @return OpenAI chat completion JSON。
+ */
+func cursorOpenAIMessage(id, modelID, text, thinking string, calls []cursorauth.ToolCall, usage *cursorauth.Usage) []byte {
 	message := map[string]any{"role": "assistant", "content": text}
+	if thinking != "" {
+		message["reasoning_content"] = thinking
+	}
 	finish := "stop"
 	if len(calls) > 0 {
 		finish = "tool_calls"
@@ -772,7 +1257,7 @@ func cursorOpenAIMessage(id, modelID, text string, calls []cursorauth.ToolCall, 
 		message["tool_calls"] = toolCalls
 	}
 	body, _ := json.Marshal(map[string]any{
-		"id": "chatcmpl-" + id, "object": "chat.completion",
+		"id": id, "object": "chat.completion",
 		"created": time.Now().Unix(), "model": modelID,
 		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}},
 		"usage":   cursorOpenAIUsage(usage),
@@ -816,8 +1301,16 @@ func cursorOpenAIUsage(usage *cursorauth.Usage) map[string]any {
 	return result
 }
 
-func applyCursorUsage(result *fwResult, usage *cursorauth.Usage) {
-	if result == nil || usage == nil {
+/**
+ * @brief 应用 Cursor 真实消费，缺少上游报告时单独记录展示估算。
+ * @param result 已启动 Cursor run 的转发或会话结算结果，必须非 nil。
+ * @param usage 本次请求已收到的真实增量合计；零值表示没有真实消耗。
+ * @param estimate 与协议响应共用的当前轮展示估算；有真实报告时可为空。
+ * @note 估算不写入真实 Token 字段，调用方不得在认证或发送前失败时调用。
+ */
+func applyCursorUsage(result *fwResult, usage cursorauth.Usage, estimate *cursorauth.Usage) {
+	if usage == (cursorauth.Usage{}) && estimate != nil {
+		result.UsageEstimate = &model.TokenUsageEstimate{InputTokens: estimate.InputTokens, OutputTokens: estimate.OutputTokens}
 		return
 	}
 	result.InputTokens = usage.InputTokens
@@ -831,10 +1324,11 @@ func applyCursorUsage(result *fwResult, usage *cursorauth.Usage) {
 	result.Cache5mInputTokens = usage.CacheWriteTokens
 }
 
-// estimateCursorInputTokens gives clients a context signal while Cursor's
-// native run is suspended inside a custom-tool callback. The bridge does not
-// expose a reliable usage snapshot at that point, so this estimate is only
-// returned to the client and is intentionally excluded from billing/logging.
+/**
+ * @brief 在 Cursor 未报告真实用量时提供客户端上下文与日志展示的估算依据。
+ * @param request 已解析的提示词和客户端工具定义。
+ * @return 估算输入 Token 数，至少为 1；不参与真实统计或计费。
+ */
 func estimateCursorInputTokens(request cursorauth.Request) int {
 	count := CountTokensRequest{
 		Model:    request.Model,
@@ -851,15 +1345,22 @@ func estimateCursorInputTokens(request cursorauth.Request) int {
 			InputSchema: schema,
 		})
 	}
-	return max(1, estimateTokens(&count))
+	return max(1, estimateTokens(&count)+len(request.Images)*estimatedTokensPerImage)
 }
 
-func estimatedCursorResponseUsage(inputTokens int, text string, calls []cursorauth.ToolCall) *cursorauth.Usage {
-	outputTokens := estimateTextTokens(text)
+/**
+ * @brief 以当前轮输入和已生成的内容估算供展示的 Token 用量。
+ * @param inputTokens 已归一化请求的输入 Token 估算。
+ * @param text 当前轮正文。
+ * @param thinking 当前轮思考内容。
+ * @param calls 当前轮生成的工具调用。
+ * @return 估算输入、输出及总用量；没有输出时输出用量为零。
+ */
+func estimatedCursorResponseUsage(inputTokens int, text, thinking string, calls []cursorauth.ToolCall) *cursorauth.Usage {
+	outputTokens := estimateTextTokens(text) + estimateTextTokens(thinking)
 	for _, call := range calls {
 		outputTokens += estimateToolName(call.Name) + max(1, len(call.Arguments)/4) + 8
 	}
-	inputTokens = max(1, inputTokens)
 	return &cursorauth.Usage{
 		InputTokens: inputTokens, OutputTokens: outputTokens,
 		TotalTokens: inputTokens + outputTokens,
@@ -870,20 +1371,26 @@ func openaiToolCallID(id string) string {
 	if strings.HasPrefix(id, "call_") {
 		return id
 	}
-	if strings.HasPrefix(id, "toolu_") {
-		return "call_" + strings.TrimPrefix(id, "toolu_")
+	if after, ok := strings.CutPrefix(id, "toolu_"); ok {
+		return "call_" + after
 	}
 	return "call_" + id
 }
 
-func jsonString(value string) string {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return `""`
-	}
-	return string(raw)
-}
-
+/**
+ * @brief 将完整 Cursor Chat SSE 帧转换后写入下游，并记录 Responses 序列位置。
+ * @param ctx 当前请求上下文。
+ * @param registry 协议转换注册表。
+ * @param w 客户端响应写入器。
+ * @param client 下游协议。
+ * @param modelID Cursor 实际模型。
+ * @param originalRequest 原始客户端请求。
+ * @param translatedRequest 转换后的 Chat 请求。
+ * @param raw 待转换的上游 Chat SSE 帧。
+ * @param state 转换器的跨帧状态。
+ * @param responsesCursor 已写入的 Responses 帧位置与成功终态。
+ * @return 转换或写入失败时返回错误；全部成功时为 nil。
+ */
 func writeCursorTranslatedStream(
 	ctx context.Context,
 	registry *protocol.Registry,
@@ -892,6 +1399,7 @@ func writeCursorTranslatedStream(
 	modelID string,
 	originalRequest, translatedRequest, raw []byte,
 	state *any,
+	responsesCursor *responsesStreamCursor,
 ) error {
 	if registry == nil {
 		return errors.New("protocol registry is unavailable for Cursor " + string(client) + " responses")
@@ -924,6 +1432,11 @@ func writeCursorTranslatedStream(
 			if _, err := w.Write(chunk); err != nil {
 				return fmt.Errorf("client disconnected: %w", err)
 			}
+			if client == protocol.Codex {
+				eventType, data := parseSSEEventChunk(chunk)
+				event := parseJSONBytesNoCopy(data)
+				responsesCursor.observe(event, responsesTerminalType(eventType, event))
+			}
 		}
 		if err != nil {
 			return err
@@ -932,11 +1445,23 @@ func writeCursorTranslatedStream(
 	return nil
 }
 
-func cursorResponsesStreamError(err error) []byte {
+/**
+ * @brief 构造 Responses 的终结错误事件并接续已发出的事件序号。
+ * @param message 可公开的错误说明。
+ * @param code 客户端可识别的错误码；空值表示上游失败。
+ * @param sequence 当前流的下一个事件序号。
+ * @return 完整的 error SSE 帧。
+ */
+func cursorResponsesStreamError(message, code string, sequence int64) []byte {
+	if code == "" {
+		code = "server_error"
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"type":    "error",
-		"code":    "server_error",
-		"message": err.Error(),
+		"type":            "error",
+		"code":            code,
+		"message":         message,
+		"param":           nil,
+		"sequence_number": sequence,
 	})
 	return []byte("event: error\ndata: " + string(payload) + "\n\n")
 }
@@ -961,4 +1486,44 @@ func cursorTranslatedClientProtocol(path string) protocol.Protocol {
 		}
 	}
 	return ""
+}
+
+/**
+ * @brief 把 Cursor 失败映射为 Gemini JSON 或 SSE data 使用的 Google API 错误。
+ * @param status 网关代理状态，内部状态码按客户端可见的 HTTP 状态转换。
+ * @param message 可公开的错误说明。
+ * @param code 可供客户端处理的错误原因，空值省略 ErrorInfo。
+ * @return 包含 HTTP 数字码、规范状态名及可选结构化原因的 JSON。
+ */
+func cursorGeminiErrorBody(status int, message, code string) []byte {
+	status = util.ClientStatusFor(status)
+	canonical := "INTERNAL"
+	switch status {
+	case http.StatusBadRequest:
+		canonical = "INVALID_ARGUMENT"
+	case http.StatusUnauthorized:
+		canonical = "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		canonical = "PERMISSION_DENIED"
+	case http.StatusConflict:
+		canonical = "ABORTED"
+	case http.StatusTooManyRequests:
+		canonical = "RESOURCE_EXHAUSTED"
+	case http.StatusBadGateway, http.StatusServiceUnavailable:
+		canonical = "UNAVAILABLE"
+	case http.StatusGatewayTimeout:
+		canonical = "DEADLINE_EXCEEDED"
+	case StatusClientClosedRequest:
+		canonical = "CANCELLED"
+	}
+	failure := map[string]any{"code": status, "status": canonical, "message": message}
+	if code != "" {
+		failure["details"] = []map[string]string{{
+			"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+			"domain": "ccload",
+			"reason": strings.ToUpper(code),
+		}}
+	}
+	body, _ := json.Marshal(map[string]any{"error": failure})
+	return body
 }

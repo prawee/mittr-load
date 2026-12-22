@@ -4,6 +4,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"ccLoad/internal/privacy"
+	"ccLoad/internal/util"
 )
 
 // LogSource* constants define persisted log sources plus special filter aliases.
@@ -68,7 +71,17 @@ func (jt *JSONTime) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// LogEntry 请求日志条目
+/**
+ * @brief 仅供日志展示的估算用量，不参与真实用量统计或费用计算
+ */
+type TokenUsageEstimate struct {
+	InputTokens  int `json:"input_tokens"`  ///< 估算的输入 Token 数
+	OutputTokens int `json:"output_tokens"` ///< 估算的输出 Token 数
+}
+
+/**
+ * @brief 持久化请求日志，保存真实计费用量、各提供商缓存时长及费用快照。
+ */
 type LogEntry struct {
 	ID                   int64              `json:"id"`
 	Time                 JSONTime           `json:"time"`
@@ -95,18 +108,26 @@ type LogEntry struct {
 	ServiceTier          string             `json:"service_tier,omitempty"`       // 上游 service_tier/speed；Codex ultrafast 按模型计10倍
 	CodexHasCredits      bool               `json:"codex_has_credits,omitempty"`  // 窗口耗尽且使用购买额度，排除窗口成本对账
 	ReasoningDecision    *ReasoningDecision `json:"reasoning_decision,omitempty"`
+	PrivacyMasked        *privacy.Counts    `json:"privacy_masked,omitempty"`  // 本次尝试实际外发的脱敏占位符按组计数
+	PrivacyMaskNS        int64              `json:"privacy_mask_ns,omitempty"` ///< 自同一请求上一条代理日志以来累计的脱敏扫描纳秒数。
 	ThinkingEffort       string             `json:"thinking_effort,omitempty"`
+
+	UsageEstimate *TokenUsageEstimate `json:"usage_estimate,omitempty"` ///< 仅供展示的估算用量，nil 表示没有估算
 
 	// Token统计（2025-11新增，支持Claude API usage字段）
 	InputTokens              int     `json:"input_tokens"`
 	OutputTokens             int     `json:"output_tokens"`
 	ReasoningTokens          int     `json:"reasoning_tokens,omitempty"`
 	CacheReadInputTokens     int     `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int     `json:"cache_creation_input_tokens"` // 5m+1h缓存总和（兼容字段）
+	CacheCreationInputTokens int     `json:"cache_creation_input_tokens"` // 所有缓存写入时长的总量。
 	Cache5mInputTokens       int     `json:"cache_5m_input_tokens"`       // 5分钟缓存写入Token数（新增2025-12）
+	Cache30mInputTokens      int     `json:"cache_30m_input_tokens"`      ///< OpenAI 30 分钟缓存写入。
+	Cache12hInputTokens      int     `json:"cache_12h_input_tokens"`      ///< OpenAI 12 小时缓存写入。
 	Cache1hInputTokens       int     `json:"cache_1h_input_tokens"`       // 1小时缓存写入Token数（新增2025-12）
 	Cost                     float64 `json:"cost"`                        // 请求成本（美元，标准成本）
 	CostMultiplier           float64 `json:"cost_multiplier"`             // 写日志时快照的渠道倍率，默认1
+
+	CostBreakdown *util.StandardCostBreakdown `json:"-"` ///< 写日志时保存的标准成本明细，供日志 API 投影。
 
 	// 瞬态字段：不持久化到 logs 表，仅用于传递 debug 数据到写入管道
 	DebugData *DebugLogEntry `json:"-"`

@@ -21,6 +21,9 @@ type tokenLogChannelMetadata struct {
 	APIKeyHashes map[string]struct{}
 }
 
+/**
+ * @brief 令牌用户可见的日志字段，真实计费量与展示估算分别返回。
+ */
 type tokenLogEntry struct {
 	ID                       int64                       `json:"id"`
 	Time                     model.JSONTime              `json:"time"`
@@ -43,9 +46,12 @@ type tokenLogEntry struct {
 	InputTokens              int                         `json:"input_tokens"`
 	OutputTokens             int                         `json:"output_tokens"`
 	ReasoningTokens          int                         `json:"reasoning_tokens,omitempty"`
+	UsageEstimate            *model.TokenUsageEstimate   `json:"usage_estimate,omitempty"` ///< 不参与实际用量或费用汇总。
 	CacheReadInputTokens     int                         `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens int                         `json:"cache_creation_input_tokens"`
 	Cache5mInputTokens       int                         `json:"cache_5m_input_tokens"`
+	Cache30mInputTokens      int                         `json:"cache_30m_input_tokens"` ///< OpenAI 30 分钟缓存写入。
+	Cache12hInputTokens      int                         `json:"cache_12h_input_tokens"` ///< OpenAI 12 小时缓存写入。
 	Cache1hInputTokens       int                         `json:"cache_1h_input_tokens"`
 	Cost                     float64                     `json:"cost"`
 	EffectiveCost            float64                     `json:"effective_cost"`
@@ -60,12 +66,16 @@ type dashboardLogEntry struct {
 // logModelPriceFunc 返回当前可确定的渠道价格与 service_tier 价目；无法辨别选中行时不展示重算明细。
 type logModelPriceFunc func(entry *model.LogEntry) (*util.CustomModelPrice, util.OpenAIRateCard, bool)
 
-// logModelPrices 为一页日志预加载渠道配置，按渠道当前的模型价格重算成本明细。
-// 渠道已删除或读取失败时明细回退全局价格——明细只用于展示，日志成本已在写入时定格。
+/**
+ * @brief 为没有计费明细快照的日志加载当前渠道价目。
+ * @param ctx 查询渠道配置的上下文。
+ * @param logs 当前页的日志。
+ * @return 用于重现历史明细的价目解析器；渠道无法读取时按全局价目解析。
+ */
 func (s *Server) logModelPrices(ctx context.Context, logs []*model.LogEntry) logModelPriceFunc {
 	configs := make(map[int64]*model.Config)
 	for _, entry := range logs {
-		if entry == nil || entry.ChannelID <= 0 || entry.Cost <= 0 {
+		if entry == nil || entry.CostBreakdown != nil || entry.ChannelID <= 0 || entry.Cost <= 0 {
 			continue
 		}
 		if _, loaded := configs[entry.ChannelID]; loaded {
@@ -117,8 +127,20 @@ func (s *Server) logModelPrices(ctx context.Context, logs []*model.LogEntry) log
 	}
 }
 
+/**
+ * @brief 读取计费明细快照，旧日志沿用当前价目推算明细。
+ * @param entry 待投影的日志。
+ * @param modelPrice 没有明细快照时使用的价目解析器，可为 nil。
+ * @return 标准成本明细；没有快照且费用为零或渠道价目不确定时返回 nil。
+ */
 func buildLogCostBreakdown(entry *model.LogEntry, modelPrice logModelPriceFunc) *util.StandardCostBreakdown {
-	if entry == nil || entry.Cost <= 0 {
+	if entry == nil {
+		return nil
+	}
+	if entry.CostBreakdown != nil {
+		return entry.CostBreakdown
+	}
+	if entry.Cost <= 0 {
 		return nil
 	}
 	var price *util.CustomModelPrice
@@ -131,9 +153,12 @@ func buildLogCostBreakdown(entry *model.LogEntry, modelPrice logModelPriceFunc) 
 		}
 	}
 	billingModel := util.ResolveBillingModel(entry.ActualModel, entry.Model)
+	if entry.UpstreamProtocol == util.ProtocolSystemOne {
+		price = util.DecisionModelPrice(billingModel, price)
+	}
 	cache5mTokens := entry.Cache5mInputTokens
 	cache1hTokens := entry.Cache1hInputTokens
-	if cache5mTokens+cache1hTokens == 0 && entry.CacheCreationInputTokens > 0 {
+	if cache5mTokens+cache1hTokens+entry.Cache30mInputTokens+entry.Cache12hInputTokens == 0 && entry.CacheCreationInputTokens > 0 {
 		// 旧日志只有缓存创建总量；历史计费语义等同 5m 缓存创建。
 		cache5mTokens = entry.CacheCreationInputTokens
 	}
@@ -141,12 +166,13 @@ func buildLogCostBreakdown(entry *model.LogEntry, modelPrice logModelPriceFunc) 
 		billingModel,
 		entry.ServiceTier,
 		rateCard,
+		entry.Time.Time,
 		price,
 		entry.InputTokens,
 		entry.OutputTokens,
 		entry.CacheReadInputTokens,
 		cache5mTokens,
-		cache1hTokens,
+		cache1hTokens, entry.Cache30mInputTokens, entry.Cache12hInputTokens,
 	)
 	return &breakdown
 }
@@ -165,6 +191,13 @@ func projectDashboardLogs(logs []*model.LogEntry, modelPrice logModelPriceFunc) 
 	return projected
 }
 
+/**
+ * @brief 按令牌日志白名单投影并清除消息中的渠道秘密。
+ * @param logs 已按令牌身份筛选的日志。
+ * @param channels 用于消息脱敏的渠道元数据。
+ * @param modelPrice 当前渠道价格解析器。
+ * @return 可向令牌用户返回的日志，估算不影响实际成本。
+ */
 func projectTokenLogs(logs []*model.LogEntry, channels map[int64]tokenLogChannelMetadata, modelPrice logModelPriceFunc) []tokenLogEntry {
 	projected := make([]tokenLogEntry, 0, len(logs))
 	for _, entry := range logs {
@@ -206,10 +239,13 @@ func projectTokenLogs(logs []*model.LogEntry, channels map[int64]tokenLogChannel
 			InputTokens:              entry.InputTokens,
 			OutputTokens:             entry.OutputTokens,
 			ReasoningTokens:          entry.ReasoningTokens,
+			UsageEstimate:            entry.UsageEstimate,
 			CacheReadInputTokens:     entry.CacheReadInputTokens,
 			CacheCreationInputTokens: entry.CacheCreationInputTokens,
 			Cache5mInputTokens:       entry.Cache5mInputTokens,
 			Cache1hInputTokens:       entry.Cache1hInputTokens,
+			Cache30mInputTokens:      entry.Cache30mInputTokens,
+			Cache12hInputTokens:      entry.Cache12hInputTokens,
 			Cost:                     entry.Cost,
 			EffectiveCost:            entry.Cost * multiplier,
 			CostBreakdown:            buildLogCostBreakdown(entry, modelPrice),

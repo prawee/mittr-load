@@ -115,10 +115,6 @@ func (s *Server) HandleRefreshXAICredential(c *gin.Context) {
 		RespondErrorMsg(c, http.StatusConflict, "channel does not use xAI OAuth")
 		return
 	}
-	if s.xaiCredentials == nil {
-		RespondErrorMsg(c, http.StatusServiceUnavailable, "xAI credential refresh is unavailable")
-		return
-	}
 	credential, err := s.xaiCredentials.credential(c.Request.Context(), cfg, true)
 	if err != nil {
 		RespondError(c, http.StatusBadGateway, err)
@@ -164,9 +160,6 @@ func (s *Server) prepareXAICredentialImport(c *gin.Context) (*xaiCredentialImpor
 	if len(values) == 0 {
 		return nil, http.StatusBadRequest, errors.New("xAI credential import requires at least 1 item")
 	}
-	if s.client == nil || s.store == nil {
-		return nil, http.StatusServiceUnavailable, errors.New("xAI credential import is unavailable")
-	}
 	options, err := s.oauthLoginOptions(request.oauthLoginStartRequest, false)
 	if err != nil {
 		return nil, http.StatusBadRequest, err
@@ -211,9 +204,6 @@ func (s *Server) runXAICredentialImport(
 	batch *xaiCredentialImportBatch,
 	observer oauthCredentialImportObserver,
 ) (oauthCredentialImportSummary, bool) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if batch == nil || len(batch.Values) == 0 {
 		return oauthCredentialImportSummary{}, true
 	}
@@ -241,9 +231,7 @@ func (s *Server) runXAICredentialImport(
 	results := make(chan xaiCredentialBatchItem, concurrency)
 	var workers sync.WaitGroup
 	for range concurrency {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			for index := range jobs {
 				itemCtx, itemCancel := context.WithTimeout(batchCtx, itemTimeout)
 				credential, itemErr := acquireXAICredential(itemCtx, service, ssoService, batch.Method, batch.Values[index])
@@ -257,7 +245,7 @@ func (s *Server) runXAICredentialImport(
 					return
 				}
 			}
-		}()
+		})
 	}
 	go func() {
 		defer close(jobs)
@@ -353,7 +341,7 @@ func acquireXAICredential(
 ) (*xaiauth.Credential, error) {
 	switch method {
 	case "refresh_token":
-		return service.RefreshToken(ctx, value, "")
+		return service.RefreshToken(ctx, value)
 	case "sso":
 		return ssoService.ConvertSSO(ctx, value)
 	default:
@@ -435,9 +423,6 @@ func completeXAICredential(
 	}
 	if service == nil {
 		service = xaiauth.NewService(client)
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	completed := *credential
 	if err := completed.Normalize(); err != nil {
@@ -569,9 +554,6 @@ func createOrUpdateXAIChannel(
 	credential *xaiauth.Credential,
 	proxyURL string,
 ) (*model.Config, bool, error) {
-	if store == nil || credential == nil {
-		return nil, false, errors.New("persist xAI credential: unavailable")
-	}
 	normalizedCredential := *credential
 	credential = &normalizedCredential
 	credentialJSON, err := credential.JSON()
@@ -660,9 +642,6 @@ func updateExistingXAIIdentity(
 // createImportedXAIChannel skips an account that already has a channel, so a
 // batch never rewrites the proxy of an existing channel.
 func createImportedXAIChannel(ctx context.Context, store storage.Store, credential *xaiauth.Credential, priority int, proxyURL string) (string, bool, error) {
-	if store == nil || credential == nil {
-		return "", false, errors.New("persist xAI credential: unavailable")
-	}
 	normalizedCredential := *credential
 	credential = &normalizedCredential
 	credentialJSON, err := credential.JSON()

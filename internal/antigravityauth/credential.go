@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"strings"
 	"time"
 
@@ -36,9 +37,16 @@ type Credits struct {
 	UnavailableAt int64     `json:"unavailable_at,omitempty"`
 }
 
-// Available reports whether the sampled balance meets the upstream minimum.
+/**
+ * @brief Checks whether the snapshot permits spending Google One AI credits.
+ * @return True when there is a finite positive balance meeting the sampled minimum and spending has not been rejected.
+ */
 func (c *Credits) Available() bool {
-	return c != nil && c.UnavailableAt == 0 && c.Balance != nil && c.Minimum != nil && *c.Minimum >= 0 && *c.Balance >= *c.Minimum
+	if c == nil || c.UnavailableAt != 0 || c.Balance == nil || c.Minimum == nil {
+		return false
+	}
+	balance, minimum := *c.Balance, *c.Minimum
+	return balance > 0 && !math.IsInf(balance, 1) && minimum >= 0 && balance >= minimum
 }
 
 // Fresh limits spending decisions to a non-future sample from the last ten minutes.
@@ -77,8 +85,9 @@ func (t *PaidTier) DisplayName() string {
 	return strings.TrimSpace(t.ID)
 }
 
-// Credential is the CLIProxyAPI-compatible Antigravity OAuth payload stored in
-// the private OAuth channel column.
+/**
+ * @brief Antigravity OAuth credential stored in the private channel column.
+ */
 type Credential struct {
 	Type           string               `json:"type"`
 	AccessToken    string               `json:"access_token"`
@@ -86,8 +95,11 @@ type Credential struct {
 	ExpiresIn      int64                `json:"expires_in,omitempty"`
 	Timestamp      int64                `json:"timestamp,omitempty"`
 	Expired        string               `json:"expired"`
+	Scope          string               `json:"scope,omitempty"` ///< Scope returned by the broad Google OAuth grant, when reported.
 	Email          string               `json:"email,omitempty"`
 	ProjectID      string               `json:"project_id,omitempty"`
+	AuthMode       string               `json:"auth_mode,omitempty"`     ///< Explicit AICode consumer or business account mode.
+	QuotaProject   string               `json:"quota_project,omitempty"` ///< Operator-provisioned AICode billing project ID.
 	PaidTier       *PaidTier            `json:"paid_tier,omitempty"`
 	OAuthUsage     json.RawMessage      `json:"oauth_usage,omitempty"`
 	QuotaCostUsage *oauthcost.Usage     `json:"quota_cost_usage,omitempty"`
@@ -117,17 +129,45 @@ func ParseCredential(raw []byte) (*Credential, error) {
 	return &credential, nil
 }
 
-// Normalize validates and canonicalizes a credential in place.
-func (c *Credential) Normalize() error {
-	if c == nil {
-		return errors.New("credential: Antigravity data is nil")
+/**
+ * @brief Identifies Antigravity workspace placeholders that cannot be sent as upstream project IDs.
+ * @param value Bare project ID or projects/ resource name.
+ * @return True for a known local workspace placeholder, regardless of case.
+ */
+func IsLocalProjectID(value string) bool {
+	switch strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "projects/") {
+	case "outside-of-project", "default-cli-project", "agy-sobi-project":
+		return true
+	default:
+		return false
 	}
+}
+
+/**
+ * @brief Validate and canonicalize the imported or refreshed OAuth credential.
+ * @return Error for invalid account or token metadata.
+ * @note Mutates the credential in place.
+ */
+func (c *Credential) Normalize() error {
 	c.Type = strings.ToLower(strings.TrimSpace(c.Type))
 	c.AccessToken = strings.TrimSpace(c.AccessToken)
 	c.RefreshToken = strings.TrimSpace(c.RefreshToken)
 	c.Expired = strings.TrimSpace(c.Expired)
+	c.Scope = strings.TrimSpace(c.Scope)
 	c.Email = strings.TrimSpace(c.Email)
-	c.ProjectID = strings.TrimSpace(c.ProjectID)
+	c.ProjectID = normalizeProjectID(c.ProjectID)
+	c.AuthMode = strings.ToLower(strings.TrimSpace(c.AuthMode))
+	switch c.AuthMode {
+	case "", AICodeAuthModePersonalConsumer, AICodeAuthModeBusinessLicensedEnterprise, AICodeAuthModeBusinessAgentPlatformPaygo:
+	default:
+		return errors.New("credential: Antigravity data has an unsupported auth_mode")
+	}
+	if c.QuotaProject != "" {
+		c.QuotaProject = normalizeProjectID(c.QuotaProject)
+		if c.QuotaProject == "" {
+			return errors.New("credential: Antigravity data has an invalid quota_project")
+		}
+	}
 	if c.PaidTier != nil {
 		c.PaidTier.ID = strings.TrimSpace(c.PaidTier.ID)
 		c.PaidTier.Name = strings.TrimSpace(c.PaidTier.Name)
@@ -161,7 +201,7 @@ func (c *Credential) Normalize() error {
 
 // Expiry returns the absolute access-token expiration time.
 func (c *Credential) Expiry() (time.Time, error) {
-	if c == nil || strings.TrimSpace(c.Expired) == "" {
+	if strings.TrimSpace(c.Expired) == "" {
 		return time.Time{}, errors.New("credential: Antigravity data is missing expired")
 	}
 	expiresAt, err := time.Parse(time.RFC3339, strings.TrimSpace(c.Expired))
@@ -180,20 +220,29 @@ func (c *Credential) NeedsRefresh(now time.Time, lead time.Duration) (bool, erro
 	return !expiresAt.After(now.Add(lead)), nil
 }
 
-// MergeRefresh keeps stable identity fields and a rotated refresh token.
+/**
+ * @brief Merge rotated tokens with the account metadata that they did not replace.
+ * @param refreshed Token endpoint response.
+ * @return Independent merged credential with the latest reported scope.
+ * @return Error for invalid merged credential data.
+ */
 func (c *Credential) MergeRefresh(refreshed *Credential) (*Credential, error) {
-	if c == nil || refreshed == nil {
-		return nil, errors.New("refresh: Antigravity credential is nil")
-	}
 	merged := *refreshed
 	if merged.RefreshToken == "" {
 		merged.RefreshToken = c.RefreshToken
+	}
+	if merged.Scope == "" {
+		merged.Scope = c.Scope
 	}
 	if merged.Email == "" {
 		merged.Email = c.Email
 	}
 	if merged.ProjectID == "" {
 		merged.ProjectID = c.ProjectID
+	}
+	if merged.AuthMode == "" {
+		merged.AuthMode = c.AuthMode
+		merged.QuotaProject = c.QuotaProject
 	}
 	if merged.PaidTier == nil && c.PaidTier != nil {
 		paidTier := *c.PaidTier

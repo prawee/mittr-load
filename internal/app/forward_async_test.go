@@ -53,51 +53,14 @@ func mustBuildTestTransformPlan(t testing.TB, _ *model.Config, body []byte) prot
 func (s *Server) forwardOnceAsync(ctx context.Context, cfg *model.Config, apiKey string, method string, plan protocol.TransformPlan, hdr http.Header, rawQuery string, baseURL string, w http.ResponseWriter, observer *ForwardObserver) (*fwResult, float64, error) {
 	return s.forwardOnceAsyncWithNativeCodexWebsocket(
 		ctx, cfg, apiKey, method, plan, hdr, rawQuery, baseURL, w, observer, nil, "", nil,
-		false, upstreamWireAliases{},
+		false, upstreamWireAliases{}, false,
 	)
-}
-
-// TestIsStreamingRequest 测试流式请求识别（body stream 字段与 Gemini 流式路径）
-func TestIsStreamingRequest(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name          string
-		requestPath   string
-		body          []byte
-		wantStreaming bool
-	}{
-		{
-			name:          "body-stream-true",
-			requestPath:   "/v1/messages",
-			body:          []byte(`{"stream":true}`),
-			wantStreaming: true,
-		},
-		{
-			name:          "body-stream-false",
-			requestPath:   "/v1/messages",
-			body:          []byte(`{"stream":false}`),
-			wantStreaming: false,
-		},
-		{
-			name:          "Gemini流式-路径识别",
-			requestPath:   "/v1beta/models/gemini:streamGenerateContent",
-			body:          []byte(`{}`),
-			wantStreaming: true,
-		},
-	}
-
-	for _, tt := range tests {
-		if got := isStreamingRequest(tt.requestPath, tt.body); got != tt.wantStreaming {
-			t.Errorf("%s: isStreamingRequest = %v, want %v", tt.name, got, tt.wantStreaming)
-		}
-	}
 }
 
 // TestBuildProxyRequest 测试请求构建
 func TestBuildProxyRequest(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 
 	cfg := &model.Config{
 		ID:   1,
@@ -144,7 +107,7 @@ func TestBuildProxyRequest(t *testing.T) {
 
 func TestBuildProxyRequest_ExactURLMarkerSkipsEndpointPath(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 
 	cfg := &model.Config{
 		ID:   1,
@@ -183,7 +146,7 @@ func TestBuildProxyRequest_ExactURLMarkerSkipsEndpointPath(t *testing.T) {
 // header 却还是调用方的旧能力集，两边必然对不上。
 func TestBuildProxyRequest_RebuildsClaudeCodeWireForAnthropicMessagesUpstream(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 
 	cfg := &model.Config{
 		ID:   1,
@@ -238,7 +201,7 @@ func TestBuildProxyRequest_RebuildsClaudeCodeWireForAnthropicMessagesUpstream(t 
 
 func TestBuildProxyRequest_KeepsCustomHeaderRulesOnClaudeCodeWire(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 
 	cfg := &model.Config{
 		ID:   1,
@@ -304,7 +267,7 @@ func TestBuildProxyRequest_KeepsCustomHeaderRulesOnClaudeCodeWire(t *testing.T) 
 
 func TestBuildProxyRequest_AnyrouterMergesContext1mIntoClaudeCodeBeta(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 	cfg := anyrouterAnthropicCfg()
 	reqCtx := &requestContext{
 		ctx:              context.Background(),
@@ -347,7 +310,7 @@ func TestBuildProxyRequest_AnyrouterMergesContext1mIntoClaudeCodeBeta(t *testing
 
 func TestBuildProxyRequest_KeepsCustomHeaderRulesOnAntigravityWire(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 	cfg := &model.Config{
 		ID:                     1,
 		Name:                   "antigravity",
@@ -392,7 +355,7 @@ func TestBuildProxyRequest_KeepsCustomHeaderRulesOnAntigravityWire(t *testing.T)
 
 func TestBuildProxyRequest_AuthHeadersUseRuntimeUpstreamProtocol(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 
 	cfg := &model.Config{
 		ID:   1,
@@ -440,7 +403,7 @@ func TestBuildProxyRequest_AuthHeadersUseRuntimeUpstreamProtocol(t *testing.T) {
 
 func TestBuildProxyRequest_AddsAnthropicVersionForRuntimeAnthropicUpstream(t *testing.T) {
 	t.Parallel()
-	srv := newInMemoryServer(t)
+	srv := newTestServer(&Server{})
 
 	cfg := &model.Config{
 		ID:   1,
@@ -549,7 +512,10 @@ func TestHandleRequestError(t *testing.T) {
 	}
 }
 
-// TestForwardOnceAsync_Integration 集成测试
+/**
+ * @brief 验证异步转发成功及认证失败，成功请求必须记录首字节且总耗时非负
+ * @param t 测试上下文
+ */
 func TestForwardOnceAsync_Integration(t *testing.T) {
 	t.Parallel()
 	// 创建测试服务器
@@ -602,8 +568,9 @@ func TestForwardOnceAsync_Integration(t *testing.T) {
 			t.Errorf("status = %d, want 200", result.Status)
 		}
 
-		if duration <= 0 {
-			t.Error("duration should be > 0")
+		// 总耗时是实际测量值，同一时钟刻度内完成时允许为零。
+		if duration < 0 {
+			t.Error("duration should be >= 0")
 		}
 
 		if result.FirstByteTime <= 0 {
@@ -812,11 +779,11 @@ func TestForwardOnceAsync_CodexSessionInjectionUsesFinalBodyForDebug(t *testing.
 	if err != nil {
 		t.Fatalf("forwardOnceAsync error = %v", err)
 	}
-	if gotSessionID == "" || !uuidPattern.MatchString(gotSessionID) {
-		t.Fatalf("Session-Id header missing or invalid: %q", gotSessionID)
+	if gotSessionID != "" {
+		t.Fatalf("cache hint became an execution session: %q", gotSessionID)
 	}
-	if key := readCodexPromptCacheKey(gotBody); key != gotSessionID {
-		t.Fatalf("prompt_cache_key = %q, want Session-Id %q; body=%s", key, gotSessionID, gotBody)
+	if key := readCodexPromptCacheKey(gotBody); !uuidPattern.MatchString(key) {
+		t.Fatalf("prompt_cache_key missing or invalid: %q; body=%s", key, gotBody)
 	}
 	assertFieldOrder(t, string(gotBody), `"model"`, `"instructions"`, `"input"`, `"prompt_cache_key"`)
 	if result.DebugData == nil {
@@ -923,7 +890,7 @@ func TestForwardOnceAsync_CodexStaticKeyUsesDedicatedHeaderContract(t *testing.T
 		"Connection":            "",
 		"Content-Type":          "application/json",
 		"Originator":            "codex-tui",
-		"Session-Id":            "session-1",
+		"Session-Id":            "",
 		"Session_id":            "",
 		"Conversation_id":       "",
 		"User-Agent":            codexUserAgent,
@@ -1105,7 +1072,7 @@ func TestNoGoroutineLeak(t *testing.T) {
 
 		cfg := &model.Config{ID: 1, URLs: model.ChannelURLs{{URL: upstream.URL}}}
 
-		for i := 0; i < 30; i++ {
+		for range 30 {
 			recorder := newRecorder()
 			_, _, _ = srv.forwardOnceAsync(
 				context.Background(),
@@ -1141,7 +1108,7 @@ func TestNoGoroutineLeak(t *testing.T) {
 
 		cfg := &model.Config{ID: 1, URLs: model.ChannelURLs{{URL: upstream.URL}}}
 
-		for i := 0; i < 20; i++ {
+		for range 20 {
 			ctx, cancel := context.WithCancel(context.Background())
 			recorder := newRecorder()
 
@@ -1177,7 +1144,7 @@ func TestNoGoroutineLeak(t *testing.T) {
 
 		cfg := &model.Config{ID: 1, URLs: model.ChannelURLs{{URL: upstream.URL}}}
 
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			recorder := newRecorder()
 			_, _, _ = srv.forwardOnceAsync(
 				context.Background(),

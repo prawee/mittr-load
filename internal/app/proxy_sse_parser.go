@@ -2,28 +2,35 @@ package app
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"ccLoad/internal/antigravityauth"
+	protocolcommon "ccLoad/internal/protocol/cliproxy/common"
+	protocolutil "ccLoad/internal/protocol/cliproxy/util"
 	"ccLoad/internal/util"
 
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // ============================================================================
 // SSE Usage 解析器 (重构版 - 遵循SRP)
 // ============================================================================
 
-// sseUsageParser SSE流式响应的usage数据解析器
-// 设计原则（SRP）：仅负责从SSE事件流中提取token统计信息，不负责I/O
-// 采用增量解析避免重复扫描（O(n²) → O(n)）
+/**
+ * @brief 保存上游原始累计用量；Anthropic 与 OpenAI 写入时长使用独立分桶。
+ */
 type usageAccumulator struct {
 	InputTokens              int
 	OutputTokens             int
@@ -32,6 +39,8 @@ type usageAccumulator struct {
 	CacheCreationInputTokens int
 	Cache5mInputTokens       int
 	Cache1hInputTokens       int
+	Cache30mInputTokens      int ///< OpenAI 30 分钟写入，与 Anthropic 分桶互斥。
+	Cache12hInputTokens      int ///< OpenAI 12 小时写入，与 Anthropic 分桶互斥。
 	ToolCostUSD              float64
 	WebSearchRequests        int                           // Anthropic server_tool_use 累计快照，GetToolCostUSD 按次折价
 	ImageUsage               util.ImageGenerationToolUsage // Native Images usage, distinct from Responses tool usage.
@@ -40,12 +49,19 @@ type usageAccumulator struct {
 	CodexHasCredits          bool
 	ResponseModel            string // 上游原始响应声明的模型；只用于日志观测
 	usageVersion             int
+	geminiUsage              protocolcommon.GeminiUsageSnapshot ///< 累计的正式用量，保留分帧到达的计数。
 	imageGenerationToolModel string
 	toolUsageSeen            bool
 	imageFallbackItemCosts   map[string]float64
+	unknownUsageLogged       bool ///< 未知 usage 格式每个响应只告警一次，流式分块逐个携带 usage 时避免刷屏
 }
 
+/**
+ * @brief 增量解析上游 SSE 的用量、错误和语义终态
+ */
 type sseUsageParser struct {
+	advisor      *anthropicAdvisorAttempt     ///< 当前上游 Messages 尝试的 advisor 归属记录。
+	observeEvent func(string, map[string]any) ///< 可选观察器，只接收通过解析的非心跳 JSON 事件。
 	usageAccumulator
 
 	// 内部状态（增量解析）
@@ -55,13 +71,26 @@ type sseUsageParser struct {
 	dataLines        []string     // 当前事件的data行（跨Feed保存）
 	oversized        bool         // 当前事件超出大小限制，丢弃到事件边界后恢复解析
 	upstreamProtocol string       // 实际上游协议，用于精确平台判断。
+	responsesSSE     bool         ///< 上游声明 Responses 或已经发送 Responses 事件。
+	heartbeats       int          ///< 已解析的 JSON 保活事件数，供前缀探测和逐帧转发使用。
 	discardTail      string       // 丢弃超大事件时保留少量尾部，用于识别跨chunk的空行边界
 	scanner          jsonUsageParser
 	scanVersion      int
 	sanitizer        sseLargeFieldSanitizer
 
+	geminiFilteredUsage protocolcommon.GeminiUsageSnapshot ///< 尚未收到正式用量时的中转计数。
+
 	// [INFO] 新增：存储SSE流中检测到的error事件（用于1308等错误的延迟处理）
-	lastError []byte // 最后一个error事件的完整JSON（data字段内容）
+	lastError            []byte // 最后一个error事件的完整JSON（data字段内容）
+	geminiErrorStatus    int    ///< 已确认 Gemini RPC 错误的 HTTP 等价状态。
+	geminiBareEvent      bool   ///< 当前事件使用不带 data: 前缀的 Google RPC JSON。
+	geminiFilterNotice   string ///< 等待后续生成内容确认的稀疏过滤通知
+	geminiFilterEvent    bool   ///< 当前帧是过滤通知，需要挂起原始帧
+	antigravityFilter    bool   ///< Antigravity 过滤通知只能由后续可见内容解除
+	geminiVisibleOutput  bool   ///< 已见非思考文本、有效工具调用、媒体或搜索结果。
+	geminiSawPayload     bool   ///< 已见 Gemini candidate 或用量，纯签名不能构成输出。
+	geminiAbnormalFinish string ///< 零可见输出时的异常结束原因，锁定后只继续收集用量。
+	geminiErrorUsage     bool   ///< 异常结束帧或后续帧已提供用量，可以停止读取。
 
 	// streamComplete 表示上游已给出语义终态，用于判定流是否完整：[DONE]、message_stop、
 	// Responses/Images 终态，以及 OpenAI finish_reason、Gemini finishReason、
@@ -73,15 +102,16 @@ type sseUsageParser struct {
 
 	// hasStreamOutput 表示已经看到应转发给客户端的非心跳流事件。
 	// ping 只是上游保活，不能让 200 空流被误判为成功。
-	hasStreamOutput bool
-	// hasResponsesMetadata 表示已经看到 Responses 元数据事件。
-	// 这算上游已返回数据（首字），但不构成语义输出，不阻断故障切换。
-	hasResponsesMetadata bool
+	hasStreamOutput   bool
+	hasStreamMetadata bool ///< Chat 或 Responses 元数据已到达，可结束上游首字节等待，仍允许故障切换。
 
 	responsesTurnResult responsesWebsocketTurnResult
 	hasResponsesTurn    bool
 }
 
+/**
+ * @brief 解析 JSON 用量，并在响应超过缓冲限制时继续提取计数字段。
+ */
 type jsonUsageParser struct {
 	usageAccumulator
 	buffer           bytes.Buffer
@@ -89,6 +119,8 @@ type jsonUsageParser struct {
 	upstreamProtocol string // 实际上游协议，用于精确平台判断。
 	hasBody          bool
 
+	filteredUsage      *protocolcommon.GeminiUsageSnapshot ///< 仅 Gemini SSE 扫描器与事件解析器共享中转用量。
+	scanObjectDepth    int                                 ///< 当前对象深度，Gemini 只采信每个响应对象的顶层用量。
 	scanInString       bool
 	scanEscape         bool
 	scanStringBuf      []byte
@@ -118,26 +150,44 @@ type sseLargeFieldSanitizer struct {
 	dropEscape    bool
 }
 
+/**
+ * @brief 从上游响应提取原始计费用量及流语义，不依赖下游协议转换结果。
+ */
 type usageParser interface {
 	Feed([]byte) error
 	GetUsage() (inputTokens, outputTokens, cacheRead, cacheCreation int)
 	GetCacheBreakdown() (cache5m, cache1h int, serviceTier string) // 返回缓存分桶与上游 service_tier/speed
-	GetToolCostUSD() float64                                       // 返回服务端工具调用（Responses 图像、Anthropic web_search）的额外费用
+	/**
+	 * @brief 返回由完整上游明细确定的 OpenAI 写入 token。
+	 * @return cache30m 30 分钟写入 token。
+	 * @return cache12h 12 小时写入 token。
+	 */
+	GetOpenAICacheBreakdown() (cache30m, cache12h int)
+	GetToolCostUSD() float64 // 返回服务端工具调用（Responses 图像、Anthropic web_search）的额外费用
 	GetImageUsage() util.ImageGenerationToolUsage
 	GetThinkingEffort() string
 	GetReasoningTokens() int
 	GetResponseModel() string
 	GetCodexHasCredits() bool
-	GetLastError() []byte       // [INFO] 返回SSE流中检测到的最后一个error事件（用于1308等错误的延迟处理）
-	IsStreamComplete() bool     // 返回上游是否已给出语义终态（见 sseUsageParser.streamComplete）
-	HasStreamOutput() bool      // 语义输出，提交给客户端后不可再内部切渠道
-	HasResponsesMetadata() bool // Responses 元数据（created 等），算上游已返回数据，但不提交
+	GetLastError() []byte    // [INFO] 返回SSE流中检测到的最后一个error事件（用于1308等错误的延迟处理）
+	IsStreamComplete() bool  // 返回上游是否已给出语义终态（见 sseUsageParser.streamComplete）
+	HasStreamOutput() bool   // 语义输出，提交给客户端后不可再内部切渠道
+	HasStreamMetadata() bool ///< 已收到足以结束上游首字节等待的元数据，下游仍可延迟提交。
 	GetResponsesTurnResult() (responsesWebsocketTurnResult, bool)
 }
 
 // GetCacheBreakdown 由 sseUsageParser/jsonUsageParser 通过嵌入共享。
 func (u *usageAccumulator) GetCacheBreakdown() (cache5m, cache1h int, serviceTier string) {
 	return u.Cache5mInputTokens, u.Cache1hInputTokens, u.ServiceTier
+}
+
+/**
+ * @brief 返回上游已确认的 OpenAI 缓存写入时长分桶。
+ * @return 30 分钟写入 token 数，未报告有效明细时为 0。
+ * @return 12 小时写入 token 数，未报告有效明细时为 0。
+ */
+func (u *usageAccumulator) GetOpenAICacheBreakdown() (cache30m, cache12h int) {
+	return u.Cache30mInputTokens, u.Cache12hInputTokens
 }
 
 func (u *usageAccumulator) GetToolCostUSD() float64 {
@@ -164,6 +214,12 @@ func (u *usageAccumulator) GetResponseModel() string {
 	return u.ResponseModel
 }
 
+/**
+ * @brief 保存上游声明的实际模型，供请求日志展示。
+ * @param payload 已解析的上游响应或 SSE 事件。
+ * @param upstreamProtocol 实际上游协议。
+ * @note 模型名可能从整帧 JSON 字符串切出，只有变化时复制短字符串。
+ */
 func (u *usageAccumulator) captureResponseModel(payload map[string]any, upstreamProtocol string) {
 	if payload == nil {
 		return
@@ -174,7 +230,7 @@ func (u *usageAccumulator) captureResponseModel(payload map[string]any, upstream
 	case "openai", "codex", "system_one":
 		candidates = []string{nestedResponseModel(payload, "response"), responseModelValue(payload, "model")}
 	case "anthropic":
-		candidates = []string{nestedResponseModel(payload, "message"), responseModelValue(payload, "model")}
+		candidates = []string{anthropicFallbackServedModel(payload), nestedResponseModel(payload, "message"), responseModelValue(payload, "model")}
 	case "gemini":
 		candidates = []string{responseModelValue(payload, "modelVersion"), responseModelValue(payload, "model")}
 	default:
@@ -183,10 +239,39 @@ func (u *usageAccumulator) captureResponseModel(payload map[string]any, upstream
 
 	for _, candidate := range candidates {
 		if normalized := normalizeResponseModel(candidate); normalized != "" {
-			u.ResponseModel = normalized
+			if normalized != u.ResponseModel {
+				u.ResponseModel = strings.Clone(normalized)
+			}
 			return
 		}
 	}
+}
+
+/**
+ * @brief 提取 Anthropic 服务端 fallback 后实际服务的模型
+ * @param payload Anthropic 流事件或非流消息
+ * @return 流内 fallback 块的 to.model，或 usage.iterations 中最后一个
+ *         fallback_message 的模型；未发生 fallback 时返回空串
+ * @details 发生 fallback 时 message_start 与非流顶层 model 仍是请求的主模型，
+ *          只有这两处字段声明真正的服务模型。
+ */
+func anthropicFallbackServedModel(payload map[string]any) string {
+	if block, _ := payload["content_block"].(map[string]any); block["type"] == "fallback" {
+		to, _ := block["to"].(map[string]any)
+		return responseModelValue(to, "model")
+	}
+	usage, _ := payload["usage"].(map[string]any)
+	iterations, _ := usage["iterations"].([]any)
+	served := ""
+	for _, raw := range iterations {
+		iteration, _ := raw.(map[string]any)
+		if iteration["type"] == "fallback_message" {
+			if model := normalizeResponseModel(responseModelValue(iteration, "model")); model != "" {
+				served = model
+			}
+		}
+	}
+	return served
 }
 
 func nestedResponseModel(payload map[string]any, key string) string {
@@ -219,13 +304,20 @@ const (
 	maxJSONKeySize           = 128
 )
 
-// newSSEUsageParser 创建SSE usage解析器
-// upstreamProtocol 用于精确识别平台 usage 格式。
+/**
+ * @brief 创建 SSE 用量解析器，同步普通事件与超限分片的计量来源。
+ * @param upstreamProtocol 实际上游协议。
+ * @return 当前请求独享的解析器。
+ */
 func newSSEUsageParser(upstreamProtocol string) *sseUsageParser {
 	p := &sseUsageParser{
 		upstreamProtocol: upstreamProtocol,
+		responsesSSE:     upstreamProtocol == util.ProtocolCodex,
 	}
 	p.scanner.upstreamProtocol = upstreamProtocol
+	if upstreamProtocol == util.ProtocolGemini {
+		p.scanner.filteredUsage = &p.geminiFilteredUsage
+	}
 	return p
 }
 
@@ -259,9 +351,7 @@ func (p *sseUsageParser) Feed(data []byte) error {
 		p.bufferSize += n
 		data = data[n:]
 
-		if err := p.parseBuffer(); err != nil {
-			return err
-		}
+		p.parseBuffer()
 
 		if p.bufferSize >= maxSSEEventSize && len(data) > 0 {
 			p.enterOversizedEventMode()
@@ -271,9 +361,16 @@ func (p *sseUsageParser) Feed(data []byte) error {
 	return nil
 }
 
+/**
+ * @brief 即使事件超过缓冲限制也保留上游用量快照。
+ * @param data 尚未按 SSE 行拆分的响应分片。
+ */
 func (p *sseUsageParser) scanUsageFragments(data []byte) {
+	// 多行 data 由事件解析器拼接后才能解码，后续分片须从该快照继续累计。
+	p.scanner.geminiUsage = p.geminiUsage
 	p.scanner.scanJSONUsage(data)
 	if p.scanner.usageVersion > p.scanVersion {
+		p.geminiUsage = p.scanner.geminiUsage
 		p.InputTokens = p.scanner.InputTokens
 		p.OutputTokens = p.scanner.OutputTokens
 		p.ReasoningTokens = p.scanner.ReasoningTokens
@@ -281,6 +378,8 @@ func (p *sseUsageParser) scanUsageFragments(data []byte) {
 		p.CacheCreationInputTokens = p.scanner.CacheCreationInputTokens
 		p.Cache5mInputTokens = p.scanner.Cache5mInputTokens
 		p.Cache1hInputTokens = p.scanner.Cache1hInputTokens
+		p.Cache30mInputTokens = p.scanner.Cache30mInputTokens
+		p.Cache12hInputTokens = p.scanner.Cache12hInputTokens
 		p.WebSearchRequests = p.scanner.WebSearchRequests
 		p.ImageUsage = p.scanner.ImageUsage
 		p.scanVersion = p.scanner.usageVersion
@@ -294,6 +393,10 @@ func (p *sseUsageParser) scanUsageFragments(data []byte) {
 	}
 }
 
+/**
+ * @brief 丢弃超限事件的解析状态，在下一个事件边界恢复解析。
+ * @note 清空当前数据行及裸 JSON 标记，保留已累计的用量。
+ */
 func (p *sseUsageParser) enterOversizedEventMode() {
 	log.Printf("[WARN] SSE usage 事件超出最大长度（%d 字节），跳过此事件的 usage 提取", maxSSEEventSize)
 	p.oversized = true
@@ -301,6 +404,7 @@ func (p *sseUsageParser) enterOversizedEventMode() {
 	p.bufferSize = 0
 	p.eventType = ""
 	p.dataLines = nil
+	p.geminiBareEvent = false
 	p.discardTail = ""
 }
 
@@ -484,8 +588,11 @@ func isLargeJSONStringField(key string) bool {
 	return key == "result" || key == "partial_image_b64" || key == "b64_json"
 }
 
-// parseBuffer 解析缓冲区中的SSE事件（增量解析）
-func (p *sseUsageParser) parseBuffer() error {
+/**
+ * @brief 增量处理缓冲区中的完整 SSE 行。
+ * @details 保留尚未接收完整的行；事件错误由解析状态保留；Gemini 也接收 SSE 中的裸 Google RPC JSON 错误。
+ */
+func (p *sseUsageParser) parseBuffer() {
 	bufData := p.buffer.Bytes()
 	offset := 0
 
@@ -515,11 +622,18 @@ func (p *sseUsageParser) parseBuffer() error {
 		} else if line == "" && len(p.dataLines) > 0 {
 			// 事件结束，解析数据
 			if err := p.parseEvent(p.eventType, strings.Join(p.dataLines, "\n")); err != nil {
-				// 记录错误但继续处理（容错设计）
 				log.Printf("[WARN] SSE 事件解析失败 (type=%s): %v", p.eventType, err)
 			}
 			p.eventType = ""
 			p.dataLines = nil
+			p.geminiBareEvent = false
+		} else if p.upstreamProtocol == util.ProtocolGemini {
+			trimmed := strings.TrimSpace(line)
+			if p.geminiBareEvent || len(p.dataLines) == 0 &&
+				(strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
+				p.geminiBareEvent = true
+				p.dataLines = append(p.dataLines, trimmed)
+			}
 		}
 	}
 
@@ -530,36 +644,67 @@ func (p *sseUsageParser) parseBuffer() error {
 		p.buffer.Write(remaining)
 		p.bufferSize = len(remaining)
 	}
-
-	return nil
 }
 
-// parseEvent 解析单个SSE事件
+/**
+ * @brief 解析单个上游 SSE 事件，累计用量并记录错误与终态
+ * @param eventType SSE 事件名称
+ * @param data 已拼接的事件 JSON 或结束标记
+ * @return 非法 JSON 的解析错误；上游业务错误保存在解析器状态中
+ */
 func (p *sseUsageParser) parseEvent(eventType, data string) error {
 	// [INFO] 事件类型过滤优化（2025-12-07）
 	// 问题：anyrouter等聚合服务使用非标准事件类型（如"."），导致usage丢失
 	// 方案：改为黑名单模式 - 只过滤已知无用事件，其他都尝试解析
 
 	if data == "[DONE]" {
+		if p.geminiAbnormalFinish != "" || p.antigravityFilter && p.geminiFilterNotice != "" ||
+			p.upstreamProtocol == util.ProtocolGemini && !p.hasStreamOutput && !p.streamComplete {
+			return nil
+		}
 		p.streamComplete, p.streamEnded = true, true
 		return nil
 	}
-	if isHeartbeatEvent(eventType, data) {
-		return nil
+	var geminiFailure gjson.Result
+	if p.upstreamProtocol == util.ProtocolGemini && !isHeartbeatEventType(eventType) {
+		if payload, failure := geminiSSEErrorPayload(data); failure.Exists() {
+			data = payload
+			geminiFailure = failure
+		} else if p.geminiBareEvent {
+			return nil
+		}
 	}
-
 	// 先解析 usage。失败终态也可能包含已经消耗的 token，计费不能因为
 	// response.failed 提前返回而静默归零。Unmarshal 失败不改写、不丢弃
 	// 下游已经在拷的字节；终态仍用廉价字段认，避免把完整流记成 599。
 	event, err := sseJSONObjectMap([]byte(data))
 	if err != nil {
-		if eventType == "error" || eventType == "response.failed" || isErrorPayload(data) {
-			log.Printf("[WARN]  [SSE错误事件] 上游返回error内容(eventType=%q): %s", eventType, data)
-			p.lastError = []byte(data)
+		if isHeartbeatEventType(eventType) {
 			return nil
 		}
-		markSSETerminalFromRaw(p, eventType, data)
+		if eventType == "error" || eventType == "response.failed" || isErrorPayload(data, p.upstreamProtocol == util.ProtocolCodex) {
+			log.Printf("[WARN] [SSE错误事件] 上游返回error内容(eventType=%q): %s", eventType, data)
+			p.geminiFilterNotice = ""
+			p.recordError([]byte(data))
+			return nil
+		}
+		if p.geminiFilterNotice == "" {
+			markSSETerminalFromRaw(p, eventType, data)
+		}
 		return fmt.Errorf("json unmarshal failed: %w", err)
+	}
+	payloadType, _ := event["type"].(string)
+	effectiveType := cmp.Or(payloadType, eventType)
+	if isHeartbeatEventType(effectiveType) {
+		p.heartbeats++
+		return nil
+	}
+	if p.observeEvent != nil {
+		p.observeEvent(data, event)
+	}
+	p.responsesSSE = p.responsesSSE || isCodexSSEEventType(effectiveType)
+	if p.advisor != nil && (event["type"] == "message_start" || event["type"] == "content_block_start") {
+		p.advisor.observe(gjson.Parse(data))
 	}
 	if event["type"] == codexPassiveUsageSSEEventType || eventType == codexPassiveUsageSSEEventType {
 		// Owning credits does not mean this request consumed them. The active
@@ -578,25 +723,62 @@ func (p *sseUsageParser) parseEvent(eventType, data string) error {
 		}
 	}
 	p.captureResponseModel(event, p.upstreamProtocol)
-	if usage := extractUsage(event); usage != nil {
-		p.applyUsage(usage, p.upstreamProtocol)
+	usage := extractUsage(event)
+	previousUsageVersion := p.usageVersion
+	p.applyUsage(usage, p.upstreamProtocol)
+	hasUsageCounts := p.usageVersion != previousUsageVersion
+	if p.upstreamProtocol == util.ProtocolGemini && !p.geminiUsage.Present {
+		// 中转用量只供计量，不能让异常流在正式用量到达前停止读取。
+		for _, key := range []string{"cpaUsageMetadata", "cpa_usage_metadata"} {
+			if filtered, ok := event[key].(map[string]any); ok && p.applyGeminiUsage(filtered, &p.geminiFilteredUsage) {
+				break
+			}
+		}
 	}
 	p.applyToolUsageFromPayload(event)
+	if p.upstreamProtocol == util.ProtocolGemini {
+		if geminiFailure.Exists() {
+			p.geminiFilterNotice = ""
+			p.geminiAbnormalFinish = ""
+			p.geminiErrorStatus = geminiSSEErrorHTTPStatus(geminiFailure)
+			p.lastError = []byte(data)
+			return nil
+		}
+		if p.geminiAbnormalFinish != "" {
+			p.geminiErrorUsage = p.geminiErrorUsage || hasUsageCounts
+			return nil
+		}
+		if notice := geminiFilterNotice(event); notice != "" {
+			p.geminiFilterNotice = notice
+			p.geminiFilterEvent = true
+			return nil
+		}
+	}
+
+	terminalType := responsesTerminalType(effectiveType, gjson.Parse(data))
 
 	// 特殊处理：error 事件（记录日志 + 存储错误体用于后续冷却处理）
 	// - Anthropic/聚合站：event: error 或 data 顶层 type=error / error 对象
 	// - OpenAI Responses：event/type=response.failed，error 嵌在 response.error
 	// 兼容不带 event 行的不规范上游（如 sub2api），与 isHeartbeatEvent 的 JSON 回退对称。
-	if eventType == "error" || eventType == "response.failed" || isErrorPayload(data) {
-		log.Printf("[WARN]  [SSE错误事件] 上游返回error内容(eventType=%q): %s", eventType, data)
-		p.lastError = []byte(data)
+	if (effectiveType == "error" || terminalType == "response.failed" || isErrorPayload(data, p.upstreamProtocol == util.ProtocolCodex)) &&
+		(p.upstreamProtocol != util.ProtocolGemini || !geminiSSEHasCandidates(gjson.Parse(data))) {
+		log.Printf("[WARN] [SSE错误事件] 上游返回error内容(eventType=%q): %s", eventType, data)
+		p.geminiFilterNotice = ""
+		errorData := []byte(data)
+		if payloadType == "" && (effectiveType == "error" || effectiveType == "response.done" || terminalType == "response.failed") {
+			errorData, _ = sjson.SetBytes(errorData, "type", effectiveType)
+		}
+		p.recordError(errorData)
+		// A detail-free failure may be followed by a more specific error event.
+		if terminalType == "response.failed" && sseErrorHasDetail(errorData) {
+			p.streamEnded = true
+		}
 		return nil // 不解析usage，避免误判
 	}
 
-	payloadType, _ := event["type"].(string)
-
-	if !p.hasStreamOutput && isEmptyResponsesIncomplete(eventType, payloadType, data) {
-		log.Printf("[WARN]  [SSE错误事件] 上游 response.incomplete 无任何输出(0 tokens)，按流中断处理: %s", data)
+	if !p.hasStreamOutput && isEmptyResponsesIncomplete(effectiveType, data) {
+		log.Printf("[WARN] [SSE错误事件] 上游 response.incomplete 无任何输出(0 tokens)，按流中断处理: %s", data)
 		p.lastError = []byte(responsesEmptyIncompleteErrorPayload)
 		return nil
 	}
@@ -604,8 +786,30 @@ func (p *sseUsageParser) parseEvent(eventType, data string) error {
 	// Responses 元数据与空骨架事件不构成语义输出：客户端可以在这些事件后重新开始回合。
 	// event: 行与 JSON type 都要认，和 isSuccessfulResponsesTerminal 一样。只有真正的
 	// 内容事件才标记为有流输出，以便 deferredWriter 在 error 到来前不会过早 commit。
-	if isResponsesPreOutputEvent(payloadType, data) || isResponsesPreOutputEvent(eventType, data) {
-		p.hasResponsesMetadata = true
+	openAIComplete := openAIStreamPayloadComplete(event)
+	geminiComplete := gjsonGeminiStreamComplete(data)
+	if p.upstreamProtocol == util.ProtocolGemini {
+		visible, thought := geminiPayloadOutput(event)
+		if p.geminiFilterNotice != "" {
+			if p.antigravityFilter && !visible {
+				return nil
+			}
+			p.geminiFilterNotice = ""
+		}
+		p.geminiVisibleOutput = p.geminiVisibleOutput || visible
+		_, hasCandidates := event["candidates"]
+		p.geminiSawPayload = p.geminiSawPayload || hasCandidates || usage != nil || p.geminiFilteredUsage.Present
+		if reason := geminiAbnormalFinishReason([]byte(data)); reason != "" && !p.geminiVisibleOutput {
+			p.geminiAbnormalFinish = reason
+			p.geminiErrorUsage = hasUsageCounts
+			p.recordError(geminiZeroOutputErrorBody("Gemini response finished with " + reason))
+			return nil
+		}
+		p.hasStreamOutput = p.hasStreamOutput || visible || thought || geminiComplete
+	} else if isResponsesPreOutputEvent(effectiveType, data) {
+		p.hasStreamMetadata = true
+	} else if p.upstreamProtocol == util.ProtocolOpenAI && !openAIComplete && isOpenAIStreamMetadata(event) {
+		p.hasStreamMetadata = true
 	} else {
 		p.hasStreamOutput = true
 	}
@@ -616,23 +820,22 @@ func (p *sseUsageParser) parseEvent(eventType, data string) error {
 		"content_block_delta", // Claude增量内容（无usage）
 	}
 
-	if eventType != "" && slices.Contains(ignoredEvents, eventType) {
+	if effectiveType == eventType && slices.Contains(ignoredEvents, eventType) {
 		return nil // 跳过已知无用事件
 	}
-	isAnthropicTerminal := payloadType == "message_stop" || (payloadType == "" && eventType == "message_stop")
-	if isAnthropicTerminal || isSuccessfulResponsesTerminal(eventType) || isSuccessfulResponsesTerminal(payloadType) {
+	if effectiveType == "message_stop" || isSuccessfulResponsesTerminal(terminalType) {
 		p.streamComplete, p.streamEnded = true, true
 	}
-	if isImagesStreamTerminal(payloadType) || (payloadType == "" && isImagesStreamTerminal(eventType)) {
+	if isImagesStreamTerminal(effectiveType) {
 		p.streamComplete, p.streamEnded = true, true
 	}
 	// OpenAI Chat Completions 与 Gemini 在 finish_reason 处、Anthropic 在 message_delta.stop_reason
 	// 处就已给出语义终态，之后的 usage 分片、[DONE]、message_stop 都是可选尾巴。客户端常在读到
 	// 终态时立刻断开，此处不认终态会把完整响应误判成 499（客户端取消）或 599（流不完整）。
-	if openAIStreamPayloadComplete(event) || geminiStreamPayloadComplete(event) || anthropicStreamPayloadComplete(event) {
+	if openAIComplete || geminiComplete || anthropicStreamPayloadComplete(event) {
 		p.streamComplete = true
 	}
-	if isSuccessfulResponsesTerminal(payloadType) {
+	if isSuccessfulResponsesTerminal(terminalType) {
 		responseRaw := gjson.Get(data, "response")
 		if responseRaw.IsObject() {
 			p.responsesTurnResult = responsesWebsocketTurnFromResponse(responseRaw)
@@ -642,29 +845,159 @@ func (p *sseUsageParser) parseEvent(eventType, data string) error {
 
 	// Responses 的 response.created/queued/in_progress 通常只是请求回显，
 	// 不能当作实际上游服务档位。仅采信终止事件；无 type 的 Chat 分片仍可读取。
-	if tier := observedServiceTierFromEvent(eventType, payloadType, event); tier != "" {
+	if tier := observedServiceTierFromEvent(effectiveType, payloadType, terminalType, event); tier != "" {
 		p.ServiceTier = tier
 	}
 	if effort := extractThinkingEffortFromPayload(event); effort != "" {
-		p.ThinkingEffort = effort
+		p.ThinkingEffort = strings.Clone(effort)
 	}
 
-	usage := extractUsage(event)
+	p.observeUsageSpeed(usage)
+	return nil
+}
 
-	if usage == nil {
-		return nil
+/**
+ * @brief 选出 Gemini SSE 事件中代表 Google RPC 错误的对象。
+ * @param data 已拼接的事件 JSON。
+ * @return 对象或数组中首个错误成员的原始 JSON，无明确错误时为空。
+ * @return 成员中实际包含的错误值，无明确错误时为空。
+ */
+func geminiSSEErrorPayload(data string) (string, gjson.Result) {
+	if !strings.Contains(data, `"error"`) || !gjson.Valid(data) {
+		return "", gjson.Result{}
 	}
-
-	// Anthropic fast mode: 以 usage.speed 记录上游实际档位，standard 也必须保留，
-	// 否则请求 fast、上游降为 standard 时无法在计费层识别降档。
-	if speed, ok := usage["speed"].(string); ok {
-		switch strings.ToLower(strings.TrimSpace(speed)) {
-		case "fast", "standard":
-			p.ServiceTier = strings.ToLower(strings.TrimSpace(speed))
+	root := gjson.Parse(data)
+	if !root.IsArray() {
+		if failure := geminiSSEErrorObject(root); failure.Exists() {
+			return root.Raw, failure
+		}
+		return "", gjson.Result{}
+	}
+	for _, item := range root.Array() {
+		if failure := geminiSSEErrorObject(item); failure.Exists() {
+			return item.Raw, failure
 		}
 	}
+	return "", gjson.Result{}
+}
 
-	return nil
+/**
+ * @brief 识别只报告错误的 Gemini RPC 信封。
+ * @param frame 已验证的事件 JSON 对象。
+ * @return 顶层或 response 内的错误对象或非空字符串，生成帧或无错误时为空。
+ */
+func geminiSSEErrorObject(frame gjson.Result) gjson.Result {
+	if !geminiSSEHasCandidates(frame) {
+		for _, path := range [...]string{"error", "response.error"} {
+			if failure := frame.Get(path); failure.IsObject() || strings.TrimSpace(failure.Str) != "" {
+				return failure
+			}
+		}
+	}
+	return gjson.Result{}
+}
+
+/**
+ * @brief 判断 Gemini 事件是否携带生成候选。
+ * @param frame 已验证的事件 JSON 对象。
+ * @return 顶层或 response 内存在非空 candidates 数组时为 true。
+ */
+func geminiSSEHasCandidates(frame gjson.Result) bool {
+	return frame.Get("candidates.#").Int() > 0 || frame.Get("response.candidates.#").Int() > 0
+}
+
+/**
+ * @brief 将 Gemini 内嵌 RPC 错误状态转换为 HTTP 状态以便路由。
+ * @param failure 仅含错误的 Gemini 事件中的错误值。
+ * @return HTTP 等价状态，无可识别的状态时为 502。
+ */
+func geminiSSEErrorHTTPStatus(failure gjson.Result) int {
+	code := geminiSSEErrorCode(failure.Get("code"))
+	if code < http.StatusBadRequest || code > 599 {
+		statusCode := geminiSSEErrorCode(failure.Get("status_code"))
+		if code == 0 || statusCode >= http.StatusBadRequest && statusCode <= 599 {
+			code = statusCode
+		}
+	}
+	return antigravityauth.RPCErrorHTTPStatus(code, failure.Get("status").Str)
+}
+
+/**
+ * @brief 读取 Gemini 错误中的正整数 HTTP 或 gRPC 代码。
+ * @param value 上游提供的 JSON 数字或十进制数字字符串。
+ * @return 整数代码，类型不符、非整数、非正数或溢出时为 0。
+ */
+func geminiSSEErrorCode(value gjson.Result) int {
+	raw := value.Raw
+	if value.Type == gjson.String {
+		raw = strings.TrimSpace(value.Str)
+	}
+	if value.Type != gjson.Number && value.Type != gjson.String || strings.HasPrefix(raw, "+") {
+		return 0
+	}
+	code, err := strconv.Atoi(raw)
+	if err != nil || code <= 0 {
+		return 0
+	}
+	return code
+}
+
+/**
+ * @brief 识别 Gemini 注入的稀疏过滤通知帧，保留正常生成和用量证据
+ * @param event 已解析的上游事件
+ * @return 严格匹配的通知文字；普通生成帧返回空串
+ */
+func geminiFilterNotice(event map[string]any) string {
+	for _, key := range []string{"responseId", "modelVersion", "usageMetadata", "usage_metadata", "cpaUsageMetadata", "cpa_usage_metadata"} {
+		if _, exists := event[key]; exists {
+			return ""
+		}
+	}
+	candidates, _ := event["candidates"].([]any)
+	if len(candidates) != 1 {
+		return ""
+	}
+	candidate, _ := candidates[0].(map[string]any)
+	for _, key := range []string{"index", "safetyRatings", "citationMetadata"} {
+		if _, exists := candidate[key]; exists {
+			return ""
+		}
+	}
+	finishReason, _ := candidate["finishReason"].(string)
+	content, _ := candidate["content"].(map[string]any)
+	role, _ := content["role"].(string)
+	if strings.TrimSpace(finishReason) != "" || strings.TrimSpace(role) != "" {
+		return ""
+	}
+	parts, _ := content["parts"].([]any)
+	if len(parts) != 1 {
+		return ""
+	}
+	part, _ := parts[0].(map[string]any)
+	for _, key := range []string{"thought", "thoughtSignature", "functionCall"} {
+		if _, exists := part[key]; exists {
+			return ""
+		}
+	}
+	text, _ := part["text"].(string)
+	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, "This request was blocked by Gemini's filters.") &&
+		strings.Contains(text, "https://policies.google.com/terms/generative-ai/use-policy") {
+		return text
+	}
+	return ""
+}
+
+/**
+ * @brief 仅在干净 EOF 且上游未完成时将未解除的过滤通知判为请求错误
+ * @param streamErr 上游读取或取消错误
+ * @return 过滤通知对应的客户端错误，或原有读取错误；正常流返回 nil
+ */
+func (p *sseUsageParser) geminiFilterBlockError(streamErr error) error {
+	if streamErr == nil && p.lastError == nil && !p.streamComplete && p.geminiFilterNotice != "" {
+		return fmt.Errorf("%w: %s", util.ErrUpstreamPromptBlocked, p.geminiFilterNotice)
+	}
+	return streamErr
 }
 
 // GetUsage 获取累积的usage统计
@@ -706,6 +1039,28 @@ func (p *sseUsageParser) GetLastError() []byte {
 	return p.lastError
 }
 
+// recordError 记录流内错误事件。部分中转站会在带详情的 error 事件前后补发
+// 不含 error 的 response.failed；不能让它覆盖已记录的详情，否则错误码丢失、
+// 无法分类和修复。
+func (p *sseUsageParser) recordError(data []byte) {
+	if sseErrorHasDetail(p.lastError) && !sseErrorHasDetail(data) {
+		return
+	}
+	p.lastError = data
+}
+
+// sseErrorHasDetail 判断错误事件是否带有可分类的错误详情：顶层 error/code/message，
+// response.error（OpenAI Responses 的 response.failed）或中转包装的 body.error。
+func sseErrorHasDetail(data []byte) bool {
+	for _, path := range []string{"error", "response.error", "body.error"} {
+		v := gjson.GetBytes(data, path)
+		if (v.IsObject() && len(v.Map()) > 0) || (v.Type == gjson.String && v.String() != "") {
+			return true
+		}
+	}
+	return gjson.GetBytes(data, "code").String() != "" || gjson.GetBytes(data, "message").String() != ""
+}
+
 // IsStreamComplete 返回上游是否已给出语义终态。
 func (p *sseUsageParser) IsStreamComplete() bool {
 	return p.streamComplete
@@ -720,8 +1075,20 @@ func (p *sseUsageParser) HasStreamOutput() bool {
 	return p.hasStreamOutput
 }
 
-func (p *sseUsageParser) HasResponsesMetadata() bool {
-	return p.hasResponsesMetadata
+/**
+ * @brief 判断是否收到可结束上游首字节等待的流元数据。
+ * @return 收到元数据时为 true，即使流随后已有实际输出；尚未收到时为 false。
+ */
+func (p *sseUsageParser) HasStreamMetadata() bool {
+	return p.hasStreamMetadata
+}
+
+/**
+ * @brief 判断 OpenAI 流是否只有无有效输出的结束标记，支持在上游关闭连接前换渠。
+ * @return OpenAI 流已收到结束标记且没有输出时为 true。
+ */
+func (p *sseUsageParser) isEmptyOpenAIStreamEnd() bool {
+	return p.upstreamProtocol == util.ProtocolOpenAI && p.streamEnded && !p.hasStreamOutput && p.lastError == nil
 }
 
 func (p *sseUsageParser) GetResponsesTurnResult() (responsesWebsocketTurnResult, bool) {
@@ -732,7 +1099,7 @@ func (p *sseUsageParser) GetResponsesTurnResult() (responsesWebsocketTurnResult,
 // response.created/queued/in_progress 不算语义输出，出现 error 时仍可切换渠道重试。
 // response.metadata 只携带提示审核标记，上游会把它插在 in_progress 与
 // server_is_overloaded 之间（CLIProxyAPI #6856、sub2api e068c3d02）。
-// 空字符串不是元数据：Chat Completions 没有 type，必须算有流输出。
+// 无 type 的负载由实际协议按各自的内容格式处理。
 func isResponsesMetadataEvent(payloadType string) bool {
 	switch payloadType {
 	case "response.created", "response.queued", "response.in_progress",
@@ -797,33 +1164,26 @@ func isResponsesEmptyPart(part gjson.Result) bool {
 	}
 }
 
-func isSuccessfulResponsesTerminal(eventType string) bool {
-	switch eventType {
-	case "response.completed", "response.done", "response.incomplete":
-		return true
-	default:
-		return false
-	}
-}
-
 // responsesEmptyIncompleteErrorPayload 复用流中断错误码：分类为 599，
 // 冷却当前模型并切换候选；候选耗尽时 Responses WS 客户端按中断重放。
 const responsesEmptyIncompleteErrorPayload = `{"type":"error","error":{"type":"server_error","code":"` +
 	responsesWebsocketInterruptedCode + `","message":"upstream terminated with incomplete empty response (0 tokens)"}}`
 
-// isEmptyResponsesIncomplete 识别上游静默中止：response.incomplete 没有任何
-// output 且 usage.output_tokens 明确为数字 0（对齐 CLIProxyAPI
-// IsCodexTerminalEmptyIncomplete）。调用方还须保证此前没有语义输出。
-// content_filter 是确定性结果，换渠道重放只会连带冷却，保持原样返回；
-// interrupted 是上游对客户端 response.interrupt 的确认，空输出同样是正常终结。
-func isEmptyResponsesIncomplete(eventType, payloadType, data string) bool {
-	if payloadType == "" {
-		payloadType = eventType
-	}
-	if payloadType != "response.incomplete" {
+/**
+ * @brief 识别 Responses 上游在无输出时静默中止的终态，以便尝试其他渠道。
+ * @param eventType SSE 数据的 type 字段，缺失时采用 event 行。
+ * @param data SSE 事件的 JSON 数据。
+ * @return 不完整终态没有 output 且 output_tokens 明确为数字 0 时返回 true。
+ * @note 调用方须保证此前没有语义输出。内容过滤及客户端中断的确认会直接结束请求。
+ */
+func isEmptyResponsesIncomplete(eventType, data string) bool {
+	if eventType != "response.incomplete" && eventType != "response.done" {
 		return false
 	}
 	response := gjson.Get(data, "response")
+	if eventType == "response.done" && !strings.EqualFold(strings.TrimSpace(response.Get("status").String()), "incomplete") {
+		return false
+	}
 	switch response.Get("incomplete_details.reason").String() {
 	case "content_filter", "interrupted":
 		return false
@@ -874,8 +1234,7 @@ func sseJSONSyntaxError(raw []byte) error {
 	if err == nil {
 		return errors.New("invalid JSON object")
 	}
-	var syntaxErr *json.SyntaxError
-	if errors.As(err, &syntaxErr) {
+	if syntaxErr, ok := errors.AsType[*json.SyntaxError](err); ok {
 		return fmt.Errorf("invalid JSON object at offset %d: %w", syntaxErr.Offset, err)
 	}
 	return fmt.Errorf("invalid JSON object: %w", err)
@@ -891,16 +1250,19 @@ func markSSETerminalFromRaw(p *sseUsageParser, eventType, data string) {
 		return
 	}
 	payload := string(first)
-	payloadType := gjson.Get(payload, "type").String()
-	isAnthropicTerminal := payloadType == "message_stop" || (payloadType == "" && eventType == "message_stop")
-	if isAnthropicTerminal || isSuccessfulResponsesTerminal(payloadType) ||
-		(payloadType == "" && isSuccessfulResponsesTerminal(eventType)) {
+	event := gjson.Parse(payload)
+	effectiveType := cmp.Or(event.Get("type").Str, eventType)
+	if effectiveType == "message_stop" || isSuccessfulResponsesTerminal(responsesTerminalType(effectiveType, event)) {
 		p.streamComplete, p.streamEnded = true, true
 	}
-	if isImagesStreamTerminal(payloadType) || (payloadType == "" && isImagesStreamTerminal(eventType)) {
+	if isImagesStreamTerminal(effectiveType) {
 		p.streamComplete, p.streamEnded = true, true
 	}
-	if gjsonOpenAIStreamComplete(payload) || gjsonGeminiStreamComplete(payload) || gjsonAnthropicStreamComplete(payload) {
+	openAIComplete := gjsonOpenAIStreamComplete(payload)
+	if openAIComplete && p.upstreamProtocol == util.ProtocolOpenAI {
+		p.hasStreamOutput = true
+	}
+	if openAIComplete || gjsonGeminiStreamComplete(payload) || gjsonAnthropicStreamComplete(payload) {
 		p.streamComplete = true
 	}
 }
@@ -928,28 +1290,32 @@ func gjsonOpenAIStreamComplete(data string) bool {
 	return false
 }
 
+/**
+ * @brief 识别 Gemini 流的候选终态或提示词拒绝，跳过占位结束原因。
+ * @param data 上游 SSE JSON 数据。
+ * @return 任一候选真正终止或提示词被拒绝时为 true。
+ */
 func gjsonGeminiStreamComplete(data string) bool {
 	if strings.TrimSpace(gjson.Get(data, "promptFeedback.blockReason").String()) != "" {
 		return true
 	}
-	candidates := gjson.Get(data, "candidates")
-	if !candidates.IsArray() {
-		return false
-	}
-	for _, candidate := range candidates.Array() {
-		if strings.TrimSpace(candidate.Get("finishReason").String()) != "" {
-			return true
-		}
-	}
-	return false
+	_, terminal := protocolcommon.AntigravityTerminalFinishReason([]byte(data))
+	return terminal
 }
 
-func observedServiceTierFromEvent(eventType, payloadType string, event map[string]any) string {
+/**
+ * @brief 读取成功结束的 Responses 回包或 Chat 分片实际声明的计费档位。
+ * @param eventType 优先取 JSON 的事件类型，缺失时取 SSE event 行。
+ * @param payloadType JSON 中声明的事件类型，缺失或非字符串时为空。
+ * @param terminalType 已归一的 Responses 终态，非终态为空。
+ * @param event 上游事件正文，缺失时可为 nil。
+ * @return 已知的实际档位；未声明、未知档位或请求回显返回空字符串。
+ */
+func observedServiceTierFromEvent(eventType, payloadType, terminalType string, event map[string]any) string {
 	if event == nil {
 		return ""
 	}
-	terminal := isSuccessfulResponsesTerminal(eventType) || isSuccessfulResponsesTerminal(payloadType)
-	if !terminal && (eventType != "" || payloadType != "") {
+	if !isSuccessfulResponsesTerminal(terminalType) && eventType != "" {
 		// Responses 的 typed delta 一律忽略，避免读取请求回显；没有 type
 		// 的自定义 Chat 事件仍可读取 service_tier。
 		if payloadType != "" || isResponsesMetadataEvent(eventType) {
@@ -966,6 +1332,54 @@ func observedServiceTierFromEvent(eventType, payloadType string, event map[strin
 		}
 	}
 	return ""
+}
+
+/**
+ * @brief 识别未给出结束原因的 OpenAI 分片中仅携带角色或用量等元数据的帧。
+ * @param payload 已解码的 SSE JSON 对象。
+ * @return 已识别为 OpenAI completion 分片且没有实际输出时为 true。
+ * @note 保留旧 Completions 的 text、非标准 message 以及非空的扩展 delta 字段。
+ */
+func isOpenAIStreamMetadata(payload map[string]any) bool {
+	choices, ok := payload["choices"].([]any)
+	if !ok {
+		return payload["object"] == "chat.completion.chunk"
+	}
+	for _, item := range choices {
+		choice, _ := item.(map[string]any)
+		if text, _ := choice["text"].(string); text != "" {
+			return false
+		}
+		for _, name := range []string{"delta", "message"} {
+			message, _ := choice[name].(map[string]any)
+			for field, value := range message {
+				if field != "role" && hasOpenAIStreamFieldValue(value) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+/**
+ * @brief 判断 OpenAI 增量字段是否包含实际值。
+ * @param value 已解码的字段值，可为 null。
+ * @return null、空字符串、空数组和空对象返回 false；其他值返回 true。
+ */
+func hasOpenAIStreamFieldValue(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case string:
+		return v != ""
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return len(v) > 0
+	default:
+		return true
+	}
 }
 
 // openAIStreamPayloadComplete 判断 Chat Completions 分片是否给出终态。
@@ -1000,39 +1414,131 @@ func anthropicStreamPayloadComplete(payload map[string]any) bool {
 	return strings.TrimSpace(reason) != ""
 }
 
-// geminiStreamPayloadComplete 判断 Gemini 流分片是否给出终态。
-// Gemini SSE 没有 [DONE]：非空 finishReason 是正常完成信号；提示词被拦截时
-// 只回 promptFeedback.blockReason、不带 candidates，同样是终态。
-func geminiStreamPayloadComplete(payload map[string]any) bool {
-	if feedback, _ := payload["promptFeedback"].(map[string]any); feedback != nil {
-		if reason, _ := feedback["blockReason"].(string); strings.TrimSpace(reason) != "" {
-			return true
-		}
-	}
+/**
+ * @brief 区分 Gemini 可见输出与真实思考；签名载体和空对象不算输出。
+ * @param payload 已解码的 Gemini 响应或流事件，不含 provider 信封。
+ * @return 是否包含非空白文本、有效工具/媒体/执行结果或搜索依据。
+ * @return 是否包含真实思考内容；用于保持思考首字节及时下发。
+ */
+func geminiPayloadOutput(payload map[string]any) (bool, bool) {
+	visible, thought := false, false
 	candidates, _ := payload["candidates"].([]any)
 	for _, item := range candidates {
 		candidate, _ := item.(map[string]any)
-		if candidate == nil {
-			continue
+		grounding, _ := candidate["groundingMetadata"].(map[string]any)
+		chunks, _ := grounding["groundingChunks"].([]any)
+		visible = visible || len(chunks) > 0
+		content, _ := candidate["content"].(map[string]any)
+		parts, _ := content["parts"].([]any)
+		for _, item := range parts {
+			part, _ := item.(map[string]any)
+			text, _ := part["text"].(string)
+			hasContent := geminiPartHasStructuredOutput(part)
+			if isThought, _ := part["thought"].(bool); isThought {
+				thought = thought || text != "" || hasContent
+			} else {
+				visible = visible || strings.TrimSpace(text) != "" || hasContent
+			}
 		}
-		if reason, _ := candidate["finishReason"].(string); strings.TrimSpace(reason) != "" {
+	}
+	return visible, thought
+}
+
+/**
+ * @brief 检查 Gemini part 中实际生成的结构化内容，兼容官方两种字段拼写。
+ * @param part 上游 part 对象。
+ * @return 有工具身份/参数、媒体、可执行代码、执行结果或音频转录文本时为 true。
+ */
+func geminiPartHasStructuredOutput(part map[string]any) bool {
+	for _, key := range []string{"functionCall", "function_call"} {
+		call, _ := part[key].(map[string]any)
+		for _, field := range []string{"name", "id"} {
+			if value, _ := call[field].(string); strings.TrimSpace(value) != "" {
+				return true
+			}
+		}
+		if args, _ := call["args"].(map[string]any); len(args) > 0 {
+			return true
+		}
+		for _, field := range []string{"partialArgs", "partial_args"} {
+			if args, _ := call[field].([]any); len(args) > 0 {
+				return true
+			}
+		}
+	}
+	for _, fields := range [][2]string{
+		{"inlineData", "data"}, {"inline_data", "data"},
+		{"fileData", "fileUri"}, {"fileData", "file_uri"},
+		{"file_data", "fileUri"}, {"file_data", "file_uri"},
+		{"executableCode", "code"}, {"executable_code", "code"},
+		{"codeExecutionResult", "output"}, {"codeExecutionResult", "outcome"},
+		{"code_execution_result", "output"}, {"code_execution_result", "outcome"},
+		{"audioTranscription", "text"}, {"audio_transcription", "text"},
+	} {
+		value, _ := part[fields[0]].(map[string]any)
+		if text, _ := value[fields[1]].(string); strings.TrimSpace(text) != "" {
 			return true
 		}
 	}
 	return false
 }
 
-func isHeartbeatEvent(eventType, data string) bool {
-	if isHeartbeatEventType(eventType) {
-		return true
+/**
+ * @brief 识别上游明确的生成异常，不把正常限长和内容拒绝当作可重试失败。
+ * @param payload Gemini 响应或流事件的 JSON。
+ * @return 已识别的异常 finishReason；正常或未知原因返回空字符串。
+ */
+func geminiAbnormalFinishReason(payload []byte) string {
+	candidates := protocolutil.GetGJSONBytesNoCopy(payload, "candidates")
+	for _, candidate := range candidates.Array() {
+		reason, _ := protocolcommon.AntigravityCandidateTerminalFinishReason(candidate)
+		switch reason {
+		case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE":
+			return reason
+		}
 	}
-	if data == "" {
-		return false
+	return ""
+}
+
+/**
+ * @brief 将零输出异常表示为可跨协议传递的上游错误。
+ * @param message 错误说明。
+ * @return 带 gemini_zero_output 错误码的 JSON。
+ */
+func geminiZeroOutputErrorBody(message string) []byte {
+	return fmt.Appendf(nil, `{"error":{"type":"api_error","code":"gemini_zero_output","message":%q}}`, message)
+}
+
+/**
+ * @brief 在协议转换前识别 Gemini 非流式零输出异常，已有有效输出保持原语义。
+ * @param response 已去除 provider 信封的响应 JSON。
+ * @param antigravityOAuth 是否来自必须返回非空 response 对象的 Antigravity。
+ * @return 零输出异常错误体；其他响应返回 nil，由原有响应校验继续处理。
+ */
+func geminiNonStreamResponseErrorBody(response []byte, antigravityOAuth bool) []byte {
+	payload, err := sseJSONObjectMap(response)
+	if err != nil {
+		return nil
 	}
-	var event struct {
-		Type string `json:"type"`
+	if antigravityOAuth && len(payload) == 0 {
+		return geminiZeroOutputErrorBody("Antigravity returned an empty response object")
 	}
-	return json.Unmarshal([]byte(data), &event) == nil && isHeartbeatEventType(event.Type)
+	if reason := geminiAbnormalFinishReason(response); reason != "" {
+		if visible, _ := geminiPayloadOutput(payload); !visible {
+			return geminiZeroOutputErrorBody("Gemini response finished with " + reason)
+		}
+	}
+	return nil
+}
+
+/**
+ * @brief 流结束时拒绝只有签名、空壳或用量且没有正常终态的 Gemini 流。
+ * @note 仅补充没有既有上游错误的解析状态，不覆盖传输错误与取消。
+ */
+func (p *sseUsageParser) finalizeGeminiOutput() {
+	if p.geminiSawPayload && !p.hasStreamOutput && !p.streamComplete && p.lastError == nil {
+		p.recordError(geminiZeroOutputErrorBody("Gemini stream closed with zero output"))
+	}
 }
 
 // isHeartbeatEventType 判断事件类型是否为纯心跳。
@@ -1055,15 +1561,20 @@ func isHeartbeatEventType(eventType string) bool {
 //  2. 顶层 type=="response.failed"（OpenAI Responses 失败终态）
 //  3. 顶层 error 字段为非空对象（聚合站风格）
 //  4. response.error 为非空对象，或 response.status=="failed"
-func isErrorPayload(data string) bool {
+//  5. 缺少 type 的错误帧（见 codexResponseEventType；code+message 兜底仅在 codexUpstream 时启用）
+func isErrorPayload(data string, codexUpstream bool) bool {
 	if data == "" {
 		return false
 	}
-	// 快速过滤：常见错误帧至少包含 error / failed 关键字之一
+	// 快速过滤：常见错误帧至少包含 error / failed / code 关键字之一
 	if !strings.Contains(data, `"error"`) &&
 		!strings.Contains(data, `"response.failed"`) &&
-		!strings.Contains(data, `"failed"`) {
+		!strings.Contains(data, `"failed"`) &&
+		!strings.Contains(data, `"code"`) {
 		return false
+	}
+	if codexResponseEventType([]byte(data), codexUpstream) == "error" {
+		return true
 	}
 	var event struct {
 		Type     string          `json:"type"`
@@ -1121,6 +1632,10 @@ func (p *jsonUsageParser) Feed(data []byte) error {
 	return err
 }
 
+/**
+ * @brief 跨分片提取用量，避免把 Gemini 工具参数里的同名字段当成响应计数。
+ * @param data 原始 JSON 或 SSE 分片。
+ */
 func (p *jsonUsageParser) scanJSONUsage(data []byte) {
 	for _, b := range data {
 		if p.scanCaptureKey != "" {
@@ -1141,6 +1656,11 @@ func (p *jsonUsageParser) scanJSONUsage(data []byte) {
 					p.startJSONValueCapture(b)
 					continue
 				}
+			case "cpaUsageMetadata", "cpa_usage_metadata":
+				if b == '{' && p.filteredUsage != nil && !p.geminiUsage.Present {
+					p.startJSONValueCapture(b)
+					continue
+				}
 			case "service_tier":
 				if b == '"' {
 					p.startJSONValueCapture(b)
@@ -1153,7 +1673,7 @@ func (p *jsonUsageParser) scanJSONUsage(data []byte) {
 			if isJSONWhitespace(b) {
 				continue
 			}
-			if b == ':' {
+			if b == ':' && (p.upstreamProtocol != util.ProtocolGemini || p.scanObjectDepth == 1) {
 				p.scanPendingKey = p.scanStringToken
 				p.scanExpectValue = true
 				p.scanHaveToken = false
@@ -1163,7 +1683,12 @@ func (p *jsonUsageParser) scanJSONUsage(data []byte) {
 			p.scanHaveToken = false
 			p.scanStringToken = ""
 		}
-		if b == '"' {
+		switch b {
+		case '{':
+			p.scanObjectDepth++
+		case '}':
+			p.scanObjectDepth--
+		case '"':
 			p.scanInString = true
 			p.scanEscape = false
 			p.scanStringBuf = p.scanStringBuf[:0]
@@ -1257,6 +1782,9 @@ func (p *jsonUsageParser) scanJSONCaptureByte(b byte) {
 	}
 }
 
+/**
+ * @brief 仅在完整捕获并解析用量片段后更新计数。
+ */
 func (p *jsonUsageParser) finishJSONValueCapture() {
 	key := p.scanCaptureKey
 	discard := p.scanCaptureDiscard
@@ -1266,6 +1794,11 @@ func (p *jsonUsageParser) finishJSONValueCapture() {
 			var usage map[string]any
 			if err := json.Unmarshal(p.scanCaptureBuf, &usage); err == nil {
 				p.applyUsageMap(usage)
+			}
+		case "cpaUsageMetadata", "cpa_usage_metadata":
+			var usage map[string]any
+			if json.Unmarshal(p.scanCaptureBuf, &usage) == nil && p.applyGeminiUsage(usage, p.filteredUsage) {
+				p.usageVersion++
 			}
 		case "tool_usage":
 			var toolUsage map[string]any
@@ -1289,16 +1822,24 @@ func (p *jsonUsageParser) finishJSONValueCapture() {
 	p.scanCaptureDiscard = false
 }
 
+/**
+ * @brief 记录 Anthropic 用量中的实际速度，保留上游降至 standard 的计费依据。
+ * @param usage 上游用量；缺失、非字符串或未知速度保留已有计费档位。
+ */
+func (u *usageAccumulator) observeUsageSpeed(usage map[string]any) {
+	speed, _ := usage["speed"].(string)
+	switch speed := normalizeBillingServiceTier(speed); speed {
+	case "fast", "standard":
+		u.ServiceTier = speed
+	}
+}
+
+/**
+ * @brief 将非流式响应的用量快照用于计费。
+ * @param usage 上游声明的用量；nil 不更新计费数据。
+ */
 func (p *jsonUsageParser) applyUsageMap(usage map[string]any) {
-	if usage == nil {
-		return
-	}
-	if speed, ok := usage["speed"].(string); ok {
-		switch strings.ToLower(strings.TrimSpace(speed)) {
-		case "fast", "standard":
-			p.ServiceTier = strings.ToLower(strings.TrimSpace(speed))
-		}
-	}
+	p.observeUsageSpeed(usage)
 	p.applyUsage(usage, p.upstreamProtocol)
 }
 
@@ -1320,6 +1861,13 @@ func (p *jsonUsageParser) countTokensResult() int {
 	return int(gjson.GetBytes(p.buffer.Bytes(), "input_tokens").Int())
 }
 
+/**
+ * @brief 读取响应的累计用量，Gemini 分块数组按响应顺序应用用量快照。
+ * @return 非缓存输入 token 数，缺失时为零。
+ * @return 输出 token 数，缺失时为零。
+ * @return 缓存读取 token 数，缺失时为零。
+ * @return 缓存写入 token 数，缺失时为零。
+ */
 func (p *jsonUsageParser) GetUsage() (inputTokens, outputTokens, cacheRead, cacheCreation int) {
 	if p.truncated {
 		return p.normalizedUsage(p.upstreamProtocol)
@@ -1347,6 +1895,21 @@ func (p *jsonUsageParser) GetUsage() (inputTokens, outputTokens, cacheRead, cach
 			p.CodexHasCredits = sseParser.GetCodexHasCredits()
 			return sseParser.GetUsage()
 		}
+	}
+
+	if p.upstreamProtocol == util.ProtocolGemini && bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
+		var chunks []map[string]any
+		if err := json.Unmarshal(data, &chunks); err != nil {
+			log.Printf("[WARN] usage JSON 解析失败: %v", err)
+			return 0, 0, 0, 0
+		}
+		// 整体解码后只采信分块的协议字段，排除增量扫描可能读到的工具参数。
+		p.usageAccumulator = usageAccumulator{}
+		for _, chunk := range chunks {
+			p.captureResponseModel(chunk, p.upstreamProtocol)
+			p.applyUsageMap(extractUsage(chunk))
+		}
+		return p.normalizedUsage(p.upstreamProtocol)
 	}
 
 	var payload map[string]any
@@ -1394,7 +1957,11 @@ func (p *jsonUsageParser) HasStreamOutput() bool {
 	return p.hasBody
 }
 
-func (p *jsonUsageParser) HasResponsesMetadata() bool {
+/**
+ * @brief JSON 整体响应不存在单独的流元数据事件。
+ * @return 始终为 false。
+ */
+func (p *jsonUsageParser) HasStreamMetadata() bool {
 	return false
 }
 
@@ -1604,9 +2171,6 @@ func usageTokenCount(value any) (int, bool) {
 }
 
 func usageInt(m map[string]any, key string) int {
-	if m == nil {
-		return 0
-	}
 	val, _ := usageTokenCount(m[key])
 	return val
 }
@@ -1620,11 +2184,15 @@ func usageFirstInt(m map[string]any, keys ...string) int {
 	return 0
 }
 
+/**
+ * @brief 按上游协议更新计量，空的 Gemini 用量对象不覆盖临时计数。
+ * @param usage 已解码的上游用量。
+ * @param upstreamProtocol 实际上游协议，未知时根据字段判断。
+ */
 func (u *usageAccumulator) applyUsage(usage map[string]any, upstreamProtocol string) {
 	if usage == nil {
 		return
 	}
-	u.usageVersion++
 	if upstreamProtocol == "openai" || upstreamProtocol == "codex" {
 		u.ImageUsage = imageAPIUsageFromMap(usage)
 	}
@@ -1632,8 +2200,9 @@ func (u *usageAccumulator) applyUsage(usage map[string]any, upstreamProtocol str
 	// 优先使用本次请求的实际上游协议，缺失时才回退到字段特征检测。
 	switch upstreamProtocol {
 	case "gemini":
-		// Gemini平台:usageMetadata包装或直接字段
-		u.applyGeminiUsage(usage)
+		if !u.applyGeminiUsage(usage, &u.geminiUsage) {
+			return
+		}
 
 	case "openai", "codex":
 		// OpenAI平台:需区分Chat Completions vs Responses API
@@ -1644,7 +2213,8 @@ func (u *usageAccumulator) applyUsage(usage map[string]any, upstreamProtocol str
 		} else if hasAnthropicUsageFields(usage) {
 			// OpenAI Responses API使用类似Anthropic的字段
 			u.applyAnthropicOrResponsesUsage(usage)
-		} else {
+		} else if !u.unknownUsageLogged {
+			u.unknownUsageLogged = true
 			log.Printf("[WARN] OpenAI 渠道返回未知的 usage 格式，keys: %v", getUsageKeys(usage))
 		}
 
@@ -1656,7 +2226,7 @@ func (u *usageAccumulator) applyUsage(usage map[string]any, upstreamProtocol str
 		log.Printf("[WARN] 未知 upstream_protocol '%s'，回退到字段探测", upstreamProtocol)
 		switch {
 		case hasGeminiUsageFields(usage):
-			u.applyGeminiUsage(usage)
+			u.applyGeminiUsage(usage, &u.geminiUsage)
 		case hasOpenAIChatUsageFields(usage):
 			u.applyOpenAIChatUsage(usage)
 		case hasAnthropicUsageFields(usage):
@@ -1665,6 +2235,7 @@ func (u *usageAccumulator) applyUsage(usage map[string]any, upstreamProtocol str
 			log.Printf("[ERROR] 无法识别 upstream_protocol '%s' 的 usage 格式，keys: %v", upstreamProtocol, getUsageKeys(usage))
 		}
 	}
+	u.usageVersion++
 }
 
 // hasGeminiUsageFields 检测是否为Gemini usage格式
@@ -1703,46 +2274,30 @@ func hasAnthropicUsageFields(usage map[string]any) bool {
 	return hasInputTokens || hasOutputTokens
 }
 
-// applyGeminiUsage 处理Gemini格式的usage
-func (u *usageAccumulator) applyGeminiUsage(usage map[string]any) {
+/**
+ * @brief 独立累计 Gemini 正式或临时快照，按整组快照更新计量。
+ * @param usage 用量对象或包含用量的响应。
+ * @param snapshot 本次用量来源对应的累计快照。
+ * @return 本帧提供至少一个数值计数时为 true。
+ */
+func (u *usageAccumulator) applyGeminiUsage(usage map[string]any, snapshot *protocolcommon.GeminiUsageSnapshot) bool {
 	if nested, ok := usage["usageMetadata"].(map[string]any); ok {
 		usage = nested
 	} else if nested, ok := usage["usage_metadata"].(map[string]any); ok {
 		usage = nested
 	}
 
-	if val := usageFirstInt(usage, "promptTokenCount", "prompt_token_count"); val > 0 {
-		u.InputTokens = val
+	if !snapshot.MergeCounts(func(key string) (int64, bool) {
+		count, ok := usageTokenCount(usage[key])
+		return int64(count), ok
+	}) {
+		return false
 	}
-
-	// 输出token = candidatesTokenCount + thoughtsTokenCount
-	// Gemini 2.5 Pro等模型的思考token需要计入输出
-	outputTokens := usageFirstInt(usage, "candidatesTokenCount", "candidates_token_count")
-	reasoningTokens := usageFirstInt(usage,
-		"thoughtsTokenCount", "thoughts_token_count",
-		"totalThoughtTokens", "total_thought_tokens",
-	)
-	if reasoningTokens > 0 {
-		u.ReasoningTokens = reasoningTokens
-		outputTokens += reasoningTokens
-	}
-
-	// 备选方案：当candidatesTokenCount为0时，尝试从totalTokenCount推算
-	// 某些Gemini模型的流式响应中candidatesTokenCount始终为0
-	if outputTokens == 0 {
-		total := usageFirstInt(usage, "totalTokenCount", "total_token_count")
-		prompt := usageFirstInt(usage, "promptTokenCount", "prompt_token_count")
-		if calculated := total - prompt; calculated > 0 {
-			outputTokens = calculated
-		}
-	}
-
-	u.OutputTokens = outputTokens
-
-	// Gemini缓存字段: cachedContentTokenCount
-	if val := usageFirstInt(usage, "cachedContentTokenCount", "cached_content_token_count"); val > 0 {
-		u.CacheReadInputTokens = val
-	}
+	u.InputTokens = int(snapshot.Prompt)
+	u.OutputTokens = int(snapshot.ClaudeOutputTokens())
+	u.ReasoningTokens = int(snapshot.Thoughts)
+	u.CacheReadInputTokens = int(snapshot.Cached)
+	return true
 }
 
 // applyOpenAIChatUsage 处理OpenAI Chat Completions API格式
@@ -1760,6 +2315,7 @@ func (u *usageAccumulator) applyOpenAIChatUsage(usage map[string]any) {
 	} else if val, ok := usageTokenCount(usage["prompt_cache_hit_tokens"]); ok {
 		u.CacheReadInputTokens = val
 	}
+	u.applyOpenAICacheWrite(details)
 	if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
 		if val := usageFirstInt(details, "reasoning_tokens", "thinking_tokens"); val > 0 {
 			u.ReasoningTokens = val
@@ -1813,6 +2369,13 @@ func (u *usageAccumulator) applyAnthropicOrResponsesUsage(usage map[string]any) 
 		detailedCache5m = usageInt(cacheCreation, "ephemeral_5m_input_tokens")
 		detailedCache1h = usageInt(cacheCreation, "ephemeral_1h_input_tokens")
 	}
+	if _, present := usage["cache_creation"]; !present {
+		if total, valid := cacheCreationCount(usage["cache_creation_input_tokens"]); valid && total > 0 {
+			if cache5m, cache1h, ok := cacheCreationFromIterations(usage["iterations"], total); ok {
+				detailedCache5m, detailedCache1h = cache5m, cache1h
+			}
+		}
+	}
 	if detailedCache5m > 0 || detailedCache1h > 0 {
 		u.setCacheCreationSnapshot(detailedCache5m, detailedCache1h)
 	} else if aggregateCacheCreation > 0 &&
@@ -1832,10 +2395,7 @@ func (u *usageAccumulator) applyAnthropicOrResponsesUsage(usage map[string]any) 
 		}
 		// 仅在尚未拿到 Anthropic 风格 cache_creation 字段时采用 cache_write_tokens
 		if !hasAggregateCacheCreation && !hasDetailedCacheCreation {
-			if val, ok := usageTokenCount(details["cache_write_tokens"]); ok && val > 0 {
-				// OpenAI cache write 无 5m/1h 细分，按 5m 写价（1.25x）计费
-				u.setCacheCreationSnapshot(val, 0)
-			}
+			u.applyOpenAICacheWrite(details)
 		}
 	}
 
@@ -1855,11 +2415,131 @@ func (u *usageAccumulator) applyAnthropicOrResponsesUsage(usage map[string]any) 
 	u.applyBillingUsageOpenAIReasoning(usage)
 }
 
-// setCacheCreationSnapshot 是缓存建立三元组的唯一写入口，保证 aggregate 恒等于 5m+1h。
-// 三个字段分开赋值必然出现互相矛盾的中间状态，而 1h 写价最贵，错一次就是钱。
+/**
+ * @brief 从上游用量采纳完整且与总量一致的 OpenAI 30m/12h 写入快照。
+ * @param details OpenAI input_tokens_details 或 prompt_tokens_details。
+ * @note 占位 0 或同总量且不带明细的帧保留快照；其余缺失或无效明细沿用通用写入价，不从请求推断时长。
+ */
+func (u *usageAccumulator) applyOpenAICacheWrite(details map[string]any) {
+	total, ok := usageTokenCount(details["cache_write_tokens"])
+	if !ok || total <= 0 {
+		return
+	}
+	_, hasDetails := details["cache_write_tokens_details"]
+	if !hasDetails && total == u.Cache30mInputTokens+u.Cache12hInputTokens {
+		return
+	}
+	u.setCacheCreationSnapshot(total, 0)
+	split, _ := details["cache_write_tokens_details"].(map[string]any)
+	short, shortOK := cacheCreationCount(split["ttl_30m_tokens"])
+	long, longOK := cacheCreationCount(split["ttl_12h_tokens"])
+	aggregate, aggregateOK := cacheCreationCount(details["cache_write_tokens"])
+	if !aggregateOK || !shortOK || !longOK || short > aggregate || long != aggregate-short {
+		return
+	}
+	u.Cache5mInputTokens = 0
+	u.Cache30mInputTokens = short
+	u.Cache12hInputTokens = long
+}
+
+// cacheCreationFromIterations 只恢复完整、与顶层累计总量一致的已知 TTL 分档。
+// 每项总量可以证明省略的 bucket 为 0；缺总量时必须显式给出两个 bucket。
+func cacheCreationFromIterations(value any, total int) (cache5m, cache1h int, ok bool) {
+	iterations, ok := value.([]any)
+	if !ok || len(iterations) == 0 {
+		return 0, 0, false
+	}
+	for _, value := range iterations {
+		iteration, valid := value.(map[string]any)
+		if !valid {
+			return 0, 0, false
+		}
+		if kind, present := iteration["type"]; present && kind != nil {
+			name, valid := kind.(string)
+			if !valid {
+				return 0, 0, false
+			}
+			if name != "" && name != "message" {
+				continue
+			}
+		}
+		aggregate, hasAggregate := iteration["cache_creation_input_tokens"]
+		iterationTotal := 0
+		if hasAggregate {
+			iterationTotal, valid = cacheCreationCount(aggregate)
+			if !valid {
+				return 0, 0, false
+			}
+		}
+		rawSplit, splitPresent := iteration["cache_creation"]
+		split, hasSplit := rawSplit.(map[string]any)
+		if !hasSplit {
+			if !splitPresent && hasAggregate && iterationTotal == 0 {
+				continue
+			}
+			return 0, 0, false
+		}
+		var counts [2]int
+		var present [2]bool
+		for key, value := range split {
+			index := 0
+			switch key {
+			case "ephemeral_5m_input_tokens":
+			case "ephemeral_1h_input_tokens":
+				index = 1
+			case "mode", "ttl", "retention":
+				continue
+			default:
+				// 未知 TTL 没有本地写价，不能混进 5m 或 1h 分档。
+				return 0, 0, false
+			}
+			counts[index], valid = cacheCreationCount(value)
+			if !valid {
+				return 0, 0, false
+			}
+			present[index] = true
+		}
+		if !present[0] && !present[1] || !hasAggregate && (!present[0] || !present[1]) {
+			return 0, 0, false
+		}
+		// 先与剩余总量比较，避免 bucket 求和或跨 iteration 累计溢出。
+		remaining := total - cache5m - cache1h
+		if counts[0] > remaining || counts[1] > remaining-counts[0] {
+			return 0, 0, false
+		}
+		if hasAggregate && counts[0]+counts[1] != iterationTotal {
+			return 0, 0, false
+		}
+		cache5m += counts[0]
+		cache1h += counts[1]
+	}
+	return cache5m, cache1h, cache5m+cache1h == total
+}
+
+/**
+ * @brief 校验上游缓存明细中的非负整数 token 数。
+ * @param value JSON 数值。
+ * @return 合法 token 数；无效数返回 0。
+ * @return 非负且未溢出的整数返回 true，其他类型或数值返回 false。
+ */
+func cacheCreationCount(value any) (int, bool) {
+	count, ok := value.(float64)
+	if !ok || count < 0 || count >= math.MaxInt || math.Trunc(count) != count {
+		return 0, false
+	}
+	return int(count), true
+}
+
+/**
+ * @brief 发布 Anthropic 分桶或既有通用写入价回退快照，并清除旧 OpenAI 分桶。
+ * @param cache5m 5 分钟或无明细的通用写入 token 数。
+ * @param cache1h Anthropic 1 小时写入 token 数。
+ */
 func (u *usageAccumulator) setCacheCreationSnapshot(cache5m, cache1h int) {
 	u.Cache5mInputTokens = cache5m
 	u.Cache1hInputTokens = cache1h
+	u.Cache30mInputTokens = 0
+	u.Cache12hInputTokens = 0
 	u.CacheCreationInputTokens = cache5m + cache1h
 }
 

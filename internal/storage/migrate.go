@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
@@ -89,7 +91,13 @@ func migratePostgres(ctx context.Context, db *sql.DB) error {
 	return migrate(ctx, db, DialectPostgres)
 }
 
-// migrate 统一迁移逻辑
+/**
+ * @brief 按数据库方言创建缺失表并执行非破坏性迁移
+ * @param ctx 迁移上下文
+ * @param db 待迁移数据库连接
+ * @param dialect 数据库方言
+ * @return 建表、索引或增量数据迁移失败时返回错误
+ */
 func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 	// 迁移约束：不得在启动迁移中删除废弃字段或表。
 	// 新库由当前 schema 决定不创建；旧库保留原结构和数据，以支持版本回退。
@@ -98,6 +106,7 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 	tables := []func() *schema.TableBuilder{
 		schema.DefineSchemaMigrationsTable, // 迁移版本表必须最先创建
 		schema.DefineChannelsTable,
+		schema.DefineCodexRefreshJournalTable,
 		schema.DefineAPIKeysTable,
 		schema.DefineChannelModelsTable,
 		schema.DefineChannelModelCooldownsTable,
@@ -146,6 +155,11 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 		// 创建表
 		if _, err := db.ExecContext(ctx, buildDDL(tb, dialect)); err != nil {
 			return fmt.Errorf("create %s table: %w", tb.Name(), err)
+		}
+		if tb.Name() == "codex_refresh_journal" {
+			if err := ensureColumn(ctx, db, dialect, tb.Name(), "claim_owner", "VARCHAR(32) NULL", "VARCHAR(32) NULL"); err != nil {
+				return fmt.Errorf("migrate refresh journal claim owner: %w", err)
+			}
 		}
 		if tb.Name() == "oauth_quota_cost_ledger" {
 			if err := ensureOAuthQuotaLedgerBinaryKeys(ctx, db, dialect); err != nil {
@@ -200,6 +214,9 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 			if err := ensureChannelsScheduledCheckSchedule(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate channels daily check schedule: %w", err)
 			}
+			if err := ensureChannelsReachabilitySettings(ctx, db, dialect); err != nil {
+				return fmt.Errorf("migrate channels reachability settings: %w", err)
+			}
 			if err := ensureChannelsCustomRequestRules(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate channels custom_request_rules: %w", err)
 			}
@@ -220,6 +237,9 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 			}
 			if err := ensureChannelsSameChannelRetries(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate channels same_channel_retries: %w", err)
+			}
+			if err := ensureWeightColumn(ctx, db, dialect, "channels"); err != nil {
+				return fmt.Errorf("migrate channels weight: %w", err)
 			}
 			if err := ensureChannelsOAuthQuotaPassthrough(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate channels oauth_quota_passthrough: %w", err)
@@ -249,6 +269,9 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 		if tb.Name() == "api_keys" {
 			if err := ensureAPIKeysPriority(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate api_keys priority: %w", err)
+			}
+			if err := ensureWeightColumn(ctx, db, dialect, "api_keys"); err != nil {
+				return fmt.Errorf("migrate api_keys weight: %w", err)
 			}
 			if err := ensureAPIKeysAPIKeyLength(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate api_keys api_key column: %w", err)
@@ -305,8 +328,11 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 			if err := ensureAuthTokensChannelRestrictionMode(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate auth_tokens channel_restriction_mode: %w", err)
 			}
-			if err := validateAuthTokensChannelRestrictionMode(ctx, db); err != nil {
-				return fmt.Errorf("validate auth_tokens channel_restriction_mode: %w", err)
+			if err := ensureAuthTokensModelRestrictionMode(ctx, db, dialect); err != nil {
+				return fmt.Errorf("migrate auth_tokens model_restriction_mode: %w", err)
+			}
+			if err := validateAuthTokensRestrictionModes(ctx, db); err != nil {
+				return fmt.Errorf("validate auth_tokens restriction modes: %w", err)
 			}
 			if err := ensureAuthTokensCostLimit(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate auth_tokens cost_limit: %w", err)
@@ -319,6 +345,10 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 			}
 			if err := ensureAuthTokensRPMLimit(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate auth_tokens rpm_limit: %w", err)
+			}
+			if err := ensureColumn(ctx, db, dialect, "auth_tokens", "privacy_mode",
+				"VARCHAR(3) NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return fmt.Errorf("migrate auth_tokens privacy_mode: %w", err)
 			}
 			if err := ensureAuthTokensPerformanceStats(ctx, db, dialect); err != nil {
 				return fmt.Errorf("migrate auth_tokens performance stats: %w", err)
@@ -369,6 +399,11 @@ func migrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 				return err
 			}
 		}
+	}
+
+	// URL 禁用状态表也已就绪，付费地址和状态必须在同一事务切换。
+	if err := migrateZAICodingPlanURLs(ctx, db, dialect); err != nil {
+		return fmt.Errorf("migrate ZCode paid URLs: %w", err)
 	}
 
 	// 旧管理员会话不携带身份作用域，不能迁移为新的 Web 会话。
@@ -516,6 +551,14 @@ func createIndex(ctx context.Context, db *sql.DB, idx schema.IndexDef, dialect D
 	return fmt.Errorf("create index: %w", err)
 }
 
+/**
+ * @brief 初始化缺失的系统设置并更新已登记的设置元数据和历史迁移
+ * @param ctx 数据库操作上下文
+ * @param db 已连接的配置数据库
+ * @param dialect 数据库方言
+ * @return 初始化、元数据刷新或设置迁移失败时返回错误，成功时为 nil
+ * @note 保留已有用户配置值，显式历史迁移除外
+ */
 func initDefaultSettings(ctx context.Context, db *sql.DB, dialect Dialect) error {
 	healthDefaults := model.DefaultHealthScoreConfig()
 	responsesWSMaxSessionsDescription := fmt.Sprintf(
@@ -538,6 +581,8 @@ func initDefaultSettings(ctx context.Context, db *sql.DB, dialect Dialect) error
 		"Responses WebSocket downstream connection limit per API token (0 = use default %d)",
 		config.DefaultResponsesWebsocketMaxConnectionsPerToken,
 	)
+	var privacyKey [32]byte
+	_, _ = rand.Read(privacyKey[:]) // crypto/rand.Read 不返回错误
 	settings := []struct {
 		key, value, valueType, desc, defaultVal string
 	}{
@@ -553,6 +598,7 @@ func initDefaultSettings(ctx context.Context, db *sql.DB, dialect Dialect) error
 		{"http_read_timeout_seconds", "0", "duration", "下游请求读取超时(秒,覆盖请求头+请求体的整段读取,0=使用内建默认值120秒)", "0"},
 		{"max_body_bytes", "33554432", "int", "请求体最大字节数(默认32MB)", "33554432"},
 		{"max_image_body_bytes", "20971520", "int", "Images API 请求体最大字节数(默认20MB)", "20971520"},
+		{config.RequestBodyMemoryBudgetSettingKey, strconv.Itoa(config.DefaultRequestBodyMemoryBudgetBytes), "int", "HTTP代理请求正文共享内存预算(正整数字节数,默认512MiB,不足返回503,重启生效)", strconv.Itoa(config.DefaultRequestBodyMemoryBudgetBytes)},
 		{"cooldown_auth_seconds", "300", "int", "认证错误(401/402/403)初始冷却时间(秒)", "300"},
 		{"cooldown_server_seconds", "120", "int", "服务器错误(5xx)初始冷却时间(秒)", "120"},
 		{"cooldown_timeout_seconds", "60", "int", "超时错误(597/598)初始冷却时间(秒)", "60"},
@@ -562,9 +608,11 @@ func initDefaultSettings(ctx context.Context, db *sql.DB, dialect Dialect) error
 		{config.CodexMap429To503SettingKey, "false", "bool", "所有上游候选均失败时，将返回给官方 Codex 客户端的最终 429 映射为 503，使其按 5xx 重试", "false"},
 		{"global_cooldown_detection_rules", "{}", "json", "未配置渠道专属规则时继承的全局冷却探测规则", "{}"},
 		{"model_multimodal_fallback", "{}", "json", "多模态请求(含图片/文件等非文本内容)自动改用回退模型，JSON对象格式 {\"文本模型\":\"回退模型\"}", "{}"},
-		{"reasoning_auto", `{ "enabled": false, "decision_channel_id": 0, "decision_model": "", "business_models": [], "timeout_ms": 2000 }`, "json", "动态思考等级配置（保存后重启生效）", `{ "enabled": false, "decision_channel_id": 0, "decision_model": "", "business_models": [], "timeout_ms": 2000 }`},
+		{"privacy_redaction", "{}", "json", "隐私脱敏配置（默认关闭，保存后立即生效）", "{}"},
+		{config.PrivacyPlaceholderKeySettingKey, hex.EncodeToString(privacyKey[:]), "string", "脱敏占位符密钥（首次建库自动生成，仅供程序内部使用）", ""},
+		{"reasoning_auto", `{ "enabled": false, "decision_model": "", "business_models": [], "timeout_ms": 2000 }`, "json", "动态思考等级配置（保存后立即生效）", `{ "enabled": false, "decision_model": "", "business_models": [], "timeout_ms": 2000 }`},
 		{"model_custom_pricing", "{}", "json", "模型自定义价格覆盖（价格单位为美元/百万Token）", "{}"},
-		{"antigravity_sensitive_words", config.DefaultAntigravitySensitiveWordsJSON, "json", "Antigravity systemInstruction 和 CodeBuddy system/developer 消息文本中使用零宽字符替换的敏感词 JSON 字符串数组", config.DefaultAntigravitySensitiveWordsJSON},
+		{"antigravity_sensitive_words", config.DefaultAntigravitySensitiveWordsJSON, "json", "Antigravity systemInstruction 和 CodeBuddy/Qoder/Accio system/developer 消息文本中统一使用 U+034F 混淆的敏感词 JSON 字符串数组", config.DefaultAntigravitySensitiveWordsJSON},
 		{"upstream_first_byte_timeout", "0", "duration", "流式请求首个有效内容超时(秒,0=禁用)", "0"},
 		{"upstream_connection_reuse_limit_seconds", "0", "duration", "上游连接最长复用时间(秒,0=不限制;达到时限后不接收新请求,在途请求完成后关闭)", "0"},
 		{"stream_timeout", "0", "duration", "流式请求总超时(秒,0=禁用)", "0"},
@@ -684,6 +732,7 @@ func initDefaultSettings(ctx context.Context, db *sql.DB, dialect Dialect) error
 		descriptionRefreshKeys := map[string]bool{
 			config.APITokenShowChannelsSettingKey:    true,
 			"antigravity_sensitive_words":            true,
+			"reasoning_auto":                         true,
 			"channel_test_content":                   true,
 			"channel_stats_range":                    true,
 			"success_rate_penalty_weight":            true,

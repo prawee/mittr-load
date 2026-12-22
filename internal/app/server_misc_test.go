@@ -57,8 +57,8 @@ func TestStartCursorSDKBridgeIsNonBlockingAndAutomaticallyPublishesRunner(t *tes
 	runnerStarted := make(chan struct{})
 	runnerPath := make(chan string, 1)
 	var calls atomic.Int32
-	readyRunner := &fakeCursorRunner{models: []string{"grok-4.6"}}
-	server := &Server{
+	readyRunner := &fakeCursorRunner{catalog: cursorauth.ModelCatalog{Models: []string{"grok-4.6"}}}
+	server := newTestServer(&Server{
 		baseCtx: ctx,
 		ensureCursorBridge: func(ctx context.Context) (string, error) {
 			calls.Add(1)
@@ -75,7 +75,7 @@ func TestStartCursorSDKBridgeIsNonBlockingAndAutomaticallyPublishesRunner(t *tes
 			close(runnerStarted)
 			return readyRunner, nil
 		},
-	}
+	})
 	server.StartCursorSDKBridge()
 	if calls.Load() != 0 {
 		t.Fatalf("installer calls without Cursor channel = %d, want 0", calls.Load())
@@ -132,98 +132,45 @@ func TestHasCursorChannel(t *testing.T) {
 	}
 }
 
-func TestServer_SetupRoutes_CORSPreflightBypassesAuth(t *testing.T) {
+/**
+ * @brief 验证跨域代理请求与预检都受客户端认证保护。
+ * @param t 测试上下文。
+ */
+func TestServer_SetupRoutes_RejectsUnauthenticatedCrossOriginRequests(t *testing.T) {
 	srv := newInMemoryServer(t)
 
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	srv.SetupRoutes(engine)
 
-	req := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
-	req.Header.Set("Origin", "https://example.com")
-	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
-	req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+	for _, path := range []string{"/v1/chat/completions", "/v1beta/models"} {
+		for _, method := range []string{http.MethodOptions, http.MethodPost} {
+			t.Run(method+path, func(t *testing.T) {
+				req := httptest.NewRequest(method, path, nil)
+				req.Header.Set("Origin", "https://example.com")
+				if method == http.MethodOptions {
+					req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+					req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+				}
 
-	w := httptest.NewRecorder()
-	engine.ServeHTTP(w, req)
+				w := httptest.NewRecorder()
+				engine.ServeHTTP(w, req)
 
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("status=%d, want %d body=%s", w.Code, http.StatusUnauthorized, w.Body.String())
-	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("allow-origin=%q, want empty", got)
-	}
-}
-
-func TestServer_SetupRoutes_CORSHeadersOnAuthFailure(t *testing.T) {
-	srv := newInMemoryServer(t)
-
-	gin.SetMode(gin.TestMode)
-	engine := gin.New()
-	srv.SetupRoutes(engine)
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	req.Header.Set("Origin", "https://example.com")
-
-	w := httptest.NewRecorder()
-	engine.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("status=%d, want %d body=%s", w.Code, http.StatusUnauthorized, w.Body.String())
-	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("allow-origin=%q, want empty", got)
-	}
-}
-
-func TestServer_SetupRoutes_V1BetaCORSPreflightBypassesAuth(t *testing.T) {
-	srv := newInMemoryServer(t)
-
-	gin.SetMode(gin.TestMode)
-	engine := gin.New()
-	srv.SetupRoutes(engine)
-
-	req := httptest.NewRequest(http.MethodOptions, "/v1beta/models", nil)
-	req.Header.Set("Origin", "https://example.com")
-	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
-	req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
-
-	w := httptest.NewRecorder()
-	engine.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("status=%d, want %d body=%s", w.Code, http.StatusUnauthorized, w.Body.String())
-	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("allow-origin=%q, want empty", got)
-	}
-}
-
-func TestServer_SetupRoutes_V1BetaCORSHeadersOnAuthFailure(t *testing.T) {
-	srv := newInMemoryServer(t)
-
-	gin.SetMode(gin.TestMode)
-	engine := gin.New()
-	srv.SetupRoutes(engine)
-
-	req := httptest.NewRequest(http.MethodPost, "/v1beta/models", nil)
-	req.Header.Set("Origin", "https://example.com")
-
-	w := httptest.NewRecorder()
-	engine.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("status=%d, want %d body=%s", w.Code, http.StatusUnauthorized, w.Body.String())
-	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("allow-origin=%q, want empty", got)
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("status=%d, want %d body=%s", w.Code, http.StatusUnauthorized, w.Body.String())
+				}
+				if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+					t.Fatalf("allow-origin=%q, want empty", got)
+				}
+			})
+		}
 	}
 }
 
 func TestServer_GetWriteTimeout(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{nonStreamTimeout: 10 * time.Second}
+	s := newTestServer(&Server{nonStreamTimeout: 10 * time.Second})
 	if got := s.GetWriteTimeout(); got != 120*time.Second {
 		t.Fatalf("GetWriteTimeout()=%v, want 120s", got)
 	}
@@ -242,12 +189,12 @@ func TestServer_GetWriteTimeout(t *testing.T) {
 func TestServer_GetWriteTimeout_IncludesProtocolNonStreamTimeout(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{
+	s := newTestServer(&Server{
 		nonStreamTimeout: 10 * time.Second,
 		protocolTimeouts: map[string]protocolTimeoutConfig{
 			util.ProtocolOpenAI: {NonStreamTimeout: 300 * time.Second},
 		},
-	}
+	})
 
 	if got := s.GetWriteTimeout(); got != 300*time.Second {
 		t.Fatalf("GetWriteTimeout()=%v, want 300s", got)
@@ -257,7 +204,7 @@ func TestServer_GetWriteTimeout_IncludesProtocolNonStreamTimeout(t *testing.T) {
 func TestServer_ResolveProtocolTimeouts(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{
+	s := newTestServer(&Server{
 		firstByteTimeout: 90 * time.Second,
 		nonStreamTimeout: 120 * time.Second,
 		protocolTimeouts: map[string]protocolTimeoutConfig{
@@ -270,7 +217,7 @@ func TestServer_ResolveProtocolTimeouts(t *testing.T) {
 				NonStreamTimeout: 22 * time.Second,
 			},
 		},
-	}
+	})
 
 	localPlan := protocol.TransformPlan{
 		ClientProtocol:   protocol.OpenAI,
@@ -294,13 +241,13 @@ func TestServer_ResolveProtocolTimeouts(t *testing.T) {
 func TestServer_ResolveProtocolTimeouts_ZeroProtocolOverrideFallsBackToGlobal(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{
+	s := newTestServer(&Server{
 		firstByteTimeout: 90 * time.Second,
 		nonStreamTimeout: 120 * time.Second,
 		protocolTimeouts: map[string]protocolTimeoutConfig{
 			util.ProtocolCodex: {},
 		},
-	}
+	})
 	plan := protocol.TransformPlan{UpstreamProtocol: protocol.Codex}
 
 	timeouts := s.resolveProtocolTimeouts(plan)
@@ -387,7 +334,7 @@ func TestServer_GetConfig_FallbackToStore(t *testing.T) {
 		t.Fatalf("CreateConfig failed: %v", err)
 	}
 
-	s := &Server{store: store}
+	s := newTestServer(&Server{store: store})
 	got, err := s.GetConfig(context.Background(), cfg.ID)
 	if err != nil {
 		t.Fatalf("GetConfig failed: %v", err)

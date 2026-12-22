@@ -21,13 +21,13 @@ const customPricingTieredModels = new Set();
 const globalCooldownRulesSettingKey = 'global_cooldown_detection_rules';
 const modelMultimodalFallbackSettingKey = 'model_multimodal_fallback';
 const modelCustomPricingSettingKey = 'model_custom_pricing';
-// 与后端 settingsRequireRestart 保持一致：仅这两项单独保存时热生效，其余设置保存后进程重启。
-const hotReloadSettingKeys = new Set([modelMultimodalFallbackSettingKey, modelCustomPricingSettingKey]);
+// 与后端 hotReloadedSettingKeys 保持一致：保存内容全是这些项时热生效，含其他设置则保存后进程重启。
+const hotReloadSettingKeys = new Set([modelMultimodalFallbackSettingKey, modelCustomPricingSettingKey, 'reasoning_auto', 'privacy_redaction']);
 const maxMultimodalFallbackMappings = 64;
 const maxCustomPricingBytes = 1024 * 1024;
 const maxCustomPricingModels = 512;
-const customPricingBasicFields = ['input_price', 'output_price', 'cache_read_price', 'cache_write_price'];
-const customPricingHighContextFields = ['input_price_high', 'output_price_high', 'cache_read_price_high', 'cache_write_price_high'];
+const customPricingBasicFields = ['input_price', 'output_price', 'cache_read_price', 'cache_write_price', 'cache_write_12h_price'];
+const customPricingHighContextFields = ['input_price_high', 'output_price_high', 'cache_read_price_high', 'cache_write_price_high', 'cache_write_12h_price_high'];
 // 后端契约只接受显式列出的字段；系统价格里仅供内部使用的字段（分层表、
 // 缓存读计入分档、图像费率）在预填时必须剔除，否则保存会被拒绝。
 const customPricingContractFields = new Set([
@@ -42,18 +42,13 @@ function projectCustomPricingDefaults(pricing) {
   return projected;
 }
 
-const advancedSettingKeys = new Set([
-  'api_token_login_enabled', 'api_token_show_channels',
-  'auto_update_interval_hours', 'auto_update_channel',
-  'auto_refresh_interval_seconds',
-  'codex_map_429_to_503',
-  'model_catalog_sync_interval_hours',
-  'model_fuzzy_match'
-]);
-
+/**
+ * @brief 以 MiB 编辑、以整数字节持久化的设置键
+ */
 const byteSettingKeys = new Set([
   'max_body_bytes',
   'max_image_body_bytes',
+  'request_body_memory_budget_bytes',
   'responses_ws_max_transcript_bytes'
 ]);
 const oauthBaseURLSettingKeys = new Set([
@@ -93,11 +88,15 @@ const selectSettingOptions = new Map([
   ]]
 ]);
 
+/**
+ * @brief 数值设置在编辑单位下的取值范围
+ */
 const numericSettingConstraints = new Map([
   ['max_key_retries', { min: 1 }],
   ['max_concurrency', { min: 1 }],
   ['max_body_bytes', { min: 1 / bytesPerMiB }],
   ['max_image_body_bytes', { min: 1 / bytesPerMiB }],
+  ['request_body_memory_budget_bytes', { min: 1 / bytesPerMiB }],
   ['http_read_timeout_seconds', { min: 0, max: maxDurationSeconds }],
   ['log_retention_days', { min: -1, max: 365 }],
   ['cooldown_auth_seconds', { min: 1, max: maxDurationSeconds }],
@@ -128,6 +127,7 @@ function settingValueForDisplay(key, value) {
   const normalizedValue = String(value ?? '');
   // 持久化 JSON 的格式与编辑器序列化不同，统一成编辑器形式避免误判为已修改。
   if (key === 'reasoning_auto' && !validateReasoningAuto(normalizedValue)) return formatReasoningAuto(parseReasoningAuto(normalizedValue));
+  if (key === 'privacy_redaction' && !validatePrivacyRedaction(normalizedValue)) return formatPrivacyRedaction(parsePrivacyRedaction(normalizedValue));
   if (!byteSettingKeys.has(key)) return normalizedValue;
 
   const bytes = Number(normalizedValue);
@@ -204,6 +204,7 @@ function validateSettingInput(setting, value) {
   }
 
   if (setting.key === 'reasoning_auto') return validateReasoningAuto(normalizedValue);
+  if (setting.key === 'privacy_redaction') return validatePrivacyRedaction(normalizedValue);
 
   if (setting.key === modelCustomPricingSettingKey) {
     return validateCustomPricingInput(normalizedValue);
@@ -277,8 +278,23 @@ function validateCustomPricingInput(value) {
   return '';
 }
 
-const reasoningAutoDefaults = { enabled: false, decision_channel_id: 0, decision_model: '', business_models: [], timeout_ms: 2000 };
-let reasoningAutoChannels = [];
+const reasoningAutoDefaults = { enabled: false, decision_model: '', business_models: [], timeout_ms: 2000 };
+/**
+ * @brief 保存设置与加载模板接口共用的内置模板标识。
+ */
+const reasoningBuiltinTemplateIDs = ['jev', 'vllm-sr', 'subq', 'aliyun', 'gemini', 'openai'];
+/**
+ * @brief 已加载的启用决策渠道逻辑模型，作为判断模型候选。
+ */
+let reasoningAutoDecisionModels = [];
+/**
+ * @brief 已加载的判断指令模板；null 表示尚不可安全编辑。
+ */
+let reasoningAutoTemplates = null;
+/**
+ * @brief 服务端按最终上游路由计算的模型模板集合；null 表示尚未加载。
+ */
+let reasoningAutoModelTemplates = null;
 // 持久化值无效时编辑器锁定：控件只能显示默认值，任何编辑都会覆盖真实配置，只允许通过重置恢复。
 let reasoningAutoLocked = false;
 
@@ -294,24 +310,57 @@ function parseReasoningAuto(value) {
   return validateReasoningAuto(value) ? { ...reasoningAutoDefaults } : { ...reasoningAutoDefaults, ...JSON.parse(value) };
 }
 
+/**
+ * @brief 序列化编辑器字段，未设置指令模板的旧配置不新增字段。
+ * @param config 动态思考配置草稿。
+ * @return 可保存的 JSON。
+ */
 function formatReasoningAuto(config) {
-  const { enabled, decision_channel_id, decision_model, business_models, timeout_ms } = config;
-  return JSON.stringify({ enabled, decision_channel_id, decision_model, business_models, timeout_ms });
+  const { enabled, decision_model, business_models, timeout_ms } = config;
+  return JSON.stringify({ enabled, decision_model, business_models, timeout_ms,
+    ...(Object.hasOwn(config, 'prompt_template') ? { prompt_template: config.prompt_template } : {}),
+    ...(Object.hasOwn(config, 'custom_prompt') ? { custom_prompt: config.custom_prompt } : {}) });
 }
 
+/**
+ * @brief 检查来自配置或模板接口的完整指令，拒绝未知字段和超过字节限制的文本。
+ * @param prompt 指令对象。
+ * @return true 表示内容完整且可编辑。
+ */
+function validReasoningPrompt(prompt) {
+  const objectWithFields = (object, fields) => object && typeof object === 'object' && !Array.isArray(object)
+    && Object.keys(object).every(key => fields.includes(key));
+  const validText = value => typeof value === 'string' && value.trim() && new TextEncoder().encode(value).length <= 8192;
+  const validCriteria = (criteria, levels) => objectWithFields(criteria, levels) && levels.every(level => validText(criteria[level]));
+  return Boolean(objectWithFields(prompt, ['instructions', 'criteria', 'depth']) && validText(prompt.instructions)
+    && validCriteria(prompt.criteria, ['low', 'medium', 'high', 'xhigh', 'max'])
+    && (prompt.depth == null || (objectWithFields(prompt.depth, ['instructions', 'criteria'])
+      && validText(prompt.depth.instructions) && validCriteria(prompt.depth.criteria, ['high', 'xhigh', 'max']))));
+}
+
+/**
+ * @brief 校验保存边界，包含关闭状态下的指令格式与 UTF-8 大小限制。
+ * @param value 待保存 JSON。
+ * @return 无效时返回本地化提示，有效时返回空字符串。
+ */
 function validateReasoningAuto(value) {
   let config;
   try { config = JSON.parse(value); } catch (_) { return t('settings.reasoningAuto.invalid'); }
   if (!config || typeof config !== 'object' || Array.isArray(config)) return t('settings.reasoningAuto.invalid');
+  if ((Object.hasOwn(config, 'prompt_template') && !['', 'auto', 'custom', ...reasoningBuiltinTemplateIDs].includes(config.prompt_template))
+    || (config.prompt_template === 'custom'
+      ? !validReasoningPrompt(config.custom_prompt) || new TextEncoder().encode(JSON.stringify(config.custom_prompt)).length > 65536
+      : Object.hasOwn(config, 'custom_prompt'))) {
+    return t('settings.reasoningAuto.promptInvalid');
+  }
   config = { ...reasoningAutoDefaults, ...config };
   if (typeof config.enabled !== 'boolean'
-    || !Number.isSafeInteger(config.decision_channel_id) || config.decision_channel_id < 0
     || typeof config.decision_model !== 'string'
     || !Array.isArray(config.business_models)
     || config.business_models.some(model => typeof model !== 'string' || !model.trim() || /[*?]/.test(model) || hasThinkingSuffix(model.trim()))
     || new Set(config.business_models.map(model => model.trim())).size !== config.business_models.length
     || !Number.isSafeInteger(config.timeout_ms) || config.timeout_ms < 100 || config.timeout_ms > 10000
-    || (config.enabled && (!config.decision_channel_id || !config.decision_model.trim() || !config.business_models.length))) {
+    || (config.enabled && (!config.decision_model.trim() || !config.business_models.length))) {
     return t('settings.reasoningAuto.invalid');
   }
   return '';
@@ -322,6 +371,10 @@ let reasoningAutoModels = [];
 let reasoningAutoPreviousFocus = null;
 let reasoningShowSelectedOnly = false;
 
+/**
+ * @brief 渲染模态框草稿；无效配置保持锁定直到用户明确重置。
+ * @param value 当前设置 JSON。
+ */
 function renderReasoningAutoEditor(value) {
   reasoningAutoDraft = parseReasoningAuto(value);
   reasoningAutoLocked = Boolean(validateReasoningAuto(value));
@@ -337,9 +390,6 @@ function renderReasoningAutoEditor(value) {
       ${label('enabled')}
     </label>
     <div class="reasoning-auto-fields">
-      <div><label class="form-label" for="reasoningDecisionChannel">${label('channel')}</label>
-        <select class="form-input" id="reasoningDecisionChannel" data-reasoning-field="decision_channel_id"${disabled}></select>
-      </div>
       <div><label class="form-label" for="reasoningDecisionModel">${label('model')}</label>
         <select class="form-input" id="reasoningDecisionModel" data-reasoning-field="decision_model"${disabled}></select>
       </div>
@@ -347,6 +397,7 @@ function renderReasoningAutoEditor(value) {
         <input class="form-input" id="reasoningTimeout" type="number" min="0.1" max="10" step="0.1" data-reasoning-field="timeout_ms" value="${config.timeout_ms / 1000}"${disabled}>
       </div>
     </div>
+    <section id="reasoningPromptEditor" class="reasoning-prompt-editor"></section>
     <div class="settings-dialog-toolbar">
       <h3 id="reasoningBusinessModelsTitle" class="settings-dialog-section-title">${label('businessModels')}
         <button type="button" id="reasoningModelsCount" class="settings-dialog-count" data-action="toggle-reasoning-selected" aria-pressed="false" data-i18n-title="settings.reasoningAuto.showSelectedOnly" title="${escapeHtml(t('settings.reasoningAuto.showSelectedOnly'))}"></button>
@@ -362,8 +413,107 @@ function renderReasoningAutoEditor(value) {
     </div>
     <p class="settings-dialog-note">${label('note')}</p>
   </div>`;
-  refreshReasoningChannelOptions();
+  refreshReasoningModelOptions(config.decision_model);
+  renderReasoningPromptEditor();
   renderReasoningBusinessModels();
+}
+
+/**
+ * @brief 按服务端登记的前缀查找上游模型的内置模板，未登记模型沿用 Jev。
+ * @param model 实际上游模型名。
+ * @return 内置模板 ID。
+ */
+function reasoningTemplateForModel(model) {
+  const trimmed = model.trim();
+  const name = (hasThinkingSuffix(trimmed) ? trimmed.slice(0, trimmed.lastIndexOf('(')) : trimmed).trim().toLowerCase();
+  return reasoningAutoTemplates.find(template => template.model_prefixes.some(prefix => name.startsWith(prefix)))?.id || 'jev';
+}
+
+/**
+ * @brief 使用服务端的最终路由模板集合；不存在的历史模型仅按名称预览默认模板。
+ * @return 已确定的模板 ID；模板映射未加载或存在渠道冲突时返回空字符串。
+ */
+function reasoningAutomaticTemplate() {
+  if (!reasoningAutoModelTemplates || !reasoningAutoTemplates) return '';
+  const trimmed = reasoningAutoDraft.decision_model.trim();
+  const selected = (hasThinkingSuffix(trimmed) ? trimmed.slice(0, trimmed.lastIndexOf('(')) : trimmed).trim();
+  if (!Object.hasOwn(reasoningAutoModelTemplates, selected)) return reasoningTemplateForModel(selected);
+  const templates = reasoningAutoModelTemplates[selected];
+  return templates.length === 1 ? templates[0] : '';
+}
+
+/**
+ * @brief 获取当前可展示和编辑的完整指令，自动模板存在渠道冲突时不提供误导性预览。
+ * @return 指令对象；内置模板尚未加载或自动模板不确定时返回 null。
+ */
+function currentReasoningPrompt() {
+  const selected = reasoningAutoDraft.prompt_template || 'auto';
+  if (selected === 'custom') return reasoningAutoDraft.custom_prompt;
+  if (!reasoningAutoTemplates) return null;
+  const id = selected === 'auto' ? reasoningAutomaticTemplate() : selected;
+  return reasoningAutoTemplates.find(template => template.id === id)?.prompt || null;
+}
+
+/**
+ * @brief 更新模板选择和提示，不替换文本框以保留编辑焦点与光标。
+ */
+function refreshReasoningPromptSelection() {
+  const select = document.getElementById('reasoningPromptTemplate');
+  const selected = reasoningAutoDraft.prompt_template || 'auto';
+  const automatic = reasoningAutomaticTemplate();
+  const templates = reasoningAutoTemplates || [];
+  const automaticName = templates.find(template => template.id === automatic)?.name;
+  select.innerHTML = `<option value="auto">${escapeHtml(t('settings.reasoningAuto.promptAuto'))}${automaticName ? ` (${escapeHtml(automaticName)})` : ''}</option>`
+    + templates.map(template => `<option value="${escapeHtml(template.id)}">${escapeHtml(template.name)}</option>`).join('')
+    + (!templates.length && selected !== 'auto' && selected !== 'custom' ? `<option value="${escapeHtml(selected)}">${escapeHtml(selected)}</option>` : '')
+    + (selected === 'custom' ? `<option value="custom">${escapeHtml(t('settings.reasoningAuto.promptCustom'))}</option>` : '');
+  select.value = selected;
+  select.disabled = reasoningAutoLocked || !reasoningAutoTemplates;
+  document.getElementById('reasoningPromptRestore').disabled = reasoningAutoLocked || !reasoningAutoTemplates;
+  const status = !reasoningAutoTemplates ? 'promptUnavailable' : selected === 'custom' ? 'promptCustomNote'
+    : selected === 'auto' && !automatic ? 'promptAmbiguous' : 'promptNote';
+  document.getElementById('reasoningPromptStatus').textContent = t('settings.reasoningAuto.' + status);
+}
+
+/**
+ * @brief 展示可直接编辑的指令与五档标准，Jev 深度判断保留为可折叠高级选项。
+ */
+function renderReasoningPromptEditor() {
+  const prompt = currentReasoningPrompt();
+  const disabled = reasoningAutoLocked || !reasoningAutoTemplates || !prompt ? ' disabled' : '';
+  const label = key => escapeHtml(t('settings.reasoningAuto.' + key));
+  const textarea = (id, path, title, value, rows = 2) => `<div class="reasoning-prompt-field"><label class="form-label" for="${id}">${title}</label><textarea id="${id}" class="form-input" rows="${rows}" data-reasoning-prompt="${path}"${disabled}>${escapeHtml(value)}</textarea></div>`;
+  const criteria = (levels, values, prefix = '') => levels.map(level => textarea(`reasoningPrompt${prefix}${level}`, `${prefix ? 'depth.' : ''}criteria.${level}`, level, values[level])).join('');
+  document.getElementById('reasoningPromptEditor').innerHTML = `<div class="reasoning-prompt-toolbar">
+    <div><label class="form-label" for="reasoningPromptTemplate">${label('promptTemplate')}</label><select id="reasoningPromptTemplate" class="form-input" data-reasoning-field="prompt_template"></select></div>
+    <button type="button" id="reasoningPromptRestore" class="btn btn-secondary" data-action="restore-reasoning-prompt">${label('promptRestore')}</button>
+    </div><p id="reasoningPromptStatus" class="settings-dialog-note" role="status"></p>
+    ${prompt ? `<details class="reasoning-prompt-details"><summary>${label('promptEdit')}</summary>
+      ${textarea('reasoningPromptInstructions', 'instructions', label('promptInstructions'), prompt.instructions, 5)}
+      <h4 class="settings-dialog-section-title">${label('promptCriteria')}</h4>
+      <div class="reasoning-prompt-criteria">${criteria(['low', 'medium', 'high', 'xhigh', 'max'], prompt.criteria)}</div>
+      ${prompt.depth ? `<details class="reasoning-prompt-details"><summary>${label('promptDepth')}</summary>
+        ${textarea('reasoningPromptDepthInstructions', 'depth.instructions', label('promptInstructions'), prompt.depth.instructions, 4)}
+        <div class="reasoning-prompt-criteria">${criteria(['high', 'xhigh', 'max'], prompt.depth.criteria, 'Depth')}</div></details>` : ''}
+    </details>` : ''}`;
+  refreshReasoningPromptSelection();
+}
+
+/**
+ * @brief 首次编辑复制完整模板为自定义快照，后续切换模型不覆盖已编辑的任何字段。
+ * @param input 用户正在编辑的指令文本框。
+ */
+function editReasoningPrompt(input) {
+  if (input.disabled || reasoningAutoLocked || !reasoningAutoTemplates) return;
+  if (reasoningAutoDraft.prompt_template !== 'custom') {
+    reasoningAutoDraft.custom_prompt = structuredClone(currentReasoningPrompt());
+    reasoningAutoDraft.prompt_template = 'custom';
+  }
+  const parts = input.dataset.reasoningPrompt.split('.');
+  let object = reasoningAutoDraft.custom_prompt;
+  for (const part of parts.slice(0, -1)) object = object[part];
+  object[parts.at(-1)] = input.value;
+  refreshReasoningPromptSelection();
 }
 
 // 界面以秒输入，持久化契约仍为整数毫秒；取整消除 0.3 * 1000 这类浮点误差。
@@ -396,27 +546,12 @@ function updateReasoningModelsSelectAll() {
 }
 
 function refreshReasoningModelOptions(selected) {
-  const channel = reasoningAutoChannels.find(item => item.id === Number(document.getElementById('reasoningDecisionChannel')?.value));
   const select = document.getElementById('reasoningDecisionModel');
   if (!select) return;
-  const models = [...new Set((channel?.models || []).filter(item => !item.disabled).map(item => typeof item === 'string' ? item : item.model).filter(Boolean))];
+  const models = [...reasoningAutoDecisionModels];
   if (selected && !models.includes(selected)) models.unshift(selected);
   select.innerHTML = `<option value="">—</option>` + models.map(model => `<option value="${escapeHtml(model)}">${escapeHtml(model)}</option>`).join('');
   select.value = selected || '';
-}
-
-function refreshReasoningChannelOptions() {
-  const select = document.getElementById('reasoningDecisionChannel');
-  if (!select || !reasoningAutoDraft) return;
-  const selected = String(reasoningAutoDraft.decision_channel_id);
-  // 只有决策渠道（System One）够快，能在每个业务请求前完成判断。
-  const channels = reasoningAutoChannels.filter(channel => channel.auth_type === 'system_one' && (channel.enabled || String(channel.id) === selected));
-  select.innerHTML = '<option value="0">—</option>' + channels.map(channel => `<option value="${channel.id}">${escapeHtml(channel.name)}</option>`).join('');
-  if (selected !== '0' && !channels.some(channel => String(channel.id) === selected)) {
-    select.insertAdjacentHTML('beforeend', `<option value="${escapeHtml(selected)}">${escapeHtml(selected)}</option>`);
-  }
-  select.value = selected;
-  refreshReasoningModelOptions(reasoningAutoDraft.decision_model);
 }
 
 function showReasoningAutoError(message) {
@@ -425,28 +560,64 @@ function showReasoningAutoError(message) {
   error.hidden = !message;
 }
 
+/**
+ * @brief 一次加载判断模型、可选业务模型与指令模板；模板失败时保留自定义数据，并允许调整其他设置。
+ * @return 加载结果处理完毕后完成的 Promise；已关闭或被重置的草稿不接收结果。
+ * @note 候选模型由服务端按启用渠道与等级目录给出，未收录等级的模型不可新选，已选历史仍可取消。
+ */
 async function loadReasoningAutoOptions() {
   const draft = reasoningAutoDraft;
+  let prompts = null;
+  let failure = null;
   try {
-    const [channels, options] = await Promise.all([
-      fetchDataWithAuth('/admin/channels'),
-      fetchDataWithAuth('/admin/channels/filter-options?status=enabled')
-    ]);
-    if (reasoningAutoDraft !== draft) return;
-    reasoningAutoChannels = Array.isArray(channels) ? channels : [];
-    reasoningAutoModels = [...new Set([...reasoningAutoModels, ...(options?.models || [])])].filter(model => typeof model === 'string' && model.trim() && !/[*?]/.test(model) && !hasThinkingSuffix(model));
-    refreshReasoningChannelOptions();
-    renderReasoningBusinessModels();
+    prompts = await fetchDataWithAuth('/admin/reasoning-auto/prompts');
   } catch (error) {
-    if (reasoningAutoDraft === draft) showReasoningAutoError(t('settings.reasoningAuto.loadFailed') + ': ' + error.message);
+    failure = error;
   }
+  if (reasoningAutoDraft !== draft) return;
+  const errors = [];
+  reasoningAutoTemplates = null;
+  reasoningAutoModelTemplates = null;
+  if (!failure) {
+    const decisionModels = prompts?.decision_models;
+    const candidates = prompts?.business_models;
+    if (Array.isArray(decisionModels) && Array.isArray(candidates)) {
+      reasoningAutoDecisionModels = decisionModels.filter(model => typeof model === 'string' && model);
+      reasoningAutoModels = [...new Set([...reasoningAutoModels, ...candidates])].filter(model => typeof model === 'string' && model.trim() && !/[*?]/.test(model) && !hasThinkingSuffix(model));
+    } else errors.push(t('settings.reasoningAuto.loadFailed'));
+    const templates = prompts?.templates;
+    const modelTemplates = prompts?.model_templates;
+    if (Array.isArray(templates) && templates.length === reasoningBuiltinTemplateIDs.length
+      && new Set(templates.map(template => template?.id)).size === reasoningBuiltinTemplateIDs.length
+      && templates.every(template => reasoningBuiltinTemplateIDs.includes(template?.id)
+        && typeof template.name === 'string' && template.name.trim()
+        && Array.isArray(template.model_prefixes) && template.model_prefixes.every(prefix => typeof prefix === 'string' && prefix.length)
+        && validReasoningPrompt(template.prompt))
+      && modelTemplates && typeof modelTemplates === 'object' && !Array.isArray(modelTemplates)
+      && Object.values(modelTemplates).every(ids => Array.isArray(ids) && ids.length > 0
+        && ids.every(id => templates.some(template => template.id === id)))) {
+      reasoningAutoTemplates = templates;
+      reasoningAutoModelTemplates = modelTemplates;
+    } else errors.push(t('settings.reasoningAuto.promptLoadFailed'));
+  } else errors.push(t('settings.reasoningAuto.loadFailed') + ': ' + failure.message, t('settings.reasoningAuto.promptLoadFailed'));
+  refreshReasoningModelOptions(reasoningAutoDraft.decision_model);
+  renderReasoningPromptEditor();
+  renderReasoningBusinessModels();
+  if (errors.length) showReasoningAutoError(errors.join('\n'));
 }
 
+/**
+ * @brief 打开独立草稿并重新加载模板，关闭或取消不改写设置。
+ * @param trigger 用于关闭后恢复焦点的触发元素。
+ */
 function openReasoningAutoModal(trigger) {
   const modal = document.getElementById('reasoningAutoModal');
   const input = document.getElementById('reasoning_auto');
   if (!modal || !input || !settingDefinitions.has('reasoning_auto')) return;
   reasoningAutoPreviousFocus = trigger || document.activeElement;
+  reasoningAutoTemplates = null;
+  reasoningAutoModelTemplates = null;
+  reasoningAutoDecisionModels = [];
   reasoningAutoModels = [...parseReasoningAuto(input.value).business_models];
   renderReasoningAutoEditor(input.value);
   showReasoningAutoError(null);
@@ -476,11 +647,15 @@ function applyReasoningAuto() {
     return;
   }
   document.getElementById('reasoning_auto').value = value;
+  updateEnabledSummary('reasoning_auto', value);
   setSettingInvalid('reasoning_auto', false);
   updateDirtyStatus();
   closeReasoningAutoModal();
 }
 
+/**
+ * @brief 绑定动态思考编辑交互，指令编辑从当前内置模板产生自定义快照。
+ */
 function bindReasoningAutoModal() {
   const modal = document.getElementById('reasoningAutoModal');
   if (!modal || modal.dataset.bound) return;
@@ -489,6 +664,11 @@ function bindReasoningAutoModal() {
     const action = event.target.closest('[data-action]')?.dataset.action;
     if (event.target === modal || action === 'close-reasoning-auto') closeReasoningAutoModal();
     else if (action === 'apply-reasoning-auto') applyReasoningAuto();
+    else if (action === 'restore-reasoning-prompt' && reasoningAutoDraft && !reasoningAutoLocked && reasoningAutoTemplates) {
+      delete reasoningAutoDraft.prompt_template;
+      delete reasoningAutoDraft.custom_prompt;
+      renderReasoningPromptEditor();
+    }
     else if (action === 'toggle-reasoning-selected') {
       // 只看已选：取消勾选的行保留到下次重绘，误点可直接勾回
       reasoningShowSelectedOnly = !reasoningShowSelectedOnly;
@@ -502,6 +682,7 @@ function bindReasoningAutoModal() {
   });
   modal.addEventListener('input', event => {
     if (event.target.id === 'reasoningModelSearch') renderReasoningBusinessModels();
+    else if (reasoningAutoDraft && event.target.dataset.reasoningPrompt) editReasoningPrompt(event.target);
     else if (!reasoningAutoLocked && reasoningAutoDraft && event.target.id === 'reasoningTimeout') {
       reasoningAutoDraft.timeout_ms = reasoningTimeoutMs(event.target.value);
     }
@@ -526,15 +707,831 @@ function bindReasoningAutoModal() {
       reasoningAutoDraft.business_models = [...models];
       updateReasoningModelsSelectAll();
     } else if (field === 'enabled') reasoningAutoDraft.enabled = input.checked;
-    else if (field === 'decision_channel_id') {
-      reasoningAutoDraft.decision_channel_id = Number(input.value);
-      reasoningAutoDraft.decision_model = '';
-      refreshReasoningModelOptions('');
-    } else if (field === 'decision_model') reasoningAutoDraft.decision_model = input.value;
+    else if (field === 'decision_model') {
+      reasoningAutoDraft.decision_model = input.value;
+      renderReasoningPromptEditor();
+    } else if (field === 'prompt_template' && reasoningAutoTemplates && !input.disabled) {
+      if (input.value === 'auto') delete reasoningAutoDraft.prompt_template;
+      else reasoningAutoDraft.prompt_template = input.value;
+      if (input.value !== 'custom') delete reasoningAutoDraft.custom_prompt;
+      renderReasoningPromptEditor();
+    }
     else if (field === 'timeout_ms') reasoningAutoDraft.timeout_ms = reasoningTimeoutMs(input.value);
   });
   modal.addEventListener('keydown', event => {
     if (event.key === 'Tab') trapModalFocus(modal, event);
+  });
+}
+
+/**
+ * @brief 与后端空 JSON 配置相同的隐私设置。
+ */
+const privacyRedactionDefaults = {
+  enabled: false, secrets: true, personal: false,
+  kinds: { ssn: true, passport: true, iban: true, birthday: true, mac: true, serial: true, home: false, userhost: false, ip: false, bucket: false },
+  words: [], words_any_case: false, words_whole: false, rules: [], allow: [], block_kinds: []
+};
+/**
+ * @brief 编辑器分组，个人信息和设备类型中与 kinds 同名的项可以单独关闭检测。
+ */
+const privacyBuiltinGroups = {
+  Secret: ['API_KEY', 'PRIVATE_KEY', 'PASSWORD', 'SECRET', 'TOKEN'],
+  Personal: ['EMAIL', 'PHONE', 'ID_CARD', 'BANK_CARD', 'SSN', 'PASSPORT', 'IBAN', 'BIRTHDAY'],
+  Device: ['MAC', 'SERIAL', 'IP', 'BUCKET'],
+  Identity: ['USERNAME', 'HOSTNAME'],
+  Word: ['WORD']
+};
+/**
+ * @brief 页签顺序同时用于方向键导航。
+ */
+const privacyTabs = ['Basic', 'Custom', 'Test'];
+/**
+ * @brief 后端允许的自定义类型名称格式。
+ */
+const privacyRuleKindPattern = /^[A-Z][A-Z0-9_]{0,23}$/;
+let privacyRedactionDraft = null;
+let privacyRedactionLocked = false;
+let privacyRedactionPreviousFocus = null;
+/**
+ * @brief 当前导入预览及其已校验规则，源数据变化后清除。
+ */
+let privacyRuleImport = null;
+let privacyTestSample = ''; // 只在编辑弹窗打开期间保留，不进入草稿或设置
+let privacyTestSeq = 0;
+
+// 与服务端 privacy.ParseConfig 一致：类型去掉首尾空白，留空即 CUSTOM。调用方先确认是字符串或未填。
+const privacyRuleKind = kind => (kind ?? '').trim() || 'CUSTOM';
+
+/**
+ * @brief 检查规则字段和长度，RE2 语法由后端校验。
+ * @param rule 待检查的规则。
+ * @return 规则对象符合配置结构时为 true。
+ */
+function validPrivacyRule(rule) {
+  const fields = ['kind', 'prefix', 'regex'];
+  if (!rule || typeof rule !== 'object' || Array.isArray(rule)
+    || Object.keys(rule).some(key => !fields.includes(key))
+    || fields.some(key => rule[key] !== undefined && typeof rule[key] !== 'string')
+    || !privacyRuleKindPattern.test(privacyRuleKind(rule.kind))) return false;
+  const prefix = rule.prefix || '';
+  const regex = rule.regex || '';
+  return Boolean(prefix) !== Boolean(regex)
+    && (prefix ? [...prefix].length >= 3 && [...prefix].length <= 64 : [...regex].length <= 300);
+}
+
+/**
+ * @brief 将规则转换为可持久化和导出的标准结构。
+ * @param rule UI 草稿或已通过结构校验的规则。
+ * @return 标准化类型并省略不用的匹配字段后的规则。
+ */
+function formatPrivacyRule(rule) {
+  const result = { kind: privacyRuleKind(rule.kind) };
+  if (rule.prefix) result.prefix = rule.prefix;
+  if (rule.regex) result.regex = rule.regex;
+  return result;
+}
+
+/**
+ * @brief 按检测来源组织处理选项，保留可以单独切换到“不处理”的内置类型。
+ * @param config 补全默认值的草稿。
+ * @return 各组可编辑的类型，同名自定义规则共用一个处理选项。
+ */
+function privacyModeGroups(config) {
+  const { Secret, Personal, Device, Identity, Word } = privacyBuiltinGroups;
+  const { home, userhost } = config.kinds;
+  const custom = config.rules.map(rule => privacyRuleKind(rule.kind)).filter(kind => privacyRuleKindPattern.test(kind));
+  return {
+    Secret: config.secrets ? Secret : [],
+    Personal: config.personal ? Personal : [],
+    Device: config.personal ? Device : [],
+    Identity: config.personal ? Identity.filter(kind => kind === 'USERNAME' ? home || userhost : userhost) : [],
+    Word: config.words.length ? Word : [],
+    Custom: [...new Set(custom)]
+  };
+}
+
+/**
+ * @brief 汇总实际启用检测的类型，自定义规则可独立产生同名类型。
+ * @param config 已补全默认值的草稿。
+ * @return 可设置为拦截的类型。
+ */
+function privacyBlockKinds(config) {
+  const { Custom, ...builtin } = privacyModeGroups(config);
+  const kinds = Object.values(builtin).flat().filter(kind => config.kinds[kind.toLowerCase()] !== false);
+  return new Set([...kinds, ...Custom]);
+}
+
+/**
+ * @brief 格式化可在编辑器和预览中识别的拦截类型。
+ * @param kind 拦截类型标识。
+ * @return 内置类型的翻译及标识，或自定义类型名称。
+ */
+function privacyBlockKindName(kind) {
+  if (!Object.values(privacyBuiltinGroups).some(group => group.includes(kind))) return kind;
+  const label = t('settings.privacyRedaction.blockKind.' + kind);
+  return label === kind ? kind : `${label} (${kind})`;
+}
+
+/**
+ * @brief 校验隐私配置的前端结构及选定拦截项。
+ * @param value 待保存的 JSON 设置。
+ * @return 已翻译的校验提示，空字符串表示通过。
+ */
+function validatePrivacyRedaction(value) {
+  const invalid = key => t('settings.privacyRedaction.' + key);
+  const object = item => item && typeof item === 'object' && !Array.isArray(item);
+  if (new TextEncoder().encode(value).length > 2 * 1024 * 1024) return invalid('invalid');
+  let config;
+  try { config = JSON.parse(value); } catch (_) { return invalid('invalid'); }
+  if (!object(config) || Object.keys(config).some(key => !Object.hasOwn(privacyRedactionDefaults, key))) return invalid('invalid');
+  config = { ...privacyRedactionDefaults, ...config };
+  if (['enabled', 'secrets', 'personal', 'words_any_case', 'words_whole'].some(key => typeof config[key] !== 'boolean')
+    || !object(config.kinds)
+    || Object.entries(config.kinds).some(([key, value]) => !Object.hasOwn(privacyRedactionDefaults.kinds, key) || typeof value !== 'boolean')) return invalid('invalid');
+  for (const field of ['words', 'allow']) {
+    if (!Array.isArray(config[field]) || config[field].length > 256
+      || config[field].some(item => typeof item !== 'string' || !item.trim() || [...item].length > 512 || /[\r\n]/.test(item))) return invalid('invalidList');
+  }
+  if (!Array.isArray(config.rules) || config.rules.length > 32 || !config.rules.every(validPrivacyRule)) return invalid('invalidRules');
+  const blockKinds = privacyBlockKinds({ ...config, kinds: { ...privacyRedactionDefaults.kinds, ...config.kinds } });
+  if (!Array.isArray(config.block_kinds) || new Set(config.block_kinds).size !== config.block_kinds.length
+    || !config.block_kinds.every(kind => blockKinds.has(kind))) return invalid('invalidBlockKinds');
+  return '';
+}
+
+/**
+ * @brief 以独立的草稿读取隐私配置并填入遗漏的默认值。
+ * @param value 已存的隐私配置 JSON。
+ * @return 可编辑草稿，无效配置以默认值初始化并由调用者锁定。
+ */
+function parsePrivacyRedaction(value) {
+  const config = validatePrivacyRedaction(value) ? {} : JSON.parse(value);
+  return {
+    ...privacyRedactionDefaults, ...config,
+    kinds: { ...privacyRedactionDefaults.kinds, ...config.kinds },
+    words: [...(config.words || [])], allow: [...(config.allow || [])],
+    rules: (config.rules || []).map(formatPrivacyRule),
+    block_kinds: [...(config.block_kinds || [])].sort()
+  };
+}
+
+/**
+ * @brief 按稳定顺序编码草稿，忽略拦截类型的选择顺序。
+ * @param config 隐私配置草稿。
+ * @return 可用于比较与提交的 JSON 字符串。
+ */
+function formatPrivacyRedaction(config) {
+  return JSON.stringify({ ...config, rules: config.rules.map(formatPrivacyRule), block_kinds: [...config.block_kinds].sort() });
+}
+
+function privacyRedactionLabel(key) {
+  return `<span data-i18n="settings.privacyRedaction.${key}">${escapeHtml(t('settings.privacyRedaction.' + key))}</span>`;
+}
+
+/**
+ * @brief 从待保存的配置生成隐私编辑弹窗并清除旧导入预览。
+ * @param value 系统设置表单中的隐私配置 JSON。
+ */
+function renderPrivacyRedactionEditor(value) {
+  privacyRuleImport = null;
+  privacyRedactionLocked = Boolean(validatePrivacyRedaction(value));
+  privacyRedactionDraft = parsePrivacyRedaction(value);
+  const config = privacyRedactionDraft;
+  const disabled = privacyRedactionLocked ? ' disabled' : '';
+  const label = privacyRedactionLabel;
+  const checkbox = (field, checked, key = field) => `<label class="privacy-redaction-checkbox"><input type="checkbox" data-privacy-field="${field}"${checked ? ' checked' : ''}${disabled}>${label(key)}</label>`;
+  const toggle = (field, key) => `<label class="channel-editor-switch privacy-card-switch"><input type="checkbox" data-privacy-field="${field}"${config[field] ? ' checked' : ''}${disabled}
+    aria-label="${escapeHtml(t('settings.privacyRedaction.' + key))}" data-i18n-aria-label="settings.privacyRedaction.${key}"><span class="channel-editor-switch__track" aria-hidden="true"></span></label>`;
+  const head = (name, key, extra = '') => `<div class="privacy-card-head"><div class="privacy-card-title"><h3 id="privacy${name}Title">${label(key)}</h3>
+    <span class="privacy-count" id="privacy${name}Count"></span></div>${extra}</div>`;
+  document.getElementById('privacyRedactionContent').innerHTML = `<div id="privacyRedactionEditor">
+    ${privacyRedactionLocked ? `<p class="custom-rules-error" role="alert">${label('locked')} <code>${escapeHtml(value)}</code></p>` : ''}
+    <section id="privacyPanelBasic" role="tabpanel" aria-labelledby="privacyTabBasic">
+      <div class="privacy-global">
+        <label class="channel-editor-switch privacy-redaction-enable">
+          <input type="checkbox" data-privacy-field="enabled"${config.enabled ? ' checked' : ''}${disabled}>
+          <span class="channel-editor-switch__track" aria-hidden="true"></span>${label('enabled')}
+        </label>
+        <p class="privacy-redaction-help">${label('globalHelp')}</p>
+      </div>
+      <section class="privacy-card" aria-labelledby="privacySecretsTitle">
+        ${head('Secrets', 'secrets', toggle('secrets', 'detectSecrets'))}
+        <div class="privacy-card-body" id="privacySecretsOptions">
+          <div class="privacy-modes" id="privacySecretModes"></div>
+        </div>
+      </section>
+      <section class="privacy-card" aria-labelledby="privacyPersonalTitle">
+        ${head('Personal', 'personal', toggle('personal', 'detectPersonal'))}
+        <div class="privacy-card-body" id="privacyPersonalOptions">
+          <div class="privacy-modes" id="privacyPersonalModes"></div>
+          <h4 class="privacy-subtitle">${label('device')}</h4>
+          <div class="privacy-modes" id="privacyDeviceModes"></div>
+          <div class="privacy-redaction-inline">
+            ${checkbox('kinds.home', config.kinds.home, 'kind.home')}
+            ${checkbox('kinds.userhost', config.kinds.userhost, 'kind.userhost')}
+          </div>
+          <div class="privacy-modes" id="privacyIdentityModes"></div>
+        </div>
+      </section>
+    </section>
+    <section id="privacyPanelCustom" role="tabpanel" aria-labelledby="privacyTabCustom" hidden>
+      <p class="privacy-panel-note">${label('customHelp')}</p>
+      <section class="privacy-card" aria-labelledby="privacyWordsTitle">
+        ${head('Words', 'wordsTitle')}
+        <div class="privacy-card-body">
+          <p class="privacy-redaction-help" id="privacyWordsHelp">${label('wordsHelp')}</p>
+          <textarea id="privacyWords" class="form-input" rows="3" data-privacy-field="words" aria-labelledby="privacyWordsTitle" aria-describedby="privacyWordsHelp"
+            placeholder="${escapeHtml(t('settings.privacyRedaction.words'))}" data-i18n-placeholder="settings.privacyRedaction.words" spellcheck="false"${disabled}>${escapeHtml(config.words.join('\n'))}</textarea>
+          <div class="privacy-redaction-inline">${checkbox('words_any_case', config.words_any_case)}${checkbox('words_whole', config.words_whole)}</div>
+          <div class="privacy-modes" id="privacyWordModes"></div>
+        </div>
+      </section>
+      <section class="privacy-card" aria-labelledby="privacyRulesTitle">
+        ${head('Rules', 'patterns', `<div class="privacy-redaction-actions">
+          <button type="button" id="privacyCopyRules" class="btn btn-secondary" data-action="copy-privacy-rules"${disabled}>${label('copyRules')}</button>
+          <button type="button" id="privacyAddRule" class="btn btn-primary" data-action="add-privacy-rule"${disabled}>${label('addRule')}</button>
+        </div>`)}
+        <div class="privacy-card-body">
+          <details class="privacy-disclosure">
+            <summary>${label('ruleGuide')}</summary>
+            <p class="privacy-redaction-help" id="privacyRulesHelp">${label('rulesHelp')}</p>
+            <p class="privacy-redaction-help">${label('ruleMatchingHelp')}</p>
+          </details>
+          <div class="table-container mobile-card-table-container privacy-redaction-rules-container"><table class="modern-table mobile-card-table privacy-redaction-rules" aria-labelledby="privacyRulesTitle" aria-describedby="privacyRulesHelp">
+            <thead><tr><th>${label('ruleKind')}</th><th>${label('rulePrefix')}</th><th>${label('ruleRegex')}</th><th>${label('ruleActions')}</th></tr></thead>
+            <tbody id="privacyRuleRows"></tbody>
+          </table></div>
+          <p class="privacy-rules-empty">${label('rulesEmpty')}</p>
+          <div class="privacy-modes" id="privacyCustomModes"></div>
+          <details class="privacy-disclosure">
+            <summary>${label('importRules')}</summary>
+            <div class="privacy-redaction-import-body">
+              <p class="privacy-redaction-help" id="privacyImportHelp">${label('importHelp')}</p>
+              <textarea id="privacyImportInput" class="form-input" rows="4" aria-describedby="privacyImportHelp" data-i18n-aria-label="settings.privacyRedaction.importRules" aria-label="${escapeHtml(t('settings.privacyRedaction.importRules'))}" spellcheck="false"${disabled}></textarea>
+              <div class="privacy-redaction-actions">
+                <button type="button" id="privacyPreviewImport" class="btn btn-secondary" data-action="preview-privacy-import" disabled>${label('previewImport')}</button>
+                <button type="button" id="privacyAppendImport" class="btn btn-primary" data-action="append-privacy-import" disabled>${label('appendImport')}</button>
+              </div>
+              <div id="privacyImportStatus" class="privacy-redaction-help privacy-redaction-import-status" role="status"></div>
+              <pre id="privacyImportPreview" class="privacy-redaction-test-output" hidden></pre>
+            </div>
+          </details>
+        </div>
+      </section>
+      <section class="privacy-card" aria-labelledby="privacyAllowTitle">
+        ${head('Allow', 'allow')}
+        <div class="privacy-card-body">
+          <p class="privacy-redaction-help" id="privacyAllowHelp">${label('allowHelp')}</p>
+          <textarea id="privacyAllow" class="form-input" rows="3" data-privacy-field="allow" aria-labelledby="privacyAllowTitle" aria-describedby="privacyAllowHelp" spellcheck="false"${disabled}>${escapeHtml(config.allow.join('\n'))}</textarea>
+        </div>
+      </section>
+    </section>
+  </div>`;
+  renderPrivacyRedactionRules();
+  document.getElementById('privacyTabTest').disabled = privacyRedactionLocked;
+  selectPrivacyTab('Basic');
+}
+
+/**
+ * @brief 切换编辑页签，离开预览即移除 DOM 中的样例、结果并使在途响应失效。
+ * @param name 选中的页签名。
+ */
+function selectPrivacyTab(name) {
+  if (name === 'Test' && privacyRedactionLocked) return;
+  for (const tab of privacyTabs) {
+    const button = document.getElementById('privacyTab' + tab);
+    button.setAttribute('aria-selected', String(tab === name));
+    button.tabIndex = tab === name ? 0 : -1;
+    document.getElementById('privacyPanel' + tab).hidden = tab !== name;
+  }
+  document.getElementById('privacyRedactionModal').querySelector('.settings-dialog-body').scrollTop = 0;
+  clearPrivacyRedactionTest();
+  document.getElementById('privacyTestInput').value = name === 'Test' ? privacyTestSample : '';
+  syncPrivacyRedactionTestButton();
+  if (name === 'Test' && privacyTestSample) runPrivacyRedactionTest();
+}
+
+function clearPrivacyRedactionTest() {
+  privacyTestSeq++;
+  setPrivacyRedactionTestStatus('');
+  renderPrivacyRedactionWarnings('privacyTestWarnings', []);
+  const result = document.getElementById('privacyTestResult');
+  if (result) {
+    result.hidden = true;
+    result.replaceChildren();
+  }
+}
+
+function setPrivacyRedactionTestStatus(message, isError = false) {
+  const status = document.getElementById('privacyTestStatus');
+  if (!status) return;
+  status.textContent = message;
+  status.classList.toggle('is-error', isError);
+}
+
+function syncPrivacyRedactionTestButton(busy = false) {
+  const button = document.getElementById('privacyTestRun');
+  if (!button) return;
+  button.disabled = busy || privacyRedactionLocked || !privacyTestSample;
+  if (busy) button.setAttribute('aria-busy', 'true');
+  else button.removeAttribute('aria-busy');
+}
+
+function renderPrivacyRedactionWarnings(id, warnings = []) {
+  const messages = warnings.filter(warning => warning.code === 'broad_pattern')
+    .map(warning => t('settings.privacyRedaction.broadPattern', { index: warning.rule_index + 1 }));
+  const element = document.getElementById(id);
+  element.textContent = messages.length ? [t('settings.privacyRedaction.warningTitle'), ...messages].join('\n') : '';
+  element.hidden = !messages.length;
+}
+
+/**
+ * @brief 展示样例命中、替换文本和实际策略会做出的拦截决定。
+ * @param result 隐私预览接口返回的数据。
+ */
+function renderPrivacyRedactionTestResult({ masked = '', hits = [], warnings = [], blocked = false, blocked_kinds: blockedKinds = [] }) {
+  const result = document.getElementById('privacyTestResult');
+  renderPrivacyRedactionWarnings('privacyTestWarnings', warnings);
+  if (!hits.length) {
+    setPrivacyRedactionTestStatus(t('settings.privacyRedaction.testNoHits'));
+    return;
+  }
+  let status = blocked ? 'testBlocked' : 'testHits';
+  const params = { count: hits.length };
+  if (blocked && blockedKinds.length) {
+    status = 'testBlockedKinds';
+    params.kinds = blockedKinds.map(privacyBlockKindName).join(t('settings.msg.listSeparator'));
+  }
+  setPrivacyRedactionTestStatus(t('settings.privacyRedaction.' + status, params), blocked);
+  const element = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const output = element('pre', 'privacy-redaction-test-output', masked);
+  output.tabIndex = 0;
+  output.setAttribute('aria-label', t('settings.privacyRedaction.testOutput'));
+  window.highlightPrivacyPlaceholders(output);
+  const values = new Map(hits.map(hit => [hit.placeholder, hit.value]));
+  for (const mark of output.querySelectorAll('mark')) mark.title = values.get(mark.textContent) || '';
+  const list = element('ul', 'privacy-redaction-test-hits');
+  list.setAttribute('aria-label', t('settings.privacyRedaction.testHitList'));
+  for (const hit of hits) {
+    const item = element('li');
+    const source = hit.source === 'word' ? t('settings.privacyRedaction.hitWord', { index: hit.rule_index + 1 })
+      : hit.source === 'custom' ? t('settings.privacyRedaction.hitCustom', { index: hit.rule_index + 1, kind: hit.kind })
+        : t('settings.privacyRedaction.hitBuiltin', { kind: hit.kind });
+    item.append(element('span', 'privacy-redaction-test-kind', source), element('code', '', hit.value));
+    list.append(item);
+  }
+  result.replaceChildren(output, list);
+  result.hidden = false;
+}
+
+/**
+ * @brief 用当前草稿检查样例并丢弃已经过期的结果。
+ */
+async function runPrivacyRedactionTest() {
+  if (!privacyRedactionDraft || privacyRedactionLocked || !privacyTestSample) return;
+  clearPrivacyRedactionTest();
+  const config = formatPrivacyRedaction(privacyRedactionDraft);
+  const invalid = validatePrivacyRedaction(config);
+  if (invalid) {
+    setPrivacyRedactionTestStatus(invalid, true);
+    return;
+  }
+  if (new TextEncoder().encode(privacyTestSample).length > 64 * 1024) {
+    setPrivacyRedactionTestStatus(t('settings.privacyRedaction.testTooLong'), true);
+    return;
+  }
+  const seq = privacyTestSeq;
+  syncPrivacyRedactionTestButton(true);
+  try {
+    const result = await fetchPrivacyRedactionPreview(config, privacyTestSample);
+    if (seq === privacyTestSeq) renderPrivacyRedactionTestResult(result || {});
+  } catch (err) {
+    if (seq === privacyTestSeq) setPrivacyRedactionTestStatus(t('settings.privacyRedaction.testFailed') + ': ' + err.message, true);
+  } finally {
+    if (seq === privacyTestSeq) syncPrivacyRedactionTestButton();
+  }
+}
+
+/**
+ * @brief 刷新规则编辑行及依赖规则列表的操作。
+ */
+function renderPrivacyRedactionRules() {
+  showPrivacyRedactionError(null);
+  const disabled = privacyRedactionLocked ? ' disabled' : '';
+  document.getElementById('privacyRuleRows').innerHTML = privacyRedactionDraft.rules.map((rule, index) => `<tr class="mobile-card-row">
+    ${['kind', 'prefix', 'regex'].map(field => {
+      const label = escapeHtml(t('settings.privacyRedaction.rule' + field[0].toUpperCase() + field.slice(1)));
+      return `<td data-mobile-label="${label}"><input class="form-input" type="text" data-privacy-rule="${field}" data-privacy-index="${index}" value="${escapeHtml(rule[field] || '')}" aria-label="${label}" spellcheck="false"${disabled}></td>`;
+    }).join('')}
+    <td><button type="button" class="btn-icon privacy-redaction-remove" data-action="remove-privacy-rule" data-privacy-index="${index}" aria-label="${escapeHtml(t('settings.privacyRedaction.removeRule'))}"${disabled}>&times;</button></td>
+  </tr>`).join('');
+  const addButton = document.getElementById('privacyAddRule');
+  if (addButton) addButton.disabled = privacyRedactionLocked || privacyRedactionDraft.rules.length >= 32;
+  document.getElementById('privacyCopyRules').disabled = privacyRedactionLocked || !privacyRedactionDraft.rules.length;
+  renderPrivacyModes();
+}
+
+/**
+ * @brief 生成一行互斥的处理方式，自定义类型与同名内置类型共用拦截设置。
+ * @param group 检测来源。
+ * @param kind 已校验的命中类型。
+ * @return 带可访问名称的单选组。
+ */
+function privacyModeRow(group, kind) {
+  const config = privacyRedactionDraft;
+  const custom = group === 'Custom';
+  const key = kind.toLowerCase();
+  const optional = !custom && Object.hasOwn(config.kinds, key);
+  const current = optional && !config.kinds[key] ? 'off' : config.block_kinds.includes(kind) ? 'block' : 'mask';
+  const name = custom ? privacyBlockKindName(kind) : t('settings.privacyRedaction.blockKind.' + kind);
+  const modes = optional ? ['off', 'mask', 'block'] : ['mask', 'block'];
+  return `<div class="privacy-mode-row" role="radiogroup" aria-label="${escapeHtml(name)}">
+    <span title="${kind}">${escapeHtml(name)}</span>
+    <div class="privacy-mode-options">${modes.map(mode => `<label>
+      <input type="radio" name="privacy-${group}-${kind}" data-privacy-group="${group}" data-privacy-field="mode.${kind}" value="${mode}"${current === mode ? ' checked' : ''}${privacyRedactionLocked ? ' disabled' : ''}>
+      ${privacyRedactionLabel(mode)}</label>`).join('')}</div>
+  </div>`;
+}
+
+/**
+ * @brief 更新列表折叠时仍可见的条目数。
+ * @param name 词表、规则或允许名单分组名。
+ */
+function updatePrivacyCount(name) {
+  const count = privacyRedactionDraft[name.toLowerCase()].length;
+  document.getElementById('privacy' + name + 'Count').textContent = t('settings.privacyRedaction.count', { count });
+}
+
+/**
+ * @brief 同步按来源显示的动作、分组摘要和无可用检测的拦截项。
+ * @param activeGroup 保留用户正在操作的单选组，避免方向键切换时丢失焦点。
+ */
+function renderPrivacyModes(activeGroup) {
+  const config = privacyRedactionDraft;
+  const groups = privacyModeGroups(config);
+  for (const [group, kinds] of Object.entries(groups)) {
+    if (group === activeGroup) continue;
+    document.getElementById('privacy' + group + 'Modes').innerHTML = kinds.map(kind => privacyModeRow(group, kind)).join('');
+  }
+  for (const name of ['Secrets', 'Personal']) {
+    const enabled = config[name.toLowerCase()];
+    document.getElementById('privacy' + name + 'Options').hidden = !enabled;
+    const kinds = name === 'Secrets' ? groups.Secret : [...groups.Personal, ...groups.Device, ...groups.Identity];
+    const active = kinds.filter(kind => config.kinds[kind.toLowerCase()] !== false);
+    const block = active.filter(kind => config.block_kinds.includes(kind)).length;
+    document.getElementById('privacy' + name + 'Count').textContent = enabled
+      ? t('settings.privacyRedaction.summary', { mask: active.length - block, block })
+      : t('settings.privacyRedaction.disabled');
+  }
+  for (const name of ['Words', 'Rules', 'Allow']) updatePrivacyCount(name);
+  const available = privacyBlockKinds(config);
+  const missing = config.block_kinds.filter(kind => !available.has(kind));
+  document.getElementById('privacyConflict').hidden = !missing.length;
+  document.getElementById('privacyConflictText').textContent = missing.length
+    ? t('settings.privacyRedaction.conflicts', { kinds: missing.map(privacyBlockKindName).join(t('settings.msg.listSeparator')) }) : '';
+}
+
+/**
+ * @brief 更改单项处理方式。关闭内置检测时保留同名自定义规则需要的拦截。
+ * @param input 用户选中的处理方式。
+ */
+function updatePrivacyMode(input) {
+  const config = privacyRedactionDraft;
+  const kind = input.dataset.privacyField.slice(5);
+  const key = kind.toLowerCase();
+  if (input.dataset.privacyGroup !== 'Custom' && Object.hasOwn(config.kinds, key)) {
+    config.kinds[key] = input.value !== 'off';
+  }
+  const selected = new Set(config.block_kinds);
+  if (input.value === 'block') selected.add(kind);
+  else if (input.value === 'mask' || !privacyBlockKinds(config).has(kind)) selected.delete(kind);
+  config.block_kinds = [...selected];
+  renderPrivacyModes(input.dataset.privacyGroup);
+}
+
+/**
+ * @brief 复用服务端配置校验及隔离的样例检查接口。
+ * @param config 隐私配置 JSON。
+ * @param text 待检查文本，空字符串只校验配置。
+ * @return 服务端预览结果，配置无效时拒绝。
+ */
+function fetchPrivacyRedactionPreview(config, text) {
+  return fetchDataWithAuth('/admin/privacy-redaction/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config, text })
+  });
+}
+
+/**
+ * @brief 更新内嵌导入提示。
+ * @param message 已翻译提示，空字符串清除提示。
+ * @param isError 是否用错误样式显示。
+ */
+function setPrivacyImportStatus(message, isError = false) {
+  const status = document.getElementById('privacyImportStatus');
+  status.textContent = message;
+  status.classList.toggle('is-error', isError);
+}
+
+/**
+ * @brief 丢弃源内容已改变的导入预览并允许重新校验。
+ */
+function clearPrivacyRuleImport() {
+  privacyRuleImport = null;
+  const previewButton = document.getElementById('privacyPreviewImport');
+  previewButton.disabled = privacyRedactionLocked || !document.getElementById('privacyImportInput').value.trim();
+  previewButton.removeAttribute('aria-busy');
+  document.getElementById('privacyAppendImport').disabled = true;
+  const preview = document.getElementById('privacyImportPreview');
+  preview.textContent = '';
+  preview.hidden = true;
+  setPrivacyImportStatus('');
+}
+
+/**
+ * @brief 解析规则数组或逐行的前缀和 TSV 规则。
+ * @param source 用户粘贴的导入内容。
+ * @return 待校验的规则；合法 JSON 但不是数组时返回 null。
+ * @details 以 [ 或 { 开头但不是合法 JSON 的内容视为逐行前缀。
+ */
+function parsePrivacyRuleImport(source) {
+  const trimmed = source.trim();
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch (_) {
+      // 非合法 JSON 时按逐行前缀处理，如 [ACME]_ 或 {tenant}_
+    }
+  }
+  return source.split(/\r?\n/).filter(line => line.trim()).map(line => {
+    if (!line.includes('\t')) return { prefix: line.trim() };
+    const [kind, field, ...value] = line.split('\t');
+    return value.length && ['prefix', 'regex'].includes(field.trim()) ? { kind, [field.trim()]: value.join('\t') } : null;
+  });
+}
+
+/**
+ * @brief 对追加候选去重并调用服务端校验，只有当前输入可进入确认阶段。
+ */
+async function previewPrivacyRuleImport() {
+  const source = document.getElementById('privacyImportInput').value;
+  const button = document.getElementById('privacyPreviewImport');
+  if (button.disabled) return;
+  clearPrivacyRuleImport();
+  const invalid = key => setPrivacyImportStatus(t('settings.privacyRedaction.' + key), true);
+  if (new TextEncoder().encode(source).length > 2 * 1024 * 1024) return invalid('importTooLarge');
+  const parsed = parsePrivacyRuleImport(source);
+  if (!parsed) return invalid('importInvalidFormat');
+  const invalidIndex = parsed.findIndex(rule => !validPrivacyRule(rule));
+  if (invalidIndex !== -1) {
+    setPrivacyImportStatus(t('settings.privacyRedaction.importInvalidRule', { index: invalidIndex + 1 }), true);
+    return;
+  }
+  const currentRules = privacyRedactionDraft.rules;
+  const seen = new Set(currentRules.map(rule => JSON.stringify(formatPrivacyRule(rule))));
+  const rules = [];
+  for (const input of parsed) {
+    const rule = formatPrivacyRule(input);
+    const key = JSON.stringify(rule);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rules.push(rule);
+  }
+  const duplicates = parsed.length - rules.length;
+  if (currentRules.length + rules.length > 32) return invalid('importRuleLimit');
+  if (!rules.length) {
+    setPrivacyImportStatus(t('settings.privacyRedaction.importReady', { count: 0, duplicates }));
+    return;
+  }
+  const request = { rules };
+  privacyRuleImport = request;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  try {
+    await fetchPrivacyRedactionPreview(JSON.stringify({ rules }), '');
+    if (privacyRuleImport !== request) return;
+    const preview = document.getElementById('privacyImportPreview');
+    preview.textContent = JSON.stringify(rules, null, 2);
+    preview.hidden = false;
+    document.getElementById('privacyAppendImport').disabled = false;
+    setPrivacyImportStatus(t('settings.privacyRedaction.importReady', { count: rules.length, duplicates }));
+  } catch (err) {
+    if (privacyRuleImport === request) {
+      setPrivacyImportStatus(err.message, true);
+    }
+  } finally {
+    if (privacyRuleImport === request) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
+  }
+}
+
+/**
+ * @brief 将格式有效的草稿规则复制为可直接导入的 JSON 数组。
+ */
+async function copyPrivacyRules() {
+  const { rules } = privacyRedactionDraft;
+  if (!rules.length) return;
+  if (!rules.every(validPrivacyRule)) {
+    showPrivacyRedactionError(t('settings.privacyRedaction.invalidRules'));
+    return;
+  }
+  showPrivacyRedactionError(null);
+  try {
+    await window.copyToClipboard(JSON.stringify(rules.map(formatPrivacyRule), null, 2));
+    window.showNotification(t('settings.privacyRedaction.rulesCopied'), 'success');
+  } catch (_) {
+    window.showNotification(t('settings.privacyRedaction.copyRulesFailed'), 'error');
+  }
+}
+
+function showPrivacyRedactionError(message) {
+  const error = document.getElementById('privacyRedactionError');
+  error.textContent = message || '';
+  error.hidden = !message;
+}
+
+function openPrivacyRedactionModal(trigger) {
+  const modal = document.getElementById('privacyRedactionModal');
+  const input = document.getElementById('privacy_redaction');
+  if (!modal || !input || !settingDefinitions.has('privacy_redaction')) return;
+  privacyRedactionPreviousFocus = trigger || document.activeElement;
+  renderPrivacyRedactionEditor(input.value);
+  document.querySelector('.app-container')?.setAttribute('inert', '');
+  modal.classList.add('show');
+  modal.setAttribute('aria-hidden', 'false');
+  modal.querySelector('.close-btn')?.focus();
+}
+
+/**
+ * @brief 关闭隐私编辑弹窗并丢弃未应用的草稿和粘贴内容。
+ */
+function closePrivacyRedactionModal() {
+  const modal = document.getElementById('privacyRedactionModal');
+  modal.classList.remove('show');
+  modal.setAttribute('aria-hidden', 'true');
+  document.querySelector('.app-container')?.removeAttribute('inert');
+  if (privacyRedactionPreviousFocus?.isConnected) privacyRedactionPreviousFocus.focus();
+  privacyRedactionPreviousFocus = null;
+  privacyRedactionDraft = null;
+  privacyRuleImport = null;
+  document.getElementById('privacyRedactionContent').innerHTML = '';
+  privacyTestSample = '';
+  document.getElementById('privacyTestInput').value = '';
+  clearPrivacyRedactionTest();
+}
+
+/**
+ * @brief 将草稿通过保存时的服务端规则校验后应用到设置表单。
+ * @note 校验失败时保留草稿并显示原因，期间关闭或继续编辑则丢弃过期结果。
+ */
+async function applyPrivacyRedaction() {
+  const draft = privacyRedactionDraft;
+  if (!draft || privacyRedactionLocked) return;
+  const value = formatPrivacyRedaction(draft);
+  const error = validatePrivacyRedaction(value);
+  if (error) { showPrivacyRedactionError(error); return; }
+  const applyButton = document.getElementById('privacyRedactionModal')?.querySelector('[data-action="apply-privacy-redaction"]');
+  if (applyButton?.disabled) return;
+  if (applyButton) {
+    applyButton.disabled = true;
+    applyButton.setAttribute('aria-busy', 'true');
+  }
+  showPrivacyRedactionError(null);
+  // 请求期间关闭、重置或继续编辑过草稿，结果都已过期，不再应用也不报错。
+  const current = () => privacyRedactionDraft === draft && formatPrivacyRedaction(draft) === value;
+  let preview;
+  try {
+    preview = await fetchPrivacyRedactionPreview(value, '');
+  } catch (err) {
+    if (current()) showPrivacyRedactionError(err.message);
+    return;
+  } finally {
+    if (applyButton) {
+      applyButton.disabled = false;
+      applyButton.removeAttribute('aria-busy');
+    }
+  }
+  if (!current()) return;
+  document.getElementById('privacy_redaction').value = value;
+  updateEnabledSummary('privacy_redaction', value);
+  renderPrivacyRedactionWarnings('privacyRedactionWarnings', preview?.warnings);
+  setSettingInvalid('privacy_redaction', false);
+  updateDirtyStatus();
+  closePrivacyRedactionModal();
+}
+
+/**
+ * @brief 将规则、拦截配置与预览操作绑定到当前编辑草稿。
+ */
+function bindPrivacyRedactionModal() {
+  const modal = document.getElementById('privacyRedactionModal');
+  if (!modal || modal.dataset.bound) return;
+  modal.dataset.bound = '1';
+  modal.addEventListener('click', event => {
+    const button = event.target.closest('[data-action]');
+    const action = button?.dataset.action;
+    if (event.target === modal || action === 'close-privacy-redaction') closePrivacyRedactionModal();
+    else if (action === 'apply-privacy-redaction') applyPrivacyRedaction();
+    else if (action === 'privacy-tab') {
+      if (button.getAttribute('aria-selected') !== 'true') selectPrivacyTab(button.dataset.privacyTab);
+    } else if (action === 'test-privacy-redaction') runPrivacyRedactionTest();
+    else if (action === 'reset-privacy-redaction') {
+      renderPrivacyRedactionEditor(formatPrivacyRedaction(privacyRedactionDefaults));
+    } else if (privacyRedactionDraft && !privacyRedactionLocked) {
+      if (action === 'clear-privacy-conflicts') {
+        const available = privacyBlockKinds(privacyRedactionDraft);
+        privacyRedactionDraft.block_kinds = privacyRedactionDraft.block_kinds.filter(kind => available.has(kind));
+        showPrivacyRedactionError(null);
+        clearPrivacyRedactionTest();
+        renderPrivacyModes();
+      } else if (action === 'add-privacy-rule' && privacyRedactionDraft.rules.length < 32) {
+        privacyRedactionDraft.rules.push({ kind: '', prefix: '', regex: '' });
+        clearPrivacyRuleImport();
+        renderPrivacyRedactionRules();
+        document.getElementById('privacyRuleRows').querySelector('tr:last-child input')?.focus();
+      } else if (action === 'remove-privacy-rule') {
+        privacyRedactionDraft.rules.splice(Number(button.dataset.privacyIndex), 1);
+        clearPrivacyRuleImport();
+        renderPrivacyRedactionRules();
+      } else if (action === 'preview-privacy-import') {
+        previewPrivacyRuleImport();
+      } else if (action === 'append-privacy-import' && privacyRuleImport && !document.getElementById('privacyAppendImport').disabled) {
+        const { rules } = privacyRuleImport;
+        privacyRedactionDraft.rules.push(...rules);
+        const input = document.getElementById('privacyImportInput');
+        input.value = '';
+        clearPrivacyRuleImport();
+        renderPrivacyRedactionRules();
+        setPrivacyImportStatus(t('settings.privacyRedaction.importAppended', { count: rules.length }));
+        input.focus();
+      } else if (action === 'copy-privacy-rules') {
+        copyPrivacyRules();
+      }
+    }
+  });
+  const updateDraft = event => {
+    if (!privacyRedactionDraft || privacyRedactionLocked) return;
+    const input = event.target;
+    const field = input.dataset.privacyField;
+    const ruleField = input.dataset.privacyRule;
+    if (input.id === 'privacyTestInput') {
+      privacyTestSample = input.value;
+      clearPrivacyRedactionTest();
+      syncPrivacyRedactionTestButton();
+      return;
+    }
+    if (input.id === 'privacyImportInput') {
+      clearPrivacyRuleImport();
+      return;
+    }
+    showPrivacyRedactionError(null);
+    if (ruleField) {
+      privacyRedactionDraft.rules[Number(input.dataset.privacyIndex)][ruleField] = input.value;
+      clearPrivacyRuleImport();
+      if (ruleField === 'kind') renderPrivacyModes();
+    } else if (field === 'words' || field === 'allow') {
+      const entries = input.value.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
+      const hadEntries = privacyRedactionDraft[field].length > 0;
+      privacyRedactionDraft[field] = entries;
+      if (field === 'words' && hadEntries !== (entries.length > 0)) renderPrivacyModes();
+      else updatePrivacyCount(field === 'words' ? 'Words' : 'Allow');
+    } else if (field?.startsWith('kinds.')) {
+      privacyRedactionDraft.kinds[field.slice(6)] = input.checked;
+      renderPrivacyModes();
+    } else if (field?.startsWith('mode.')) {
+      updatePrivacyMode(input);
+    } else if (field && typeof privacyRedactionDraft[field] === 'boolean') {
+      privacyRedactionDraft[field] = input.checked;
+      if (field === 'secrets' || field === 'personal') renderPrivacyModes();
+    }
+  };
+  modal.addEventListener('input', event => {
+    if (!['checkbox', 'radio'].includes(event.target.type)) updateDraft(event);
+  });
+  modal.addEventListener('change', event => {
+    if (['checkbox', 'radio'].includes(event.target.type)) updateDraft(event);
+  });
+  modal.addEventListener('keydown', event => {
+    if (event.key === 'Tab') trapModalFocus(modal, event);
+    const current = event.target.dataset.privacyTab;
+    if (!current || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const tabs = privacyTabs.filter(tab => !document.getElementById('privacyTab' + tab).disabled);
+    const step = event.key === 'ArrowLeft' ? -1 : 1;
+    const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1)
+      : tabs[(tabs.indexOf(current) + step + tabs.length) % tabs.length];
+    const button = document.getElementById('privacyTab' + next);
+    button.focus();
+    button.click();
   });
 }
 
@@ -596,6 +1593,27 @@ const runtimeMetricDomains = [
     ]
   },
   {
+    sourceKey: 'privacy',
+    titleKey: 'settings.runtimeMetrics.group.privacy',
+    descriptionKey: 'settings.runtimeMetrics.privacyNote',
+    metrics: [
+      { key: 'enabled', labelKey: 'settings.runtimeMetrics.metric.privacyEnabled', format: 'boolean' },
+      { key: 'masked_requests', labelKey: 'settings.runtimeMetrics.metric.privacyMaskedRequests' },
+      { key: 'mask_avg_ns', labelKey: 'settings.runtimeMetrics.metric.privacyMaskAvg', format: 'durationNs', zeroUnavailable: true },
+      { key: 'masked_secret', labelKey: 'settings.runtimeMetrics.metric.privacyMaskedSecret' },
+      { key: 'masked_personal', labelKey: 'settings.runtimeMetrics.metric.privacyMaskedPersonal' },
+      { key: 'masked_word', labelKey: 'settings.runtimeMetrics.metric.privacyMaskedWord' },
+      { key: 'masked_custom', labelKey: 'settings.runtimeMetrics.metric.privacyMaskedCustom' },
+      { key: 'restored_placeholders', labelKey: 'settings.runtimeMetrics.metric.privacyRestored' },
+      { key: 'unrestored_placeholders', labelKey: 'settings.runtimeMetrics.metric.privacyUnrestored' },
+      { key: 'unrecognized_marker_responses', labelKey: 'settings.runtimeMetrics.metric.privacyUnrecognizedMarkerResponses' },
+      { key: 'blocked_requests', labelKey: 'settings.runtimeMetrics.metric.privacyBlocked' },
+      { key: 'dictionary_scopes', labelKey: 'settings.runtimeMetrics.metric.privacyDictionaryScopes' },
+      { key: 'dictionary_entries', labelKey: 'settings.runtimeMetrics.metric.privacyDictionaryEntries' },
+      { key: 'dictionary_bytes', labelKey: 'settings.runtimeMetrics.metric.privacyDictionaryBytes', format: 'bytes' }
+    ]
+  },
+  {
     sourceKey: 'storage',
     titleKey: 'settings.runtimeMetrics.group.storage',
     descriptionKey: 'settings.runtimeMetrics.storageNote',
@@ -652,6 +1670,10 @@ const responsesRuntimeMetricGroups = [
   }
 ];
 
+/**
+ * @brief 绑定页面常驻按钮与搜索框事件
+ * @note 按钮以 dataset.bound 防重复绑定；仅在页面初始化时调用一次
+ */
 function bindSettingsPageActions() {
   const saveAllBtn = document.getElementById('save-all-btn');
   if (saveAllBtn && !saveAllBtn.dataset.bound) {
@@ -660,6 +1682,9 @@ function bindSettingsPageActions() {
     });
     saveAllBtn.dataset.bound = '1';
   }
+
+  document.getElementById('settings-search')?.addEventListener('input', applySettingsVisibility);
+  settingsMobileLayout.addEventListener('change', applySettingsVisibility);
 
   const runtimeMetricsBtn = document.getElementById('runtime-metrics-btn');
   if (runtimeMetricsBtn && !runtimeMetricsBtn.dataset.bound) {
@@ -671,6 +1696,12 @@ function bindSettingsPageActions() {
   if (reasoningAutoBtn && !reasoningAutoBtn.dataset.bound) {
     reasoningAutoBtn.addEventListener('click', event => openReasoningAutoModal(event.currentTarget));
     reasoningAutoBtn.dataset.bound = '1';
+  }
+
+  const privacyRedactionBtn = document.getElementById('privacy-redaction-btn');
+  if (privacyRedactionBtn && !privacyRedactionBtn.dataset.bound) {
+    privacyRedactionBtn.addEventListener('click', event => openPrivacyRedactionModal(event.currentTarget));
+    privacyRedactionBtn.dataset.bound = '1';
   }
 
   const multimodalFallbackBtn = document.getElementById('model-multimodal-fallback-btn');
@@ -716,6 +1747,7 @@ function bindSettingsPageActions() {
   });
 
   bindReasoningAutoModal();
+  bindPrivacyRedactionModal();
   bindGlobalCooldownRulesModal();
   bindMultimodalFallbackModal();
   bindCustomPricingModal();
@@ -724,6 +1756,7 @@ function bindSettingsPageActions() {
 const settingsModalClosers = [
   ['runtimeMetricsModal', closeRuntimeMetricsModal],
   ['reasoningAutoModal', closeReasoningAutoModal],
+  ['privacyRedactionModal', closePrivacyRedactionModal],
   ['customRulesModal', closeGlobalCooldownRulesModal],
   ['multimodalFallbackModal', closeMultimodalFallbackModal],
   ['customPricingModal', closeCustomPricingModal]
@@ -861,6 +1894,27 @@ function parseMultimodalFallback(value) {
 
 function multimodalFallbackCount(value) {
   return parseMultimodalFallback(value).length;
+}
+
+/**
+ * @brief 以 enabled 字段为开关的功能模块及其卡片摘要元素 ID
+ */
+const enabledSummaryIDs = new Map([
+  ['reasoning_auto', 'reasoning-auto-summary'],
+  ['privacy_redaction', 'privacy-redaction-summary']
+]);
+
+/**
+ * @brief 更新功能模块卡片上的启用状态摘要
+ * @param key 系统设置键；非 enabledSummaryIDs 中的键直接忽略
+ * @param value 编辑器格式的配置 JSON
+ */
+function updateEnabledSummary(key, value) {
+  const summaryID = enabledSummaryIDs.get(key);
+  const summary = summaryID && document.getElementById(summaryID);
+  if (!summary) return;
+  const config = key === 'reasoning_auto' ? parseReasoningAuto(value) : parsePrivacyRedaction(value);
+  summary.textContent = t(config.enabled ? 'settings.features.enabled' : 'settings.features.disabled');
 }
 
 function updateMultimodalFallbackSummary(value) {
@@ -1107,6 +2161,8 @@ const customPricingFieldLabelKeys = {
   cache_read_price: 'settings.customPricing.cacheReadPrice',
   cache_write_price: 'settings.customPricing.cacheWritePrice',
   cache_write_price_high: 'settings.customPricing.cacheWritePriceHigh',
+  cache_write_12h_price: 'settings.customPricing.cacheWrite12hPrice',
+  cache_write_12h_price_high: 'settings.customPricing.cacheWrite12hPriceHigh',
   cache_read_price_high: 'settings.customPricing.cacheReadPriceHigh',
   input_price_high: 'settings.customPricing.inputPriceHigh',
   output_price_high: 'settings.customPricing.outputPriceHigh'
@@ -1156,7 +2212,7 @@ function renderCustomPricingModel(entry, modelIndex) {
   const pricing = entry.pricing || {};
   const highContextDescription = escapeHtml(t('settings.customPricing.highContextDescription'));
 
-  // 高上下文四项与基础四价同列同序，标签由表头承担。
+  // 高上下文价与基础价同列同序，标签由表头承担。
   // 关键：输入框必须落在真正的 <td> 里，列宽由表格列算法统一决定。
   // 用 grid/flex 容器会算出与列宽无关的宽度，两行输入框永远对不齐。
   const highContextCells = customPricingHighContextFields
@@ -1178,6 +2234,7 @@ function renderCustomPricingModel(entry, modelIndex) {
       ${customPricingNumberCell('output_price', pricing.output_price)}
       ${customPricingNumberCell('cache_read_price', pricing.cache_read_price)}
       ${customPricingNumberCell('cache_write_price', pricing.cache_write_price)}
+      ${customPricingNumberCell('cache_write_12h_price', pricing.cache_write_12h_price)}
       <td class="mobile-card-no-label"><button type="button" class="btn-icon" data-action="remove-custom-pricing-model" data-model-index="${modelIndex}" aria-label="${escapeHtml(t('settings.customPricing.removeModel'))}">&times;</button></td>
     </tr>
     <tr class="custom-pricing-high-row mobile-card-row" data-model-index="${modelIndex}"${highExpanded ? '' : ' data-collapsed'}>
@@ -1604,6 +2661,7 @@ function formatRuntimeSeconds(value) {
 function formatRuntimeDurationNs(value) {
   const numeric = normalizeRuntimeMetric(value);
   if (numeric === null) return '—';
+  if (numeric < 1e6) return `${formatRuntimeDecimal(numeric / 1e3, 1)} µs`;
   if (numeric < 1e9) return `${formatRuntimeDecimal(numeric / 1e6, 1)} ms`;
   return formatRuntimeDuration(numeric / 1e9);
 }
@@ -1793,72 +2851,17 @@ async function loadRuntimeMetrics(options) {
   }
 }
 
-function getSettingGroupInfo(key) {
-  const k = String(key || '').toLowerCase();
-
-  const defs = [
-    { id: 'advanced', nameKey: 'settings.group.advanced', order: 70, match: () => advancedSettingKeys.has(k) },
-    { id: 'channel', nameKey: 'settings.group.channel', order: 10, match: () => k.startsWith('channel_') || k === 'max_key_retries' || k === 'reasoning_auto' },
-
-    { id: 'upstream-connection', nameKey: 'settings.group.upstreamConnection', order: 19, match: () => k === 'upstream_connection_reuse_limit_seconds' || oauthBaseURLSettingKeys.has(k) },
-    { id: 'websocket', nameKey: 'settings.group.websocket', order: 25, match: () => k.startsWith('responses_ws_') },
-    { id: 'stream-timeout', nameKey: 'settings.group.streamTimeout', order: 20, match: () => k === 'stream_timeout' || k.endsWith('stream_idle_timeout') || k.endsWith('_first_byte_timeout') },
-    { id: 'non-stream-timeout', nameKey: 'settings.group.nonStreamTimeout', order: 21, match: () => k === 'non_stream_timeout' || k.endsWith('_non_stream_timeout') },
-    { id: 'limits', nameKey: 'settings.group.limits', order: 26, match: () => k === 'max_concurrency' || k.endsWith('_body_bytes') || k === 'http_read_timeout_seconds' },
-    { id: 'health', nameKey: 'settings.group.health', order: 30, match: () => k.includes('health_score') || k.includes('success_rate') || k.includes('penalty_weight') || k.includes('ttfb') || k === 'enable_health_score' || k === 'health_min_confident_sample' },
-    { id: 'billing', nameKey: 'settings.group.billing', order: 35, match: () => k === modelCustomPricingSettingKey },
-    { id: 'cooldown', nameKey: 'settings.group.cooldown', order: 40, match: () => k.startsWith('cooldown_') || k === globalCooldownRulesSettingKey },
-    { id: 'log', nameKey: 'settings.group.log', order: 50, match: () => k.startsWith('log_') || k.startsWith('debug_') },
-    { id: 'access', nameKey: 'settings.group.access', order: 60, match: () => k.includes('auth_') },
-  ];
-
-  for (const d of defs) {
-    if (d.match()) return { ...d, name: t(d.nameKey) };
-  }
-  return { id: 'advanced', nameKey: 'settings.group.advanced', name: t('settings.group.advanced'), order: 70 };
-}
-
-function getSettingOrder(key) {
-  const orders = {
-    upstream_connection_reuse_limit_seconds: 90,
-    antigravity_url: 100,
-    anthropic_base_url: 110,
-    codex_base_url: 120,
-    xai_base_url: 130,
-    upstream_first_byte_timeout: 100,
-    stream_timeout: 101,
-    stream_idle_timeout: 102,
-    non_stream_timeout: 102,
-    anthropic_first_byte_timeout: 110,
-    anthropic_non_stream_timeout: 111,
-    anthropic_stream_idle_timeout: 112,
-    codex_first_byte_timeout: 120,
-    codex_non_stream_timeout: 121,
-    openai_first_byte_timeout: 130,
-    openai_non_stream_timeout: 131,
-    gemini_first_byte_timeout: 140,
-    gemini_non_stream_timeout: 141,
-    max_concurrency: 200,
-    max_body_bytes: 201,
-    max_image_body_bytes: 202,
-    http_read_timeout_seconds: 203,
-    cooldown_fallback_enabled: 300,
-    cooldown_auth_seconds: 301,
-    cooldown_server_seconds: 302,
-    cooldown_timeout_seconds: 303,
-    cooldown_rate_limit_seconds: 304,
-    cooldown_min_seconds: 305,
-    cooldown_max_seconds: 306,
-    global_cooldown_detection_rules: 307,
-    auto_update_interval_hours: 700,
-    auto_update_channel: 701,
-    api_token_login_enabled: 702,
-    api_token_show_channels: 703,
-    model_custom_pricing: 710
-  };
-  const normalizedKey = String(key || '').toLowerCase();
-  return orders[normalizedKey] ?? 1000;
-}
+/**
+ * @brief 仅在全部前置开关启用时才起作用的设置
+ * @details 前置开关关闭时对应行置灰提示，但仍可编辑以便预先配置。
+ */
+const settingDependencies = new Map([
+  ...['enable_ttfb_score', 'health_min_confident_sample', 'health_score_update_interval', 'health_score_window_minutes',
+    'success_rate_penalty_weight'].map((key) => [key, ['enable_health_score']]),
+  ...['ttfb_max_slow_ratio', 'ttfb_min_confident_sample', 'ttfb_penalty_weight']
+    .map((key) => [key, ['enable_health_score', 'enable_ttfb_score']]),
+  ['debug_log_retention_minutes', ['debug_log_enabled']]
+]);
 
 function isModalSettingKey(key) {
   return key === 'reasoning_auto' || hotReloadSettingKeys.has(key);
@@ -1876,121 +2879,307 @@ function settingLabel(key) {
   return settingDefinitions.get(key)?.description || key;
 }
 
-function groupSettings(settings) {
-  const groupsById = new Map();
-
-  for (const s of settings) {
-    const g = getSettingGroupInfo(s.key);
-    if (!groupsById.has(g.id)) {
-      groupsById.set(g.id, { id: g.id, name: g.name, order: g.order, settings: [] });
-    }
-    groupsById.get(g.id).settings.push(s);
-  }
-
-  const groups = Array.from(groupsById.values())
-    .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
-
-  for (const g of groups) {
-    g.settings.sort((a, b) => {
-      const orderDiff = getSettingOrder(a.key) - getSettingOrder(b.key);
-      if (orderDiff !== 0) return orderDiff;
-      return String(a.key).localeCompare(String(b.key));
-    });
-  }
-
-  return groups;
+/**
+ * @brief 设置项的补充说明：单位、取值含义与默认值
+ * @param key 系统设置键
+ * @return 说明文本；无说明且无可展示默认值时返回空串
+ */
+function settingHint(key) {
+  const hintKey = `settings.hint.${key}`;
+  const hint = t(hintKey);
+  const parts = hint === hintKey ? [] : [hint];
+  const defaultText = settingDefaultText(key);
+  if (defaultText) parts.push(t('settings.defaultValue', { value: defaultText }));
+  return parts.join(' · ');
 }
 
+/**
+ * @brief 以编辑单位展示的默认值
+ * @param key 系统设置键
+ * @return 数值、开关与下拉项的默认值文本；文本类设置返回空串，避免长 URL 或 JSON 挤占说明
+ */
+function settingDefaultText(key) {
+  const setting = settingDefinitions.get(key);
+  const value = settingValueForDisplay(key, setting.default_value ?? '');
+  const options = selectSettingOptions.get(key);
+  if (options) {
+    const option = options.find((item) => item.value === value);
+    return option ? t(option.labelKey) : '';
+  }
+  if (setting.value_type === 'bool') return t(value === 'true' ? 'common.enable' : 'common.disable');
+  if (byteSettingKeys.has(key)) return `${value} MiB`;
+  return ['int', 'duration', 'float'].includes(setting.value_type) ? value : '';
+}
+
+/**
+ * @brief 刷新设置行的未保存、非默认与前置开关状态
+ * @param key 系统设置键
+ * @note 非默认行才显示重置按钮；修改前置开关时同步刷新其从属行
+ */
+function updateSettingRowState(key) {
+  const control = getSettingControl(key);
+  if (!control?.row) return;
+  const defaultValue = settingValueForDisplay(key, settingDefinitions.get(key)?.default_value ?? '');
+  control.row.classList.toggle('setting-row--dirty', isSettingChanged(key, control));
+  control.row.classList.toggle('setting-row--custom', control.value !== defaultValue);
+  const parents = settingDependencies.get(key);
+  if (parents) {
+    control.row.classList.toggle('setting-row--inactive', parents.some((parent) => getSettingControl(parent)?.value === 'false'));
+  }
+  for (const [child, childParents] of settingDependencies) {
+    if (childParents.includes(key)) updateSettingRowState(child);
+  }
+}
+
+/**
+ * @brief 超时矩阵的列，对应 settings.timeoutMatrix.<列> 翻译键
+ */
+const timeoutMatrixColumns = ['firstByte', 'streamIdle', 'stream', 'nonStream'];
+
+/**
+ * @brief 承载单个设置状态类（自定义/未保存/未生效）的元素：超时矩阵单元格或设置行
+ */
+const settingRowSelector = '.setting-matrix-cell, .setting-data-row';
+
+/**
+ * @brief 超时矩阵的行：协议范围及其按列排列的设置键
+ * @details null 表示该协议没有对应超时项；协议级 0 表示沿用全局值。
+ */
+const timeoutMatrixRows = [
+  ['global', ['upstream_first_byte_timeout', 'stream_idle_timeout', 'stream_timeout', 'non_stream_timeout']],
+  ['Anthropic', ['anthropic_first_byte_timeout', 'anthropic_stream_idle_timeout', null, 'anthropic_non_stream_timeout']],
+  ['Codex', ['codex_first_byte_timeout', null, null, 'codex_non_stream_timeout']],
+  ['OpenAI', ['openai_first_byte_timeout', null, null, 'openai_non_stream_timeout']],
+  ['Gemini', ['gemini_first_byte_timeout', null, null, 'gemini_non_stream_timeout']]
+];
+
+/**
+ * @brief 合并进超时矩阵、不再单独成行的设置键
+ */
+const timeoutMatrixKeys = new Set(timeoutMatrixRows.flatMap(([, keys]) => keys).filter(Boolean));
+
+/**
+ * @brief 设置分组及组内展示顺序；数组顺序即导航顺序
+ * @details 分组名取自 settings.group.<id>；未登记的键归入末尾的 other 分组并按键名排序。
+ */
+const settingGroupKeys = [
+  ['routing', ['max_key_retries', 'model_fuzzy_match', 'codex_map_429_to_503']],
+  ['timeout', [...timeoutMatrixKeys, 'http_read_timeout_seconds']],
+  ['upstream-connection', ['upstream_connection_reuse_limit_seconds', 'ANTIGRAVITY_URL', 'ANTHROPIC_BASE_URL', 'CODEX_BASE_URL', 'XAI_BASE_URL']],
+  ['limits', ['max_concurrency', 'max_body_bytes', 'max_image_body_bytes', 'request_body_memory_budget_bytes']],
+  ['websocket', ['responses_ws_max_connections', 'responses_ws_max_connections_per_token', 'responses_ws_max_sessions',
+    'responses_ws_session_ttl_minutes', 'responses_ws_max_transcript_bytes']],
+  ['health', ['enable_health_score', 'health_score_window_minutes', 'health_score_update_interval', 'health_min_confident_sample',
+    'success_rate_penalty_weight', 'enable_ttfb_score', 'ttfb_penalty_weight', 'ttfb_max_slow_ratio', 'ttfb_min_confident_sample']],
+  ['cooldown', ['cooldown_fallback_enabled', 'cooldown_auth_seconds', 'cooldown_server_seconds', 'cooldown_timeout_seconds',
+    'cooldown_rate_limit_seconds', 'cooldown_min_seconds', 'cooldown_max_seconds', globalCooldownRulesSettingKey]],
+  ['log', ['log_retention_days', 'debug_log_enabled', 'debug_log_retention_minutes']],
+  ['security', ['api_token_login_enabled', 'api_token_show_channels', 'antigravity_sensitive_words']],
+  ['ui', ['channel_stats_range', 'log_channel_click_action', 'auto_refresh_interval_seconds', 'channel_test_content']],
+  ['system', ['auto_update_channel', 'auto_update_interval_hours', 'model_catalog_sync_interval_hours']]
+];
+
+/**
+ * @brief 当前显示的设置分组；features 为页面常驻的功能模块卡片，搜索时与手机布局下被忽略
+ */
+let activeSettingsGroup = 'features';
+
+/**
+ * @brief 手机布局媒体查询：与样式表断点一致，命中时隐藏分组导航，所有分组纵向连续显示
+ */
+const settingsMobileLayout = window.matchMedia('(max-width: 768px)');
+
+/**
+ * @brief 将表格内设置按分组归类
+ * @param settings 后端返回的全部设置
+ * @return 非空分组列表，元素为 { id, settings }；弹窗类设置不在其中
+ */
+function groupSettings(settings) {
+  const byKey = new Map(settings.filter((setting) => !isModalSettingKey(setting.key)).map((setting) => [setting.key, setting]));
+  const groups = settingGroupKeys.map(([id, keys]) => ({ id, settings: keys.filter((key) => byKey.has(key)).map((key) => byKey.get(key)) }));
+  const knownKeys = new Set(settingGroupKeys.flatMap(([, keys]) => keys));
+  groups.push({
+    id: 'other',
+    settings: [...byKey.values()].filter((setting) => !knownKeys.has(setting.key)).sort((a, b) => a.key.localeCompare(b.key))
+  });
+  return groups.filter((group) => group.settings.length > 0);
+}
+
+/**
+ * @brief 渲染左侧分组导航，功能模块固定为第一项
+ * @param groups groupSettings 返回的表格分组
+ */
 function renderGroupNav(groups) {
   const nav = document.getElementById('settings-group-nav');
-  const navSection = document.getElementById('settings-group-nav-section');
   if (!nav) return;
-
   nav.innerHTML = '';
-  const hasMultipleGroups = Array.isArray(groups) && groups.length > 1;
-  if (navSection) navSection.hidden = !hasMultipleGroups;
-  if (!hasMultipleGroups) return;
-
-  for (let i = 0; i < groups.length; i++) {
-    const g = groups[i];
-    const btn = document.createElement('button');
-    btn.className = 'time-range-btn' + (i === 0 ? ' active' : '');
-    btn.dataset.group = g.id;
-    btn.textContent = t(`settings.nav.${g.id}`);
-    btn.title = g.name;
-    btn.addEventListener('click', () => {
-      // 移除所有按钮的 active 状态
-      nav.querySelectorAll('.time-range-btn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      // 滚动到对应分组
-      const target = document.getElementById(`settings-group-${g.id}`);
-      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
-    nav.appendChild(btn);
+  for (const group of [{ id: 'features' }, ...groups]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'settings-nav-item';
+    button.dataset.group = group.id;
+    button.textContent = t(`settings.group.${group.id}`);
+    button.addEventListener('click', () => showSettingsGroup(group.id));
+    nav.appendChild(button);
   }
 }
 
+/**
+ * @brief 切换到指定分组并清空搜索
+ * @param groupId 分组标识
+ */
+function showSettingsGroup(groupId) {
+  activeSettingsGroup = groupId;
+  const search = document.getElementById('settings-search');
+  if (search) search.value = '';
+  applySettingsVisibility();
+}
+
+/**
+ * @brief 按搜索词或当前分组刷新功能卡片、设置行与导航的显示状态
+ * @details 有搜索词时跨分组匹配名称、说明与设置键，并只保留有命中的分组标题；
+ *          否则手机布局显示全部分组，桌面只显示当前分组。用类而非 hidden 隐藏，因为卡片与设置行的 display 会盖过 [hidden]。
+ */
+function applySettingsVisibility() {
+  const query = (document.getElementById('settings-search')?.value || '').trim().toLowerCase();
+  const showAll = settingsMobileLayout.matches;
+  const isVisible = (group, text) => (query ? text.toLowerCase().includes(query) : showAll || group === activeSettingsGroup);
+  const visibleGroups = new Set();
+  for (const card of document.querySelectorAll('#settings-features .settings-feature-card')) {
+    const visible = isVisible('features', `${card.dataset.key} ${card.textContent}`);
+    card.classList.toggle('is-filtered-out', !visible);
+    if (visible) visibleGroups.add('features');
+  }
+  const rows = Array.from(document.querySelectorAll('#settings-list [data-group]'));
+  for (const row of rows) {
+    if (row.classList.contains('setting-group-row')) continue;
+    const text = `${row.dataset.key || row.dataset.keys} ${(row.querySelector('.setting-col-description') || row).textContent}`;
+    const visible = isVisible(row.dataset.group, text);
+    row.classList.toggle('is-filtered-out', !visible);
+    if (visible) visibleGroups.add(row.dataset.group);
+  }
+  for (const row of rows) {
+    if (row.classList.contains('setting-group-row')) row.classList.toggle('is-filtered-out', !visibleGroups.has(row.dataset.group));
+  }
+  document.getElementById('settings-features')?.classList.toggle('is-filtered-out', !visibleGroups.has('features'));
+  document.getElementById('settings-table-section')?.classList.toggle('is-filtered-out',
+    ![...visibleGroups].some((group) => group !== 'features'));
+  for (const button of document.querySelectorAll('#settings-group-nav [data-group]')) {
+    const active = !query && button.dataset.group === activeSettingsGroup;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+  const empty = document.getElementById('settings-search-empty');
+  if (empty) empty.hidden = visibleGroups.size > 0;
+}
+
+/**
+ * @brief 设置行与超时矩阵单元格共用的重置按钮 HTML
+ * @param key 系统设置键
+ * @return 按钮 HTML
+ */
+function settingResetButtonHtml(key) {
+  const label = escapeHtml(t('settings.resetToDefault'));
+  return `<button type="button" class="btn-icon setting-reset-btn" data-key="${escapeHtml(key)}" data-i18n-title="settings.resetToDefault" data-i18n-aria-label="settings.resetToDefault" title="${label}" aria-label="${label}">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+  </button>`;
+}
+
+/**
+ * @brief 渲染超时矩阵：行为协议范围，列为超时类型
+ * @param settingsByKey 后端返回的设置，按键索引
+ * @return 矩阵 HTML；后端未返回或该协议无此项的单元格显示占位符
+ * @note 每个输入框以行、列标题作可访问名称，说明与默认值放在 title 中
+ */
+function renderTimeoutMatrix(settingsByKey) {
+  const columnHeaders = timeoutMatrixColumns.map((column) => (
+    `<span class="setting-matrix-col" id="timeout-col-${column}" data-i18n="settings.timeoutMatrix.${column}">${escapeHtml(t(`settings.timeoutMatrix.${column}`))}</span>`
+  )).join('');
+  const rows = timeoutMatrixRows.map(([scope, keys]) => {
+    const scopeID = `timeout-row-${scope.toLowerCase()}`;
+    const scopeLabel = scope === 'global'
+      ? `<span class="setting-matrix-scope" id="${scopeID}" data-i18n="settings.timeoutMatrix.global">${escapeHtml(t('settings.timeoutMatrix.global'))}</span>`
+      : `<span class="setting-matrix-scope" id="${scopeID}">${scope}</span>`;
+    const cells = keys.map((key, index) => {
+      const setting = key && settingsByKey.get(key);
+      if (!setting) return '<span class="setting-matrix-cell setting-matrix-cell--empty" aria-hidden="true">—</span>';
+      const value = escapeHtml(settingValueForDisplay(key, setting.value));
+      return `<span class="setting-matrix-cell"><input type="number" id="${escapeHtml(key)}" value="${value}" class="settings-input settings-input--number"
+        aria-labelledby="${scopeID} timeout-col-${timeoutMatrixColumns[index]}" title="${escapeHtml(settingHint(key))}" ${numericInputAttributes(setting)}>${settingResetButtonHtml(key)}</span>`;
+    }).join('');
+    return scopeLabel + cells;
+  }).join('');
+  return `<div class="setting-matrix" role="group" aria-labelledby="timeout-matrix-title"><span aria-hidden="true"></span>${columnHeaders}${rows}</div>`;
+}
+
+/**
+ * @brief 切换语言后刷新 JS 动态写入的分组名、设置标题、说明与摘要
+ * @note 带 data-i18n 的静态文本已由 i18n.translatePage 先行更新
+ */
 function refreshSettingsTranslations() {
-  const groups = groupSettings(Array.from(settingDefinitions.values()))
-    .map((group) => ({ ...group, settings: group.settings.filter((setting) => !isModalSettingKey(setting.key)) }))
-    .filter((group) => group.settings.length > 0);
-  for (const group of groups) {
-    const button = document.querySelector(`#settings-group-nav [data-group="${group.id}"]`);
-    if (button) {
-      button.textContent = t(`settings.nav.${group.id}`);
-      button.title = group.name;
-    }
-    const title = document.querySelector(`#settings-group-${group.id} .setting-group-title`);
-    if (title) title.textContent = group.name;
+  for (const button of document.querySelectorAll('#settings-group-nav [data-group]')) {
+    button.textContent = t(`settings.group.${button.dataset.group}`);
+  }
+  for (const heading of document.querySelectorAll('#settings-list .setting-group-row')) {
+    heading.textContent = t(`settings.group.${heading.dataset.group}`);
   }
   for (const setting of settingDefinitions.values()) {
+    if (timeoutMatrixKeys.has(setting.key)) {
+      const input = document.getElementById(setting.key);
+      if (input) input.title = settingHint(setting.key);
+      continue;
+    }
     const row = document.querySelector(`.setting-data-row[data-key="${setting.key}"]`);
     if (!row) continue;
-    const description = row.querySelector('.setting-col-description');
-    const descriptionText = description.querySelector('.setting-description-text');
-    if (descriptionText) descriptionText.textContent = settingLabel(setting.key);
-    description.dataset.mobileLabel = t('settings.configItem');
-    row.querySelector('.setting-col-value').dataset.mobileLabel = t('settings.currentValue');
-    row.querySelector('.setting-col-actions').dataset.mobileLabel = t('common.actions');
+    row.querySelector('.setting-description-text').textContent = settingLabel(setting.key);
+    row.querySelector('.setting-hint').textContent = settingHint(setting.key);
   }
   updateGlobalCooldownRulesSummary(document.getElementById(globalCooldownRulesSettingKey)?.value || '');
   updateMultimodalFallbackSummary(document.getElementById(modelMultimodalFallbackSettingKey)?.value || '');
   updateCustomPricingSummary(document.getElementById(modelCustomPricingSettingKey)?.value || '');
+  for (const key of enabledSummaryIDs.keys()) updateEnabledSummary(key, document.getElementById(key)?.value || '');
   updateDirtyStatus();
 }
 
 async function loadSettings() {
-  const tbody = document.getElementById('settings-tbody');
+  const list = document.getElementById('settings-list');
   try {
     const data = await fetchDataWithAuth('/admin/settings');
     if (!Array.isArray(data)) throw new Error(t('settings.msg.invalidResponse'));
     renderSettings(data);
   } catch (err) {
     console.error('Failed to load settings:', err);
-    if (tbody) renderSettingsLoadError(tbody, err);
+    if (list) renderSettingsLoadError(list, err);
     else showError(t('settings.msg.loadFailed') + ': ' + err.message);
   }
 }
 
-// 加载失败时在表格内给出原因与重试入口，重试通过事件委托重新调用 loadSettings。
-function renderSettingsLoadError(tbody, err) {
+/**
+ * @brief 加载失败时在设置列表内给出原因与重试入口
+ * @param list 设置列表容器
+ * @param err 加载错误
+ * @note 重试经列表的事件委托重新调用 loadSettings
+ */
+function renderSettingsLoadError(list, err) {
   initSettingsEventDelegation();
-  tbody.innerHTML = `
-    <tr class="settings-load-error-row">
-      <td colspan="3">
-        <div class="settings-load-error" role="alert">
-          <span>${escapeHtml(t('settings.msg.loadFailed') + ': ' + (err?.message || ''))}</span>
-          <button type="button" class="btn btn-secondary" data-action="retry-load-settings">${escapeHtml(t('common.retry'))}</button>
-        </div>
-      </td>
-    </tr>`;
+  list.innerHTML = `
+    <div class="settings-load-error" role="alert">
+      <span>${escapeHtml(t('settings.msg.loadFailed') + ': ' + (err?.message || ''))}</span>
+      <button type="button" class="btn btn-secondary" data-action="retry-load-settings">${escapeHtml(t('common.retry'))}</button>
+    </div>`;
 }
 
+/**
+ * @brief 渲染全部设置：弹窗类写入隐藏输入，其余按分组渲染为设置行，超时项合并为矩阵
+ * @param settings 后端 /admin/settings 返回的设置列表
+ * @note 重置原始值基线；重新加载时保留当前分组
+ */
 function renderSettings(settings) {
-  const tbody = document.getElementById('settings-tbody');
+  const list = document.getElementById('settings-list');
   originalSettings = {};
   settingDefinitions = new Map(settings.map((setting) => [setting.key, setting]));
-  tbody.innerHTML = '';
+  list.innerHTML = '';
 
   // 初始化事件委托（仅一次）
   initSettingsEventDelegation();
@@ -2003,44 +3192,60 @@ function renderSettings(settings) {
     if (target) target.value = displayValue;
     if (s.key === modelMultimodalFallbackSettingKey) updateMultimodalFallbackSummary(displayValue);
     else if (s.key === modelCustomPricingSettingKey) updateCustomPricingSummary(displayValue);
+    else updateEnabledSummary(s.key, displayValue);
   }
 
-  const groups = groupSettings(settings)
-    .map((group) => ({ ...group, settings: group.settings.filter((setting) => !isModalSettingKey(setting.key)) }))
-    .filter((group) => group.settings.length > 0);
+  const groups = groupSettings(settings);
   renderGroupNav(groups);
 
   for (const g of groups) {
     const groupRow = TemplateEngine.render('tpl-setting-group-row', {
       groupId: g.id,
-      groupName: g.name
+      groupName: t(`settings.group.${g.id}`)
     });
-    if (groupRow) tbody.appendChild(groupRow);
+    if (groupRow) list.appendChild(groupRow);
+
+    const matrixKeys = g.settings.filter((s) => timeoutMatrixKeys.has(s.key)).map((s) => s.key);
+    if (matrixKeys.length > 0) {
+      const matrixRow = TemplateEngine.render('tpl-setting-matrix-row', {
+        groupId: g.id,
+        keys: matrixKeys.join(' '),
+        title: t('settings.timeoutMatrix.title'),
+        hint: t('settings.timeoutMatrix.hint'),
+        matrixHtml: renderTimeoutMatrix(settingDefinitions)
+      });
+      if (matrixRow) list.appendChild(matrixRow);
+    }
 
     for (const s of g.settings) {
+      if (timeoutMatrixKeys.has(s.key)) continue;
       const displayValue = settingValueForDisplay(s.key, s.value);
       const row = TemplateEngine.render('tpl-setting-row', {
         key: s.key,
+        groupId: g.id,
         description: settingLabel(s.key),
+        hint: settingHint(s.key),
         inputHtml: renderInput({ ...s, value: displayValue }),
-        mobileLabelDescription: t('settings.configItem'),
-        mobileLabelValue: t('settings.currentValue'),
-        mobileLabelActions: t('common.actions')
+        resetHtml: settingResetButtonHtml(s.key)
       });
-      if (row) tbody.appendChild(row);
+      if (row) list.appendChild(row);
     }
   }
+  for (const g of groups) {
+    for (const s of g.settings) updateSettingRowState(s.key);
+  }
+  applySettingsVisibility();
   updateDirtyStatus();
 }
 
 // 初始化事件委托（替代 inline onclick）
 function initSettingsEventDelegation() {
-  const tbody = document.getElementById('settings-tbody');
-  if (!tbody || tbody.dataset.delegated) return;
-  tbody.dataset.delegated = 'true';
+  const list = document.getElementById('settings-list');
+  if (!list || list.dataset.delegated) return;
+  list.dataset.delegated = 'true';
 
   // 重置按钮点击
-  tbody.addEventListener('click', (e) => {
+  list.addEventListener('click', (e) => {
     const retryBtn = e.target.closest('[data-action="retry-load-settings"]');
     if (retryBtn) {
       retryBtn.disabled = true;
@@ -2068,8 +3273,8 @@ function initSettingsEventDelegation() {
     const input = e.target.closest('input, select');
     if (input) markChanged(input);
   };
-  tbody.addEventListener('input', onEdit);
-  tbody.addEventListener('change', onEdit);
+  list.addEventListener('input', onEdit);
+  list.addEventListener('change', onEdit);
 }
 
 // 手动触发完整更新流程：检查、下载、校验、替换，之后由服务端等待空闲重启。
@@ -2099,7 +3304,8 @@ function renderInput(setting) {
   const safeValue = escapeHtml(setting.value);
   const placeholder = oauthBaseURLPlaceholders.get(setting.key);
   const placeholderAttribute = placeholder ? `placeholder="${escapeHtml(placeholder)}"` : '';
-  const wideTextInput = setting.key === 'channel_test_content' || oauthBaseURLPlaceholders.has(setting.key);
+  const textWidthClass = setting.key === 'antigravity_sensitive_words' ? ' settings-input--double'
+    : setting.key === 'channel_test_content' || oauthBaseURLPlaceholders.has(setting.key) ? ' settings-input--wide' : '';
   const numericAttributes = numericInputAttributes(setting);
 
   if (setting.key === globalCooldownRulesSettingKey) {
@@ -2160,35 +3366,34 @@ function renderInput(setting) {
     case 'float':
       return `<input type="number" id="${safeKey}" value="${safeValue}" class="settings-input settings-input--number" ${numericAttributes}>`;
     default:
-      return `<input type="text" id="${safeKey}" value="${safeValue}" ${placeholderAttribute} class="settings-input settings-input--text${wideTextInput ? ' settings-input--wide' : ''}">`;
+      return `<input type="text" id="${safeKey}" value="${safeValue}" ${placeholderAttribute} class="settings-input settings-input--text${textWidthClass}">`;
   }
 }
 
+/**
+ * @brief 控件编辑后刷新错误标记、行状态与未保存计数
+ * @param input 触发编辑的输入控件
+ */
 function markChanged(input) {
-  const row = input.closest('tr');
-  if (!row) return; // 常驻控制区（如多模态回退 hidden input）没有表格行可高亮
+  const row = input.closest(settingRowSelector);
+  if (!row) return; // 功能模块的 hidden input 没有设置行可高亮
   const key = input.type === 'radio' ? input.name : input.id;
   setSettingInvalid(key, false);
-  const control = getSettingControl(key);
-
-  if (control && isSettingChanged(key, control)) {
-    row.style.background = 'rgba(59, 130, 246, 0.08)';
-  } else {
-    row.style.background = '';
-  }
+  updateSettingRowState(key);
   updateDirtyStatus();
 }
 
-// reasoning_auto 的值存放在 hidden input，错误标记与聚焦需落到可见的编辑器控件上。
-function reasoningAutoEditorControls() {
-  const editor = document.getElementById('reasoningAutoEditor');
-  return editor ? Array.from(editor.querySelectorAll('input, select')) : [];
+// 弹窗设置的值存放在 hidden input，错误标记与聚焦需落到可见的编辑器控件上。
+function modalSettingEditorControls(key) {
+  const editorID = key === 'reasoning_auto' ? 'reasoningAutoEditor' : key === 'privacy_redaction' ? 'privacyRedactionEditor' : '';
+  const editor = editorID ? document.getElementById(editorID) : null;
+  return editor ? Array.from(editor.querySelectorAll('input, select, textarea')) : [];
 }
 
 function setSettingInvalid(key, invalid) {
   const control = getSettingControl(key);
   if (!control) return;
-  const editorControls = key === 'reasoning_auto' ? reasoningAutoEditorControls() : [];
+  const editorControls = modalSettingEditorControls(key);
   const inputs = control.radios ? Array.from(control.radios) : [control.input, ...editorControls.filter(item => item !== control.input)];
   for (const input of inputs) {
     if (invalid) input.setAttribute?.('aria-invalid', 'true');
@@ -2197,12 +3402,20 @@ function setSettingInvalid(key, invalid) {
   }
 }
 
+/**
+ * @brief 定位到设置控件：切换到其所在分组并滚动聚焦，弹窗类设置打开对应弹窗
+ * @param key 系统设置键
+ * @note 会清空搜索词
+ */
 function focusSettingControl(key) {
   const control = getSettingControl(key);
   if (!control?.input) return;
+  const groupId = control.input.closest('[data-group]')?.dataset.group;
+  if (groupId) showSettingsGroup(groupId);
   control.row?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
   if (key === 'reasoning_auto') openReasoningAutoModal(document.getElementById('reasoning-auto-btn'));
-  const target = key === 'reasoning_auto' ? reasoningAutoEditorControls().find(item => item.type !== 'hidden' && !item.disabled) : null;
+  if (key === 'privacy_redaction') openPrivacyRedactionModal(document.getElementById('privacy-redaction-btn'));
+  const target = modalSettingEditorControls(key).find(item => item.type !== 'hidden' && !item.disabled);
   (target || control.input).focus?.({ preventScroll: true });
 }
 
@@ -2221,22 +3434,36 @@ function hasUnsavedSettings() {
   return changedSettingKeys().length > 0;
 }
 
+/**
+ * @brief 刷新保存栏的未保存计数与导航上的分组修改标记
+ */
 function updateDirtyStatus() {
+  const changedKeys = changedSettingKeys();
+  const changedGroups = new Set(changedKeys.map((key) => getSettingControl(key).input.closest('[data-group]')?.dataset.group));
+  for (const button of document.querySelectorAll('#settings-group-nav [data-group]')) {
+    button.classList.toggle('has-changes', changedGroups.has(button.dataset.group));
+  }
   const status = document.getElementById('settings-dirty-status');
   if (!status) return;
-  const count = changedSettingKeys().length;
+  const count = changedKeys.length;
   status.textContent = count > 0
     ? t('settings.savebar.dirty', { count })
     : t('settings.savebar.clean');
   status.dataset.dirty = count > 0 ? 'true' : 'false';
 }
 
+/**
+ * @brief 获取设置对应的控件、状态承载元素与当前值
+ * @param key 系统设置键
+ * @return { input, radios?, row, value }；row 为超时矩阵单元格或设置行，功能模块的 hidden input 为 null；
+ *         页面无此控件时返回 null
+ */
 function getSettingControl(key) {
   const input = document.getElementById(key);
   if (input) {
     return {
       input,
-      row: input.closest('tr'),
+      row: input.closest(settingRowSelector),
       value: input.value
     };
   }
@@ -2248,11 +3475,18 @@ function getSettingControl(key) {
   return {
     input: radios[0],
     radios,
-    row: radios[0].closest('tr'),
+    row: radios[0].closest(settingRowSelector),
     value: checkedRadio ? checkedRadio.value : ''
   };
 }
 
+/**
+ * @brief 将存储值写回控件并刷新相关摘要
+ * @param key 系统设置键
+ * @param value 存储格式的值
+ * @return 设置控件；页面无此控件时返回 null
+ * @note 不更新原始值基线与行状态
+ */
 function setSettingControlValue(key, value) {
   const normalizedValue = settingValueForDisplay(key, value);
   const control = getSettingControl(key);
@@ -2270,17 +3504,21 @@ function setSettingControlValue(key, value) {
   if (key === globalCooldownRulesSettingKey) updateGlobalCooldownRulesSummary(normalizedValue);
   if (key === modelMultimodalFallbackSettingKey) updateMultimodalFallbackSummary(normalizedValue);
   if (key === modelCustomPricingSettingKey) updateCustomPricingSummary(normalizedValue);
+  updateEnabledSummary(key, normalizedValue);
   return control;
 }
 
+/**
+ * @brief 保存成功后同步控件值与原始值基线
+ * @param key 系统设置键
+ * @param value 已保存的存储格式值
+ */
 function syncSettingState(key, value) {
   const normalizedValue = settingValueForDisplay(key, value);
   const control = setSettingControlValue(key, value);
 
   originalSettings[key] = normalizedValue;
-  if (control?.row) {
-    control.row.style.background = '';
-  }
+  if (control?.row) updateSettingRowState(key);
   updateDirtyStatus();
 }
 
@@ -2341,7 +3579,7 @@ async function saveAllSettings() {
   const restartLabels = savedKeys.filter((key) => settingEffectMode(key) === 'restart').map(settingLabel);
   const confirmed = await window.showConfirm({
     title: t('settings.saveAll'),
-    message: t('settings.msg.confirmSave'),
+    message: t(restartLabels.length > 0 ? 'settings.msg.confirmSave' : 'settings.msg.confirmSaveHot'),
     confirmText: t('settings.saveAll')
   });
   if (!confirmed) return;

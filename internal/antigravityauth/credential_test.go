@@ -2,6 +2,7 @@ package antigravityauth
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -9,10 +10,81 @@ import (
 	"ccLoad/internal/oauthcost"
 )
 
+/**
+ * @brief Verifies imported AICode billing metadata survives account credential refresh.
+ * @param t Test context.
+ */
+func TestCredentialPreservesAICodeBillingOnRefresh(t *testing.T) {
+	credential, err := ParseCredential([]byte(`{"type":"antigravity","access_token":"old-at","refresh_token":"old-grant","expired":"2026-12-03T03:00:00Z","auth_mode":"business_licensed_enterprise","quota_project":"projects/approved-project"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := credential.MergeRefresh(&Credential{AccessToken: "new-at", Expired: "2026-12-03T04:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.QuotaProject != "approved-project" || refreshed.AuthMode != AICodeAuthModeBusinessLicensedEnterprise {
+		t.Fatalf("refreshed billing mode = %q, project = %q", refreshed.AuthMode, refreshed.QuotaProject)
+	}
+	if err := refreshed.ValidateAICodeRoute(BusinessAICodeAPIBaseURL); err != nil {
+		t.Fatal(err)
+	}
+}
+
+/**
+ * @brief Cloud Code can discover a replacement for a local project, while AICode requires a real billing project.
+ * @param t Test context.
+ */
+func TestParseCredentialRejectsLocalBillingProjects(t *testing.T) {
+	const required = `"access_token":"at","refresh_token":"rt","expired":"2026-12-03T03:00:00Z"`
+	for _, project := range []string{"outside-of-project", " Projects/DEFAULT-CLI-PROJECT ", "agy-sobi-project"} {
+		t.Run(project, func(t *testing.T) {
+			credential, err := ParseCredential(fmt.Appendf(nil, `{%s,"project_id":%q}`, required, project))
+			if err != nil || credential.ProjectID != "" {
+				t.Fatalf("local workspace project was not cleared: %v", err)
+			}
+			if _, err := ParseCredential(fmt.Appendf(nil, `{%s,"quota_project":%q}`, required, project)); err == nil {
+				t.Fatal("accepted a local workspace as the billing project")
+			}
+		})
+	}
+}
+
+/**
+ * @brief Verifies whether cached credit snapshots can authorize spending.
+ * @param t Test context.
+ */
+func TestCreditsAvailable(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		credits *Credits
+		want    bool
+	}{
+		{"finite positive balance", &Credits{Balance: new(1.0), Minimum: new(0.0)}, true},
+		{"at minimum", &Credits{Balance: new(1.0), Minimum: new(1.0)}, true},
+		{"below minimum", &Credits{Balance: new(0.5), Minimum: new(1.0)}, false},
+		{"zero balance", &Credits{Balance: new(0.0), Minimum: new(0.0)}, false},
+		{"negative balance", &Credits{Balance: new(-1.0), Minimum: new(0.0)}, false},
+		{"infinite balance", &Credits{Balance: new(math.Inf(1)), Minimum: new(0.0)}, false},
+		{"NaN balance", &Credits{Balance: new(math.NaN()), Minimum: new(0.0)}, false},
+		{"negative minimum", &Credits{Balance: new(1.0), Minimum: new(-1.0)}, false},
+		{"infinite minimum", &Credits{Balance: new(1.0), Minimum: new(math.Inf(1))}, false},
+		{"NaN minimum", &Credits{Balance: new(1.0), Minimum: new(math.NaN())}, false},
+		{"stored snapshot without minimum", &Credits{Balance: new(1.0)}, false},
+		{"rejected balance", &Credits{Balance: new(1.0), Minimum: new(0.0), UnavailableAt: 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.credits.Available(); got != tc.want {
+				t.Errorf("Available()=%t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseCredentialAndRefreshMerge(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	credential, err := ParseCredential([]byte(`{"type":"antigravity","access_token":" at ","refresh_token":" rt ","expires_in":3600,"timestamp":` +
-		fmtInt(now.UnixMilli()) + `,"email":" user@example.com ","project_id":" project-1 ","paid_tier":{"id":" g1-pro-tier ","name":" Google AI Pro "}}`))
+		fmtInt(now.UnixMilli()) + `,"email":" user@example.com ","project_id":" project-1 ","scope":" https://www.googleapis.com/auth/cloud-platform ","paid_tier":{"id":" g1-pro-tier ","name":" Google AI Pro "}}`))
 	if err != nil {
 		t.Fatalf("ParseCredential: %v", err)
 	}
@@ -45,6 +117,10 @@ func TestParseCredentialAndRefreshMerge(t *testing.T) {
 	if err != nil || !strings.Contains(raw, `"project_id":"project-1"`) ||
 		!strings.Contains(raw, `"paid_tier":{"id":"g1-pro-tier","name":"Google AI Pro"}`) {
 		t.Fatalf("JSON = (%s, %v)", raw, err)
+	}
+	saved, err := ParseCredential([]byte(raw))
+	if err != nil || saved.Scope != "https://www.googleapis.com/auth/cloud-platform" {
+		t.Fatalf("persisted scope: %v, %v", saved, err)
 	}
 }
 

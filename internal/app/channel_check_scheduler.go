@@ -15,11 +15,8 @@ import (
 )
 
 func configuredChannelTestContent(configService *ConfigService) string {
-	if configService == nil {
-		return config.DefaultChannelTestContent
-	}
 	configured := configService.GetString("channel_test_content", config.DefaultChannelTestContent)
-	for _, content := range strings.Split(configured, "|") {
+	for content := range strings.SplitSeq(configured, "|") {
 		if content = strings.TrimSpace(content); content != "" {
 			return content
 		}
@@ -29,9 +26,7 @@ func configuredChannelTestContent(configService *ConfigService) string {
 
 func (s *Server) startScheduledChannelCheckLoop() {
 	log.Print("[INFO] 渠道每日定时检测已启用（服务端本地时间）")
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		// Always wait for a future minute; startup never replays missed checks.
 		timer := time.NewTimer(time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)))
 		defer timer.Stop()
@@ -44,27 +39,28 @@ func (s *Server) startScheduledChannelCheckLoop() {
 				timer.Reset(time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)))
 			}
 		}
-	}()
+	})
 }
 
 func (s *Server) triggerScheduledChannelChecks(now time.Time) {
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		if err := s.runScheduledChannelChecks(s.baseCtx, now); err != nil && !isExpectedScheduledCheckStop(err) {
 			log.Printf("[WARN] 渠道每日定时检测执行失败: %v", err)
 		}
-	}()
+	})
 }
 func isExpectedScheduledCheckStop(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+/**
+ * @brief 按地址复检时间和模型检测计划分别调度当前分钟的任务。
+ * @param ctx 取消时终止扫描和已发起的检测。
+ * @param now 当前调度时间。
+ * @return 扫描配置或读取密钥失败时返回存储错误，扫描超时或取消时返回上下文错误，成功返回 nil。
+ * @note 并发执行检测，返回前等待本轮任务结束。
+ */
 func (s *Server) runScheduledChannelChecks(ctx context.Context, now time.Time) error {
-	if s == nil || s.store == nil {
-		return nil
-	}
-
 	// Scanning must finish within this minute; delayed scans must not replay a slot.
 	scanCtx, cancel := context.WithDeadline(ctx, now.Truncate(time.Minute).Add(time.Minute))
 	defer cancel()
@@ -72,9 +68,19 @@ func (s *Server) runScheduledChannelChecks(ctx context.Context, now time.Time) e
 	if err != nil {
 		return err
 	}
+	var running sync.WaitGroup
+	defer running.Wait()
 	due := configs[:0]
 	for _, cfg := range configs {
-		if !cfg.IsSystemOne() && cfg.ScheduledCheckDueAt(now) && cfg.UpdatedAt.Before(now.Truncate(time.Minute)) {
+		if !cfg.UpdatedAt.Before(now.Truncate(time.Minute)) || !cfg.Enabled || !cfg.IsAvailableAt(now) {
+			continue
+		}
+		view := s.channelReachability(cfg)
+		probeDue := view == nil || (len(view.URLs) > 0 && !now.Before(view.nextCheck))
+		if cfg.ReachabilityEnabled && cfg.GetAuthType() == model.AuthTypeAPIKey && probeDue {
+			running.Go(func() { s.checkChannelReachability(ctx, cfg, now, false) })
+		}
+		if !cfg.IsSystemOne() && cfg.ScheduledCheckDueAt(now) && !view.cooldownUntil().After(now) {
 			due = append(due, cfg)
 		}
 	}
@@ -87,9 +93,6 @@ func (s *Server) runScheduledChannelChecks(ctx context.Context, now time.Time) e
 	}
 
 	content := configuredChannelTestContent(s.configService)
-	var running sync.WaitGroup
-	defer running.Wait()
-
 	for _, cfg := range due {
 		if scanCtx.Err() != nil {
 			return scanCtx.Err()
@@ -97,18 +100,34 @@ func (s *Server) runScheduledChannelChecks(ctx context.Context, now time.Time) e
 		if _, loaded := s.scheduledChannelChecksRunning.LoadOrStore(cfg.ID, struct{}{}); loaded {
 			continue
 		}
-		running.Add(1)
-		go func() {
-			defer running.Done()
+		running.Go(func() {
 			defer s.scheduledChannelChecksRunning.Delete(cfg.ID)
 			s.runScheduledChannelCheck(ctx, cfg, apiKeysByChannel[cfg.ID], content)
-		}()
+		})
 	}
 
 	return nil
 }
 
+/**
+ * @brief 执行一个已到期的渠道检测并记录结果；Accio 账号额度窗口生效期间跳过。
+ * @param ctx 控制本次检测生命周期的上下文。
+ * @param cfg 扫描计划时的渠道配置快照。
+ * @param apiKeys 普通渠道可用于检测的凭据；OAuth 渠道独立加载凭据。
+ * @param content 发送给上游模型的检测内容。
+ */
 func (s *Server) runScheduledChannelCheck(ctx context.Context, cfg *model.Config, apiKeys []*model.APIKey, content string) {
+	if cfg.UsesAccioOAuth() {
+		cooldowns, err := s.getAllModelCooldowns(ctx)
+		if err != nil {
+			if isExpectedScheduledCheckStop(err) {
+				return
+			}
+			log.Printf("[WARN] [channel-check] 渠道 #%d %s 读取 Accio 账号额度窗口失败: %v", cfg.ID, cfg.Name, err)
+		} else if accioQuotaWindowUntil(cfg, cooldowns[cfg.ID]).After(time.Now()) {
+			return
+		}
+	}
 	modelName, skipReason := selectScheduledCheckModel(cfg)
 	if skipReason != "" {
 		log.Printf("[WARN] [channel-check] 跳过渠道 #%d %s：%s", cfg.ID, cfg.Name, skipReason)

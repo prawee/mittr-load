@@ -18,31 +18,49 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestRegistry_TranslateRequest_OpenAIToGemini(t *testing.T) {
+/**
+ * @brief 验证各客户端协议的纯文本请求转换为 Gemini 后只含一条 user 内容
+ * @param t 测试上下文
+ */
+func TestRegistry_TranslateRequest_TextToGemini(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
 
-	raw := []byte(`{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hello"}],"stream":false}`)
-	got, err := reg.TranslateRequest(protocol.OpenAI, protocol.Gemini, "gemini-2.5-pro", raw, false)
-	if err != nil {
-		t.Fatalf("TranslateRequest failed: %v", err)
-	}
-	var request struct {
-		Contents []struct {
-			Role  string `json:"role"`
-			Parts []struct {
-				Text string `json:"text"`
-			} `json:"parts"`
-		} `json:"contents"`
-	}
-	if err := json.Unmarshal(got, &request); err != nil {
-		t.Fatalf("unmarshal translated request: %v", err)
-	}
-	if len(request.Contents) != 1 || request.Contents[0].Role != "user" || len(request.Contents[0].Parts) != 1 || request.Contents[0].Parts[0].Text != "hello" {
-		t.Fatalf("unexpected translated request: %s", got)
+	for _, tt := range []struct {
+		client protocol.Protocol
+		raw    string
+	}{
+		{protocol.OpenAI, `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hello"}],"stream":false}`},
+		{protocol.Anthropic, `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`},
+		{protocol.Codex, `{"model":"gemini-2.5-pro","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`},
+	} {
+		t.Run(string(tt.client), func(t *testing.T) {
+			got, err := reg.TranslateRequest(tt.client, protocol.Gemini, "gemini-2.5-pro", []byte(tt.raw), false)
+			if err != nil {
+				t.Fatalf("TranslateRequest failed: %v", err)
+			}
+			var request struct {
+				Contents []struct {
+					Role  string `json:"role"`
+					Parts []struct {
+						Text string `json:"text"`
+					} `json:"parts"`
+				} `json:"contents"`
+			}
+			if err := json.Unmarshal(got, &request); err != nil {
+				t.Fatalf("unmarshal translated request: %v", err)
+			}
+			if len(request.Contents) != 1 || request.Contents[0].Role != "user" || len(request.Contents[0].Parts) != 1 || request.Contents[0].Parts[0].Text != "hello" {
+				t.Fatalf("unexpected translated request: %s", got)
+			}
+		})
 	}
 }
 
+/**
+ * @brief 验证 Gemini 非流式回复转为 Chat 格式，并将缺失的结束原因保留为 null。
+ * @param t 测试上下文。
+ */
 func TestRegistry_TranslateResponseNonStream_GeminiToOpenAI(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
@@ -65,7 +83,7 @@ func TestRegistry_TranslateResponseNonStream_GeminiToOpenAI(t *testing.T) {
 				Role    string `json:"role"`
 				Content string `json:"content"`
 			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
+			FinishReason json.RawMessage `json:"finish_reason"`
 		} `json:"choices"`
 		Usage struct {
 			PromptTokens     int `json:"prompt_tokens"`
@@ -76,33 +94,8 @@ func TestRegistry_TranslateResponseNonStream_GeminiToOpenAI(t *testing.T) {
 	if err := json.Unmarshal(got, &response); err != nil {
 		t.Fatalf("unmarshal translated response: %v", err)
 	}
-	if response.ID == "" || response.Object != "chat.completion" || response.Model != "gemini-2.5-pro" || len(response.Choices) != 1 || response.Choices[0].Message.Role != "assistant" || response.Choices[0].Message.Content != "world" || response.Choices[0].FinishReason != "stop" || response.Usage.PromptTokens != 3 || response.Usage.CompletionTokens != 5 || response.Usage.TotalTokens != 8 {
+	if response.ID == "" || response.Object != "chat.completion" || response.Model != "gemini-2.5-pro" || len(response.Choices) != 1 || response.Choices[0].Message.Role != "assistant" || response.Choices[0].Message.Content != "world" || string(response.Choices[0].FinishReason) != "null" || response.Usage.PromptTokens != 3 || response.Usage.CompletionTokens != 5 || response.Usage.TotalTokens != 8 {
 		t.Fatalf("unexpected translated response: %s", got)
-	}
-}
-
-func TestRegistry_TranslateRequest_AnthropicToGemini(t *testing.T) {
-	reg := protocol.NewRegistry()
-	builtin.Register(reg)
-
-	raw := []byte(`{"model":"gemini-2.5-pro","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
-	got, err := reg.TranslateRequest(protocol.Anthropic, protocol.Gemini, "gemini-2.5-pro", raw, false)
-	if err != nil {
-		t.Fatalf("TranslateRequest failed: %v", err)
-	}
-	var request struct {
-		Contents []struct {
-			Role  string `json:"role"`
-			Parts []struct {
-				Text string `json:"text"`
-			} `json:"parts"`
-		} `json:"contents"`
-	}
-	if err := json.Unmarshal(got, &request); err != nil {
-		t.Fatalf("unmarshal translated request: %v", err)
-	}
-	if len(request.Contents) != 1 || request.Contents[0].Role != "user" || len(request.Contents[0].Parts) != 1 || request.Contents[0].Parts[0].Text != "hello" {
-		t.Fatalf("unexpected translated request: %s", got)
 	}
 }
 
@@ -259,31 +252,6 @@ func TestRegistry_TranslateResponseNonStream_GeminiToAnthropic(t *testing.T) {
 	}
 }
 
-func TestRegistry_TranslateRequest_CodexToGemini(t *testing.T) {
-	reg := protocol.NewRegistry()
-	builtin.Register(reg)
-
-	raw := []byte(`{"model":"gemini-2.5-pro","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
-	got, err := reg.TranslateRequest(protocol.Codex, protocol.Gemini, "gemini-2.5-pro", raw, false)
-	if err != nil {
-		t.Fatalf("TranslateRequest failed: %v", err)
-	}
-	var request struct {
-		Contents []struct {
-			Role  string `json:"role"`
-			Parts []struct {
-				Text string `json:"text"`
-			} `json:"parts"`
-		} `json:"contents"`
-	}
-	if err := json.Unmarshal(got, &request); err != nil {
-		t.Fatalf("unmarshal translated request: %v", err)
-	}
-	if len(request.Contents) != 1 || request.Contents[0].Role != "user" || len(request.Contents[0].Parts) != 1 || request.Contents[0].Parts[0].Text != "hello" {
-		t.Fatalf("unexpected translated request: %s", got)
-	}
-}
-
 func TestRegistry_TranslateResponseNonStream_GeminiToCodex(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
@@ -391,6 +359,10 @@ func TestRegistry_TranslateResponseStream_NilStatePointerSupported(t *testing.T)
 	}
 }
 
+/**
+ * @brief Gemini 转 Claude 的内容块在消息终态前关闭，并保留最终用量
+ * @param t 测试上下文
+ */
 func TestRegistry_TranslateResponseStream_GeminiToAnthropic(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
@@ -416,11 +388,19 @@ func TestRegistry_TranslateResponseStream_GeminiToAnthropic(t *testing.T) {
 		t.Fatalf("TranslateResponseStream done failed: %v", err)
 	}
 	doneJoined := string(bytes.Join(done, nil))
-	blockStopAt := strings.Index(doneJoined, "event: content_block_stop")
-	messageDeltaAt := strings.Index(doneJoined, "event: message_delta")
-	messageStopAt := strings.Index(doneJoined, "event: message_stop")
+	blockStopAt, messageDeltaAt, messageStopAt := -1, -1, -1
+	for i, event := range parseSSEEvents(t, joined+doneJoined) {
+		switch event.Event {
+		case "content_block_stop":
+			blockStopAt = i
+		case "message_delta":
+			messageDeltaAt = i
+		case "message_stop":
+			messageStopAt = i
+		}
+	}
 	if blockStopAt < 0 || messageDeltaAt <= blockStopAt || messageStopAt <= messageDeltaAt {
-		t.Fatalf("unexpected Anthropic terminal event order: %s", doneJoined)
+		t.Fatalf("unexpected Anthropic terminal event order: %s", joined+doneJoined)
 	}
 	usage := mustMap(t, mustSSEEventData(t, doneJoined, "message_delta")["usage"])
 	if mustInt(t, usage["input_tokens"]) != 3 || mustInt(t, usage["output_tokens"]) != 7 {
@@ -489,7 +469,7 @@ func TestRegistry_TranslateResponseStream_GeminiToCodex(t *testing.T) {
 	translatedReq := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
 
 	var state any
-	chunks, err := reg.TranslateResponseStream(context.Background(), protocol.Gemini, protocol.Codex, "gemini-2.5-pro", rawReq, translatedReq, []byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":8},\"modelVersion\":\"gemini-2.5-pro\"}\n\n"), &state)
+	chunks, err := reg.TranslateResponseStream(context.Background(), protocol.Gemini, protocol.Codex, "gemini-2.5-pro", rawReq, translatedReq, []byte("data: {\"responseId\":\"resp_1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":8},\"modelVersion\":\"gemini-2.5-pro\"}\n\n"), &state)
 	if err != nil {
 		t.Fatalf("TranslateResponseStream failed: %v", err)
 	}
@@ -519,35 +499,8 @@ func TestRegistry_TranslateResponseStream_GeminiToCodex(t *testing.T) {
 	}
 	response := mustMap(t, completed["response"])
 	usage := mustMap(t, response["usage"])
-	if completed["type"] != "response.completed" || response["status"] != "completed" || response["model"] != "gemini-2.5-pro" || mustInt(t, usage["input_tokens"]) != 3 || mustInt(t, usage["output_tokens"]) != 5 || mustInt(t, usage["total_tokens"]) != 8 {
+	if completed["type"] != "response.completed" || response["id"] != "resp_1" || response["status"] != "completed" || response["model"] != "gemini-2.5-pro" || mustInt(t, usage["input_tokens"]) != 3 || mustInt(t, usage["output_tokens"]) != 5 || mustInt(t, usage["total_tokens"]) != 8 {
 		t.Fatalf("unexpected codex done payload: %+v", completed)
-	}
-}
-
-func TestRegistry_TranslateResponseStream_GeminiToCodex_PreservesResponseID(t *testing.T) {
-	reg := protocol.NewRegistry()
-	builtin.Register(reg)
-
-	var state any
-	if _, err := reg.TranslateResponseStream(context.Background(), protocol.Gemini, protocol.Codex, "gemini-2.5-pro", nil, nil, []byte("data: {\"responseId\":\"resp_1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":8},\"modelVersion\":\"gemini-2.5-pro\"}\n\n"), &state); err != nil {
-		t.Fatalf("TranslateResponseStream failed: %v", err)
-	}
-
-	done, err := reg.TranslateResponseStream(context.Background(), protocol.Gemini, protocol.Codex, "gemini-2.5-pro", nil, nil, []byte("data: [DONE]\n\n"), &state)
-	if err != nil {
-		t.Fatalf("TranslateResponseStream done failed: %v", err)
-	}
-	var completed map[string]any
-	for _, event := range parseSSEEvents(t, string(bytes.Join(done, nil))) {
-		if event.Event == "response.completed" {
-			completed = event.Data
-		}
-	}
-	if completed == nil {
-		t.Fatalf("missing codex completion event: %#v", done)
-	}
-	if response := mustMap(t, completed["response"]); response["id"] != "resp_1" {
-		t.Fatalf("expected response id resp_1, got %+v", completed)
 	}
 }
 
@@ -573,6 +526,187 @@ func TestRegistry_TranslateResponseStream_CodexToOpenAI(t *testing.T) {
 	}
 	if len(done) != 2 || !strings.Contains(string(done[0]), `"finish_reason":"stop"`) || !strings.Contains(string(done[0]), `"prompt_tokens":3`) || string(done[1]) != "data: [DONE]\n\n" {
 		t.Fatalf("unexpected done chunks: %#v", done)
+	}
+}
+
+/**
+ * @brief 验证 Responses 的文本与拒绝可以由增量、条目完成或终态交付，且只输出一次。
+ * @param t 测试上下文。
+ */
+func TestRegistry_CodexStreamRecoversUnstreamedMessageParts(t *testing.T) {
+	reg := protocol.NewRegistry()
+	builtin.Register(reg)
+
+	const item = `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Intro. "},{"type":"refusal","refusal":"Declined."}]}`
+	const nextItem = `{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"refusal","refusal":"","text":" Next."}]}`
+	const textDelta = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Intro. "}`
+	const refusalDelta = `{"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":1,"delta":"Declined."}`
+	const emptyDelta = `{"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":1,"delta":""}`
+	const done = `{"type":"response.output_item.done","output_index":0,"item":` + item + `}`
+	const emptyFirstPart = `{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}`
+	const withoutFirstPart = `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":""},{"type":"refusal","refusal":"Declined."}]}`
+	const withoutLastPart = `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Intro. "}]}`
+	const reasoningItem = `{"id":"rs_1","type":"reasoning","summary":[]}`
+	const reasoningDone = `{"type":"response.output_item.done","output_index":0,"item":` + reasoningItem + `}`
+	const shiftedDelta = `{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Same."}`
+	const anonymousItem = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Same."}]}`
+	const anonymousMultipartItem = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Same."},{"type":"refusal","refusal":"Declined."}]}`
+	const firstItemAdded = `{"type":"response.output_item.added","item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`
+	const firstItemAddedWithAlias = `{"type":"response.output_item.added","item_id":"msg_1","item":{"type":"message","role":"assistant","content":[]}}`
+	const secondItemAdded = `{"type":"response.output_item.added","item":{"id":"msg_2","type":"message","role":"assistant","content":[]}}`
+	const firstItemDoneWithAlias = `{"type":"response.output_item.done","item_id":"msg_1","item":` + anonymousItem + `}`
+	const firstItemSnapshot = `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Same."}]}`
+	const firstItemDone = `{"type":"response.output_item.done","item_id":"msg_2","item":` + firstItemSnapshot + `}`
+	const secondItemDone = `{"type":"response.output_item.done","item":` + nextItem + `}`
+	const keyedDelta = `{"type":"response.output_text.delta","item_id":"msg_1","content_index":0,"delta":"Same."}`
+	const unkeyedDelta = `{"type":"response.output_text.delta","content_index":0,"delta":"Same."}`
+	terminal := func(status, output string) string {
+		details := ""
+		if status == "incomplete" {
+			details = `"incomplete_details":{"reason":"max_output_tokens"},`
+		}
+		return `{"type":"response.` + status + `","response":{"id":"resp_1","status":"` + status + `",` + details + `"output":[` + output + `]}}`
+	}
+	for _, target := range []struct {
+		protocol   protocol.Protocol
+		textPath   string
+		finishPath string
+		completed  string
+		incomplete string
+	}{
+		{protocol.OpenAI, "choices.0.delta.content", "choices.0.finish_reason", "stop", "length"},
+		{protocol.Anthropic, "delta.text", "delta.stop_reason", "end_turn", "max_tokens"},
+		{protocol.Gemini, "candidates.0.content.parts.#.text", "candidates.0.finishReason", "STOP", "MAX_TOKENS"},
+	} {
+		for _, tc := range []struct {
+			name               string
+			events             []string
+			text               string
+			status             string
+			textAfterTwo       string
+			phaseKnownAfterTwo bool
+			chatText           string
+		}{
+			{"only terminal", []string{terminal("completed", item)}, "Intro. Declined.", "completed", "", true, ""},
+			{"only item done", []string{done, terminal("completed", item)}, "Intro. Declined.", "completed", "", true, ""},
+			{"empty delta before item done", []string{textDelta, emptyDelta, done, terminal("completed", item)}, "Intro. Declined.", "completed", "Intro. ", false, ""},
+			{"contiguous deltas without an item announcement", []string{textDelta, refusalDelta, terminal("completed", item)}, "Intro. Declined.", "completed", "Intro. Declined.", false, ""},
+			{"announced indexed deltas stay immediate", []string{firstItemAdded, textDelta, refusalDelta, terminal("completed", item)}, "Intro. Declined.", "completed", "Intro. ", true, ""},
+			{"earlier part appears at item done", []string{refusalDelta, done, terminal("completed", item)}, "Intro. Declined.", "completed", "Intro. Declined.", true, ""},
+			{"earlier part appears at terminal", []string{refusalDelta, terminal("completed", item)}, "Intro. Declined.", "completed", "", true, ""},
+			{"earlier delta arrives late", []string{refusalDelta, textDelta, terminal("completed", item)}, "Intro. Declined.", "completed", "Intro. ", false, ""},
+			{"empty earlier part does not hold later delta", []string{emptyFirstPart, refusalDelta, terminal("completed", withoutFirstPart)}, "Declined.", "completed", "Declined.", false, ""},
+			{"terminal snapshot omits buffered part", []string{refusalDelta, terminal("incomplete", withoutLastPart)}, "Intro. Declined.", "incomplete", "", true, ""},
+			{"terminal snapshot omits buffered message", []string{refusalDelta, terminal("completed", "")}, "Declined.", "completed", "", true, ""},
+			{"one part appears only at terminal", []string{textDelta, terminal("incomplete", item)}, "Intro. Declined.", "incomplete", "", true, ""},
+			{"streamed item plus unseen item at reused index", []string{textDelta, refusalDelta, done, terminal("completed", nextItem+","+item)}, "Intro. Declined. Next.", "completed", "Intro. Declined.", false, "Intro. Declined.\n\n Next."},
+			{"interleaved messages with item_id on done", []string{firstItemAdded, keyedDelta, secondItemAdded, firstItemDoneWithAlias, secondItemDone, terminal("completed", firstItemSnapshot+","+nextItem)}, "Same. Next.", "completed", "Same.", true, "Same.\n\n Next."},
+			{"interleaved messages with item_id on added", []string{firstItemAddedWithAlias, unkeyedDelta, secondItemAdded, firstItemDone, secondItemDone, terminal("completed", firstItemSnapshot+","+nextItem)}, "Same. Next.", "completed", "Same.", true, "Same.\n\n Next."},
+			{"terminal omits reasoning", []string{reasoningDone, shiftedDelta, terminal("completed", anonymousItem)}, "Same.", "completed", "Same.", false, ""},
+			{"terminal retains reasoning", []string{reasoningDone, shiftedDelta, terminal("completed", reasoningItem+","+anonymousItem)}, "Same.", "completed", "Same.", false, ""},
+			{"shifted item has a missing part", []string{reasoningDone, shiftedDelta, terminal("completed", anonymousMultipartItem)}, "Same.Declined.", "completed", "Same.", false, ""},
+			{"shifted terminal contains distinct items with identical text", []string{reasoningDone, shiftedDelta, terminal("completed", anonymousMultipartItem+","+anonymousItem)}, "Same.Declined.Same.", "completed", "Same.", false, "Same.Declined.\n\nSame."},
+		} {
+			t.Run(string(target.protocol)+"/"+tc.name, func(t *testing.T) {
+				var state any
+				var visible strings.Builder
+				var finishReasons []string
+				wantText, wantAfterTwo := tc.text, tc.textAfterTwo
+				if target.protocol == protocol.OpenAI {
+					if tc.chatText != "" {
+						wantText = tc.chatText
+					}
+					if !tc.phaseKnownAfterTwo {
+						wantAfterTwo = ""
+					}
+				}
+				for frameIndex, payload := range tc.events {
+					frame := []byte("event: " + gjson.Get(payload, "type").String() + "\ndata: " + payload + "\n\n")
+					chunks, err := reg.TranslateResponseStream(t.Context(), protocol.Codex, target.protocol, "test", nil, nil, frame, &state)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, event := range parseSSEEvents(t, string(bytes.Join(chunks, nil))) {
+						text := gjson.Get(event.RawData, target.textPath)
+						if text.IsArray() {
+							for _, part := range text.Array() {
+								visible.WriteString(part.String())
+							}
+						} else {
+							visible.WriteString(text.String())
+						}
+						if reason := gjson.Get(event.RawData, target.finishPath).String(); reason != "" {
+							finishReasons = append(finishReasons, reason)
+						}
+					}
+					if frameIndex == 1 && tc.textAfterTwo != "" && visible.String() != wantAfterTwo {
+						t.Fatalf("text after the first two events = %q, want %q", visible.String(), wantAfterTwo)
+					}
+				}
+				wantFinish := target.completed
+				if tc.status == "incomplete" {
+					wantFinish = target.incomplete
+				}
+				if visible.String() != wantText || !slices.Equal(finishReasons, []string{wantFinish}) {
+					t.Fatalf("text = %q, finish = %v, want %q and [%s]", visible.String(), finishReasons, wantText, wantFinish)
+				}
+			})
+		}
+	}
+}
+
+/**
+ * @brief 验证非流式 Responses 拒绝保留可见文本和终止原因。
+ * @param t 测试上下文。
+ */
+func TestRegistry_CodexNonStreamRefusalPreservesIncompleteReason(t *testing.T) {
+	reg := protocol.NewRegistry()
+	builtin.Register(reg)
+	raw := []byte(`{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Intro. "},{"type":"refusal","refusal":"Declined.","text":"Ignored."},{"type":"refusal","text":" Legacy."}]}]}`)
+	for _, tc := range []struct {
+		target     protocol.Protocol
+		textPath   string
+		finishPath string
+		wantFinish string
+	}{
+		{protocol.OpenAI, "choices.0.message.content", "choices.0.finish_reason", "length"},
+		{protocol.Anthropic, "content.#.text", "stop_reason", "max_tokens"},
+		{protocol.Gemini, "candidates.0.content.parts.#.text", "candidates.0.finishReason", "MAX_TOKENS"},
+	} {
+		t.Run(string(tc.target), func(t *testing.T) {
+			body, err := reg.TranslateResponseNonStream(t.Context(), protocol.Codex, tc.target, "test", nil, nil, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			value := gjson.GetBytes(body, tc.textPath)
+			var text strings.Builder
+			if value.IsArray() {
+				for _, part := range value.Array() {
+					text.WriteString(part.String())
+				}
+			} else {
+				text.WriteString(value.String())
+			}
+			if text.String() != "Intro. Declined. Legacy." || gjson.GetBytes(body, tc.finishPath).String() != tc.wantFinish {
+				t.Fatalf("unexpected translation: %s", body)
+			}
+		})
+	}
+}
+
+/**
+ * @brief 验证同协议 Responses 客户端收到原样的终态事件。
+ * @param t 测试上下文。
+ */
+func TestRegistry_CodexNativeStreamPassesThroughTerminalRefusal(t *testing.T) {
+	reg := protocol.NewRegistry()
+	builtin.Register(reg)
+	frame := []byte("event: response.completed\ndata: " +
+		`{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"refusal","refusal":"Declined."}]}]}}` + "\n\n")
+	var state any
+	chunks, err := reg.TranslateResponseStream(t.Context(), protocol.Codex, protocol.Codex, "test", nil, nil, frame, &state)
+	if err != nil || len(chunks) != 1 || !bytes.Equal(chunks[0], frame) {
+		t.Fatalf("native stream changed: chunks = %q, err = %v", chunks, err)
 	}
 }
 
@@ -701,16 +835,14 @@ func TestRegistry_TranslateRequestToAnthropicDerivesDeterministicIdentity(t *tes
 			errors := make(chan error, requests)
 			var wg sync.WaitGroup
 			for range requests {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					out, err := reg.TranslateRequest(test.from, protocol.Anthropic, "claude-3-5-sonnet", test.body, false)
 					if err != nil {
 						errors <- err
 						return
 					}
 					results <- out
-				}()
+				})
 			}
 			wg.Wait()
 			close(results)
@@ -1803,36 +1935,25 @@ func TestRegistry_TranslateRequest_CodexToGemini_SupportsStructuredContent(t *te
 	}
 }
 
-func TestRegistry_TranslateRequest_OpenAIToGemini_RejectsUnknownStructuredContent(t *testing.T) {
+/**
+ * @brief 验证各客户端协议转 Gemini 时拒绝未知的结构化内容类型
+ * @param t 测试上下文
+ */
+func TestRegistry_TranslateRequest_ToGemini_RejectsUnknownStructuredContent(t *testing.T) {
 	reg := protocol.NewRegistry()
 	builtin.Register(reg)
 
-	raw := []byte(`{"model":"gemini-2.5-pro","messages":[{"role":"user","content":[{"type":"mystery","value":true}]}]}`)
-	_, err := reg.TranslateRequest(protocol.OpenAI, protocol.Gemini, "gemini-2.5-pro", raw, false)
-	if err == nil {
-		t.Fatal("expected unsupported structured content error")
-	}
-}
-
-func TestRegistry_TranslateRequest_AnthropicToGemini_RejectsUnknownStructuredContent(t *testing.T) {
-	reg := protocol.NewRegistry()
-	builtin.Register(reg)
-
-	raw := []byte(`{"model":"gemini-2.5-pro","messages":[{"role":"user","content":[{"type":"mystery","value":true}]}]}`)
-	_, err := reg.TranslateRequest(protocol.Anthropic, protocol.Gemini, "gemini-2.5-pro", raw, false)
-	if err == nil {
-		t.Fatal("expected unsupported structured content error")
-	}
-}
-
-func TestRegistry_TranslateRequest_CodexToGemini_RejectsUnknownStructuredContent(t *testing.T) {
-	reg := protocol.NewRegistry()
-	builtin.Register(reg)
-
-	raw := []byte(`{"model":"gemini-2.5-pro","input":[{"type":"message","role":"user","content":[{"type":"mystery","value":true}]}]}`)
-	_, err := reg.TranslateRequest(protocol.Codex, protocol.Gemini, "gemini-2.5-pro", raw, false)
-	if err == nil {
-		t.Fatal("expected unsupported codex input error")
+	messages := `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":[{"type":"mystery","value":true}]}]}`
+	for client, raw := range map[protocol.Protocol]string{
+		protocol.OpenAI:    messages,
+		protocol.Anthropic: messages,
+		protocol.Codex:     `{"model":"gemini-2.5-pro","input":[{"type":"message","role":"user","content":[{"type":"mystery","value":true}]}]}`,
+	} {
+		t.Run(string(client), func(t *testing.T) {
+			if _, err := reg.TranslateRequest(client, protocol.Gemini, "gemini-2.5-pro", []byte(raw), false); err == nil {
+				t.Fatal("expected unsupported structured content error")
+			}
+		})
 	}
 }
 
@@ -1868,43 +1989,41 @@ func TestBuildTransformPlan_SupportedTransformDefaults(t *testing.T) {
 	}
 }
 
-func TestBuildTransformPlan_SupportsAnthropicToOpenAI(t *testing.T) {
-	plan, err := protocol.BuildTransformPlan(
-		protocol.Anthropic,
-		protocol.OpenAI,
-		"/v1/messages",
-		"",
-		[]byte(`{"model":"gpt-4o"}`),
-		nil,
-		"gpt-4o",
-		"",
-		false,
-	)
-	if err != nil {
-		t.Fatalf("BuildTransformPlan failed: %v", err)
-	}
-	if !plan.NeedsTransform || plan.RequestFamily != protocol.RequestFamilyMessages {
-		t.Fatalf("unexpected plan: %+v", plan)
-	}
-}
-
-func TestBuildTransformPlan_SupportsAnthropicToCodex(t *testing.T) {
-	plan, err := protocol.BuildTransformPlan(
-		protocol.Anthropic,
-		protocol.Codex,
-		"/v1/messages",
-		"",
-		[]byte(`{"model":"gpt-5-codex"}`),
-		nil,
-		"gpt-5-codex",
-		"",
-		true,
-	)
-	if err != nil {
-		t.Fatalf("BuildTransformPlan failed: %v", err)
-	}
-	if !plan.NeedsTransform || plan.RequestFamily != protocol.RequestFamilyMessages {
-		t.Fatalf("unexpected plan: %+v", plan)
+/**
+ * @brief 验证各协议组合的转换计划保留请求族与流式标记
+ * @param t 测试上下文
+ */
+func TestBuildTransformPlan_SupportedPairs(t *testing.T) {
+	geminiBody := `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`
+	for _, tt := range []struct {
+		name          string
+		client        protocol.Protocol
+		upstream      protocol.Protocol
+		path          string
+		upstreamPath  string
+		body          string
+		originalModel string
+		actualModel   string
+		streaming     bool
+		family        protocol.RequestFamily
+	}{
+		{"anthropic to openai", protocol.Anthropic, protocol.OpenAI, "/v1/messages", "", `{"model":"gpt-4o"}`, "gpt-4o", "", false, protocol.RequestFamilyMessages},
+		{"anthropic to codex", protocol.Anthropic, protocol.Codex, "/v1/messages", "", `{"model":"gpt-5-codex"}`, "gpt-5-codex", "", true, protocol.RequestFamilyMessages},
+		{"openai to codex", protocol.OpenAI, protocol.Codex, "/v1/chat/completions", "", `{"model":"gpt-5-codex"}`, "gpt-5-codex", "", false, protocol.RequestFamilyChatCompletions},
+		{"codex to openai", protocol.Codex, protocol.OpenAI, "/v1/responses", "", `{"model":"gpt-4o"}`, "gpt-4o", "", false, protocol.RequestFamilyResponses},
+		{"codex to anthropic with base path prefix", protocol.Codex, protocol.Anthropic, "/anthropic/v1/responses", "/anthropic/v1/messages", `{"model":"claude-3-5-sonnet"}`, "claude-3-5-sonnet", "", false, protocol.RequestFamilyResponses},
+		{"gemini to anthropic", protocol.Gemini, protocol.Anthropic, "/v1beta/models/gemini-2.5-pro:generateContent", "/v1/messages", geminiBody, "gemini-2.5-pro", "claude-3-5-sonnet", false, protocol.RequestFamilyGenerateContent},
+		{"gemini to codex", protocol.Gemini, protocol.Codex, "/v1beta/models/gemini-2.5-pro:streamGenerateContent", "/v1/responses", geminiBody, "gemini-2.5-pro", "gpt-5-codex", true, protocol.RequestFamilyGenerateContent},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := protocol.BuildTransformPlan(tt.client, tt.upstream, tt.path, tt.upstreamPath, []byte(tt.body), nil, tt.originalModel, tt.actualModel, tt.streaming)
+			if err != nil {
+				t.Fatalf("BuildTransformPlan failed: %v", err)
+			}
+			if !plan.NeedsTransform || plan.RequestFamily != tt.family || plan.Streaming != tt.streaming {
+				t.Fatalf("unexpected plan: %+v", plan)
+			}
+		})
 	}
 }
 
@@ -2086,66 +2205,6 @@ func TestBuildTransformPlan_SameProtocolNoOp(t *testing.T) {
 	}
 	if got := string(plan.TranslatedBody); got != `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}` {
 		t.Fatalf("expected translated body to reuse original body, got %s", got)
-	}
-}
-
-func TestBuildTransformPlan_SupportsOpenAIToCodex(t *testing.T) {
-	plan, err := protocol.BuildTransformPlan(
-		protocol.OpenAI,
-		protocol.Codex,
-		"/v1/chat/completions",
-		"",
-		[]byte(`{"model":"gpt-5-codex"}`),
-		nil,
-		"gpt-5-codex",
-		"",
-		false,
-	)
-	if err != nil {
-		t.Fatalf("BuildTransformPlan failed: %v", err)
-	}
-	if !plan.NeedsTransform || plan.RequestFamily != protocol.RequestFamilyChatCompletions {
-		t.Fatalf("unexpected plan: %+v", plan)
-	}
-}
-
-func TestBuildTransformPlan_SupportsCodexToOpenAI(t *testing.T) {
-	plan, err := protocol.BuildTransformPlan(
-		protocol.Codex,
-		protocol.OpenAI,
-		"/v1/responses",
-		"",
-		[]byte(`{"model":"gpt-4o"}`),
-		nil,
-		"gpt-4o",
-		"",
-		false,
-	)
-	if err != nil {
-		t.Fatalf("BuildTransformPlan failed: %v", err)
-	}
-	if !plan.NeedsTransform || plan.RequestFamily != protocol.RequestFamilyResponses {
-		t.Fatalf("unexpected plan: %+v", plan)
-	}
-}
-
-func TestBuildTransformPlan_SupportsCodexToAnthropicWithBasePathPrefix(t *testing.T) {
-	plan, err := protocol.BuildTransformPlan(
-		protocol.Codex,
-		protocol.Anthropic,
-		"/anthropic/v1/responses",
-		"/anthropic/v1/messages",
-		[]byte(`{"model":"claude-3-5-sonnet"}`),
-		nil,
-		"claude-3-5-sonnet",
-		"",
-		false,
-	)
-	if err != nil {
-		t.Fatalf("BuildTransformPlan failed: %v", err)
-	}
-	if !plan.NeedsTransform || plan.RequestFamily != protocol.RequestFamilyResponses {
-		t.Fatalf("unexpected plan: %+v", plan)
 	}
 }
 

@@ -69,6 +69,8 @@ supports_websockets = true
 
 `requires_openai_auth = true` makes the provider use the API key stored by `codex login --with-api-key`. Custom providers do not use WebSocket unless `supports_websockets = true` is set. They also omit the `version` header, so the Codex backend does not apply per-model `minimal_client_version` gating to these requests.
 
+Select a mode in Codex with `/model`. Ultra requires Codex 0.144.0 or later. Persistent on GPT-6.3 Astra requires 0.177.0 or later. A mode appears only when every available route for the model name supports it. Use an eligible Codex OAuth account or set the upstream protocol of a compatible relay to `codex`. Direct API key routes to `api.openai.com` use a different Persistent request format, so the catalog omits that mode.
+
 **Codex Responses WebSocket**:
 
 The downstream and upstream WebSockets are independent. Authenticated clients can always upgrade `GET /v1/responses` or the Codex direct-route aliases `GET /v1/codex/responses` and `GET /backend-api/codex/responses`; a channel's `websockets` field only controls whether ccLoad tries a native Codex upstream WebSocket. Channels without that field still participate through the HTTP/SSE bridge and remain eligible for failover.
@@ -144,14 +146,95 @@ Every protocol entry point accepts a thinking suffix appended to the model name,
 
 - **Levels**: `minimal` / `low` / `medium` / `high` / `xhigh` / `max`; a level beyond the upstream model's capability clamps to the nearest supported tier
 - **Disable**: `(none)` or `(0)` turns thinking off
-- **Auto**: `(auto)` defers to the upstream default thinking behavior
-- **Numeric budget**: a non-negative integer such as `(16384)` is forwarded as a token budget (Anthropic `budget_tokens`, Gemini `thinkingBudget`)
+- **Auto**: `(auto)` defers to the upstream default thinking behavior, unless the model is covered by [dynamic reasoning effort](#dynamic-reasoning-effort)
+- **Numeric budget**: a non-negative integer such as `(16384)` is forwarded as a token budget (Anthropic `budget_tokens`, Gemini `thinkingBudget`). OpenAI and Codex map 24,577–32,768 to `xhigh` and larger budgets to `max` where supported, clamping to the levels available on the model.
 
 The suffix is not a model identity: routing, auth, cooldown, logging, and the upstream model name always use the base name, so channel model lists do not need suffixed entries. The HTTP proxy, Responses WebSocket, and admin channel testing all honor the suffix; channel custom request rules run later and can override the fields it writes. A parenthesized model name whose suffix is not a known level or non-negative integer (an upstream really named `foo(bar)`) passes through unchanged.
 
+## Unified decision API
+
+Create a decision channel under **Channels → Add → System One channel**, then call `POST /v1/systemone` with a ccLoad API token. Dynamic reasoning can stay disabled. Use the same `decision-auto` alias on several channels for cross-provider failover, or specify another configured decision model.
+
+```bash
+curl http://localhost:8080/v1/systemone \
+  -H "Authorization: Bearer your-api-token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "decision-auto",
+    "state": "I was charged twice.",
+    "questions": {
+      "route": {
+        "type": "choice",
+        "instructions": "Which team should handle this request?",
+        "criteria": {"billing": "Payment issues", "support": "Other issues"}
+      }
+    }
+  }'
+```
+
+Read the selected team from `answers.route.choice`. The response is non-streaming JSON keyed by the original question names. It includes `usage.input_tokens` and `usage.output_tokens` when reported. Usage counts against the caller’s token.
+
+- For portability, use `noul` for binary questions, `choice` for single selection and `score` for ordered levels indexed from zero. Use text for instructions and criteria.
+- Jev, vllm-sr and custom System One channels retain their native format. Alibaba Cloud, Gemini and OpenAI receive structured `state` values as JSON text. Gemini and OpenAI support the three question types above. For unsupported requests such as `box` questions or extra media fields, ccLoad tries another eligible channel and returns HTTP 400 if none can represent the request.
+
+## Dynamic Reasoning Effort
+
+System setting `reasoning_auto` lets a fast decision model pick the reasoning effort turn by turn for the models you list. It is off by default.
+
+1. Create a System One channel from **Channels → Add → System One channel**: pick a preset (TypeSafe, Gemini, OpenAI, Alibaba Cloud, vllm-sr or Custom) and enter the API key; the editor opens with the URL and a `decision-auto` → provider model redirect prefilled. Ordinary chat channels are too slow and are rejected both when saving the setting and at runtime.
+2. Open **Settings → Dynamic reasoning effort**, enable it, pick the decision model, select the request models to cover (exact base names, no wildcards; an empty list enables nothing), and set the decision timeout (0.1–10 s, default 2 s). Apply, then **Save All Changes**; it takes effect immediately without a restart.
+
+Configure the same decision model on multiple System One channels to enable failover. The provider is detected from the actual model after redirects, so choosing `decision-auto` as the decision model fails over across providers created from presets. Decisions use the existing channel priority, health and cooldown rules, trying the next candidate after a failure within the shared decision timeout. Existing configurations keep their decision model; `decision_channel_id` no longer restricts routing.
+
+For covered models:
+
+- Requests with no thinking suffix or with `(auto)` normally go to the judge, whose result overrides the baseline effort. Explicit levels, `(none)` and numeric budgets skip the judge.
+- Codex Persistent skips judging and reuse of previous decisions. Select it directly, since `(auto)` clears the baseline effort. The latest effort update in a session takes precedence over the baseline. Codex resolves Ultra to a fixed effort that remains subject to dynamic adjustment.
+- Candidate levels come from the requested model's catalog (low–xhigh when unknown), so `max` is a candidate only when the catalog lists it; each attempt is then clamped to the actual upstream model, as with suffixes.
+- A timeout, error or low-confidence answer keeps the session's previous level; when there is none, the request is sent as is and `(auto)` falls back to the model default.
+- The decision never changes the model name or routing; channel custom request rules still run last and can override it.
+
 ## Multimodal Fallback
 
-System setting `model_multimodal_fallback` maps non-vision models to fallback models as a JSON object `{"text-model":"fallback-model"}` (max 64 mappings / 8 KB; keys are normalized to the lower-cased base name, values may carry a thinking suffix). When a request contains non-text content — images, files — ccLoad rewrites the incoming model to the fallback **before** thinking-suffix handling and token, channel, and Key filtering, so routing, cooldowns, and logs all follow the fallback model. HTTP entries inspect the client-protocol body; Responses WebSocket turns inspect the complete conversation transcript, so an image that entered the history keeps every later turn on the fallback deterministically. Open **Multimodal Fallback Models** on the settings page to edit the mapping. Unlike every other system setting, saving only this mapping takes effect immediately; a commit that touches any other setting still restarts the process about two seconds later.
+For Responses requests, images and files returned by functions and custom tools also trigger fallback. A string result qualifies only if it encodes an array of text or image parts with at least one usable image.
+
+System setting `model_multimodal_fallback` maps non-vision models to fallback models as a JSON object `{"text-model":"fallback-model"}` (max 64 mappings / 8 KB; keys are normalized to the lower-cased base name, values may carry a thinking suffix). When a request contains non-text content — images, files — ccLoad rewrites the incoming model to the fallback **before** thinking-suffix handling and token, channel, and Key filtering, so routing, cooldowns, and logs all follow the fallback model. HTTP entries inspect the client-protocol body; Responses WebSocket turns inspect the complete conversation transcript, so an image that entered the history keeps every later turn on the fallback deterministically. Open **Multimodal Fallback Models** on the settings page to edit the mapping. Like the other hot-reloaded settings, saving only this mapping takes effect immediately; a commit that touches any other setting still restarts the process about two seconds later.
+
+## Privacy Redaction
+
+Open **Settings → Privacy redaction**, next to **Dynamic reasoning effort**. Masking is off by default. Enable it, select **Apply to settings** to validate the draft, then **Save All Changes** to put it into effect immediately without restarting.
+
+- **Basic rules** has group switches for **Keys and passwords** (such as API keys, private keys, and JWTs) and **Personal information** (such as email addresses, Chinese mobile and ID numbers, and bank cards). Choose whether to redact or block each detected type. Extended types with independent detection can also be turned off. Home-directory usernames and `user@host` have separate detection switches and share the same action for username matches. Hostname matches have their own action. The allow list matches whole values case-insensitively and exempts them from both redaction and blocking.
+- **Custom rules** lets you configure the word list and prefix or RE2 rules. Set an action for the word list and for each custom type. All rules that produce the same type share its blocking action, including built-in rules.
+- **Test preview** uses the draft as if privacy redaction were enabled, even before you apply it. This ccLoad instance processes the sample locally to show the blocking decision, redacted text, and replaced values. The editor keeps the sample in memory, reruns it when you return to the tab, and clears it when you close the editor.
+
+Matches are redacted by default. A match set to block stops the outbound request. HTTP requests return 400, and the admin log records the rejection without a channel. The error and log list the blocked types in the first matching text or tool result, without the original values. For example, `request blocked by privacy policy: PRIVATE_KEY, API_KEY`. Clients can see custom type names, so keep sensitive information out of those names. If a type selected for blocking can no longer be detected, the editor flags it. Restore a rule that can detect it or remove the invalid blocking action before applying. English password fields use `SECRET`. Connection string passwords and Chinese, Japanese, and Korean password labels use `PASSWORD`.
+
+Custom words and rules work independently of the two built-in switches. The word list supports case-insensitive and whole-word matching. To import rules, paste a JSON array, one prefix per line, or tab-separated rows with the type, `prefix` or `regex`, and the pattern. Preview the additions and skipped duplicates, append them to the draft, then apply and save. Copy the rules as JSON to export them.
+
+Each **API Token** follows the global switch by default. Force masking on to use the configured rules even when global masking is off. **Forcing it off skips both masking and blocking for new content.** Existing mappings can still restore replies. Changes apply to subsequent requests and WebSocket turns.
+
+Matched text becomes a stable placeholder before being sent upstream and is restored in HTTP, SSE, and Responses WebSocket replies. Reversible mappings are isolated by caller API token and held only in this process. Existing mappings continue restoring replies after masking is disabled; they expire after 24 idle hours or a process restart. When mapping capacity is full, values unused for over an hour are evicted, least recently used first; if capacity is still insufficient, the request is rejected rather than sent in clear. A client must replay full history if hidden upstream history still references placeholders that are no longer mapped.
+
+Secret detection also covers credential query parameters such as `token` and `sig`, and long path segments that look like tokens in links in message text. If a model percent-encodes a placeholder in a link, ccLoad restores it and URL-encodes the original value.
+
+ccLoad restores visible reasoning text for display. On subsequent requests, return that text together with the complete signature and preserve the original parts. This lets ccLoad reconstruct the signed text even after a restart or after masking is disabled. If a placeholder spans both signed and unsigned Gemini thought parts, ccLoad keeps that placeholder as received so each part can be replayed accurately.
+
+With debug logging enabled, logs contain only placeholders, never the replaced values. The debug log dialog highlights placeholders and summarizes, at the top, how many values were masked in the upstream request, how often they occur, and their types.
+
+The **Privacy redaction** group in **Settings → View Runtime Status** shows whether masking is enabled, how many requests were masked, average masking time, replacements per category, placeholder restoration counts, requests blocked by masking failures, and the mapping dictionary's tokens, entries, and size. Counts accumulate for this process and reset on restart.
+
+**Restored placeholders** counts each successful restoration in the response. **Unrestored placeholders** counts complete placeholders with a confirmed restoration failure, once per distinct placeholder in a request or WebSocket turn. Unknown markers and incomplete prefixes, such as markers from code examples or expired placeholders, pass through as received. **Responses with unrecognized markers** counts each request or turn containing such a marker once.
+
+In the log table, a purple 🛡 badge in the **Message** column means that attempt sent placeholders upstream. The badge counts distinct replaced values. Hover over it to see the categories.
+
+In message text, ccLoad masks credentials in authorization headers, quoted curl `-H` and `--header` arguments, Cookie and Set-Cookie. Recognized long credentials stay masked when the same caller repeats them alone. Short values and Digest signatures require context to avoid matching ordinary words. Actual HTTP authentication headers remain unchanged.
+
+When rules overlap, the preview lists the types that triggered blocking separately from the replacements. Requests blocked before sending add no new mappings to the shared dictionary. An automatic reasoning decision has its own outbound check. Blocking it stops further attempts to select a reasoning level. The main request follows the usual fallback and still goes through its own check.
+
+Admins can view redaction time in the log details. Reasoning decisions have their own scan times. The first business attempt includes the initial scan. Retries count only additional scanning. Runtime status averages the total per scanned request or WebSocket turn and counts both policy blocks and masking failures, excluding requests where only the reasoning decision was blocked. Documentation placeholders such as `YOUR_API_KEY` in request text are not masked.
+
+Masking covers recognized text, not image/audio/file content, authentication headers, protocol identifiers, or encrypted reasoning. Rules can miss values or produce false positives; custom rules and allowed values can refine them. Existing logs are not scrubbed. Capacity or processing failures reject the request rather than sending it unmasked.
 
 ## Local Token Counting
 
@@ -182,6 +265,10 @@ curl -X POST http://localhost:8080/v1/messages/count_tokens \
 - ✅ Requires auth token (configure at `/web/tokens.html`)
 
 ## Channel Management
+
+If a Codex OAuth channel reports that automatic renewal has failed, reauthorize the account. Its current access token can continue serving requests while valid. When a refresh outcome is uncertain, such as a response lost after the provider processed the exchange, ccLoad persistently records the attempt and stops resubmitting that refresh token. Restarting, deleting the channel, or importing the same credential does not clear the restriction. Reauthorization with a new grant restores automatic renewal.
+
+Back up and restore the complete authoritative database, including credentials and refresh records. In hybrid storage mode, refresh records are written only to the local SQLite database after it is enabled, so back up both. If the local database is lost, restored credentials claim a refresh once, which may in rare cases trigger the provider's replay detection.
 
 Manage channels via Web interface `/web/channels.html` or API:
 
@@ -244,27 +331,49 @@ curl -X POST http://localhost:8080/admin/channels \
 
 > **Concurrency Limit Note**: `max_concurrency` is a per-channel cap on simultaneous in-flight upstream requests; `0` means unlimited. A slot is acquired before the upstream request starts and released when the response body is closed, so streaming requests hold the slot until the stream ends. Over-limit channels are skipped without cooldown. The counter is in-memory and per instance.
 
+> **Weight Note**: channel `weight` (0–10000) splits traffic among channels of the same priority with smooth weighted round-robin. `0` (default) is automatic and uses the usable key count; a positive weight replaces it, so partial key cooldown does not shrink the channel's share. Each `api_keys` entry may also set `weight` (0–10000, `0` counts as 1) to split traffic among keys of the same key priority; key weights never change the channel weight. Session affinity takes precedence over weights. On update, an omitted `weight` keeps the stored value and an explicit `0` resets to automatic. OAuth channels reject key weights.
+
 ### Z.ai Coding Plan (ZCode)
 
-In the channel manager, choose **Z.ai Coding Plan** and either complete the browser authorization flow or import an existing Coding Plan API key. API-key import remains available when the provider's browser OAuth flow is unavailable.
+In the channel manager, choose **Z.ai Coding Plan**, select **International Z.ai** or **China BigModel**, then authorize in the browser or import a Coding Plan API key for that site. Accounts from different sites are saved separately, even when they share the same email address. API-key import remains available when the provider's browser OAuth flow is unavailable.
 
-ccLoad loads the Coding Plan model catalog from the account when creating or refreshing the channel, falls back to models.dev, then uses its built-in list only as a last resort. The channel card can also refresh and show the Coding Plan quota windows.
+Browser authorization supports both ZCode trial plans and paid Coding Plan subscriptions, including accounts with only a trial plan. Paid models come from the account catalog, with models.dev and the built-in list as fallbacks. Trial models come from the account's actual plans and include `-Trial` aliases. The channel card shows paid quota windows and trial balances with their start and expiry times.
+
+In the Z.ai channel credential editor, **Prefer trial quota** is enabled by default and saves immediately when toggled. Ordinary models use eligible trial quota first and may fall back to paid service if the trial request fails before output starts. Turn it off to prefer paid service; accounts with only a trial plan still use their trial quota. Explicit `-Trial` models never fall back to paid service. This preference uses the existing credential JSON and requires no database migration.
+
+API keys alone only provide paid access. Trial access requires a ZCode login, which must be renewed when it expires. Reauthorizing an existing channel adds newly discovered models; you can also refresh the model list manually.
 
 ### Cursor
 
-In the channel manager, choose **Cursor** and import a Cursor user API key. ccLoad exchanges it for a control-plane session; browser login and session `accessToken` import are intentionally unavailable because they cannot authenticate inference. Identity and quota refresh use `api2.cursor.sh`; model discovery calls the SDK Bridge's `ListModels`, stores the IDs returned by Cursor, and adds the SDK-supported `-fast` form without inventing reasoning variants. At startup, a Cursor channel makes ccLoad locate and probe an existing `cursor-sdk-bridge` in the background; if none works, it downloads the pinned official archive, verifies its embedded SHA-256, and atomically installs it under `cursor-sdk/bin/<version>` beside `SQLITE_PATH`, or in the OS user cache when `SQLITE_PATH` is unset (system temp is the final fallback). This does not block HTTP startup, and no Cursor CLI installation is required. Manual and offline downloads are available from the [official Cursor SDK Bridge release page](https://github.com/cursor/sdk-bridge/releases).
+In the channel manager, choose **Cursor** and import a Cursor user API key. ccLoad exchanges it for a control-plane session; browser login and session `accessToken` import are intentionally unavailable because they cannot authenticate inference. Identity and quota refresh use `api2.cursor.sh`; model discovery calls the SDK Bridge's `ListModels`, keeps native model IDs, and lists speed and context options supported by the account. For example, `composer-2.5-slow` selects standard speed and `claude-haiku-5-5@300k` selects the 300k context window. A combined context and speed option appears only when the catalog lists that combination. After import or **Fetch models**, Codex and Gemini listings report the nominal context window from the account catalog. For example, `@300k` reports `300000`. Fetch models once on existing channels to populate context windows and reasoning levels. Codex lists the supported levels, and automatic reasoning selects from the levels shared by eligible routes. When visible routes disagree or lack a recorded window, the listing uses its usual static metadata. At startup, a Cursor channel makes ccLoad locate and probe an existing `cursor-sdk-bridge` in the background; if none works, it downloads the pinned official archive, verifies its embedded SHA-256, and atomically installs it under `cursor-sdk/bin/<version>` beside `SQLITE_PATH`, or in the OS user cache when `SQLITE_PATH` is unset (system temp is the final fallback). This does not block HTTP startup, and no Cursor CLI installation is required. Manual and offline downloads are available from the [official Cursor SDK Bridge release page](https://github.com/cursor/sdk-bridge/releases).
 
-The SDK Agent allows only Cursor's `mcp` capability group: SDK custom tools are exposed through Cursor's synthetic `custom-user-tools` MCP server, while shell, file, and other built-in tools remain disabled on the gateway host. Client functions are registered through `LocalAgentOptions.custom_tools`. ccLoad serves the authenticated loopback `SdkCustomToolCallbackService`, returns each native callback as an Anthropic `tool_use` or OpenAI `tool_calls` item, and keeps that Agent suspended until the client sends the matching result on its next turn. Sessions are isolated by `agent_id` and callbacks by `call_id`, including concurrent requests sharing one Cursor channel.
+The SDK Agent allows only Cursor's `mcp` capability group: SDK custom tools are exposed through Cursor's synthetic `custom-user-tools` MCP server, while shell, file, and other built-in tools remain disabled on the gateway host. Client functions are registered through `LocalAgentOptions.custom_tools`. ccLoad serves the authenticated loopback `SdkCustomToolCallbackService`, returns each native callback as an Anthropic `tool_use` or OpenAI `tool_calls` item, and keeps that Agent suspended until the client sends the matching result on its next turn. When a parent and its subagents share one Cursor channel, each thread should send its own stable `Thread-Id` and keep the original `Session-Id` on each request. Claude Code Messages can use its native session identifier and `X-Claude-Code-Agent-Id`. Submitting a tool result or replaying a reply requires the same identifiers as the original call.
+
+To continue a Responses request with `previous_response_id`, send the same `Session-Id` on both requests. Give each concurrent thread its own stable `Thread-Id`. You can also resend the full history and omit `previous_response_id`. Cursor supports ccLoad summaries through `/v1/responses/compact`. Return all results from a parallel tool batch together. If a result was missing, you can retry the complete batch with the original call IDs. For one tool at a time, set `parallel_tool_calls: false` or, with Anthropic Messages, `tool_choice.disable_parallel_tool_use: true`.
+
+When returning tool results to an active run, omitting the tools list inherits its current permissions. An explicit empty list disables subsequent calls. Tool results can include inline screenshot and text blocks.
 
 The channel card can refresh included / API / Auto spend windows from `DashboardService/GetCurrentPeriodUsage`.
 
-### Zed
+### Vertex AI
 
-In the channel manager, choose **Zed** and complete the native sign-in. This is not an OAuth code/PKCE flow: each sign-in generates a temporary RSA-2048 key on a random loopback port, passes its PKCS#1 DER public key (base64url) to `zed.dev/native_app_signin`, and decrypts the returned `access_token` with RSA-OAEP/SHA-256 into a long-lived native credential; the temporary private key is never persisted. `system_id` is an optional Zed installation identity used primarily to bind trial entitlement to a real installation (form value → `CCLOAD_ZED_SYSTEM_ID` → local Zed `db/0-global/db.sqlite`); sign-in can be attempted without it, requests omit `x-zed-system-id`, and the upstream decides whether the account has trial access. Never generate a random value or copy a fixed value from another machine; re-authorizing an account keeps the stored value.
+In channel management, click **Add → Vertex** and upload or paste a Google Cloud service account key JSON (a CLIProxyAPI Vertex credential file also works). The location is optional and defaults to `global`; `us` and `eu` use regional endpoints (REP), and other regions such as `us-central1` use their regional host. The location only sets the upstream URL of a new channel. ccLoad signs a JWT with the service account to mint access tokens and serves Gemini models through the Vertex publisher endpoint. Model fetch is supported; quota queries are not. Re-importing the same service account replaces the key on its existing channel and enables it instead of creating a new channel.
 
-Data requests first exchange the native credential for a short-lived JWT via `/client/llm_tokens` (refreshed 60 seconds early, single-flight, CAS-persisted), then call `/completions` with `Authorization: Bearer`. Channels use a fixed exact `/completions` URL, the Codex protocol with local conversion, and WebSockets disabled. ccLoad exposes the Zed `/models` entries it can convert across the OpenAI/Anthropic/Google providers; requests are wrapped in a Zed `thread_id/prompt_id/intent/provider/model/provider_request` envelope. A `plan` 403 cools only the current model and switches channels, while other 401/403 errors refresh the credential.
+### OpenCode Zen / Zen Go
+
+In channel management, click **Add → OpenCode** and choose Zen or Zen Go. The URL is prefilled (`https://opencode.ai/zen` or `https://opencode.ai/zen/go`); enter an OpenCode API key, then fetch or configure models. OpenCode serves different protocols per model, so ccLoad probes them and remembers which protocol works for each model. Zen Go channel cards can refresh quota windows.
+
+### Endpoint reachability
+
+Enable **Endpoint reachability check** on an API-key channel to see status below its name and URL. Hover for details or click to check all enabled addresses now. Checks are off by default and run independently of scheduled model tests. The normal interval is 1–1440 minutes. New channels default to 15 minutes. Existing channels keep their settings. Each HEAD request uses the channel proxy, omits credentials and query parameters, and makes no inference call.
+
+Each address has its own schedule. Network failures and 5xx service errors count toward the same failure streak. A 501 response can mean the server does not support HEAD, so it counts as reachable, as do 403 and 404.
+
+After each of the first two consecutive failures, the gateway checks the address again after 10 seconds. The third consecutive failure temporarily removes it from normal routing. Checks then run at intervals of 5, 10, 20 and 30 minutes, continuing every 30 minutes until recovery. Recovery resets the failure count, clears only the reachability cooldown and restores the normal interval. If every enabled address enters cooldown, the all-cooled fallback setting applies. Three days of continuous failures trigger a warning without disabling the channel. Probe history resets on restart.
 
 ### Management Account (API-Key Channels)
+
+Click **Check balance** before saving to query a draft account without a model or inference key. Use the panel URL and management credentials, including the New API user ID if required. Sub2API accepts an active login session or account credentials. This preview does not save the draft.
 
 API-key channels can optionally bind an upstream management account for balance queries and daily check-ins. In the channel editor, open **Advanced → Management Account**, choose a profile, and enter the upstream credentials:
 

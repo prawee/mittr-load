@@ -20,6 +20,7 @@ import (
 
 	"ccLoad/internal/config"
 	"ccLoad/internal/model"
+	"ccLoad/internal/util"
 
 	"github.com/bytedance/sonic"
 	"github.com/gorilla/websocket"
@@ -48,7 +49,6 @@ const (
 )
 
 var codexWebsocketForwardHeaders = []string{
-	"X-Codex-Beta-Features",
 	"X-Codex-Turn-State",
 	"X-Codex-Turn-Metadata",
 	"X-Client-Request-Id",
@@ -59,9 +59,7 @@ var codexWebsocketForwardHeaders = []string{
 	"Version",
 	"User-Agent",
 	"OpenAI-Beta",
-	"Session_id",
 	"Session-Id",
-	"Thread-Id",
 	"Originator",
 }
 
@@ -194,8 +192,10 @@ type codexWebsocketDebugSnapshot struct {
 	LastCloseReason     string
 }
 
-// codexUpstreamWebsocketSession belongs to one execution session.
-// The socket is disposable; responsesWebsocketSession owns the durable transcript.
+/**
+ * @brief 持有一个执行会话的原生 Codex 上游连接。
+ * @details 续接 ID 及其 reasoning 更新只在原物理连接有效；可回放的对话由 responsesWebsocketSession 保存。
+ */
 type codexUpstreamWebsocketSession struct {
 	turnMu                sync.Mutex
 	writeMu               sync.Mutex
@@ -215,6 +215,8 @@ type codexUpstreamWebsocketSession struct {
 	maxAgeExpired         bool
 	turnTerminal          bool
 	activeResponseID      string
+	effortResponseID      string ///< 最近终态响应的续接 ID，由 mu 保护。
+	effortUpdate          string ///< 最近终态响应的显式或继承更新，由 mu 保护。
 	streamingConn         *websocket.Conn
 	pendingHeartbeatConn  *websocket.Conn
 	pendingHeartbeatCause error
@@ -237,9 +239,6 @@ func newCodexUpstreamWebsocketSession(
 	maxAge time.Duration,
 	failureTracker *codexWebsocketFailureTracker,
 ) *codexUpstreamWebsocketSession {
-	if maxBodyBytes <= 0 {
-		maxBodyBytes = config.DefaultMaxBodyBytes
-	}
 	return &codexUpstreamWebsocketSession{
 		readNotify:      make(chan struct{}, 1),
 		readSpaceNotify: make(chan struct{}, 1),
@@ -249,12 +248,16 @@ func newCodexUpstreamWebsocketSession(
 	}
 }
 
+/**
+ * @brief 上游 WebSocket 读取结果及读取端识别的事件类型。
+ */
 type codexWebsocketRead struct {
-	conn        *websocket.Conn
-	messageType int
-	payload     []byte
-	err         error
-	terminal    bool
+	conn        *websocket.Conn ///< 产生该结果的连接。
+	messageType int             ///< WebSocket 帧类型。
+	payload     []byte          ///< 原始帧正文。
+	err         error           ///< 读取失败时的错误。
+	eventType   string          ///< 去除首尾空白的 JSON type。
+	terminal    string          ///< 标准 Responses 终态或 error，非终态为空。
 }
 
 type codexWebsocketHTTPFallbackError struct {
@@ -276,9 +279,6 @@ func (e *codexWebsocketHTTPFallbackError) Unwrap() error {
 }
 
 func (s *codexUpstreamWebsocketSession) Close() {
-	if s == nil {
-		return
-	}
 	s.mu.Lock()
 	s.closeLocked()
 	s.clearAffinityLocked()
@@ -288,9 +288,6 @@ func (s *codexUpstreamWebsocketSession) Close() {
 // CloseTransport drops only the physical socket. The durable execution session
 // retains its last successful target so a later turn can prefer the same route.
 func (s *codexUpstreamWebsocketSession) CloseTransport() {
-	if s == nil {
-		return
-	}
 	s.mu.Lock()
 	s.closeLocked()
 	s.mu.Unlock()
@@ -301,6 +298,10 @@ func (s *codexUpstreamWebsocketSession) clearAffinityLocked() {
 	s.hasAffinity = false
 }
 
+/**
+ * @brief 释放物理连接及其续接元数据。
+ * @note 调用方持有 mu。
+ */
 func (s *codexUpstreamWebsocketSession) closeLocked() {
 	if s.maxAgeTimer != nil {
 		s.maxAgeTimer.Stop()
@@ -319,6 +320,8 @@ func (s *codexUpstreamWebsocketSession) closeLocked() {
 	s.connectedAt = time.Time{}
 	s.pendingHeartbeatConn = nil
 	s.pendingHeartbeatCause = nil
+	s.effortResponseID = ""
+	s.effortUpdate = ""
 	s.reads = nil
 	s.readBytes = 0
 	s.signalReadLocked()
@@ -350,14 +353,12 @@ func (s *codexUpstreamWebsocketSession) enqueueRead(event codexWebsocketRead) bo
 			if id := strings.TrimSpace(gjson.GetBytes(event.payload, "response.id").String()); id != "" {
 				s.activeResponseID = id
 			}
-			switch gjson.GetBytes(event.payload, "type").String() {
-			case "response.failed", "error":
-				s.turnTerminal = true
-			}
 		}
-		if event.terminal && !s.turnTerminal {
+		if event.terminal != "" && !s.turnTerminal {
 			s.turnTerminal = true
-			s.failureTracker.recordSuccess(s.target.failureTarget())
+			if isSuccessfulResponsesTerminal(event.terminal) {
+				s.failureTracker.recordSuccess(s.target.failureTarget())
+			}
 		}
 		maxQueueBytes := s.maxBodyBytes
 		// Read failures must remain observable even when the data queue is full.
@@ -425,9 +426,6 @@ type codexWebsocketRuntimeStats struct {
 }
 
 func (s *codexUpstreamWebsocketSession) runtimeStats() codexWebsocketRuntimeStats {
-	if s == nil {
-		return codexWebsocketRuntimeStats{}
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return codexWebsocketRuntimeStats{
@@ -449,9 +447,6 @@ func (s *codexUpstreamWebsocketSession) recordReconnect(reason string) {
 }
 
 func (s *codexUpstreamWebsocketSession) debugSnapshot() codexWebsocketDebugSnapshot {
-	if s == nil {
-		return codexWebsocketDebugSnapshot{}
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return codexWebsocketDebugSnapshot{
@@ -516,6 +511,13 @@ func (s *codexUpstreamWebsocketSession) finishTurn() {
 	s.turnMu.Unlock()
 }
 
+/**
+ * @brief 启动上游 WebSocket 的帧读取和心跳。
+ * @param conn 已连接的上游 WebSocket。
+ * @param done 连接退役时关闭的信号。
+ * @param timeouts 上游空闲和心跳的时间限制。
+ * @note 启动两个协程；读取错误会使当前连接失效并通知正在等待的回合。
+ */
 func (s *codexUpstreamWebsocketSession) startReader(
 	conn *websocket.Conn,
 	done <-chan struct{},
@@ -548,19 +550,37 @@ func (s *codexUpstreamWebsocketSession) startReader(
 				s.detachReadFailure(conn, err, isCodexWebsocketHeartbeatFailure(err))
 				return
 			}
+			var eventType, terminal string
+			if messageType == websocket.TextMessage {
+				eventType = gjson.GetBytes(payload, "type").Str
+			}
+			// An interrupt can race the response's terminal event. Its rejection
+			// acknowledges the control request, not a failed generation. Drop it
+			// before the turn queue, including when the next turn already started.
+			if eventType == "response.interrupt.failed" &&
+				gjson.GetBytes(payload, "error.code").String() == "response_not_in_progress" {
+				continue
+			}
 			// A nested gateway reports its broken upstream socket as a structured
 			// retry event. Restore the transport provenance before retry/cooldown.
 			if interruptedErr := codexWebsocketInterruptedEventError(messageType, payload); interruptedErr != nil {
 				s.detachReadFailure(conn, interruptedErr, false)
 				return
 			}
+			if messageType == websocket.TextMessage {
+				event := parseJSONBytesNoCopy(payload)
+				eventType = strings.TrimSpace(eventType)
+				terminal = responsesTerminalType(eventType, event)
+				if codexResponseEventType(payload, true) == "error" {
+					terminal = "error"
+				}
+			}
 			if !s.enqueueRead(codexWebsocketRead{
 				conn:        conn,
 				messageType: messageType,
 				payload:     payload,
-				terminal: messageType == websocket.TextMessage && isCodexWebsocketTerminalEvent(
-					strings.TrimSpace(gjson.GetBytes(payload, "type").String()),
-				),
+				eventType:   eventType,
+				terminal:    terminal,
 			}) {
 				return
 			}
@@ -658,6 +678,18 @@ func (s *codexUpstreamWebsocketSession) detachReadFailure(
 	s.mu.Unlock()
 }
 
+/**
+ * @brief 建立上游连接并初始化其续接状态。
+ * @param ctx 控制握手取消的上下文。
+ * @param dialer 上游 WebSocket 拨号器。
+ * @param target 包含渠道、凭据和 URL 的上游目标。
+ * @param req 提供 URL 和握手请求头的请求。
+ * @param timeouts 连接的空闲与心跳限制。
+ * @return 已连接的 WebSocket，握手失败时为 nil。
+ * @return 握手响应，握手前失败时为 nil。
+ * @return URL 无法转换或握手失败时返回错误。
+ * @note 成功时启动连接的帧读取和心跳协程。
+ */
 func (s *codexUpstreamWebsocketSession) dial(
 	ctx context.Context,
 	dialer *websocket.Dialer,
@@ -693,6 +725,8 @@ func (s *codexUpstreamWebsocketSession) dial(
 	s.maxAgeExpired = false
 	s.turnTerminal = false
 	s.activeResponseID = ""
+	s.effortResponseID = ""
+	s.effortUpdate = ""
 	s.pendingHeartbeatConn = nil
 	s.pendingHeartbeatCause = nil
 	if s.maxAge > 0 {
@@ -714,7 +748,24 @@ func (s *codexUpstreamWebsocketSession) dial(
 	return conn, resp, nil
 }
 
-func (s *codexUpstreamWebsocketSession) writeRequest(conn *websocket.Conn, body []byte) error {
+/**
+ * @brief 记录本轮的发送等级，再向选中的连接写入 response.create。
+ * @param ctx 业务请求上下文，用于按当前连接实际生效的等级提交自动判档。
+ * @param conn 实际写入的 WebSocket 连接。
+ * @param body 已准备的上游正文。
+ * @param usage 本轮日志及继承状态。
+ * @return 发送失败时返回连接错误。
+ * @note 调用方持有回合锁；写入与心跳、中断共用 writeMu。
+ */
+func (s *codexUpstreamWebsocketSession) writeRequest(ctx context.Context, conn *websocket.Conn, body []byte, usage *codexWebsocketUsageEffort) error {
+	s.resolveUsageEffort(conn, body, usage)
+	if r, _ := ctx.Value(reasoningRequestContextKey{}).(*proxyRequestContext); r != nil && ctx.Err() == nil {
+		reason := "channel_rules_override"
+		if usage.update != "" {
+			reason = "configuration_update"
+		}
+		r.commitSentReasoning(usage.get(), reason)
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(config.HTTPDialTimeout))
@@ -732,9 +783,6 @@ func (s *codexUpstreamWebsocketSession) setStreamingConn(conn *websocket.Conn) {
 // forwardInterrupt writes only to the active response's original socket.
 // Terminal or disconnected turns retain their existing completion/replay path.
 func (s *codexUpstreamWebsocketSession) forwardInterrupt(payload []byte) bool {
-	if s == nil {
-		return false
-	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
@@ -765,15 +813,6 @@ func isCodexWebsocketSemanticEvent(eventType string) bool {
 	// 空骨架条目不像 SSE 解析器那样延后（isResponsesPreOutputEvent）：已写入管道的帧
 	// 不会随重连撤回，重放会让下游看到两份条目宣告。
 	return eventType != "" && !isResponsesMetadataEvent(eventType) && !isHeartbeatEventType(eventType)
-}
-
-func isCodexWebsocketTerminalEvent(eventType string) bool {
-	switch eventType {
-	case "response.completed", "response.done", "response.incomplete":
-		return true
-	default:
-		return false
-	}
 }
 
 func (s *codexUpstreamWebsocketSession) invalidate(conn *websocket.Conn) {
@@ -871,9 +910,6 @@ func codexWebsocketKeyHash(apiKey string) [sha256.Size]byte {
 }
 
 func (s *codexUpstreamWebsocketSession) targetSnapshot() (codexWebsocketTarget, bool) {
-	if s == nil {
-		return codexWebsocketTarget{}, false
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.conn == nil {
@@ -991,8 +1027,9 @@ func sanitizeCodexInputItemIDs(body []byte) []byte {
 				mappingKey := inputItemIDMappingKey{originalID: originalID, normalizedID: id}
 				shortened, ok := mapped[mappingKey]
 				if !ok {
+					rawNormalizedID := normalizeCodexInputItemIDPrefix(item, originalID)
 					for attempt := 0; ; attempt++ {
-						shortened = shortenCodexInputItemID(id, attempt)
+						shortened = shortenCodexInputItemID(rawNormalizedID, attempt)
 						if _, exists := occupied[shortened]; !exists {
 							break
 						}
@@ -1022,6 +1059,14 @@ func sanitizeCodexInputItemIDs(body []byte) []byte {
 }
 
 func normalizeCodexInputItemID(item gjson.Result, id string) string {
+	normalized := normalizeCodexInputItemIDPrefix(item, id)
+	if len([]rune(normalized)) > codexInputItemIDLimit {
+		return normalized
+	}
+	return sanitizeCodexInputItemIDChars(normalized)
+}
+
+func normalizeCodexInputItemIDPrefix(item gjson.Result, id string) string {
 	var prefix string
 	switch item.Get("type").String() {
 	case "message":
@@ -1051,6 +1096,15 @@ func normalizeCodexInputItemID(item gjson.Result, id string) string {
 	return prefix + "_" + id
 }
 
+func sanitizeCodexInputItemIDChars(id string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			return r
+		}
+		return '_'
+	}, id)
+}
+
 func shouldDropCodexEncryptedReasoningItem(item gjson.Result) bool {
 	if item.Get("type").String() != "reasoning" {
 		return false
@@ -1066,7 +1120,7 @@ func shouldDropCodexEncryptedReasoningItem(item gjson.Result) bool {
 func shortenCodexInputItemID(id string, attempt int) string {
 	runes := []rune(id)
 	if len(runes) <= codexInputItemIDLimit && attempt == 0 {
-		return id
+		return sanitizeCodexInputItemIDChars(id)
 	}
 	hashInput := id
 	if attempt > 0 {
@@ -1075,9 +1129,15 @@ func shortenCodexInputItemID(id string, attempt int) string {
 	sum := sha256.Sum256([]byte(hashInput))
 	suffix := fmt.Sprintf("_%x", sum[:8])
 	prefixLength := min(len(runes), codexInputItemIDLimit-len(suffix))
-	return string(runes[:prefixLength]) + suffix
+	return sanitizeCodexInputItemIDChars(string(runes[:prefixLength])) + suffix
 }
 
+/**
+ * @brief 从已应用渠道规则的 Codex HTTP 候选头补齐 WebSocket 握手头。
+ * @param target HTTP 候选头的副本；排除字段、beta 和 Thread-Id 共用已应用规则的值。
+ * @param source 客户端头；OAuth 请求的会话值已映射到目标账号。
+ * @param rules 渠道头规则；仅再次执行 WebSocket 专用的窗口头规则。
+ */
 func prepareCodexWebsocketInputHeaders(target, source http.Header, rules []model.CustomHeaderRule) {
 	if target == nil {
 		return
@@ -1094,9 +1154,7 @@ func prepareCodexWebsocketInputHeaders(target, source http.Header, rules []model
 		if target.Get(name) != "" {
 			continue
 		}
-		if value := strings.TrimSpace(source.Get(name)); value != "" {
-			target.Set(name, value)
-		}
+		copyCodexRequestHeader(target, source, name, false)
 	}
 }
 
@@ -1116,27 +1174,20 @@ func codexWebsocketHeaders(source http.Header) http.Header {
 		betaHeader = codexResponsesWebsocketBeta
 	}
 	header.Set("OpenAI-Beta", betaHeader)
-
-	// Current Codex clients use the canonical Session-Id header. Keep it intact:
-	// a downstream ccLoad instance needs Session-Id + Thread-Id to isolate parent
-	// and subagent execution sessions. Accept the legacy session header as a
-	// fallback without synthesizing legacy aliases for the upstream.
-	sessionID := strings.TrimSpace(header.Get("Session-Id"))
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(header.Get("Session_id"))
-	}
-	if sessionID != "" {
-		header.Set("Session-Id", sessionID)
-	}
 	return header
 }
 
+/**
+ * @brief 使用渠道代理配置构建 Codex 上游 WebSocket 拨号器。
+ * @param cfg 已选定的渠道。
+ * @return 对应的拨号器；代理配置无效时使用全局传输设置。
+ */
 func (s *Server) codexWebsocketDialer(cfg *model.Config) *websocket.Dialer {
 	transport := buildHTTPTransport(s.skipTLSVerify, s.upstreamChannelCount)
 	if cfg.ProxyURL != "" {
 		proxied, err := buildChannelProxyTransport(cfg.ProxyURL, s.skipTLSVerify, s.upstreamChannelCount)
 		if err != nil {
-			log.Printf("[WARN] 渠道 %d WebSocket 代理 %q 无效，回退全局: %v", cfg.ID, cfg.ProxyURL, err)
+			log.Printf("[WARN] 渠道 %d WebSocket 代理 %q 无效，回退全局: %v", cfg.ID, channelProxyURLForLog(cfg.ProxyURL), err)
 		} else {
 			transport = proxied
 		}
@@ -1167,9 +1218,6 @@ func (s *Server) codexWebsocketTimeouts() codexWebsocketTimeouts {
 		idle: codexWebsocketReadTimeout,
 		ping: codexWebsocketPingInterval,
 	}
-	if s == nil {
-		return timeouts
-	}
 	if s.responsesWebsocketIdleTimeoutOverride > 0 {
 		timeouts.idle = s.responsesWebsocketIdleTimeoutOverride
 	}
@@ -1183,6 +1231,90 @@ type codexWebsocketResponseBody struct {
 	*io.PipeReader
 	completed atomic.Bool
 	abort     func()
+}
+
+/**
+ * @brief 保存一次原生 Codex 尝试的日志等级及可供后续响应继承的更新。
+ */
+type codexWebsocketUsageEffort struct {
+	label  atomic.Pointer[string] ///< 代理在消费 SSE 后读取，重连时由上游流协程更新。
+	update string                 ///< 显式或继承的更新，仅由持有回合锁的路径访问。
+}
+
+/**
+ * @brief 读取当前物理连接发送时确定的思考等级。
+ * @return 日志用等级；未发送原生请求或调用对象为空时返回空字符串。
+ * @note 可与上游重连并发调用。
+ */
+func (e *codexWebsocketUsageEffort) get() string {
+	if e != nil {
+		if label := e.label.Load(); label != nil {
+			return *label
+		}
+	}
+	return ""
+}
+
+/**
+ * @brief 读取 Codex Responses 输入中最后一次显式等级更新。
+ * @param request 已解析的当前轮请求或完整会话。
+ * @return 最后一个非空字符串等级，缺失时为空。
+ * @note 返回值可能引用请求缓冲区，需在请求有效期内使用或复制。
+ */
+func lastCodexConfigurationUpdateEffort(request gjson.Result) string {
+	var update string
+	if input := request.Get("input"); input.IsArray() {
+		input.ForEach(func(_, item gjson.Result) bool {
+			if item.Get("type").Str == "configuration_update" {
+				if effort := normalizeThinkingEffort(item.Get("reasoning.effort").Str); effort != "" {
+					update = effort
+				}
+			}
+			return true
+		})
+	}
+	return update
+}
+
+/**
+ * @brief 从实际发送的正文解析当前回合、续接响应和请求基线的思考等级。
+ * @param conn 本轮选中的物理连接。
+ * @param body 最终上游 WebSocket 请求正文。
+ * @param usage 要写入的本轮日志及继承状态。
+ * @note 调用方持有回合锁；连接续接信息由 mu 保护。
+ */
+func (s *codexUpstreamWebsocketSession) resolveUsageEffort(conn *websocket.Conn, body []byte, usage *codexWebsocketUsageEffort) {
+	request := parseJSONBytesNoCopy(body)
+	update := lastCodexConfigurationUpdateEffort(request)
+	if parentID := strings.TrimSpace(request.Get("previous_response_id").Str); update == "" && parentID != "" {
+		s.mu.Lock()
+		if s.conn == conn && parentID == s.effortResponseID {
+			update = s.effortUpdate
+		}
+		s.mu.Unlock()
+	}
+	usage.update = strings.Clone(update)
+	label := usage.update
+	if label == "" {
+		label = strings.Clone(normalizeThinkingEffort(request.Get("reasoning.effort").Str))
+	}
+	usage.label.Store(&label)
+}
+
+/**
+ * @brief 为下一轮保存终态响应的 ID 与可继承的思考等级。
+ * @param conn 本轮实际使用的物理连接。
+ * @param payload 上游成功终态的原始事件。
+ * @param update 本轮显式或继承的更新，空值表示仅有请求基线。
+ * @note 只更新当前物理连接。
+ */
+func (s *codexUpstreamWebsocketSession) rememberUsageEffort(conn *websocket.Conn, payload []byte, update string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == conn {
+		s.effortResponseID = strings.TrimSpace(gjson.GetBytes(payload, "response.id").Str)
+		s.effortUpdate = update
+	}
 }
 
 type codexWebsocketTransportError struct {
@@ -1266,6 +1398,20 @@ func writeSyntheticSSEFrame(w io.Writer, payload []byte) error {
 	return err
 }
 
+/**
+ * @brief 在新物理连接重放完整的 Codex 请求并重算日志等级。
+ * @param ctx 当前回合的请求上下文。
+ * @param dialer 上游 WebSocket 拨号器。
+ * @param target 重连的目标。
+ * @param replayReq 重连握手请求。
+ * @param replayBody 重连时发送的完整正文。
+ * @param timeouts 拨号后的空闲与心跳限制。
+ * @param usage 本轮日志及继承状态。
+ * @return 已发送重放请求的连接，失败时为 nil。
+ * @return 新连接的额度响应头，未收到时为 nil。
+ * @return 拨号、正文构建或写入失败时返回错误；握手降级用 codexWebsocketHTTPFallbackError。
+ * @note 调用方持有回合锁。
+ */
 func (s *codexUpstreamWebsocketSession) reconnectWithReplay(
 	ctx context.Context,
 	dialer *websocket.Dialer,
@@ -1273,6 +1419,7 @@ func (s *codexUpstreamWebsocketSession) reconnectWithReplay(
 	replayReq *http.Request,
 	replayBody []byte,
 	timeouts codexWebsocketTimeouts,
+	usage *codexWebsocketUsageEffort,
 ) (*websocket.Conn, http.Header, error) {
 	prepared, err := buildCodexWebsocketRequestBody(replayBody)
 	if err != nil {
@@ -1288,8 +1435,7 @@ func (s *codexUpstreamWebsocketSession) reconnectWithReplay(
 		}
 		return nil, nil, err
 	}
-	reasoningBusinessSending(ctx, prepared)
-	if err = s.writeRequest(conn, prepared); err != nil {
+	if err = s.writeRequest(ctx, conn, prepared, usage); err != nil {
 		s.invalidate(conn)
 		return nil, nil, err
 	}
@@ -1303,6 +1449,23 @@ func (s *codexUpstreamWebsocketSession) reconnectWithReplay(
 	return conn, handshakeHeaders, nil
 }
 
+/**
+ * @brief 将原生 WebSocket 回合封装成 HTTP SSE 响应。
+ * @param ctx 当前回合的请求上下文。
+ * @param conn 当前使用的上游 WebSocket。
+ * @param request 用于填充响应的请求。
+ * @param dialer 上游重连时使用的拨号器。
+ * @param target 上游重连的目标。
+ * @param replayReq 用于上游重连的握手请求。
+ * @param replayBody 允许重连时重放的完整请求正文。
+ * @param timeouts 上游空闲和心跳的时间限制。
+ * @param handshakeHeaders 本轮上游握手响应头。
+ * @param turnStateNamespace 标记回合状态元数据的上游账号命名空间。
+ * @param usage 本轮日志及继承状态。
+ * @param onReconnectHandshake 收到重连握手响应头时调用，可为空。
+ * @return 正文为 SSE 流的 HTTP 响应，调用方须关闭正文。
+ * @note 启动流式写入协程，退出时释放当前回合锁。
+ */
 func (s *codexUpstreamWebsocketSession) streamResponse(
 	ctx context.Context,
 	conn *websocket.Conn,
@@ -1314,6 +1477,7 @@ func (s *codexUpstreamWebsocketSession) streamResponse(
 	timeouts codexWebsocketTimeouts,
 	handshakeHeaders http.Header,
 	turnStateNamespace string,
+	usage *codexWebsocketUsageEffort,
 	onReconnectHandshake func(http.Header),
 ) *http.Response {
 	reader, writer := io.Pipe()
@@ -1348,7 +1512,7 @@ func (s *codexUpstreamWebsocketSession) streamResponse(
 					retried = true
 					s.recordReconnect("read: " + readErr.Error())
 					connRetry, retryHeaders, errRetry := s.reconnectWithReplay(
-						ctx, dialer, target, replayReq, replayBody, timeouts,
+						ctx, dialer, target, replayReq, replayBody, timeouts, usage,
 					)
 					if errRetry == nil {
 						if onReconnectHandshake != nil && len(retryHeaders) > 0 {
@@ -1370,14 +1534,18 @@ func (s *codexUpstreamWebsocketSession) streamResponse(
 				return
 			}
 			payload := event.payload
-			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
-			if !semanticOutput && !retried && ctx.Err() == nil &&
-				isCodexWebsocketPreviousResponseNotFound(payload) {
+			eventType := event.eventType
+			successfulTerminal := isSuccessfulResponsesTerminal(event.terminal)
+			reconnectReason := ""
+			if !semanticOutput && !retried && ctx.Err() == nil {
+				reconnectReason = codexWebsocketConnectionBoundErrorReason(payload)
+			}
+			if reconnectReason != "" {
 				retried = true
 				s.invalidate(conn)
-				s.recordReconnect("previous_response_not_found")
+				s.recordReconnect(reconnectReason)
 				connRetry, retryHeaders, errRetry := s.reconnectWithReplay(
-					ctx, dialer, target, replayReq, replayBody, timeouts,
+					ctx, dialer, target, replayReq, replayBody, timeouts, usage,
 				)
 				if errRetry == nil {
 					if onReconnectHandshake != nil && len(retryHeaders) > 0 {
@@ -1397,7 +1565,7 @@ func (s *codexUpstreamWebsocketSession) streamResponse(
 					s.invalidate(conn)
 					s.recordReconnect("missing_stored_input_item")
 					connRetry, retryHeaders, errRetry := s.reconnectWithReplay(
-						ctx, dialer, target, replayReq, retryReplay, timeouts,
+						ctx, dialer, target, replayReq, retryReplay, timeouts, usage,
 					)
 					if errRetry == nil {
 						if onReconnectHandshake != nil && len(retryHeaders) > 0 {
@@ -1412,7 +1580,8 @@ func (s *codexUpstreamWebsocketSession) streamResponse(
 					return
 				}
 			}
-			if isCodexWebsocketTerminalEvent(eventType) {
+			if successfulTerminal {
+				s.rememberUsageEffort(conn, payload, usage.update)
 				// The HTTP/SSE consumer may stop reading as soon as it sees the
 				// terminal event. Mark the turn complete before the pipe write so
 				// Response.Body.Close cannot invalidate a reusable socket in that race.
@@ -1426,11 +1595,11 @@ func (s *codexUpstreamWebsocketSession) streamResponse(
 			}
 			semanticOutput = semanticOutput || isCodexWebsocketSemanticEvent(eventType)
 
-			switch eventType {
-			case "response.completed", "response.done", "response.incomplete":
+			switch {
+			case successfulTerminal:
 				_ = writer.Close()
 				return
-			case "response.failed", "error":
+			case event.terminal == "response.failed" || event.terminal == "error":
 				s.invalidate(conn)
 				_ = writer.Close()
 				return
@@ -1454,6 +1623,24 @@ func isCodexWebsocketMessageTooBigError(err error) bool {
 	return errors.As(err, &closeErr) && closeErr.Code == websocket.CloseMessageTooBig
 }
 
+/**
+ * @brief 识别只因当前物理连接失效、换新连接重放即可恢复的上游错误帧
+ * @param payload 上游 WebSocket 文本帧
+ * @return 重连原因（即错误码）；其他帧返回空串
+ * @details previous_response_not_found：Response ID 只在原物理连接上有效；
+ * websocket_connection_limit_reached：单条连接已达上游 60 分钟寿命上限。
+ * 两者都与渠道、Key 健康无关，不应进入冷却或切换渠道。
+ */
+func codexWebsocketConnectionBoundErrorReason(payload []byte) string {
+	if isCodexWebsocketPreviousResponseNotFound(payload) {
+		return "previous_response_not_found"
+	}
+	if util.IsWebsocketConnectionLimitError(payload) {
+		return util.WebsocketConnectionLimitCode
+	}
+	return ""
+}
+
 func isCodexWebsocketPreviousResponseNotFound(payload []byte) bool {
 	code := strings.TrimSpace(gjson.GetBytes(payload, "error.code").String())
 	if code == "" {
@@ -1473,8 +1660,26 @@ func codexWebsocketMessageTooBigPayload() []byte {
 	return []byte(`{"type":"error","status":413,"error":{"message":"upstream websocket message too big","type":"invalid_request_error","code":"message_too_big"}}`)
 }
 
-// roundTrip chooses the incremental request only when the physical connection still matches
-// channel, credential and URL. A new target always receives the replay request.
+/**
+ * @brief 按上游目标选择增量续接或完整重放并等待握手。
+ * @param ctx 当前回合的请求上下文。
+ * @param cfg 渠道配置。
+ * @param dialer 上游 WebSocket 拨号器。
+ * @param replayReq 完整重放的请求。
+ * @param replayBody 完整重放正文。
+ * @param incrementalReq 现有连接可用的增量请求，可为空。
+ * @param incrementalBody 增量正文。
+ * @param skipTLSVerify 是否跳过上游 TLS 验证。
+ * @param timeouts 连接的空闲与心跳限制。
+ * @param baseURL 本轮目标地址。
+ * @param usage 本轮日志及继承状态。
+ * @param onReconnectHandshake 收到重连握手响应头时调用，可为空。
+ * @return 封装为 SSE 的响应或握手拒绝的 HTTP 响应；无响应时为 nil。
+ * @return 实际选用的请求。
+ * @return 实际选用的请求正文。
+ * @return 目标冷却、请求无法构建、连接或写入失败时返回错误。
+ * @note 成功发送后，流式写入协程释放回合锁。
+ */
 func (s *codexUpstreamWebsocketSession) roundTrip(
 	ctx context.Context,
 	cfg *model.Config,
@@ -1486,6 +1691,7 @@ func (s *codexUpstreamWebsocketSession) roundTrip(
 	skipTLSVerify bool,
 	timeouts codexWebsocketTimeouts,
 	baseURL string,
+	usage *codexWebsocketUsageEffort,
 	onReconnectHandshake func(http.Header),
 ) (resp *http.Response, usedReq *http.Request, usedBody []byte, err error) {
 	s.turnMu.Lock()
@@ -1544,8 +1750,7 @@ func (s *codexUpstreamWebsocketSession) roundTrip(
 		s.mu.Unlock()
 	}
 
-	reasoningBusinessSending(ctx, preparedBody)
-	err = s.writeRequest(conn, preparedBody)
+	err = s.writeRequest(ctx, conn, preparedBody, usage)
 	if err != nil {
 		s.invalidate(conn)
 		s.recordReconnect("write: " + err.Error())
@@ -1560,10 +1765,10 @@ func (s *codexUpstreamWebsocketSession) roundTrip(
 						_ = respRetry.Body.Close()
 					}
 				}
-				if errWrite := s.writeRequest(connRetry, preparedReplay); errWrite == nil {
+				if errWrite := s.writeRequest(ctx, connRetry, preparedReplay, usage); errWrite == nil {
 					response := s.streamResponse(
 						ctx, connRetry, replayReq, dialer, target, replayReq, replayBody, timeouts, retryHeaders,
-						turnStateNamespace, onReconnectHandshake,
+						turnStateNamespace, usage, onReconnectHandshake,
 					)
 					handedOff = true
 					return response, replayReq, replayBody, nil
@@ -1582,12 +1787,29 @@ func (s *codexUpstreamWebsocketSession) roundTrip(
 	}
 	response := s.streamResponse(
 		ctx, conn, usedReq, dialer, target, replayReq, replayBody, timeouts, handshakeHeaders,
-		turnStateNamespace, onReconnectHandshake,
+		turnStateNamespace, usage, onReconnectHandshake,
 	)
 	handedOff = true
 	return response, usedReq, usedBody, nil
 }
 
+/**
+ * @brief 取得渠道并发配额并发起原生 Codex WebSocket 回合。
+ * @param ctx 当前回合的请求上下文。
+ * @param cfg 渠道配置。
+ * @param session 持有上游连接的执行会话。
+ * @param replayReq 完整重放的请求。
+ * @param replayBody 完整重放正文。
+ * @param incrementalReq 现有连接可用的增量请求，可为空。
+ * @param incrementalBody 增量正文。
+ * @param baseURL 本轮目标地址。
+ * @param usage 本轮日志及继承状态。
+ * @return 上游响应，无响应时为 nil。
+ * @return 实际选用的请求。
+ * @return 实际选用的请求正文。
+ * @return 配额、握手或写入异常。
+ * @note 响应有正文时，调用方须关闭以归还并发配额。
+ */
 func (s *Server) doCodexWebsocketRequest(
 	ctx context.Context,
 	cfg *model.Config,
@@ -1597,6 +1819,7 @@ func (s *Server) doCodexWebsocketRequest(
 	incrementalReq *http.Request,
 	incrementalBody []byte,
 	baseURL string,
+	usage *codexWebsocketUsageEffort,
 ) (*http.Response, *http.Request, []byte, error) {
 	// input item 的 status 与 HTTP 侧同样原样保留：官方后端对部分工具项必填，
 	// 拒收 status 的上游由 strip_unknown_input_parameter 重试兜底。
@@ -1610,6 +1833,10 @@ func (s *Server) doCodexWebsocketRequest(
 	if err != nil {
 		return nil, replayReq, replayBody, err
 	}
+	if err := privacySessionFromContext(ctx).CommitMappings(nil); err != nil {
+		release()
+		return nil, replayReq, replayBody, privacyRequestError(err)
+	}
 	resp, usedReq, usedBody, err := session.roundTrip(
 		ctx,
 		cfg,
@@ -1621,6 +1848,7 @@ func (s *Server) doCodexWebsocketRequest(
 		s.skipTLSVerify,
 		s.codexWebsocketTimeouts(),
 		baseURL,
+		usage,
 		func(headers http.Header) {
 			if len(headers) == 0 {
 				return

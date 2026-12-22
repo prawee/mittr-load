@@ -14,47 +14,30 @@ import (
 	"ccLoad/internal/util"
 )
 
-// TestHandleError_ClientError 测试客户端错误处理（不冷却）
+/**
+ * @brief 406 应直接返回客户端，渠道仍然可用。
+ * @param t 测试上下文。
+ */
 func TestHandleError_ClientError(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
 	ctx := context.Background()
-
-	// 创建测试渠道
 	cfg := createTestChannel(t, store, "test-client-error")
 
-	testCases := []struct {
-		name       string
-		statusCode int
-		errorBody  []byte
-	}{
-		{"406不可接受", 406, []byte(`{"error":"not acceptable"}`)},
-		// 注意：405/404 已改为渠道级错误（上游endpoint配置问题）
-		// 400 是模型级错误，不属于客户端直返错误。
+	action := NewManager(store).HandleError(ctx, ErrorInput{
+		ChannelID:  cfg.ID,
+		StatusCode: http.StatusNotAcceptable,
+		ErrorBody:  []byte(`{"error":"not acceptable"}`),
+	})
+	if action != ActionReturnClient {
+		t.Errorf("action=%v, want ActionReturnClient", action)
 	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			action := manager.HandleError(ctx, ErrorInput{
-				ChannelID:      cfg.ID,
-				KeyIndex:       0,
-				StatusCode:     tc.statusCode,
-				ErrorBody:      tc.errorBody,
-				IsNetworkError: false,
-				Headers:        nil,
-			})
-
-			if action != ActionReturnClient {
-				t.Errorf("Expected ActionReturnClient for %d, got %v", tc.statusCode, action)
-			}
-
-			// 验证未冷却
-			channelCfg, _ := store.GetConfig(ctx, cfg.ID)
-			if channelCfg.CooldownUntil > 0 {
-				t.Errorf("Client error should not trigger cooldown")
-			}
-		})
+	channel, err := store.GetConfig(ctx, cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channel.CooldownUntil > 0 {
+		t.Error("client error should not trigger cooldown")
 	}
 }
 
@@ -62,13 +45,13 @@ func TestHandleError_ClientError(t *testing.T) {
 func TestHandleError_KeyLevelError(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	// 创建多Key渠道（3个Key）
 	cfg := createTestChannel(t, store, "test-key-error")
 	keys := make([]*model.APIKey, 3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		keys[i] = &model.APIKey{
 			ChannelID:   cfg.ID,
 			KeyIndex:    i,
@@ -76,7 +59,9 @@ func TestHandleError_KeyLevelError(t *testing.T) {
 			KeyStrategy: model.KeyStrategySequential,
 		}
 	}
-	_ = store.CreateAPIKeysBatch(ctx, keys)
+	if err := store.CreateAPIKeysBatch(ctx, keys); err != nil {
+		t.Fatal(err)
+	}
 
 	testCases := []struct {
 		name       string
@@ -85,12 +70,10 @@ func TestHandleError_KeyLevelError(t *testing.T) {
 	}{
 		{"401未授权", 401, []byte(`{"error":{"type":"authentication_error"}}`)},
 		{"403禁止访问", 403, []byte(`{"error":{"type":"permission_error"}}`)},
-		{"429 Key配额耗尽", 429, []byte(`{"code":"API_KEY_QUOTA_EXHAUSTED","message":"API key quota exhausted"}`)},
 	}
 
-	for _, tc := range testCases {
+	for keyIndex, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			keyIndex := 0
 			action := manager.HandleError(ctx, ErrorInput{
 				ChannelID:      cfg.ID,
 				KeyIndex:       keyIndex,
@@ -122,9 +105,9 @@ func TestHandleError_KeyLevelError(t *testing.T) {
 func TestHandleErrorCallerConfirmedModelScopedHTTP(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	cfg := createTestChannel(t, store, "test-provider-model-scope")
-	action := manager.DecideAction(context.Background(), ErrorInput{
+	action := manager.DecideAction(ErrorInput{
 		ChannelID: cfg.ID, KeyIndex: NoKeyIndex, Model: "test-model",
 		StatusCode: 403, ErrorBody: []byte(`{"error":"model is not in plan"}`), ModelScoped: true,
 		CooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
@@ -141,7 +124,7 @@ func TestHandleErrorCallerConfirmedModelScopedHTTP(t *testing.T) {
 func TestHandleError_ChannelLevelError(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-channel-error")
@@ -153,9 +136,9 @@ func TestHandleError_ChannelLevelError(t *testing.T) {
 	}{
 		{"404未找到", 404, []byte(`{"error":"not found"}`)},
 		{"405方法不允许", 405, []byte(`{"error":"method not allowed"}`)}, // 上游endpoint配置错误
-		{"500内部错误", 500, []byte(`{"error":"internal server error"}`)},
+		{"500内部错误", 500, nil},
 		{"502网关错误", 502, []byte(`{"error":"bad gateway"}`)},
-		{"503服务不可用", 503, []byte(`{"error":"service unavailable"}`)},
+		{"503服务不可用", 503, []byte{}},
 		{"504网关超时", 504, []byte(`{"error":"gateway timeout"}`)},
 	}
 
@@ -189,7 +172,7 @@ func TestHandleError_ChannelLevelError(t *testing.T) {
 func TestHandleError_HTTPModelAvailabilityScope(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	createChannel := func(t *testing.T, name string) *model.Config {
@@ -294,14 +277,18 @@ func TestHandleError_HTTPModelAvailabilityScope(t *testing.T) {
 	})
 }
 
-func TestHandleError_Generic429CoolsOnlyCurrentModel(t *testing.T) {
+/**
+ * @brief 普通 429 仅冷却失败的 Key 一分钟，重复失败不延长退避级别。
+ * @param t 测试上下文。
+ */
+func TestHandleError_Generic429CoolsOnlyCurrentKey(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg, err := store.CreateConfig(ctx, &model.Config{
-		Name:     "test-http-429-model-cooldown",
+		Name:     "test-http-429-key-cooldown",
 		URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
 		Priority: 10,
 		Enabled:  true,
@@ -313,46 +300,95 @@ func TestHandleError_Generic429CoolsOnlyCurrentModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create config: %v", err)
 	}
-	if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{{
-		ChannelID:   cfg.ID,
-		KeyIndex:    0,
-		APIKey:      "sk-generic-429",
-		KeyStrategy: model.KeyStrategySequential,
-	}}); err != nil {
-		t.Fatalf("create API key: %v", err)
+	if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+		{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "rate-limit-a", KeyStrategy: model.KeyStrategySequential},
+		{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "rate-limit-b", KeyStrategy: model.KeyStrategySequential},
+	}); err != nil {
+		t.Fatalf("create API keys: %v", err)
 	}
 
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		Model:      "model-a",
-		KeyIndex:   0,
-		StatusCode: 429,
-		ErrorBody:  []byte(`{"error":{"type":"rate_limit_error","message":"rate limit exceeded"}}`),
-	})
-
-	if action != ActionRetryModel {
-		t.Fatalf("action=%v, want ActionRetryModel", action)
+	for range 3 {
+		before := time.Now()
+		action := manager.HandleError(ctx, ErrorInput{
+			ChannelID:  cfg.ID,
+			Model:      "model-a",
+			KeyIndex:   0,
+			StatusCode: http.StatusTooManyRequests,
+			ErrorBody:  []byte(`{"error":{"type":"rate_limit_error","message":"rate limit exceeded"}}`),
+		})
+		if action != ActionRetryKey {
+			t.Fatalf("action=%v, want ActionRetryKey", action)
+		}
+		until, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
+		if !exists || !cooldownWithinDuration(until, before, time.Now(), time.Minute) {
+			t.Fatalf("key 0 cooldown=%v exists=%v, want one minute", until, exists)
+		}
 	}
-	until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
-	if !exists || !until.After(time.Now()) {
-		t.Fatalf("model-a should be cooled, until=%v exists=%v", until, exists)
+	if until, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 1); exists {
+		t.Fatalf("key 1 should remain available, cooldown=%v", until)
 	}
-	if keyUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists && keyUntil.After(time.Now()) {
-		t.Fatalf("generic 429 must not cool key, until=%v", keyUntil)
+	for _, name := range []string{"model-a", "model-b"} {
+		if until, exists := getModelCooldownUntil(ctx, store, cfg.ID, name); exists {
+			t.Fatalf("model %s should remain available, cooldown=%v", name, until)
+		}
 	}
 	channelCfg, err := store.GetConfig(ctx, cfg.ID)
 	if err != nil {
 		t.Fatalf("get config: %v", err)
 	}
 	if channelCfg.IsCoolingDown(time.Now()) {
-		t.Fatal("generic 429 must not cool the whole channel while another model is available")
+		t.Fatal("channel should remain available with another key")
+	}
+}
+
+func TestHandleError_FableLimitWithout5hHeadersKeepsSiblingModelAvailable(t *testing.T) {
+	store, cleanup := setupTestStore(t)
+	defer cleanup()
+	manager := NewManager(store)
+	ctx := context.Background()
+	cfg, err := store.CreateConfig(ctx, &model.Config{
+		Name: "fable-limit", URLs: model.ChannelURLs{{URL: "https://api.anthropic.com"}}, Enabled: true,
+		AuthType: model.AuthTypeAnthropicOAuth, OAuthCredential: `{"access_token":"test-access-token"}`,
+		ModelEntries: []model.ModelEntry{{Model: "claude-fable-5"}, {Model: "claude-opus-5"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetAt := time.Now().Add(6 * 24 * time.Hour).Truncate(time.Second)
+	action := manager.HandleError(ctx, ErrorInput{
+		ChannelID: cfg.ID, KeyIndex: NoKeyIndex, Model: "claude-fable-5", StatusCode: http.StatusTooManyRequests,
+		ErrorBody: []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}`),
+		Headers: map[string][]string{
+			"Anthropic-Ratelimit-Unified-Status":               {"rejected"},
+			"Anthropic-Ratelimit-Unified-7d-Status":            {"allowed"},
+			"Anthropic-Ratelimit-Unified-7d_oi-Status":         {"rejected"},
+			"Anthropic-Ratelimit-Unified-Representative-Claim": {"seven_day_overage_included"},
+			"Anthropic-Ratelimit-Unified-Reset":                {strconv.FormatInt(resetAt.Unix(), 10)},
+		},
+	})
+	if action != ActionRetryModel {
+		t.Fatalf("action=%v, want ActionRetryModel", action)
+	}
+	until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "claude-fable-5")
+	if !exists || !until.Equal(resetAt) {
+		t.Fatalf("Fable cooldown=%v exists=%v, want %v", until, exists, resetAt)
+	}
+	if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "claude-opus-5"); exists {
+		t.Fatal("Fable limit must not cool the sibling model")
+	}
+	current, err := store.GetConfig(ctx, cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.IsCoolingDown(time.Now()) {
+		t.Fatal("Fable limit must not cool the OAuth channel")
 	}
 }
 
 func TestHandleError_XAIFreeUsageExhaustedCoolsModelFor24Hours(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg, err := store.CreateConfig(ctx, &model.Config{
@@ -418,7 +454,7 @@ func TestHandleError_XAIAccountFreeUsageExhaustedCoolsCredential(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := time.Now()
-			action := NewManager(store, nil).HandleError(ctx, ErrorInput{
+			action := NewManager(store).HandleError(ctx, ErrorInput{
 				ChannelID: cfg.ID, Model: "grok-4.5", ChannelModels: []string{"grok-4.5", "grok-4.6"},
 				KeyIndex: NoKeyIndex, StatusCode: status,
 				ErrorBody: []byte(`{"error":{"code":"subscription:free-usage-exhausted","message":"You've used all the included free usage for this account."}}`),
@@ -443,7 +479,7 @@ func TestHandleError_XAIAccountFreeUsageExhaustedCoolsCredential(t *testing.T) {
 func TestHandleError_ModelCooldownUsesExponentialBackoff(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg, err := store.CreateConfig(ctx, &model.Config{
@@ -485,242 +521,77 @@ func TestHandleError_ModelCooldownUsesExponentialBackoff(t *testing.T) {
 	assertCooldown(503, 4*time.Minute)
 }
 
-func TestHandleError_HTTP400CoolsOnlyCurrentModel(t *testing.T) {
+/**
+ * @brief 上游请求错误、服务错误和断流只冷却出错模型，保留同渠道的其他模型。
+ * @param t 测试上下文。
+ */
+func TestHandleError_CoolsOnlyCurrentModel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
-	cfg, err := store.CreateConfig(ctx, &model.Config{
-		Name:     "test-http-400-model-scope",
-		URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
-		Priority: 10,
-		Enabled:  true,
-		ModelEntries: []model.ModelEntry{
-			{Model: "model-a"},
-			{Model: "model-b"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create config: %v", err)
+	type testCase struct {
+		name  string
+		input ErrorInput
 	}
-
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		Model:      "model-a",
-		KeyIndex:   0,
-		StatusCode: 400,
-		ErrorBody:  []byte(`{"error":{"message":"invalid request"}}`),
-	})
-
-	if action != ActionRetryModel {
-		t.Fatalf("action=%v, want ActionRetryModel", action)
+	tests := []testCase{
+		{"http_400", ErrorInput{StatusCode: 400, ErrorBody: []byte(`{"error":{"message":"invalid request"}}`)}},
+		{"http_413", ErrorInput{StatusCode: 413, ErrorBody: []byte(`{"code":"RequestTooLarge","message":"Request body size exceeds maximum allowed size"}`)}},
+		{"upstream_499", ErrorInput{StatusCode: 499, ErrorBody: []byte(`{"error":"client closed request"}`)}},
+		{"sse_overloaded", ErrorInput{StatusCode: util.StatusSSEError, ErrorBody: []byte(`{"type":"error","error":{"type":"overloaded_error","message":"service overloaded"}}`)}},
+		{"first_byte_timeout", ErrorInput{StatusCode: util.StatusFirstByteTimeout, IsNetworkError: true}},
+		{"stream_incomplete", ErrorInput{StatusCode: util.StatusStreamIncomplete}},
+		{"connection_reset", ErrorInput{StatusCode: 502, IsNetworkError: true, ModelScoped: true}},
 	}
-	until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
-	if !exists || !until.After(time.Now()) {
-		t.Fatalf("model-a should be cooled, until=%v exists=%v", until, exists)
-	}
-	channelCfg, err := store.GetConfig(ctx, cfg.ID)
-	if err != nil {
-		t.Fatalf("get config: %v", err)
-	}
-	if channelCfg.IsCoolingDown(time.Now()) {
-		t.Fatal("HTTP 400 must not cool the whole channel while another model is available")
-	}
-}
-
-func TestHandleError_HTTP413CoolsOnlyCurrentModel(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-
-	cfg, err := store.CreateConfig(ctx, &model.Config{
-		Name:     "test-http-413-model-scope",
-		URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
-		Priority: 10,
-		Enabled:  true,
-		ModelEntries: []model.ModelEntry{
-			{Model: "model-a"},
-			{Model: "model-b"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create config: %v", err)
-	}
-
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		Model:      "model-a",
-		KeyIndex:   0,
-		StatusCode: 413,
-		ErrorBody:  []byte(`{"code":"RequestTooLarge","message":"Request body size exceeds maximum allowed size"}`),
-	})
-
-	if action != ActionRetryModel {
-		t.Fatalf("action=%v, want ActionRetryModel", action)
-	}
-	until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
-	if !exists || !until.After(time.Now()) {
-		t.Fatalf("model-a should be cooled, until=%v exists=%v", until, exists)
-	}
-	channelCfg, err := store.GetConfig(ctx, cfg.ID)
-	if err != nil {
-		t.Fatalf("get config: %v", err)
-	}
-	if channelCfg.IsCoolingDown(time.Now()) {
-		t.Fatal("HTTP 413 must not cool the whole channel while another model is available")
-	}
-}
-
-func TestHandleError_Upstream499CoolsOnlyCurrentModel(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-
-	cfg, err := store.CreateConfig(ctx, &model.Config{
-		Name:     "test-upstream-499-model-scope",
-		URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
-		Priority: 10,
-		Enabled:  true,
-		ModelEntries: []model.ModelEntry{
-			{Model: "model-a"},
-			{Model: "model-b"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create config: %v", err)
-	}
-
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		Model:      "model-a",
-		KeyIndex:   0,
-		StatusCode: 499,
-		ErrorBody:  []byte(`{"error":"client closed request"}`),
-	})
-
-	if action != ActionRetryModel {
-		t.Fatalf("action=%v, want ActionRetryModel", action)
-	}
-	until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
-	if !exists || !until.After(time.Now()) {
-		t.Fatalf("model-a should be cooled, until=%v exists=%v", until, exists)
-	}
-	channelCfg, err := store.GetConfig(ctx, cfg.ID)
-	if err != nil {
-		t.Fatalf("get config: %v", err)
-	}
-	if channelCfg.IsCoolingDown(time.Now()) {
-		t.Fatal("upstream HTTP 499 must not cool the whole channel while another model is available")
-	}
-}
-
-func TestHandleError_SSEChannelErrorCoolsOnlyCurrentModel(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-
-	cfg, err := store.CreateConfig(ctx, &model.Config{
-		Name:     "test-sse-model-scope",
-		URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
-		Priority: 10,
-		Enabled:  true,
-		ModelEntries: []model.ModelEntry{
-			{Model: "model-a"},
-			{Model: "model-b"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create config: %v", err)
-	}
-
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		Model:      "model-a",
-		KeyIndex:   0,
-		StatusCode: util.StatusSSEError,
-		ErrorBody:  []byte(`{"type":"error","error":{"type":"overloaded_error","message":"service overloaded"}}`),
-	})
-
-	if action != ActionRetryModel {
-		t.Fatalf("action=%v, want ActionRetryModel", action)
-	}
-	until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
-	if !exists || !until.After(time.Now()) {
-		t.Fatalf("model-a should be cooled, until=%v exists=%v", until, exists)
-	}
-	channelCfg, err := store.GetConfig(ctx, cfg.ID)
-	if err != nil {
-		t.Fatalf("get config: %v", err)
-	}
-	if channelCfg.IsCoolingDown(time.Now()) {
-		t.Fatal("SSE service error must not cool the whole channel while another model is available")
-	}
-}
-
-func TestHandleError_StreamFailuresCoolOnlyCurrentModel(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-
-	tests := []struct {
-		name           string
-		statusCode     int
-		isNetworkError bool
-		modelScoped    bool
-	}{
-		{name: "first_byte_timeout", statusCode: util.StatusFirstByteTimeout, isNetworkError: true},
-		{name: "stream_incomplete", statusCode: util.StatusStreamIncomplete, isNetworkError: false},
-		{name: "connection_reset", statusCode: 502, isNetworkError: true, modelScoped: true},
+	for _, status := range []int{500, 502, 503, 504, 520, 521, 524} {
+		tests = append(tests, testCase{
+			fmt.Sprintf("http_%d", status),
+			ErrorInput{StatusCode: status, ErrorBody: []byte(`{"error":"upstream failure"}`)},
+		})
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg, err := store.CreateConfig(ctx, &model.Config{
-				Name:     "test-" + tt.name + "-model-scope",
-				URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
-				Priority: 10,
-				Enabled:  true,
-				ModelEntries: []model.ModelEntry{
-					{Model: "model-a"},
-					{Model: "model-b"},
-				},
+				Name:         "test-" + tt.name + "-model-scope",
+				URLs:         model.ChannelURLs{{URL: "https://api.example.com"}},
+				Priority:     10,
+				Enabled:      true,
+				ModelEntries: []model.ModelEntry{{Model: "model-a"}, {Model: "model-b"}},
 			})
 			if err != nil {
 				t.Fatalf("create config: %v", err)
 			}
 
-			action := manager.HandleError(ctx, ErrorInput{
-				ChannelID:      cfg.ID,
-				Model:          "model-a",
-				KeyIndex:       0,
-				StatusCode:     tt.statusCode,
-				IsNetworkError: tt.isNetworkError,
-				ModelScoped:    tt.modelScoped,
-			})
-
-			if action != ActionRetryModel {
+			input := tt.input
+			input.ChannelID = cfg.ID
+			input.Model = "model-a"
+			if action := manager.HandleError(ctx, input); action != ActionRetryModel {
 				t.Fatalf("action=%v, want ActionRetryModel", action)
 			}
-			until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
-			if !exists || !until.After(time.Now()) {
-				t.Fatalf("model-a should be cooled, until=%v exists=%v", until, exists)
-			}
-			channelCfg, err := store.GetConfig(ctx, cfg.ID)
+			cooldowns, err := store.GetAllModelCooldowns(ctx)
 			if err != nil {
-				t.Fatalf("get config: %v", err)
+				t.Fatal(err)
 			}
-			if channelCfg.IsCoolingDown(time.Now()) {
-				t.Fatalf("status %d must not cool the whole channel while another model is available", tt.statusCode)
+			if models := cooldowns[cfg.ID]; len(models) != 1 || !models["model-a"].After(time.Now()) {
+				t.Fatalf("expected only model-a to be cooled, got %v", models)
+			}
+			channel, err := store.GetConfig(ctx, cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if channel.IsCoolingDown(time.Now()) {
+				t.Fatal("channel should remain available while model-b is available")
 			}
 		})
 	}
 }
 
+/**
+ * @brief 验证多 Key 重试和显式冷却规则的优先级。
+ * @param t 测试上下文。
+ */
 func TestHandleErrorWithKeyFallback(t *testing.T) {
 	ctx := context.Background()
 
@@ -756,12 +627,12 @@ func TestHandleErrorWithKeyFallback(t *testing.T) {
 			wantAction: ActionRetryKey, wantKeyCooldown: true, wantKeyFallback: true,
 		},
 		{
-			name: "model cooldown reset retries another key until reset",
+			name: "429 model cooldown retries another key until reset",
 			input: ErrorInput{
 				Model: "test-model", KeyIndex: 0, StatusCode: 429,
 				ErrorBody: []byte(`{"error":{"code":"model_cooldown","message":"model is cooling down","model":"test-model","reset_seconds":600}}`),
 			},
-			wantAction: ActionRetryKey, wantKeyCooldown: true, wantKeyCooldownFor: 10 * time.Minute, wantKeyFallback: true,
+			wantAction: ActionRetryKey, wantKeyCooldown: true, wantKeyCooldownFor: 10 * time.Minute,
 		},
 		{
 			name: "configured model cooldown retries another key until rule deadline",
@@ -775,12 +646,12 @@ func TestHandleErrorWithKeyFallback(t *testing.T) {
 			wantAction: ActionRetryKey, wantKeyCooldown: true, wantKeyCooldownFor: 7 * time.Minute, wantKeyFallback: true,
 		},
 		{
-			name: "websocket connection limit remains channel scoped",
+			name: "HTTP connection limit cools only the selected key",
 			input: ErrorInput{
 				Model: "test-model", KeyIndex: 0, StatusCode: 429,
 				ErrorBody: []byte(`{"type":"error","error":{"code":"websocket_connection_limit_reached"}}`),
 			},
-			wantAction: ActionRetryChannel, wantChannelCool: true,
+			wantAction: ActionRetryKey, wantKeyCooldown: true, wantKeyCooldownFor: time.Minute,
 		},
 		{
 			name: "configured channel cooldown remains channel scoped",
@@ -802,6 +673,26 @@ func TestHandleErrorWithKeyFallback(t *testing.T) {
 			},
 			wantAction: ActionRetryChannel, wantChannelCool: true,
 		},
+		{
+			name: "cloudflare browser signature ends the request",
+			input: ErrorInput{
+				Model: "test-model", KeyIndex: 0, StatusCode: http.StatusForbidden,
+				ErrorBody: []byte("error code: 1010"),
+			},
+			wantAction: ActionReturnClient,
+		},
+		{
+			name: "configured forbidden rule takes precedence over cloudflare browser signature",
+			input: ErrorInput{
+				Model: "test-model", KeyIndex: 0, StatusCode: http.StatusForbidden,
+				ErrorBody: []byte("error code: 1010"),
+				CooldownDetectionRules: &model.CooldownDetectionRules{Rules: []model.CooldownDetectionRule{{
+					Enabled: true, Name: "relay forbidden", Priority: 0, StatusCodes: []int{http.StatusForbidden},
+					Scope: model.CooldownScopeChannel, Mode: model.CooldownModeFixed, CooldownSeconds: 120,
+				}}},
+			},
+			wantAction: ActionRetryChannel, wantChannelCool: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -819,7 +710,7 @@ func TestHandleErrorWithKeyFallback(t *testing.T) {
 
 			input := tt.input
 			input.ChannelID = cfg.ID
-			manager := NewManager(store, nil)
+			manager := NewManager(store)
 			if got := manager.CanFallbackToOtherKey(input); got != tt.wantKeyFallback {
 				t.Fatalf("CanFallbackToOtherKey()=%v, want %v", got, tt.wantKeyFallback)
 			}
@@ -874,65 +765,10 @@ func TestHandleErrorWithKeyFallback(t *testing.T) {
 	}
 }
 
-func TestHandleError_HTTP5xxCoolsOnlyCurrentModel(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-
-	cfg, err := store.CreateConfig(ctx, &model.Config{
-		Name:     "test-http-5xx-model-cooldown",
-		URLs:     model.ChannelURLs{{URL: "https://api.example.com"}},
-		Priority: 10,
-		Enabled:  true,
-		ModelEntries: []model.ModelEntry{
-			{Model: "model-a"},
-			{Model: "model-b"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create config: %v", err)
-	}
-
-	for _, statusCode := range []int{500, 502, 503, 504, 520, 521, 524} {
-		t.Run(fmt.Sprintf("status_%d", statusCode), func(t *testing.T) {
-			if err := store.ResetChannelCooldown(ctx, cfg.ID); err != nil {
-				t.Fatalf("reset channel cooldown: %v", err)
-			}
-			if err := store.ResetModelCooldown(ctx, cfg.ID, "model-a"); err != nil {
-				t.Fatalf("reset model cooldown: %v", err)
-			}
-
-			action := manager.HandleError(ctx, ErrorInput{
-				ChannelID:  cfg.ID,
-				Model:      "model-a",
-				KeyIndex:   0,
-				StatusCode: statusCode,
-				ErrorBody:  []byte(`{"error":"upstream failure"}`),
-			})
-
-			if action != ActionRetryModel {
-				t.Fatalf("action=%v, want ActionRetryModel", action)
-			}
-			until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
-			if !exists || !until.After(time.Now()) {
-				t.Fatalf("model-a should be cooled, until=%v exists=%v", until, exists)
-			}
-			channelCfg, err := store.GetConfig(ctx, cfg.ID)
-			if err != nil {
-				t.Fatalf("get config: %v", err)
-			}
-			if channelCfg.IsCoolingDown(time.Now()) {
-				t.Fatalf("status %d must not cool the whole channel while model-b is available", statusCode)
-			}
-		})
-	}
-}
-
 func TestHandleError_LastModelCooldownPromotesChannel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg, err := store.CreateConfig(ctx, &model.Config{
@@ -953,11 +789,12 @@ func TestHandleError_LastModelCooldownPromotesChannel(t *testing.T) {
 	}
 
 	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		Model:      "model-b",
-		KeyIndex:   0,
-		StatusCode: 500,
-		ErrorBody:  []byte(`{"error":"internal server error"}`),
+		ChannelID:     cfg.ID,
+		Model:         "model-b",
+		ChannelModels: []string{"model-a", "model-b"},
+		KeyIndex:      0,
+		StatusCode:    500,
+		ErrorBody:     []byte(`{"error":"internal server error"}`),
 	})
 
 	if action != ActionRetryChannel {
@@ -978,7 +815,7 @@ func TestHandleError_LastModelCooldownPromotesChannel(t *testing.T) {
 func TestHandleError_LastKeyCooldownPromotesChannel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-all-keys-cooled")
@@ -1019,7 +856,7 @@ func TestHandleError_LastKeyCooldownPromotesChannel(t *testing.T) {
 func TestHandleError_SingleKeyUpgrade(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	// 创建单Key渠道
@@ -1057,7 +894,7 @@ func TestHandleError_SingleKeyUpgrade(t *testing.T) {
 func TestHandleError_NetworkError(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-network-error")
@@ -1084,7 +921,7 @@ func TestHandleError_NetworkError(t *testing.T) {
 
 	// 为测试连接重置场景，创建多Key渠道
 	netKeys := make([]*model.APIKey, 2)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		netKeys[i] = &model.APIKey{
 			ChannelID:   cfg.ID,
 			KeyIndex:    i,
@@ -1119,7 +956,7 @@ func TestHandleError_NetworkError(t *testing.T) {
 func TestClearChannelCooldown(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-clear-channel")
@@ -1141,7 +978,7 @@ func TestClearChannelCooldown(t *testing.T) {
 	}
 
 	// 清除冷却
-	err := manager.ClearChannelCooldown(ctx, cfg.ID)
+	err := manager.ClearChannelCooldown(ctx, cfg.ID, time.Now())
 	if err != nil {
 		t.Fatalf("ClearChannelCooldown failed: %v", err)
 	}
@@ -1157,7 +994,7 @@ func TestClearChannelCooldown(t *testing.T) {
 func TestClearKeyCooldown(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-clear-key")
@@ -1193,7 +1030,7 @@ func TestClearKeyCooldown(t *testing.T) {
 	}
 
 	// 清除冷却
-	err := manager.ClearKeyCooldown(ctx, cfg.ID, 0)
+	err := manager.ClearKeyCooldown(ctx, cfg.ID, 0, time.Now())
 	if err != nil {
 		t.Fatalf("ClearKeyCooldown failed: %v", err)
 	}
@@ -1205,74 +1042,35 @@ func TestClearKeyCooldown(t *testing.T) {
 	}
 }
 
-// TestHandleError_EdgeCases 测试边界条件
-func TestHandleError_EdgeCases(t *testing.T) {
+func TestHandleError_MissingChannel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
+	manager := NewManager(store)
 
-	t.Run("不存在的渠道", func(t *testing.T) {
-		// 冷却失败不应返回错误，而是记录警告
-		// 设计原则: 数据库错误不应阻塞用户请求，系统应降级服务
-		action := manager.HandleError(ctx, ErrorInput{
-			ChannelID:      99999,
-			KeyIndex:       0,
-			StatusCode:     500,
-			ErrorBody:      nil,
-			IsNetworkError: false,
-			Headers:        nil,
-		})
-		// 冷却失败时，保守策略返回 ActionRetryChannel
-		if action != ActionRetryChannel {
-			t.Errorf("Expected ActionRetryChannel when cooldown fails, got %v", action)
-		}
+	action := manager.HandleError(context.Background(), ErrorInput{
+		ChannelID:  99999,
+		KeyIndex:   0,
+		StatusCode: 500,
 	})
-
-	t.Run("负数keyIndex", func(t *testing.T) {
-		cfg := createTestChannel(t, store, "test-negative-key")
-		// 负数keyIndex表示网络错误，不应该尝试冷却Key
-		action := manager.HandleError(ctx, ErrorInput{
-			ChannelID:      cfg.ID,
-			KeyIndex:       -1,
-			StatusCode:     500,
-			ErrorBody:      nil,
-			IsNetworkError: false,
-			Headers:        nil,
-		})
-		if action != ActionRetryChannel {
-			t.Errorf("Expected ActionRetryChannel for channel-level error")
-		}
-	})
-
-	t.Run("空错误体", func(t *testing.T) {
-		cfg := createTestChannel(t, store, "test-empty-body")
-		action := manager.HandleError(ctx, ErrorInput{
-			ChannelID:      cfg.ID,
-			KeyIndex:       -1,
-			StatusCode:     503,
-			ErrorBody:      []byte{},
-			IsNetworkError: false,
-			Headers:        nil,
-		})
-		if action != ActionRetryChannel {
-			t.Error("Should classify 503 as channel-level")
-		}
-	})
+	if action != ActionRetryChannel {
+		t.Errorf("action=%v, want ActionRetryChannel", action)
+	}
 }
 
-// TestHandleError_RateLimitClassification 测试429错误的智能分类
-// 验证基于headers和响应体的429错误分类
+/**
+ * @brief 429 的恢复提示和广域限流标记只影响失败 Key 的冷却期限。
+ * @param t 测试上下文。
+ */
 func TestHandleError_RateLimitClassification(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	// 创建多Key渠道
 	cfg := createTestChannel(t, store, "test-429-classification")
 	rateKeys := make([]*model.APIKey, 3)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		rateKeys[i] = &model.APIKey{
 			ChannelID:   cfg.ID,
 			KeyIndex:    i,
@@ -1282,109 +1080,84 @@ func TestHandleError_RateLimitClassification(t *testing.T) {
 	}
 	_ = store.CreateAPIKeysBatch(ctx, rateKeys)
 
+	resetAt := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Second)
 	testCases := []struct {
-		name           string
-		headers        map[string][]string
-		responseBody   []byte
-		expectedAction Action
-		description    string
+		name         string
+		headers      map[string][]string
+		responseBody []byte
+		wantDuration time.Duration
 	}{
 		{
 			name: "429-Retry-After大于60秒",
 			headers: map[string][]string{
 				"Retry-After": {"120"},
 			},
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "Retry-After > 60s indicates account/IP level rate limit",
+			responseBody: []byte(`{"error":{"type":"rate_limit_error"}}`),
+			wantDuration: 120 * time.Second,
 		},
 		{
 			name: "429-Retry-After小于60秒",
 			headers: map[string][]string{
 				"Retry-After": {"30"},
 			},
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryKey,
-			description:    "Retry-After <= 60s indicates key-level rate limit",
+			responseBody: []byte(`{"error":{"type":"rate_limit_error"}}`),
+			wantDuration: 30 * time.Second,
 		},
 		{
 			name: "429-Retry-After为HTTP日期",
 			headers: map[string][]string{
-				"Retry-After": {"Wed, 29 Oct 2025 12:00:00 GMT"},
+				"Retry-After": {resetAt.Format(http.TimeFormat)},
 			},
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "HTTP date format typically indicates long-term rate limit",
+			responseBody: []byte(`{"error":{"type":"rate_limit_error"}}`),
+			wantDuration: 0,
 		},
 		{
 			name: "429-X-RateLimit-Scope-global",
 			headers: map[string][]string{
 				"X-Ratelimit-Scope": {"global"},
 			},
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "Global scope indicates channel-level rate limit",
+			responseBody: []byte(`{"error":{"type":"rate_limit_error"}}`),
+			wantDuration: time.Minute,
 		},
 		{
 			name: "429-X-RateLimit-Scope-ip",
 			headers: map[string][]string{
 				"X-Ratelimit-Scope": {"ip"},
 			},
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "IP scope indicates channel-level rate limit",
+			responseBody: []byte(`{"error":{"type":"rate_limit_error"}}`),
+			wantDuration: time.Minute,
 		},
 		{
 			name: "429-X-RateLimit-Scope-account",
 			headers: map[string][]string{
 				"X-Ratelimit-Scope": {"account"},
 			},
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "Account scope indicates channel-level rate limit",
+			responseBody: []byte(`{"error":{"type":"rate_limit_error"}}`),
+			wantDuration: time.Minute,
 		},
 		{
 			name: "429-响应体包含ip-rate-limit",
 			headers: map[string][]string{
 				"Content-Type": {"application/json"},
 			},
-			responseBody:   []byte(`{"error":{"message":"IP rate limit exceeded"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "Response body with 'ip rate limit' indicates channel-level",
+			responseBody: []byte(`{"error":{"message":"IP rate limit exceeded"}}`),
+			wantDuration: time.Minute,
 		},
 		{
 			name: "429-响应体包含account-rate-limit",
 			headers: map[string][]string{
 				"Content-Type": {"application/json"},
 			},
-			responseBody:   []byte(`{"error":{"message":"Account rate limit exceeded"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "Response body with 'account rate limit' indicates channel-level",
+			responseBody: []byte(`{"error":{"message":"Account rate limit exceeded"}}`),
+			wantDuration: time.Minute,
 		},
 		{
 			name: "429-响应体包含global-rate-limit",
 			headers: map[string][]string{
 				"Content-Type": {"application/json"},
 			},
-			responseBody:   []byte(`{"error":{"message":"Global rate limit exceeded"}}`),
-			expectedAction: ActionRetryChannel,
-			description:    "Response body with 'global rate limit' indicates channel-level",
-		},
-		{
-			name: "429-无特殊headers和响应体",
-			headers: map[string][]string{
-				"Content-Type": {"application/json"},
-			},
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryKey,
-			description:    "Default to key-level when no special indicators present",
-		},
-		{
-			name:           "429-nil-headers",
-			headers:        nil,
-			responseBody:   []byte(`{"error":{"type":"rate_limit_error"}}`),
-			expectedAction: ActionRetryKey,
-			description:    "Nil headers should default to key-level",
+			responseBody: []byte(`{"error":{"message":"Global rate limit exceeded"}}`),
+			wantDuration: time.Minute,
 		},
 	}
 
@@ -1392,129 +1165,127 @@ func TestHandleError_RateLimitClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// 重置冷却状态
 			_ = store.ResetChannelCooldown(ctx, cfg.ID)
-			for i := 0; i < 3; i++ {
+			for i := range 3 {
 				_ = store.ResetKeyCooldown(ctx, cfg.ID, i)
 			}
 
+			before := time.Now()
 			action := manager.HandleError(ctx, ErrorInput{
 				ChannelID:      cfg.ID,
 				KeyIndex:       0,
+				Model:          "test-model",
 				StatusCode:     429,
 				ErrorBody:      tc.responseBody,
 				IsNetworkError: false,
 				Headers:        tc.headers,
 			})
 
-			if action != tc.expectedAction {
-				t.Errorf("%s: expected %v, got %v", tc.description, tc.expectedAction, action)
+			if action != ActionRetryKey {
+				t.Fatalf("action=%v, want ActionRetryKey", action)
 			}
 
-			// 验证冷却状态
-			switch tc.expectedAction {
-			case ActionRetryChannel:
-				channelCfg, _ := store.GetConfig(ctx, cfg.ID)
-				if channelCfg.CooldownUntil == 0 || time.Unix(channelCfg.CooldownUntil, 0).Before(time.Now()) {
-					t.Errorf("Channel should be cooled down for %s", tc.name)
-				}
-			case ActionRetryKey:
-				cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
-				if !exists || cooldownUntil.Before(time.Now()) {
-					t.Errorf("Key should be cooled down for %s", tc.name)
-				}
+			until, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
+			if !exists {
+				t.Fatal("expected cooldown for key 0")
 			}
-
-			t.Logf("[INFO] %s: %s", tc.name, tc.description)
+			if tc.wantDuration == 0 {
+				if !until.Equal(resetAt) {
+					t.Fatalf("key 0 cooldown=%v, want %v", until, resetAt)
+				}
+			} else if !cooldownWithinDuration(until, before, time.Now(), tc.wantDuration) {
+				t.Fatalf("key 0 cooldown=%v, want %v from %v", until, tc.wantDuration, before)
+			}
+			if _, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 1); exists {
+				t.Fatal("other key should remain available")
+			}
+			if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "test-model"); exists {
+				t.Fatal("model should remain available")
+			}
+			channel, err := store.GetConfig(ctx, cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if channel.IsCoolingDown(time.Now()) {
+				t.Fatal("channel should remain available with another key")
+			}
 		})
 	}
 }
 
-func TestHandleError_Structured429QuotaCooldown(t *testing.T) {
+/**
+ * @brief 配额错误只冷却失败的 Key，冷却时间取决于上游错误类型。
+ * @param t 测试上下文。
+ */
+func TestHandleError_QuotaCoolsOnlyCurrentKey(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
+	const freeTier = `{"type":"error","error":{"type":"api_error","message":"403 {\"error\":{\"code\":\"FREE_TIER_BUDGET_EXCEEDED\",\"message\":\"Free tier monthly spend limit exceeded. Please upgrade to a paid plan to continue using this service.\"}}"}}`
 
-	cfg := createTestChannel(t, store, "test-structured-429-quota")
-	keys := make([]*model.APIKey, 2)
-	for i := 0; i < 2; i++ {
-		keys[i] = &model.APIKey{
-			ChannelID:   cfg.ID,
-			KeyIndex:    i,
-			APIKey:      "sk-quota-" + string(rune('0'+i)),
-			KeyStrategy: model.KeyStrategySequential,
-		}
+	for _, tc := range []struct {
+		name     string
+		status   int
+		keyIndex int
+		body     []byte
+		duration time.Duration
+	}{
+		{"daily_limit", 429, 0, []byte(`{"code":"USAGE_LIMIT_EXCEEDED","message":"error: code=429 reason=\"DAILY_LIMIT_EXCEEDED\" message=\"daily usage limit exceeded\" metadata=map[]"}`), time.Minute},
+		{"key_exhausted", 429, 1, []byte(`{"code":"API_KEY_QUOTA_EXHAUSTED","message":"API key 额度已用完"}`), time.Minute},
+		{"free_tier_http", 500, 0, []byte(freeTier), 30 * time.Minute},
+		{"free_tier_sse", util.StatusSSEError, 0, []byte(freeTier), 30 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := createTestChannel(t, store, tc.name)
+			if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+				{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "sk-quota-0", KeyStrategy: model.KeyStrategySequential},
+				{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "sk-quota-1", KeyStrategy: model.KeyStrategySequential},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			before := time.Now()
+			action := manager.HandleError(ctx, ErrorInput{
+				ChannelID:  cfg.ID,
+				KeyIndex:   tc.keyIndex,
+				StatusCode: tc.status,
+				ErrorBody:  tc.body,
+			})
+			if action != ActionRetryKey {
+				t.Fatalf("action=%v, want ActionRetryKey", action)
+			}
+			cooldowns, err := store.GetAllKeyCooldowns(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys := cooldowns[cfg.ID]
+			if len(keys) != 1 || !cooldownWithinDuration(keys[tc.keyIndex], before, time.Now(), tc.duration) {
+				t.Fatalf("cooldowns=%v, want only key %d for %v from %v", keys, tc.keyIndex, tc.duration, before)
+			}
+			channel, err := store.GetConfig(ctx, cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if channel.IsCoolingDown(time.Now()) {
+				t.Fatal("channel should remain available with another key")
+			}
+		})
 	}
-	_ = store.CreateAPIKeysBatch(ctx, keys)
-
-	t.Run("DAILY_LIMIT_EXCEEDED cools key until next local day", func(t *testing.T) {
-		before := time.Now()
-		action := manager.HandleError(ctx, ErrorInput{
-			ChannelID:      cfg.ID,
-			KeyIndex:       0,
-			StatusCode:     429,
-			ErrorBody:      []byte(`{"code":"USAGE_LIMIT_EXCEEDED","message":"error: code=429 reason=\"DAILY_LIMIT_EXCEEDED\" message=\"daily usage limit exceeded\" metadata=map[]"}`),
-			IsNetworkError: false,
-			Headers:        nil,
-		})
-		after := time.Now()
-
-		if action != ActionRetryKey {
-			t.Fatalf("expected ActionRetryKey, got %v", action)
-		}
-
-		cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
-		if !exists {
-			t.Fatal("expected key cooldown")
-		}
-
-		if !sameTimeSecond(cooldownUntil, nextLocalMidnight(before)) &&
-			!sameTimeSecond(cooldownUntil, nextLocalMidnight(after)) {
-			t.Fatalf("cooldownUntil=%s, want next local midnight from %s or %s",
-				cooldownUntil.Format(time.RFC3339),
-				before.Format(time.RFC3339),
-				after.Format(time.RFC3339))
-		}
-	})
-
-	t.Run("API_KEY_QUOTA_EXHAUSTED cools key for thirty minutes", func(t *testing.T) {
-		if err := store.ResetKeyCooldown(ctx, cfg.ID, 0); err != nil {
-			t.Fatalf("reset key 0 cooldown: %v", err)
-		}
-		before := time.Now()
-		action := manager.HandleError(ctx, ErrorInput{
-			ChannelID:      cfg.ID,
-			KeyIndex:       1,
-			StatusCode:     429,
-			ErrorBody:      []byte(`{"code":"API_KEY_QUOTA_EXHAUSTED","message":"API key 额度已用完"}`),
-			IsNetworkError: false,
-			Headers:        nil,
-		})
-
-		if action != ActionRetryKey {
-			t.Fatalf("expected ActionRetryKey, got %v", action)
-		}
-
-		cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 1)
-		if !exists {
-			t.Fatal("expected key cooldown")
-		}
-
-		duration := cooldownUntil.Sub(before)
-		if duration < 29*time.Minute+55*time.Second || duration > 30*time.Minute+5*time.Second {
-			t.Fatalf("cooldown duration=%v, want about 30m", duration)
-		}
-	})
 }
 
+/**
+ * @brief 结构化模型限流提供的恢复时间用于失败 Key，并在所有 Key 冷却时提升至渠道。
+ * @param t 测试上下文。
+ */
 func TestHandleError_ModelCooldownResetSeconds(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	body := []byte(`{"error":{"code":"model_cooldown","message":"All credentials for model gpt-5.5 are cooling down via provider codex","model":"gpt-5.5","provider":"codex","reset_seconds":13792,"reset_time":"3h49m51s"}}`)
 
-	t.Run("多Key渠道冷却当前模型到reset_seconds", func(t *testing.T) {
+	t.Run("多Key渠道冷却当前Key到reset_seconds", func(t *testing.T) {
 		cfg := createTestChannel(t, store, "test-model-cooldown-multi-key")
 		_ = store.CreateAPIKeysBatch(ctx, []*model.APIKey{
 			{
@@ -1542,21 +1313,21 @@ func TestHandleError_ModelCooldownResetSeconds(t *testing.T) {
 		})
 		after := time.Now()
 
-		if action != ActionRetryModel {
-			t.Fatalf("expected ActionRetryModel, got %v", action)
+		if action != ActionRetryKey {
+			t.Fatalf("expected ActionRetryKey, got %v", action)
 		}
 
-		cooldownUntil, exists := getModelCooldownUntil(ctx, store, cfg.ID, "gpt-5.5")
+		cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
 		if !exists {
-			t.Fatal("expected model cooldown")
+			t.Fatal("expected key cooldown")
 		}
 
 		if !cooldownWithinResetSeconds(cooldownUntil, before, after, 13792) {
-			t.Fatalf("model cooldownUntil=%s, want reset_seconds based cooldown",
+			t.Fatalf("key cooldownUntil=%s, want reset_seconds based cooldown",
 				cooldownUntil.Format(time.RFC3339))
 		}
-		if keyCooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists && keyCooldownUntil.After(time.Now()) {
-			t.Fatalf("model_cooldown must not cool the key, got until %s", keyCooldownUntil.Format(time.RFC3339))
+		if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "gpt-5.5"); exists {
+			t.Fatal("model should remain available")
 		}
 
 		channelCfg, err := store.GetConfig(ctx, cfg.ID)
@@ -1568,7 +1339,7 @@ func TestHandleError_ModelCooldownResetSeconds(t *testing.T) {
 		}
 	})
 
-	t.Run("单Key渠道只切换渠道不冷却Key或整个渠道", func(t *testing.T) {
+	t.Run("单Key渠道在Key恢复前冷却渠道", func(t *testing.T) {
 		cfg := createTestChannel(t, store, "test-model-cooldown-single-key")
 		_ = store.CreateAPIKeysBatch(ctx, []*model.APIKey{{
 			ChannelID:   cfg.ID,
@@ -1589,76 +1360,124 @@ func TestHandleError_ModelCooldownResetSeconds(t *testing.T) {
 		})
 		after := time.Now()
 
-		if action != ActionRetryModel {
-			t.Fatalf("expected ActionRetryModel, got %v", action)
+		if action != ActionRetryChannel {
+			t.Fatalf("expected ActionRetryChannel, got %v", action)
 		}
-		if cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists && cooldownUntil.After(time.Now()) {
-			t.Fatalf("model_cooldown must not cool the key, got until %s", cooldownUntil.Format(time.RFC3339))
+		if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "gpt-5.5"); exists {
+			t.Fatal("model should remain available")
 		}
-		modelCooldownUntil, exists := getModelCooldownUntil(ctx, store, cfg.ID, "gpt-5.5")
+		keyCooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
 		if !exists {
-			t.Fatal("expected model cooldown")
+			t.Fatal("expected key cooldown")
 		}
-		if !cooldownWithinResetSeconds(modelCooldownUntil, before, after, 13792) {
-			t.Fatalf("model cooldownUntil=%s, want reset_seconds based cooldown",
-				modelCooldownUntil.Format(time.RFC3339))
+		if !cooldownWithinResetSeconds(keyCooldownUntil, before, after, 13792) {
+			t.Fatalf("key cooldownUntil=%s, want reset_seconds based cooldown",
+				keyCooldownUntil.Format(time.RFC3339))
 		}
 
 		channelCfg, err := store.GetConfig(ctx, cfg.ID)
 		if err != nil {
 			t.Fatalf("get config: %v", err)
 		}
-		if channelCfg.CooldownUntil > 0 && time.Unix(channelCfg.CooldownUntil, 0).After(time.Now()) {
-			t.Fatalf("model_cooldown must not cool the whole channel, got until %s",
-				time.Unix(channelCfg.CooldownUntil, 0).Format(time.RFC3339))
+		if channelCfg.CooldownUntil != keyCooldownUntil.Unix() {
+			t.Fatalf("channel cooldown=%v, want key recovery %v", time.Unix(channelCfg.CooldownUntil, 0), keyCooldownUntil)
 		}
 	})
 }
 
+/**
+ * @brief 6004 按上游重置时间冷却，多个启用 Key 时可继续换 Key。
+ * @param t 测试上下文。
+ */
 func TestHandleError_CodexUsageFrequencyLimitMsgResetTime(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-	cfg := createTestChannel(t, store, "test-codex-usage-frequency-limit")
-	_ = store.CreateAPIKeysBatch(ctx, []*model.APIKey{{
-		ChannelID:   cfg.ID,
-		KeyIndex:    0,
-		APIKey:      "sk-codex-usage-frequency-limit",
-		KeyStrategy: model.KeyStrategySequential,
-	}})
-
 	loc := time.FixedZone("UTC+8", 8*60*60)
-	resetAt := time.Now().In(loc).Add(2 * time.Hour).Truncate(time.Second)
-	body := []byte(fmt.Sprintf(`{"code":6004,"msg":"您的使用量已超出频率限制，将在 %s UTC+8 重置，您也可以切换其他模型继续使用。"}`, resetAt.Format("2006-01-02 15:04:05")))
+	resetAt := time.Now().In(loc).Add(24 * time.Hour).Truncate(time.Second)
+	body := fmt.Appendf(nil, `{"code":6004,"msg":"您的使用量已超出频率限制，将在 %s UTC+8 重置，您也可以切换其他模型继续使用。","requestId":"340065f3a1b1676386603cb8b42e0ebf"}`, resetAt.Format("2006-01-02 15:04:05"))
 
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		Model:      "gpt-6-astra",
-		KeyIndex:   0,
-		StatusCode: 429,
-		ErrorBody:  body,
-	})
-	if action != ActionRetryModel {
-		t.Fatalf("action=%v, want ActionRetryModel", action)
-	}
-
-	modelCooldownUntil, exists := getModelCooldownUntil(ctx, store, cfg.ID, "gpt-6-astra")
-	if !exists {
-		t.Fatal("expected model cooldown")
-	}
-	if !modelCooldownUntil.Equal(resetAt) {
-		t.Fatalf("model cooldown until=%s, want %s", modelCooldownUntil, resetAt)
-	}
-	if keyCooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists && keyCooldownUntil.After(time.Now()) {
-		t.Fatalf("model-scoped cooldown must not cool the key, got until %s", keyCooldownUntil)
+	for _, tc := range []struct {
+		name        string
+		keyIndex    int
+		keyFallback bool
+		otherKey    bool
+		disabled    bool
+		wantAction  Action
+	}{
+		{name: "no independent key", keyIndex: NoKeyIndex, wantAction: ActionRetryModel},
+		{name: "single api key", wantAction: ActionRetryModel},
+		{name: "single enabled api key with fallback", keyFallback: true, otherKey: true, disabled: true, wantAction: ActionRetryModel},
+		{name: "multiple api keys", otherKey: true, wantAction: ActionRetryKey},
+		{name: "multiple api keys with fallback", keyFallback: true, otherKey: true, wantAction: ActionRetryKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, cleanup := setupTestStore(t)
+			defer cleanup()
+			manager := NewManager(store)
+			ctx := t.Context()
+			cfg, err := store.CreateConfig(ctx, &model.Config{
+				Name: "test-codex-usage-frequency-limit", URLs: model.ChannelURLs{{URL: "https://api.example.com"}}, Enabled: true,
+				ModelEntries: []model.ModelEntry{{Model: "gpt-6-astra"}, {Model: "gpt-6-luna"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.keyIndex != NoKeyIndex {
+				keys := []*model.APIKey{{
+					ChannelID: cfg.ID, KeyIndex: tc.keyIndex, APIKey: "test-key", KeyStrategy: model.KeyStrategySequential,
+				}}
+				if tc.otherKey {
+					keys = append(keys, &model.APIKey{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "other-key", Disabled: tc.disabled})
+				}
+				if err := store.CreateAPIKeysBatch(ctx, keys); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err = store.GetConfig(ctx, cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := ErrorInput{
+				ChannelID: cfg.ID, Model: "gpt-6-astra", KeyIndex: tc.keyIndex,
+				ChannelKeyCount: cfg.KeyCount,
+				StatusCode:      http.StatusTooManyRequests, ErrorBody: body,
+			}
+			handle := manager.HandleError
+			if tc.keyFallback {
+				handle = manager.HandleErrorWithKeyFallback
+			}
+			action := handle(ctx, input)
+			if action != tc.wantAction {
+				t.Fatalf("action=%v, want %v", action, tc.wantAction)
+			}
+			keyUntil, _ := getKeyCooldownUntil(ctx, store, cfg.ID, tc.keyIndex)
+			modelUntil, modelCooled := getModelCooldownUntil(ctx, store, cfg.ID, "gpt-6-astra")
+			if tc.wantAction == ActionRetryKey {
+				if !keyUntil.Equal(resetAt) || modelCooled {
+					t.Fatalf("key cooldown=%v, model cooldown=%v, want only the key cooled until %v", keyUntil, modelUntil, resetAt)
+				}
+			} else if !modelUntil.Equal(resetAt) || keyUntil.After(time.Now()) {
+				t.Fatalf("key cooldown=%v, model cooldown=%v, want only the model cooled until %v", keyUntil, modelUntil, resetAt)
+			}
+			if until, _ := getKeyCooldownUntil(ctx, store, cfg.ID, 1); until.After(time.Now()) {
+				t.Fatalf("unrelated key cooled until %v", until)
+			}
+			if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "gpt-6-luna"); exists {
+				t.Fatal("unrelated model cooled")
+			}
+			current, err := store.GetConfig(ctx, cfg.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.IsCoolingDown(time.Now()) {
+				t.Fatal("channel cooled while another model remained available")
+			}
+		})
 	}
 }
 
 func TestHandleError_GeminiResourceExhaustedRetryIn(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	body := []byte(`{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.5-flash\nPlease retry in 17.409754061s.","status":"RESOURCE_EXHAUSTED"}}`)
@@ -1743,116 +1562,10 @@ func TestHandleError_GeminiResourceExhaustedRetryIn(t *testing.T) {
 	})
 }
 
-func TestHandleError_FreeTierBudgetExceededWrappedIn500CoolsKeyThirtyMinutes(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-
-	cfg := createTestChannel(t, store, "test-free-tier-budget-exceeded")
-	_ = store.CreateAPIKeysBatch(ctx, []*model.APIKey{
-		{
-			ChannelID:   cfg.ID,
-			KeyIndex:    0,
-			APIKey:      "sk-free-tier-0",
-			KeyStrategy: model.KeyStrategySequential,
-		},
-		{
-			ChannelID:   cfg.ID,
-			KeyIndex:    1,
-			APIKey:      "sk-free-tier-1",
-			KeyStrategy: model.KeyStrategySequential,
-		},
-	})
-
-	before := time.Now()
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		KeyIndex:   0,
-		StatusCode: 500,
-		ErrorBody:  []byte(`{"type":"error","error":{"type":"api_error","message":"403 {\"error\":{\"code\":\"FREE_TIER_BUDGET_EXCEEDED\",\"message\":\"Free tier monthly spend limit exceeded. Please upgrade to a paid plan to continue using this service.\"}}"}}`),
-	})
-
-	if action != ActionRetryKey {
-		t.Fatalf("expected ActionRetryKey, got %v", action)
-	}
-
-	cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
-	if !exists {
-		t.Fatal("expected key cooldown")
-	}
-
-	duration := cooldownUntil.Sub(before)
-	if duration < 29*time.Minute+55*time.Second || duration > 30*time.Minute+5*time.Second {
-		t.Fatalf("cooldown duration=%v, want about 30m", duration)
-	}
-
-	channelCfg, err := store.GetConfig(ctx, cfg.ID)
-	if err != nil {
-		t.Fatalf("get config: %v", err)
-	}
-	if channelCfg.CooldownUntil > 0 && time.Unix(channelCfg.CooldownUntil, 0).After(time.Now()) {
-		t.Fatalf("channel should not be cooled for wrapped free tier quota error")
-	}
-}
-
-func TestHandleError_FreeTierBudgetExceededSSEErrorCoolsKeyThirtyMinutes(t *testing.T) {
-	store, cleanup := setupTestStore(t)
-	defer cleanup()
-	manager := NewManager(store, nil)
-	ctx := context.Background()
-
-	cfg := createTestChannel(t, store, "test-free-tier-budget-exceeded-sse")
-	_ = store.CreateAPIKeysBatch(ctx, []*model.APIKey{
-		{
-			ChannelID:   cfg.ID,
-			KeyIndex:    0,
-			APIKey:      "sk-free-tier-sse-0",
-			KeyStrategy: model.KeyStrategySequential,
-		},
-		{
-			ChannelID:   cfg.ID,
-			KeyIndex:    1,
-			APIKey:      "sk-free-tier-sse-1",
-			KeyStrategy: model.KeyStrategySequential,
-		},
-	})
-
-	before := time.Now()
-	action := manager.HandleError(ctx, ErrorInput{
-		ChannelID:  cfg.ID,
-		KeyIndex:   0,
-		StatusCode: util.StatusSSEError,
-		ErrorBody:  []byte(`{"type":"error","error":{"type":"api_error","message":"403 {\"error\":{\"code\":\"FREE_TIER_BUDGET_EXCEEDED\",\"message\":\"Free tier monthly spend limit exceeded. Please upgrade to a paid plan to continue using this service.\"}}"}}`),
-	})
-
-	if action != ActionRetryKey {
-		t.Fatalf("expected ActionRetryKey, got %v", action)
-	}
-
-	cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
-	if !exists {
-		t.Fatal("expected key cooldown")
-	}
-
-	duration := cooldownUntil.Sub(before)
-	if duration < 29*time.Minute+55*time.Second || duration > 30*time.Minute+5*time.Second {
-		t.Fatalf("cooldown duration=%v, want about 30m", duration)
-	}
-
-	channelCfg, err := store.GetConfig(ctx, cfg.ID)
-	if err != nil {
-		t.Fatalf("get config: %v", err)
-	}
-	if channelCfg.CooldownUntil > 0 && time.Unix(channelCfg.CooldownUntil, 0).After(time.Now()) {
-		t.Fatalf("channel should not be cooled for SSE free tier quota error")
-	}
-}
-
 func TestHandleError_Structured429QuotaSingleKeyPromotesChannel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-single-key-structured-429-quota")
@@ -1897,7 +1610,7 @@ func TestHandleError_Structured429QuotaSingleKeyPromotesChannel(t *testing.T) {
 func TestHandleError_TokenHarborRollingFreeAllowancePromotesSingleKeyChannel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-token-harbor-rolling-free-allowance")
@@ -1911,7 +1624,7 @@ func TestHandleError_TokenHarborRollingFreeAllowancePromotesSingleKeyChannel(t *
 	}
 
 	resetAt := time.Now().UTC().Add(4 * 24 * time.Hour).Truncate(time.Microsecond)
-	body := []byte(fmt.Sprintf(`{"type":"error","error":{"type":"rate_limit_error","message":"You've used this period's free allowance. Your next rolling 7-day period starts at %s. Use the paid model 'deepseek-v4.1-flash' to keep going."}}`, resetAt.Format(time.RFC3339Nano)))
+	body := fmt.Appendf(nil, `{"type":"error","error":{"type":"rate_limit_error","message":"You've used this period's free allowance. Your next rolling 7-day period starts at %s. Use the paid model 'deepseek-v4.1-flash' to keep going."}}`, resetAt.Format(time.RFC3339Nano))
 	action := manager.HandleError(ctx, ErrorInput{
 		ChannelID:  cfg.ID,
 		KeyIndex:   0,
@@ -1943,7 +1656,7 @@ func TestHandleError_TokenHarborRollingFreeAllowancePromotesSingleKeyChannel(t *
 func TestHandleError_ChineseRelativeQuotaCooldown(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-chinese-relative-quota")
@@ -1993,10 +1706,14 @@ func TestHandleError_ChineseRelativeQuotaCooldown(t *testing.T) {
 	}
 }
 
-func TestHandleError_GlobalFixedWindowQuotaCoolsModelUntilRetryClock(t *testing.T) {
+/**
+ * @brief 全站配额文案提供的恢复时钟仅应用于失败 Key。
+ * @param t 测试上下文。
+ */
+func TestHandleError_GlobalFixedWindowQuotaCoolsKeyUntilRetryClock(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg, err := store.CreateConfig(ctx, &model.Config{
@@ -2012,6 +1729,12 @@ func TestHandleError_GlobalFixedWindowQuotaCoolsModelUntilRetryClock(t *testing.
 	if err != nil {
 		t.Fatalf("create config: %v", err)
 	}
+	if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+		{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "fixed-window-a"},
+		{ChannelID: cfg.ID, KeyIndex: 1, APIKey: "fixed-window-b"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	before := time.Now()
 	action := manager.HandleError(ctx, ErrorInput{
@@ -2025,24 +1748,26 @@ func TestHandleError_GlobalFixedWindowQuotaCoolsModelUntilRetryClock(t *testing.
 	})
 	after := time.Now()
 
-	if action != ActionRetryModel {
-		t.Fatalf("expected ActionRetryModel, got %v", action)
+	if action != ActionRetryKey {
+		t.Fatalf("expected ActionRetryKey, got %v", action)
 	}
 
-	if cooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists && cooldownUntil.After(time.Now()) {
-		t.Fatalf("global fixed-window quota should not cool key, got %s", cooldownUntil.Format(time.RFC3339))
+	if until, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 1); exists {
+		t.Fatalf("key 1 should remain available, cooldown=%v", until)
 	}
-
-	modelCooldownUntil, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
+	if until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a"); exists {
+		t.Fatalf("model should remain available, cooldown=%v", until)
+	}
+	keyCooldownUntil, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0)
 	if !exists {
-		t.Fatal("expected model cooldown")
+		t.Fatal("expected key cooldown")
 	}
 	beforeExpected := nextBeijingTime(before, 12, 0)
 	afterExpected := nextBeijingTime(after, 12, 0)
-	if !sameTimeSecond(modelCooldownUntil, beforeExpected) &&
-		!sameTimeSecond(modelCooldownUntil, afterExpected) {
-		t.Fatalf("model cooldownUntil=%s, want %s or %s",
-			modelCooldownUntil.Format(time.RFC3339),
+	if !sameTimeSecond(keyCooldownUntil, beforeExpected) &&
+		!sameTimeSecond(keyCooldownUntil, afterExpected) {
+		t.Fatalf("key cooldownUntil=%s, want %s or %s",
+			keyCooldownUntil.Format(time.RFC3339),
 			beforeExpected.Format(time.RFC3339),
 			afterExpected.Format(time.RFC3339))
 	}
@@ -2058,12 +1783,12 @@ func TestHandleError_GlobalFixedWindowQuotaCoolsModelUntilRetryClock(t *testing.
 func TestHandleError_UsageLimitReachedMultiKeyCoolsKey(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-usage-limit-multi-key")
 	keys := make([]*model.APIKey, 2)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		keys[i] = &model.APIKey{
 			ChannelID:   cfg.ID,
 			KeyIndex:    i,
@@ -2110,7 +1835,7 @@ func TestHandleError_UsageLimitReachedMultiKeyCoolsKey(t *testing.T) {
 func TestHandleError_AntigravityQuotaUsesMetadataModelAndResetTimestamp(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg, err := store.CreateConfig(ctx, &model.Config{
@@ -2127,7 +1852,7 @@ func TestHandleError_AntigravityQuotaUsesMetadataModelAndResetTimestamp(t *testi
 	}
 
 	resetAt := time.Now().Add(3*time.Hour + 40*time.Minute + 30*time.Second).Truncate(time.Second)
-	body := []byte(fmt.Sprintf(`{
+	body := fmt.Appendf(nil, `{
 		"error": {
 			"code": 429,
 			"message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h40m30s.",
@@ -2142,7 +1867,7 @@ func TestHandleError_AntigravityQuotaUsesMetadataModelAndResetTimestamp(t *testi
 				}
 			}]
 		}
-	}`, resetAt.Format(time.RFC3339)))
+	}`, resetAt.Format(time.RFC3339))
 
 	action := manager.HandleError(ctx, ErrorInput{
 		ChannelID:  cfg.ID,
@@ -2171,7 +1896,7 @@ func TestHandleError_AntigravityQuotaUsesMetadataModelAndResetTimestamp(t *testi
 func TestHandleError_UsageLimitReachedWithoutKeyCoolsModel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg, err := store.CreateConfig(ctx, &model.Config{
@@ -2227,7 +1952,7 @@ func TestHandleError_UsageLimitReachedWithoutKeyCoolsModel(t *testing.T) {
 func TestHandleError_UsageLimitReachedSingleKeyCoolsChannel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-usage-limit-single-key")
@@ -2268,11 +1993,6 @@ func TestHandleError_UsageLimitReachedSingleKeyCoolsChannel(t *testing.T) {
 }
 
 // ========== 辅助函数 ==========
-
-func nextLocalMidnight(now time.Time) time.Time {
-	y, m, d := now.In(time.Local).Date()
-	return time.Date(y, m, d+1, 0, 0, 0, 0, time.Local)
-}
 
 func nextBeijingTime(now time.Time, hour int, minute int) time.Time {
 	loc := time.FixedZone("Asia/Shanghai", 8*60*60)
@@ -2347,29 +2067,21 @@ func createTestChannel(t *testing.T, store storage.Store, name string) *model.Co
 	return created
 }
 
-// 上游 WebSocket 连接槽耗尽：切渠道，但冷却必须是几秒级的固定窗口，
-// 而不是渠道指数退避（2 分钟起）或 Key/模型冷却。
-func TestHandleError_WebsocketConnectionLimit(t *testing.T) {
+/**
+ * @brief 无独立 Key 的 WebSocket 连接寿命到期仍保留原渠道短冷却。
+ * @param t 测试上下文。
+ */
+func TestHandleError_WebsocketConnectionLimitWithoutKey(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-ws-conn-limit")
-	key := &model.APIKey{
-		ChannelID:   cfg.ID,
-		KeyIndex:    0,
-		APIKey:      "sk-ws-0",
-		KeyStrategy: model.KeyStrategySequential,
-	}
-	if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{key}); err != nil {
-		t.Fatalf("CreateAPIKeysBatch: %v", err)
-	}
-
 	before := time.Now()
 	action := manager.HandleError(ctx, ErrorInput{
 		ChannelID:  cfg.ID,
-		KeyIndex:   0,
+		KeyIndex:   NoKeyIndex,
 		StatusCode: 429,
 		Model:      "model-a",
 		ErrorBody:  []byte(`{"type":"error","error":{"code":"websocket_connection_limit_reached"}}`),
@@ -2391,11 +2103,8 @@ func TestHandleError_WebsocketConnectionLimit(t *testing.T) {
 		t.Errorf("channel cooldown=%v, want about %v", cooldown, util.WebsocketConnectionLimitCooldown)
 	}
 
-	if _, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists {
-		t.Error("connection slot exhaustion must not cool down the key")
-	}
 	if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a"); exists {
-		t.Error("connection slot exhaustion must not cool down the model")
+		t.Error("connection lifetime limit must not cool down the model")
 	}
 }
 
@@ -2404,7 +2113,7 @@ func TestHandleError_WebsocketConnectionLimit(t *testing.T) {
 func TestHandleError_CloudflareChallengeCoolsChannelWithoutKeys(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 
 	cfg := createTestChannel(t, store, "test-cf-challenge")
@@ -2458,7 +2167,7 @@ func TestHandleError_KeylessCredentialFailuresCoolChannel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store, cleanup := setupTestStore(t)
 			defer cleanup()
-			manager := NewManager(store, nil)
+			manager := NewManager(store)
 			ctx := context.Background()
 			cfg := createTestChannel(t, store, "test-keyless-"+tc.name)
 
@@ -2486,10 +2195,14 @@ func TestHandleError_KeylessCredentialFailuresCoolChannel(t *testing.T) {
 	}
 }
 
-func TestHandleError_CapacityRetryAfterReplacesBackoffForReportingModel(t *testing.T) {
+/**
+ * @brief 无独立 Key 的容量限流沿用当前模型的精确恢复时间。
+ * @param t 测试上下文。
+ */
+func TestHandleError_CapacityRetryAfterWithoutKeyCoolsReportingModel(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
-	manager := NewManager(store, nil)
+	manager := NewManager(store)
 	ctx := context.Background()
 	cfg, err := store.CreateConfig(ctx, &model.Config{
 		Name: "capacity-retry-after", URLs: model.ChannelURLs{{URL: "https://api.example.com"}}, Enabled: true,
@@ -2498,13 +2211,10 @@ func TestHandleError_CapacityRetryAfterReplacesBackoffForReportingModel(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "capacity-key"}}); err != nil {
-		t.Fatal(err)
-	}
 	for range 2 {
 		before := time.Now()
 		action := manager.HandleError(ctx, ErrorInput{
-			ChannelID: cfg.ID, Model: "model-a", KeyIndex: 0, StatusCode: http.StatusTooManyRequests,
+			ChannelID: cfg.ID, Model: "model-a", KeyIndex: NoKeyIndex, StatusCode: http.StatusTooManyRequests,
 			Headers: http.Header{"Retry-After": {"7"}}, ErrorBody: []byte(`{"error":{"code":"turn_rate_limit_exceeded"}}`),
 		})
 		if action != ActionRetryModel {
@@ -2517,9 +2227,6 @@ func TestHandleError_CapacityRetryAfterReplacesBackoffForReportingModel(t *testi
 		if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-b"); exists {
 			t.Fatal("unrelated model cooled")
 		}
-		if until, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists && until.After(time.Now()) {
-			t.Fatal("capacity cooled key")
-		}
 		current, err := store.GetConfig(ctx, cfg.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -2530,12 +2237,16 @@ func TestHandleError_CapacityRetryAfterReplacesBackoffForReportingModel(t *testi
 	}
 }
 
-func TestHandleError_Ordinary429RetryAfterPreservesBackoff(t *testing.T) {
+/**
+ * @brief 无独立 Key 的普通 429 沿用模型指数退避及其上下限。
+ * @param t 测试上下文。
+ */
+func TestHandleError_Ordinary429RetryAfterWithoutKeyPreservesBackoff(t *testing.T) {
 	for _, retryAfter := range []string{"1", "86400"} {
 		t.Run(retryAfter, func(t *testing.T) {
 			store, cleanup := setupTestStore(t)
 			defer cleanup()
-			manager := NewManager(store, nil)
+			manager := NewManager(store)
 			ctx := context.Background()
 			cfg, err := store.CreateConfig(ctx, &model.Config{
 				Name: "ordinary-rate-limit", URLs: model.ChannelURLs{{URL: "https://api.example.com"}}, Enabled: true,
@@ -2544,13 +2255,10 @@ func TestHandleError_Ordinary429RetryAfterPreservesBackoff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "rate-limit-key"}}); err != nil {
-				t.Fatal(err)
-			}
 			for _, wantSeconds := range []int{60, 120, 240, 480, 960, 1800, 1800} {
 				before := time.Now()
 				action := manager.HandleError(ctx, ErrorInput{
-					ChannelID: cfg.ID, Model: "model-a", KeyIndex: 0, StatusCode: http.StatusTooManyRequests,
+					ChannelID: cfg.ID, Model: "model-a", KeyIndex: NoKeyIndex, StatusCode: http.StatusTooManyRequests,
 					Headers: http.Header{"Retry-After": {retryAfter}}, ErrorBody: []byte(`{"error":{"code":"rate_limit_exceeded"}}`),
 				})
 				if action != ActionRetryModel {
@@ -2564,21 +2272,103 @@ func TestHandleError_Ordinary429RetryAfterPreservesBackoff(t *testing.T) {
 				if _, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-b"); exists {
 					t.Fatal("ordinary 429 cooled an unrelated model")
 				}
-				if until, exists := getKeyCooldownUntil(ctx, store, cfg.ID, 0); exists && until.After(time.Now()) {
-					t.Fatal("ordinary 429 cooled the key")
-				}
 			}
 			if err := store.SetModelCooldown(ctx, cfg.ID, "model-a", time.Now().Add(time.Second)); err != nil {
 				t.Fatal(err)
 			}
 			before := time.Now()
 			manager.HandleError(ctx, ErrorInput{
-				ChannelID: cfg.ID, Model: "model-a", KeyIndex: 0, StatusCode: http.StatusTooManyRequests,
+				ChannelID: cfg.ID, Model: "model-a", KeyIndex: NoKeyIndex, StatusCode: http.StatusTooManyRequests,
 				Headers: http.Header{"Retry-After": {retryAfter}}, ErrorBody: []byte(`{"error":{"code":"rate_limit_exceeded"}}`),
 			})
 			until, exists := getModelCooldownUntil(ctx, store, cfg.ID, "model-a")
 			if !exists || until.Before(before.Add(9*time.Second)) || until.After(time.Now().Add(10*time.Second)) {
 				t.Fatalf("minimum backoff deadline=%v, want 10s", until)
+			}
+		})
+	}
+}
+
+func TestHandleErrorIgnoresFixedCooldownFromBeforeRecovery(t *testing.T) {
+	ctx := context.Background()
+	started := time.Now().Add(-time.Minute)
+	recovered := started.Add(30 * time.Second)
+	until := time.Now().Add(time.Hour)
+	model429 := ErrorInput{KeyIndex: NoKeyIndex, Model: "a", StatusCode: 429, ModelScoped: true, ModelCooldownUntil: until}
+	shared429 := model429
+	shared429.SharedQuotaModels = []string{"a", "b"}
+	keyFallback := model429
+	keyFallback.KeyIndex = 0
+	keyFallback.StatusCode = 503
+	channelLimit := ErrorInput{KeyIndex: 0, Model: "a", StatusCode: 503, ConfiguredDetection: &DetectionEvaluation{
+		Actionable: true, Scope: model.CooldownScopeChannel, CooldownUntil: until,
+	}}
+
+	tests := []struct {
+		name     string
+		in       ErrorInput
+		recover  func(*Manager, int64) error
+		fallback bool
+		want     Action
+		wantCool bool
+	}{
+		{name: "model recovered", in: model429, want: ActionRetryModel,
+			recover: func(m *Manager, id int64) error { return m.ClearModelCooldown(ctx, id, "a", recovered) }},
+		{name: "another model recovered", in: model429, want: ActionRetryModel, wantCool: true,
+			recover: func(m *Manager, id int64) error { return m.ClearModelCooldown(ctx, id, "b", recovered) }},
+		{name: "shared pool recovered through sibling", in: shared429, want: ActionRetryModel,
+			recover: func(m *Manager, id int64) error { return m.ClearModelCooldown(ctx, id, "b", recovered) }},
+		{name: "recovery predates request", in: model429, want: ActionRetryModel, wantCool: true,
+			recover: func(m *Manager, id int64) error { return m.ClearModelCooldown(ctx, id, "a", started.Add(-time.Second)) }},
+		{name: "channel recovered", in: channelLimit, want: ActionRetryChannel,
+			recover: func(m *Manager, id int64) error { return m.ClearChannelCooldown(ctx, id, recovered) }},
+		{name: "everything cleared", in: channelLimit, want: ActionRetryChannel,
+			recover: func(m *Manager, id int64) error { return m.ClearAllCooldowns(ctx, id) }},
+		{name: "key fallback after key recovered", in: keyFallback, fallback: true, want: ActionRetryKey,
+			recover: func(m *Manager, id int64) error { return m.ClearKeyCooldown(ctx, id, 0, recovered) }},
+		{name: "exponential backoff still applies", in: ErrorInput{KeyIndex: NoKeyIndex, Model: "a", StatusCode: 503},
+			want: ActionRetryModel, wantCool: true,
+			recover: func(m *Manager, id int64) error { return m.ClearAllCooldowns(ctx, id) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, cleanup := setupTestStore(t)
+			defer cleanup()
+			manager := NewManager(store)
+			cfg := createTestChannel(t, store, "late-result")
+			if err := store.CreateAPIKeysBatch(ctx, []*model.APIKey{
+				{ChannelID: cfg.ID, KeyIndex: 0, APIKey: "sk-0"}, {ChannelID: cfg.ID, KeyIndex: 1, APIKey: "sk-1"},
+			}); err != nil {
+				t.Fatalf("CreateAPIKeysBatch: %v", err)
+			}
+			if err := tt.recover(manager, cfg.ID); err != nil {
+				t.Fatalf("recover: %v", err)
+			}
+			in := tt.in
+			in.ChannelID, in.StartedAt = cfg.ID, started
+			handle := manager.HandleError
+			if tt.fallback {
+				handle = manager.HandleErrorWithKeyFallback
+			}
+			if got := handle(ctx, in); got != tt.want {
+				t.Fatalf("action=%v, want %v", got, tt.want)
+			}
+
+			current, err := store.GetConfig(ctx, cfg.ID)
+			if err != nil {
+				t.Fatalf("GetConfig: %v", err)
+			}
+			key, err := store.GetAPIKey(ctx, cfg.ID, 0)
+			if err != nil {
+				t.Fatalf("GetAPIKey: %v", err)
+			}
+			models, err := store.GetAllModelCooldowns(ctx)
+			if err != nil {
+				t.Fatalf("GetAllModelCooldowns: %v", err)
+			}
+			now := time.Now()
+			if cooled := current.IsCoolingDown(now) || key.IsCoolingDown(now) || len(models[cfg.ID]) > 0; cooled != tt.wantCool {
+				t.Fatalf("cooled=%v, want %v (channel=%d key=%d models=%v)", cooled, tt.wantCool, current.CooldownUntil, key.CooldownUntil, models[cfg.ID])
 			}
 		})
 	}

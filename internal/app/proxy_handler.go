@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"ccLoad/internal/config"
 	"ccLoad/internal/cooldown"
 	"ccLoad/internal/model"
 	"ccLoad/internal/protocol"
@@ -35,7 +34,7 @@ var errUnknownClientProtocol = errors.New("unknown client protocol for path")
 // errBodyTooLarge 与 errBodyReadTimeout 是两种完全不同的失败：前者是请求体超过
 // 配置的大小上限（立即拒绝），后者是客户端在读取超时内没把请求体传完。二者的处置
 // 手段不同（调大小上限 vs 调读取超时），错误文案必须区分，否则会被误判。
-var errBodyTooLarge = errors.New("request body exceeds the configured size limit (settings: max_body_bytes / max_image_body_bytes)")
+var errBodyTooLarge = errors.New("request body exceeds the configured size limit")
 var errBodyReadTimeout = errors.New("timed out reading the request body before the client finished uploading (setting: http_read_timeout_seconds)")
 
 // ErrAllKeysUnavailable 表示所有渠道密钥都不可用
@@ -114,7 +113,15 @@ func isRequestReadTimeout(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func parseIncomingRequest(c *gin.Context, bodyLimits requestBodyLimits) (incomingRequest, error) {
+/**
+ * @brief 读取并解析代理请求，单请求大小限制与共享内存预算分别校验。
+ * @param c 下游请求上下文。
+ * @param bodyLimits 普通和 Images 路径的解码后大小上限。
+ * @param memory 当前 handler 持有并负责释放的正文内存预留。
+ * @return 已解析的请求；错误时返回零值。
+ * @return 大小超限、预算耗尽、读取超时、未知编码或正文格式错误。
+ */
+func parseIncomingRequest(c *gin.Context, bodyLimits requestBodyLimits, memory *requestBodyMemoryReservation) (incomingRequest, error) {
 	requestPath := c.Request.URL.Path
 	requestMethod := c.Request.Method
 
@@ -122,23 +129,47 @@ func parseIncomingRequest(c *gin.Context, bodyLimits requestBodyLimits) (incomin
 	// 上限约束解码后的字节，解压炸弹与明文超限同样返回 errBodyTooLarge。
 	maxBody := bodyLimits.maxForPath(requestPath)
 	contentEncoding := strings.Join(c.Request.Header.Values("Content-Encoding"), ",")
-	body, err := decodeContentEncodingBody(c.Request.Body, contentEncoding)
+	encodings, workspace, err := parseContentEncodings(contentEncoding)
+	if err != nil {
+		_ = c.Request.Body.Close()
+		return incomingRequest{}, err
+	}
+	if err := memory.reserve(workspace); err != nil {
+		stopRejectedRequestUpload(c)
+		_ = c.Request.Body.Close()
+		return incomingRequest{}, err
+	}
+	defer memory.release(workspace)
+	body, err := decodeContentEncodingBody(c.Request.Body, encodings)
 	var all []byte
 	if err == nil {
-		all, err = io.ReadAll(io.LimitReader(body, maxBody+1))
+		contentLength := c.Request.ContentLength
+		if len(encodings) != 0 {
+			contentLength = -1
+		}
+		all, err = memory.read(c.Request.Context(), body, maxBody, contentLength)
+		if errors.Is(err, errBodyTooLarge) {
+			size := fmt.Sprintf("body at least %d bytes", maxBody+1)
+			if len(encodings) != 0 {
+				size = "decoded " + size
+			} else if contentLength > maxBody {
+				size = fmt.Sprintf("Content-Length %d bytes (%.2f MiB)", contentLength, float64(contentLength)/(1<<20))
+			}
+			err = fmt.Errorf("%w: %s, %s=%d bytes (%.2f MiB)", err, size, requestBodyLimitSetting(requestPath), maxBody, float64(maxBody)/(1<<20))
+		}
+		if errors.Is(err, errRequestBodyMemoryBudget) {
+			stopRejectedRequestUpload(c)
+		}
 		_ = body.Close()
 	}
 	if err != nil {
 		if isRequestReadTimeout(err) {
 			return incomingRequest{}, fmt.Errorf("%w: %v", errBodyReadTimeout, err)
 		}
-		if errors.Is(err, errUnsupportedContentEncoding) {
+		if errors.Is(err, errBodyTooLarge) || errors.Is(err, errRequestBodyMemoryBudget) {
 			return incomingRequest{}, err
 		}
 		return incomingRequest{}, fmt.Errorf("failed to read body: %w", err)
-	}
-	if int64(len(all)) > maxBody {
-		return incomingRequest{}, errBodyTooLarge
 	}
 	if strings.TrimSpace(contentEncoding) != "" {
 		// 后续只转发明文：残留的编码头会让上游按压缩数据解析，也会让出站压缩
@@ -260,34 +291,27 @@ type requestBodyLimits struct {
 	images   int64
 }
 
-func normalizeMaxBodyBytes(maxBodyBytes int64) int64 {
-	if maxBodyBytes <= 0 {
-		return config.DefaultMaxBodyBytes
-	}
-	return maxBodyBytes
-}
-
 func newRequestBodyLimits(maxBody, maxImageBody int) requestBodyLimits {
-	if maxBody <= 0 {
-		maxBody = config.DefaultMaxBodyBytes
-	}
-	if maxImageBody <= 0 {
-		maxImageBody = config.DefaultMaxImageBodyBytes
-	}
 	return requestBodyLimits{standard: int64(maxBody), images: int64(maxImageBody)}
 }
 
 func (l requestBodyLimits) maxForPath(requestPath string) int64 {
-	if l.standard <= 0 {
-		l.standard = config.DefaultMaxBodyBytes
-	}
-	if l.images <= 0 {
-		l.images = config.DefaultMaxImageBodyBytes
-	}
-	if strings.HasPrefix(requestPath, "/v1/images/") {
+	if requestBodyLimitSetting(requestPath) == "max_image_body_bytes" {
 		return l.images
 	}
 	return l.standard
+}
+
+/**
+ * @brief 按代理路径选择请求体上限的系统设置。
+ * @param requestPath 客户端请求路径。
+ * @return 当前路径使用的设置键。
+ */
+func requestBodyLimitSetting(requestPath string) string {
+	if strings.HasPrefix(requestPath, "/v1/images/") {
+		return "max_image_body_bytes"
+	}
+	return "max_body_bytes"
 }
 
 // extractModelFromMultipart 从 multipart/form-data 原始字节中提取 model 字段
@@ -425,7 +449,10 @@ func (s *Server) handleSpecialRoutes(c *gin.Context) bool {
 	return false
 }
 
-// HandleProxyRequest 通用透明代理处理器
+/**
+ * @brief 按客户端协议解析请求，转发到可用渠道并返回结果。
+ * @param c 本次 HTTP 请求的上下文。
+ */
 func (s *Server) HandleProxyRequest(c *gin.Context) {
 	// Responses GET is reserved for the downstream WebSocket handshake. A plain
 	// GET must stop here instead of entering the generic proxy, where it has no
@@ -459,7 +486,9 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 
 	requestMethod := c.Request.Method
 
-	incoming, err := parseIncomingRequest(c, s.bodyLimits)
+	memory := requestBodyMemoryReservation{budget: &s.requestBodyMemory}
+	defer memory.close()
+	incoming, err := parseIncomingRequest(c, s.bodyLimits, &memory)
 	if err != nil {
 		switch {
 		case errors.Is(err, errBodyTooLarge):
@@ -467,6 +496,9 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 		case errors.Is(err, errBodyReadTimeout):
 			// 408 而不是 400：请求本身没问题，是客户端没在读取超时内传完。
 			writeLocalProxyError(c, http.StatusRequestTimeout, err.Error())
+		case errors.Is(err, errRequestBodyMemoryBudget):
+			c.Header("Retry-After", "1")
+			writeLocalProxyError(c, http.StatusServiceUnavailable, err.Error())
 		case errors.Is(err, errUnsupportedContentEncoding):
 			writeLocalProxyError(c, http.StatusUnsupportedMediaType, err.Error())
 		default:
@@ -512,6 +544,9 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 	// 先把后缀写成客户端协议字段；选定渠道后会再按实际上游模型能力收敛等级。
 	all = applyThinkingSuffix(all, clientProtocol, incoming.requestedModel)
 	thinkingEffort := thinkingEffortFromRequest(incoming.requestedModel, all)
+	if thinkingEffort == "" && clientProtocol == protocol.OpenAI && requestFamily == protocol.RequestFamilyChatCompletions {
+		thinkingEffort = openAIGoogleThinkingEffort(all)
+	}
 
 	tokenHashStr := ""
 	if v, ok := c.Get("token_hash"); ok {
@@ -519,6 +554,15 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 	}
 	tokenID, _ := c.Get("token_id")
 	tokenIDInt64, _ := tokenID.(int64)
+	// Prefilled for logs written before the full context below (privacy rejection).
+	reqCtx := &proxyRequestContext{
+		clientModel:    clientModel,
+		clientProtocol: clientProtocol,
+		isStreaming:    isStreaming,
+		tokenID:        tokenIDInt64,
+		clientIP:       c.ClientIP(),
+		startTime:      startTime,
+	}
 	localCountTokensLog := func(reason string) *model.LogEntry {
 		return &model.LogEntry{
 			Time:           model.JSONTime{Time: startTime},
@@ -527,15 +571,24 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 			ClientProtocol: string(clientProtocol),
 			ClientIP:       c.ClientIP(),
 			Message:        "local: " + reason,
+			PrivacyMaskNS:  reqCtx.takePrivacyMaskNS(),
 		}
 	}
 
 	// count_tokens is an auxiliary, non-billable endpoint: an exhausted budget
-	// still gets an estimate. A model outside the token's whitelist must not
+	// still gets an estimate. A model denied by the token's policy must not
 	// reach a first-party account either, so it gets the local estimate too.
 	if countTokensRequest {
 		if !s.tokenModelAllowed(tokenHashStr, incoming.authorizationModel()) {
-			s.handleLocalCountTokens(c, all, localCountTokensLog("model restricted"))
+			// This exit precedes the shared masking below; mask here too so the local
+			// estimate and its debug record match the other count_tokens fallbacks.
+			reqCtx.privacySession = s.privacySession(c)
+			masked, errMask := maskPrivacyBody(reqCtx.privacySession, all, c.Request.Header.Get("Content-Type"))
+			if errMask != nil {
+				writeLocalProxyError(c, http.StatusBadRequest, s.rejectPrivacyRequest(reqCtx, errMask).Error())
+				return
+			}
+			s.handleLocalCountTokens(c, masked, localCountTokensLog("model restricted"))
 			return
 		}
 	} else if !s.enforceTokenLimits(c, tokenHashStr, incoming.authorizationModel()) {
@@ -555,9 +608,12 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 	var routingSession *responsesExecutionSession
 	var executionSessionRequestBody []byte
 	var nativeRequestBody []byte
-	if clientProtocol == protocol.Codex && isStreaming && requestMethod == http.MethodPost &&
+	var responsesReplayLocalID bool
+	var cursorToolReplay, cursorToolReplayCandidate *cursorResponsesHTTPToolReplay
+	if clientProtocol == protocol.Codex && requestMethod == http.MethodPost &&
 		requestFamily == protocol.RequestFamilyResponses {
 		sessionID := responsesExecutionSessionID(c.Request.Header)
+		previousID := strings.TrimSpace(parseJSONBytesNoCopy(all).Get("previous_response_id").String())
 		// Ordinary HTTP requests only need process-local state when the client supplied
 		// the explicit Session-Id contract. Cache routing hints are not conversation IDs.
 		if tokenHashStr != "" && sessionID != "" {
@@ -575,32 +631,91 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 			}
 			defer executionSession.releaseTurn()
 			routingSession = executionSession
-			replayBody, incrementalBody, localContinuation, errNormalize :=
-				executionSession.transcript.normalizeHTTPRequests(all)
-			if errNormalize != nil {
-				writeLocalProxyError(c, http.StatusBadRequest, errNormalize.Error())
-				return
-			}
-			if !localContinuation {
-				executionSession = nil
+			if replay := executionSession.cursorHTTPToolReplay; replay != nil && previousID == replay.previousID {
+				if len(replay.body) == 0 || !time.Now().Before(replay.expires) ||
+					replay.request != cursorResponsesReplayRequest(c.Request, incoming.body) {
+					writeLocalProxyError(c, http.StatusBadRequest, errResponsesPreviousResponseUnavailable.Error())
+					return
+				}
+				cursorToolReplay = replay
 			} else {
-				executionSessionRequestBody = replayBody
-				// HTTP may continue an already established upstream websocket, but it must
-				// never create one. Without an attached socket, preserve HTTP wire semantics.
-				if _, connected := executionSession.upstream.targetSnapshot(); connected {
-					all = replayBody
-					nativeRequestBody = incrementalBody
+				replayBody, incrementalBody, localContinuation, errNormalize :=
+					executionSession.transcript.normalizeHTTPRequests(all)
+				if errNormalize != nil {
+					writeLocalProxyError(c, http.StatusBadRequest, errNormalize.Error())
+					return
+				}
+				if !localContinuation {
+					executionSession = nil
+				} else {
+					executionSessionRequestBody = replayBody
+					responsesReplayLocalID = executionSession.transcript.lastResponseIDLocal && previousID != ""
+					if strings.HasPrefix(previousID, cursorResponsesIDPrefix) &&
+						len(executionSession.transcript.pendingToolCallIDs) > 0 && !responsesCompactionRequested(effectiveRequestPath, all) {
+						cursorToolReplayCandidate = &cursorResponsesHTTPToolReplay{
+							previousID: previousID,
+							request:    cursorResponsesReplayRequest(c.Request, incoming.body),
+						}
+					}
+					// HTTP may continue an already established upstream websocket, but it must
+					// never create one. Without an attached socket, preserve HTTP wire semantics.
+					if _, connected := executionSession.upstream.targetSnapshot(); isStreaming && connected {
+						all = replayBody
+						nativeRequestBody = incrementalBody
+					}
 				}
 			}
 		}
+		if executionSession == nil && strings.HasPrefix(previousID, cursorResponsesIDPrefix) {
+			writeLocalProxyError(c, http.StatusBadRequest, errResponsesPreviousResponseUnavailable.Error())
+			return
+		}
 	}
 
+	var replayWriter *cursorResponsesReplayWriter
+	var privacyOutput *privacyResponseWriter
+	privacySession := s.privacySession(c)
+	reqCtx.privacySession = privacySession
+	beforePrivacy := all
+	all, err = maskPrivacyBody(privacySession, beforePrivacy, c.Request.Header.Get("Content-Type"))
+	if err == nil && clientProtocol == protocol.Anthropic && !bytes.Equal(all, beforePrivacy) {
+		all, err = refreshAnthropicCallerCCH(all, beforePrivacy, classifyAnthropicCallerWire(beforePrivacy, c.Request.Header))
+	}
+	if err == nil && len(nativeRequestBody) > 0 {
+		nativeRequestBody, err = privacySession.MaskJSON(nativeRequestBody)
+	}
+	// originalReasoningBody only feeds local turn classification and never
+	// leaves the process, so it is not masked.
+	if err != nil {
+		writeLocalProxyError(c, http.StatusBadRequest, s.rejectPrivacyRequest(reqCtx, err).Error())
+		return
+	}
+	if cursorToolReplayCandidate != nil {
+		replayWriter = &cursorResponsesReplayWriter{ResponseWriter: c.Writer}
+		c.Writer = replayWriter
+	}
+	if privacySession != nil && cursorToolReplay == nil {
+		privacyOutput = newPrivacyResponseWriter(c.Writer, privacySession)
+		c.Writer = &privacyGinWriter{ResponseWriter: c.Writer, output: privacyOutput}
+		defer func() {
+			if finishErr := privacyOutput.Finish(); finishErr != nil {
+				log.Print("[WARN] privacy response restoration failed")
+			}
+			s.privacyStats.finish(privacyOutput, reqCtx.activeReqID)
+		}()
+	}
+
+	ctx = withPrivacySession(ctx, privacySession)
 	cands, err := s.selectRouteCandidates(ctx, c, originalModel, string(clientProtocol))
 	if err == nil && requestMethod == http.MethodPost && requestFamily != protocol.RequestFamilyAlphaSearch {
 		cands = s.appendAntigravityCreditsCandidates(ctx, cands, originalModel, string(clientProtocol), all)
 	}
 	if err != nil {
 		if errors.Is(err, errGenerationModelDenied) {
+			if countTokensRequest {
+				s.handleLocalCountTokens(c, all, localCountTokensLog("model restricted"))
+				return
+			}
 			writeLocalProxyError(c, http.StatusForbidden, fmt.Sprintf("model '%s' is not allowed for this token", originalModel))
 			return
 		}
@@ -619,33 +734,36 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 		}
 	}
 
-	if len(cands) == 0 {
+	if len(cands) == 0 && cursorToolReplay == nil {
 		if requestFamily == protocol.RequestFamilyAlphaSearch {
 			writeEmptyAlphaSearchResponse(c.Writer)
 			return
 		}
-		if channelRestrictionDeniedFromContext(ctx) {
-			writeLocalProxyError(c, http.StatusForbidden, "no allowed upstream channel for this token")
+		status, detail := s.noRouteError(ctx, originalModel, clientProtocol)
+		if status == http.StatusForbidden {
+			writeLocalProxyError(c, status, detail.Message)
 			return
 		}
-		status, message := http.StatusServiceUnavailable, "no available upstream (all cooled or none)"
-		// 模型根本没配置时返回 404：Claude Code 对 5xx 会退避重试多次才报错。
-		if clientProtocol == protocol.Anthropic && !s.modelConfigured(ctx, originalModel) {
-			status, message = http.StatusNotFound, fmt.Sprintf("model: %s", originalModel)
-		}
-		s.AddLogAsync(&model.LogEntry{
+		s.addProxyLog(reqCtx, &model.LogEntry{
 			Time:           model.JSONTime{Time: time.Now()},
 			Model:          clientModel,
 			LogSource:      model.LogSourceProxy,
 			AuthTokenID:    tokenIDInt64,
 			ClientProtocol: string(clientProtocol),
 			StatusCode:     status,
-			Message:        message,
+			Message:        detail.Message,
 			IsStreaming:    isStreaming,
 			ClientIP:       c.ClientIP(),
 			ThinkingEffort: thinkingEffort,
 		})
-		writeLocalProxyError(c, status, message)
+		switch {
+		case status == http.StatusNotFound && (clientProtocol == protocol.OpenAI || clientProtocol == protocol.Codex):
+			c.JSON(status, gin.H{"error": detail})
+		case status == http.StatusNotFound && clientProtocol == protocol.Gemini:
+			c.JSON(status, gin.H{"error": gin.H{"code": status, "status": "NOT_FOUND", "message": detail.Message}})
+		default:
+			writeLocalProxyError(c, status, detail.Message)
+		}
 		return
 	}
 
@@ -669,6 +787,20 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 			return
 		}
 	}
+	if cursorToolReplay != nil {
+		if !s.cursorResponsesReplayRouteAllowed(ctx, cands, originalModel, string(clientProtocol), cursorToolReplay) {
+			writeLocalProxyError(c, http.StatusBadRequest, errResponsesPreviousResponseUnavailable.Error())
+			return
+		}
+		contentType := "application/json"
+		if isStreaming {
+			contentType = "text/event-stream"
+			c.Header("Cache-Control", "no-cache")
+			c.Header("Connection", "keep-alive")
+		}
+		c.Data(http.StatusOK, contentType, cursorToolReplay.body)
+		return
+	}
 	var sessionAffinityKey string
 	var sessionAffinity sessionAffinityTarget
 	var hasSessionAffinity bool
@@ -689,7 +821,7 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 		}
 	}
 
-	reqCtx := &proxyRequestContext{
+	*reqCtx = proxyRequestContext{
 		clientModel:    clientModel,
 		originalModel:  originalModel,
 		requestedModel: incoming.requestedModel,
@@ -707,6 +839,7 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 		clientIP:       c.ClientIP(),
 		startTime:      startTime,
 		thinkingEffort: thinkingEffort,
+		privacySession: privacySession,
 
 		sessionAffinityKey: sessionAffinityKey,
 		sessionAffinity:    sessionAffinity,
@@ -715,6 +848,15 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 		reqCtx.routingSession = routingSession
 	}
 	reqCtx.responsesReplayBody = executionSessionRequestBody
+	reqCtx.responsesReplayLocalID = responsesReplayLocalID
+	reqCtx.cursorHTTPToolReplay = cursorToolReplayCandidate
+	if len(reqCtx.responsesReplayBody) > 0 {
+		reqCtx.responsesReplayBody, err = privacySession.MaskJSON(reqCtx.responsesReplayBody)
+		if err != nil {
+			writeLocalProxyError(c, http.StatusBadRequest, s.rejectPrivacyRequest(reqCtx, err).Error())
+			return
+		}
+	}
 	if executionSession != nil && nativeRequestBody != nil {
 		reqCtx.nativeCodexWS = executionSession.upstream
 		reqCtx.nativeCodexBody = nativeRequestBody
@@ -723,13 +865,13 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 		reasoningExplicit := hasExplicitThinkingSuffix(reasoningModel)
 		transcript := all
 		if len(executionSessionRequestBody) > 0 {
-			transcript = executionSessionRequestBody
+			transcript = reqCtx.responsesReplayBody
 		} else if !reasoningExplicit {
 			if local := s.localReasoningTranscript(reqCtx); local != nil {
 				transcript = local
 			}
 		}
-		s.prepareReasoningTurn(ctx, reqCtx, transcript, originalReasoningBody, reasoningExplicit)
+		s.prepareReasoningTurn(ctx, reqCtx, cands, transcript, originalReasoningBody, reasoningExplicit)
 		ctx = withReasoningRequest(ctx, reqCtx)
 	}
 	reqCtx.observer = &ForwardObserver{
@@ -743,6 +885,7 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 			s.activeRequests.SetUpstreamWebsocket(reqCtx.activeReqID, upstreamWebsocket)
 		},
 		OnDebugCapture: func(dc *debugCapture) {
+			dc.captureSessionRequest(responsesSessionRequestBody(reqCtx))
 			s.activeRequests.SetDebugCapture(reqCtx.activeReqID, dc)
 		},
 		OnThinkingEffort: func(sent, client string) {
@@ -758,6 +901,17 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 	lastResult, succeeded := s.runProxyAttemptLoop(ctx, cands, reqCtx, c.Writer)
 	if succeeded {
 		if executionSession != nil && lastResult != nil && lastResult.hasResponsesTurn {
+			if replay := lastResult.responsesTurn.cursorHTTPToolReplay; replay != nil {
+				if privacyOutput == nil || privacyOutput.Finish() == nil {
+					replay.body = replayWriter.body
+				}
+				replay.expires = time.Now().Add(cursorResponsesReplayTTL)
+			}
+			if privacySession != nil && len(lastResult.responsesTurn.completedOutput) > 0 {
+				if restored, restoreErr := privacySession.RestoreJSON(lastResult.responsesTurn.completedOutput); restoreErr == nil {
+					lastResult.responsesTurn.completedOutput = restored
+				}
+			}
 			s.responsesExecutionSessions.commit(executionSession, executionSessionRequestBody, lastResult.responsesTurn)
 		}
 		return
@@ -766,6 +920,7 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 		s.handleLocalCountTokens(c, all, localCountTokensLog("upstream failed"))
 		return
 	}
+	s.annotatePoolCooldownRetryAfter(ctx, reqCtx, lastResult)
 
 	channelIDs := make(map[int64]struct{}, len(cands))
 	for _, cfg := range cands {
@@ -812,7 +967,12 @@ func shouldStopTryingChannels(result *proxyResult) bool {
 	return result.nextAction == cooldown.ActionReturnClient
 }
 
-// tokenModelAllowed 报告令牌模型白名单是否放行该模型；无令牌或无模型时不受限。
+/**
+ * @brief 判断模型是否符合令牌的模型访问策略。
+ * @param tokenHash 认证令牌哈希。
+ * @param modelName 从请求解析的公开模型名。
+ * @return 策略放行、无令牌或无模型时为 true。
+ */
 func (s *Server) tokenModelAllowed(tokenHash, modelName string) bool {
 	return tokenHash == "" || modelName == "" || s.authService.IsModelAllowed(tokenHash, modelName)
 }
@@ -882,7 +1042,18 @@ func (s *Server) runProxyAttemptLoop(
 	return s.runProxyAttemptLoopWithFailureBoundary(ctx, cands, reqCtx, w, nil)
 }
 
-func (s *Server) runProxyAttemptLoopWithFailureBoundary(
+/**
+ * @brief 保留公共候选遍历，ZAI 等待状态由专属接入维护。
+ * @param ctx 控制候选尝试及取消的请求上下文。
+ * @param cands 本轮候选渠道，排序不修改传入切片。
+ * @param reqCtx 本轮共享请求状态，会随尝试更新。
+ * @param w 客户端响应写入器。
+ * @param stopAfterFailure 当前失败后是否停止遍历的回调；nil 时沿用正常规则。
+ * @return 本轮成功结果或最近应保留的失败结果；尚无结果时为 nil。
+ * @return 是否已完成成功响应。
+ * @note 可能发送响应、记录尝试日志并应用冷却。
+ */
+func (s *Server) runProxyAttemptPass(
 	ctx context.Context,
 	cands []*model.Config,
 	reqCtx *proxyRequestContext,
@@ -890,6 +1061,7 @@ func (s *Server) runProxyAttemptLoopWithFailureBoundary(
 	stopAfterFailure func(current, next *model.Config, result *proxyResult) bool,
 ) (lastResult *proxyResult, succeeded bool) {
 	sawAlphaSearchUnsupported := false
+	cands = s.preferCursorToolRoute(ctx, cands, reqCtx)
 	// Session affinity may reorder candidates; paid attempts must still come last.
 	ordered := make([]*model.Config, 0, len(cands))
 	for _, cfg := range cands {
@@ -902,11 +1074,15 @@ func (s *Server) runProxyAttemptLoopWithFailureBoundary(
 			ordered = append(ordered, cfg)
 		}
 	}
-	cands = ordered
 	operatorSkipped := make(map[int64]bool)
-	for index, cfg := range cands {
+	for len(ordered) > 0 {
+		cfg := ordered[0]
+		ordered = ordered[1:]
 		if operatorSkipped[cfg.ID] {
 			continue
+		}
+		if reqCtx.requireFastFallback && cfg.UsesCursorOAuth() {
+			continue // Cursor 模型变体不能证明与 Anthropic Fast 等价。
 		}
 		if cfg.AntigravityCredits {
 			current, loadErr := s.store.GetConfig(ctx, cfg.ID)
@@ -916,6 +1092,9 @@ func (s *Server) runProxyAttemptLoopWithFailureBoundary(
 			cfg = current.Clone()
 			cfg.AntigravityCredits = true
 			cfg.CooldownFallback = false
+			if reqCtx.tokenHash != "" && s.fuzzyModelDenied(cfg, reqCtx.originalModel, s.authService.getModelRestriction(reqCtx.tokenHash)) {
+				continue
+			}
 			if len(s.applicableModelRows(cfg, reqCtx.originalModel, time.Now())) == 0 {
 				continue
 			}
@@ -924,7 +1103,13 @@ func (s *Server) runProxyAttemptLoopWithFailureBoundary(
 				continue
 			}
 		}
-		result, err := s.tryChannelWithSameChannelRetries(ctx, cfg, reqCtx, w)
+		if reqCtx.initialPrewarm && !isNativeCodexWebsocketCandidate(cfg) {
+			if err := ctx.Err(); err != nil {
+				return buildCtxDoneResult(cfg, err), false
+			}
+			return localResponsesWebsocketPrewarmResult(), false
+		}
+		result, err := s.tryChannelWithZAIStartRouting(ctx, cfg, reqCtx, w)
 		if errors.Is(err, errNoAvailableModelRow) {
 			continue
 		}
@@ -967,7 +1152,7 @@ func (s *Server) runProxyAttemptLoopWithFailureBoundary(
 				return result, true
 			}
 
-			lastResult = result
+			lastResult = selectProxyFailure(lastResult, result)
 			if result.operatorAborted {
 				operatorSkipped[cfg.ID] = true
 			}
@@ -977,12 +1162,13 @@ func (s *Server) runProxyAttemptLoopWithFailureBoundary(
 				break
 			}
 
+			ordered = excludeZAIRoutesAfterTrialRejection(reqCtx, result, ordered)
 			if shouldStopTryingChannels(result) {
 				break
 			}
 
-			if stopAfterFailure != nil && index+1 < len(cands) &&
-				stopAfterFailure(cfg, cands[index+1], result) {
+			if stopAfterFailure != nil && len(ordered) > 0 &&
+				stopAfterFailure(cfg, ordered[0], result) {
 				break
 			}
 		}
@@ -1047,22 +1233,56 @@ func (c *sameChannelFailureCounter) reset(key sameChannelFailureKey) {
 	delete(c.failures, key)
 }
 
-// tryChannelWithSameChannelRetries 在渠道配置了 same_channel_retries 时，对未提交响应的
-// 可重试故障原地重试同一渠道。中间失败的冷却不落库，避免偶发故障把指数退避连翻几轮；
-// 放弃该渠道时按跨请求连续失败次数决定：超过 same_channel_retries 才提交最后一次尝试的冷却，成功则丢弃。
+/**
+ * @brief 按渠道的原地重试策略执行普通代理请求。
+ * @param ctx 当前请求上下文。
+ * @param cfg 本次候选渠道。
+ * @param reqCtx 当前代理请求状态。
+ * @param w 下游响应写入器。
+ * @return 最后一次尝试的结果；未获得结果时可为 nil。
+ * @return 选路或发送失败；上游结果已归入结果时可为 nil。
+ * @note 最终冷却写入沿用普通代理独立于请求取消的时限。
+ */
 func (s *Server) tryChannelWithSameChannelRetries(
 	ctx context.Context,
 	cfg *model.Config,
 	reqCtx *proxyRequestContext,
 	w http.ResponseWriter,
 ) (*proxyResult, error) {
+	return s.runWithSameChannelRetries(ctx, cfg, func(attemptCtx context.Context) (*proxyResult, error) {
+		return s.tryChannelWithKeys(attemptCtx, cfg, reqCtx, w)
+	}, func(ctx context.Context, cfg *model.Config, in cooldown.ErrorInput) cooldown.Action {
+		writeCtx, cancel := cooldownWriteContext(ctx)
+		defer cancel()
+		return s.persistChannelCooldown(writeCtx, cfg, in)
+	})
+}
+
+/**
+ * @brief 在同一渠道重试可恢复故障，成功时丢弃暂存的冷却。
+ * @param ctx 当前请求或判断的总时限及取消上下文。
+ * @param cfg 当前渠道，决定同渠道重试次数。
+ * @param runAttempt 执行一次渠道尝试，并通过传入的上下文登记暂缓写入的冷却。
+ * @param persist 写入最后一次尝试已补全的冷却输入，由调用方决定取消和时限。
+ * @return 最后一次尝试的结果；未获得结果时可为 nil。
+ * @return 最后一次尝试返回的错误；成功或失败已归入结果时可为 nil。
+ * @note 放弃同渠道后，只在跨请求连续失败次数超过阈值时写入暂存的冷却。
+ */
+func (s *Server) runWithSameChannelRetries(
+	ctx context.Context,
+	cfg *model.Config,
+	runAttempt func(context.Context) (*proxyResult, error),
+	persist func(context.Context, *model.Config, cooldown.ErrorInput) cooldown.Action,
+) (*proxyResult, error) {
 	if cfg.SameChannelRetries <= 0 {
-		return s.tryChannelWithKeys(ctx, cfg, reqCtx, w)
+		return runAttempt(ctx)
 	}
+	var zaiFailure zaiRetryFailure
 	for attempt := 0; ; attempt++ {
 		pending := &pendingSameChannelCooldowns{}
-		result, err := s.tryChannelWithKeys(context.WithValue(ctx, pendingSameChannelCooldownsKey{}, pending), cfg, reqCtx, w)
-		if attempt < cfg.SameChannelRetries && err == nil && len(pending.inputs) > 0 && ctx.Err() == nil &&
+		result, err := runAttempt(context.WithValue(ctx, pendingSameChannelCooldownsKey{}, pending))
+		localAfterFailure := zaiFailure.reconcile(cfg, &result, pending, &attempt)
+		if !localAfterFailure && attempt < cfg.SameChannelRetries && err == nil && len(pending.inputs) > 0 && ctx.Err() == nil &&
 			result != nil && !result.succeeded && !result.isClientCanceled && !result.operatorAborted {
 			log.Printf("[RETRY] 渠道 %s (ID=%d) 同渠道重试 %d/%d (status=%d)",
 				cfg.Name, cfg.ID, attempt+1, cfg.SameChannelRetries, result.status)
@@ -1079,7 +1299,7 @@ func (s *Server) tryChannelWithSameChannelRetries(
 			return result, err
 		}
 		for _, in := range pending.inputs {
-			s.applyCooldownDecision(ctx, cfg, in)
+			persist(ctx, cfg, in)
 		}
 		return result, err
 	}
@@ -1092,8 +1312,14 @@ func writeEmptyAlphaSearchResponse(w http.ResponseWriter) {
 	writeResponseWithHeaders(w, http.StatusOK, header, []byte(`{"encrypted_output":null,"output":"","results":[]}`))
 }
 
-// writeFinalProxyResponse 所有渠道失败时写最终响应：
-// 计算 finalStatus、决定 skipLog、透传 body 或 JSON 错误。
+/**
+ * @brief 汇总最后一次渠道失败，已发保活的 Responses 流使用协议内错误终态。
+ * @param c 下游 HTTP 请求。
+ * @param reqCtx 请求路由与日志信息。
+ * @param isStreaming 客户端是否请求流式响应。
+ * @param lastResult 最后一次尝试结果，未到达上游时可能为 nil。
+ * @param candidateCount 可用渠道数。
+ */
 func (s *Server) writeFinalProxyResponse(
 	c *gin.Context,
 	reqCtx *proxyRequestContext,
@@ -1101,13 +1327,16 @@ func (s *Server) writeFinalProxyResponse(
 	lastResult *proxyResult,
 	candidateCount int,
 ) {
+	if lastResult != nil && lastResult.isClientCanceled && c.Writer.Written() {
+		return // 已提交的流不能再追加本地 499 错误正文。
+	}
 	// 所有渠道都失败：返回“最后一次实际失败”的状态码（并映射内部状态码），避免一律伪装成503。
 	upstreamFinalStatus := determineFinalClientStatus(lastResult)
 	finalStatus := s.clientFacingFinalStatus(reqCtx.codexClient, lastResult)
 
 	msg := "exhausted backends"
-	if lastResult != nil && lastResult.isClientCanceled {
-		msg = "client closed request (context canceled)"
+	if lastResult != nil && lastResult.zaiLocalPlanKind != "" {
+		msg = "local ZAI Trial admission: " + lastResult.zaiLocalPlanKind
 	} else if lastResult != nil && lastResult.status == 499 && finalStatus != 499 {
 		// 上游返回 499 没有任何“客户端取消”的语义价值：对外统一视为网关错误。
 		msg = "upstream returned 499 (mapped)"
@@ -1122,9 +1351,9 @@ func (s *Server) writeFinalProxyResponse(
 	// - 客户端错误（400）：已在渠道级日志记录，汇总日志冗余
 	// - 候选池 ≤1：实际只尝试了 1 个渠道，渠道级日志已完整反映失败原因，汇总日志冗余
 	skipLog := lastResult != nil && (lastResult.isClientCanceled || finalStatus == http.StatusBadRequest)
-	skipLog = skipLog || candidateCount <= 1
+	skipLog = skipLog || (candidateCount <= 1 && (lastResult == nil || lastResult.zaiLocalPlanKind == ""))
 	if !skipLog {
-		s.AddLogAsync(&model.LogEntry{
+		s.addProxyLog(reqCtx, &model.LogEntry{
 			Time:           model.JSONTime{Time: reqCtx.startTime},
 			Model:          reqCtx.requestLogModel(),
 			LogSource:      model.LogSourceProxy,
@@ -1137,6 +1366,16 @@ func (s *Server) writeFinalProxyResponse(
 		})
 	}
 
+	if isStreaming && reqCtx.clientProtocol == protocol.Codex && c.Writer.Written() {
+		// 保活只提交了 HTTP 200，没有向客户端暴露任何一次尝试的响应 ID。
+		disableResponseWriteTimeout(c.Writer, "Responses SSE")
+		var body []byte
+		if lastResult != nil {
+			body = lastResult.body
+		}
+		writeResponsesStreamFailedEvent(c.Writer, responsesStreamCursor{}, body)
+		return
+	}
 	if lastResult != nil && lastResult.status != 0 {
 		body := lastResult.body
 		// 无响应头即网关本地失败（网络错误、凭证不可用等），不是上游原文，需按客户端协议成形。

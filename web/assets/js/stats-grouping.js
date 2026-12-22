@@ -8,8 +8,8 @@
   }
 })(typeof window !== 'undefined' ? window : globalThis, function createStatsGrouping() {
   // 合并多条统计为同结构条目（渠道行、合计行共用）：
-  // 计数/Token/费用直接相加；首字/耗时按后端返回的各自样本数加权；Tok/s 用 总输出 / 总生成秒数，
-  // 生成秒数口径与 calculateTokenSpeed 一致（耗时减首字不足 1 秒时退回总耗时）。
+  // 计数/Token/费用直接相加；首字/耗时按后端返回的各自样本数加权；
+  // Tok/s 的分子分母（speed_output_tokens / speed_duration_seconds）由后端逐条按统一口径累加，这里直接相加。
   function aggregateStatsEntries(entries) {
     const aggregate = {
       success: 0,
@@ -20,14 +20,14 @@
       total_cache_read_input_tokens: 0,
       total_cache_creation_input_tokens: 0,
       total_cost: 0,
-      effective_cost: 0
+      effective_cost: 0,
+      speed_output_tokens: 0,
+      speed_duration_seconds: 0
     };
     let firstByteWeighted = 0;
     let firstByteSamples = 0;
     let durationWeighted = 0;
     let durationSamples = 0;
-    let speedOutputTokens = 0;
-    let speedGenerationSeconds = 0;
 
     for (const entry of entries) {
       aggregate.success += entry.success || 0;
@@ -56,25 +56,12 @@
         durationSamples += durationCount;
       }
 
-      const success = Number(entry.success) || 0;
-      if (success <= 0 || duration <= 0) continue;
-
-      const output = Number(entry.total_output_tokens) || 0;
-      if (output > 0) {
-        let generationSeconds = duration;
-        if (firstByte > 0 && firstByte < duration && duration - firstByte >= 1) {
-          generationSeconds = duration - firstByte;
-        }
-        speedOutputTokens += output;
-        speedGenerationSeconds += generationSeconds * success;
-      }
+      aggregate.speed_output_tokens += Number(entry.speed_output_tokens) || 0;
+      aggregate.speed_duration_seconds += Number(entry.speed_duration_seconds) || 0;
     }
 
     aggregate.avg_first_byte_time_seconds = firstByteSamples > 0 ? firstByteWeighted / firstByteSamples : 0;
     aggregate.avg_duration_seconds = durationSamples > 0 ? durationWeighted / durationSamples : 0;
-    aggregate.aggregate_speed = speedOutputTokens > 0 && speedGenerationSeconds > 0
-      ? speedOutputTokens / speedGenerationSeconds
-      : null;
     return aggregate;
   }
 
@@ -136,10 +123,24 @@
     });
   }
 
-  // 按 channel_id 分组（保持首次出现顺序），渠道行字段与单条统计同结构，可复用同一套单元格渲染。
-  // 峰值 RPM 不可按模型相加，取后端按渠道合并分钟桶后的 channel_peak_rpm；平均与最近 RPM 可相加。
-  // 渠道名、优先级、倍率是渠道级属性，同组各条目一致。
-  function groupStatsByChannel(entries) {
+  /**
+   * @brief 按显示选项选择平铺或分组视图的模型明细。
+   * @param entries 请求筛选返回的模型统计
+   * @param hideZeroSuccess 是否隐藏无成功请求的模型
+   * @return 可见的模型明细，数组可独立排序
+   */
+  function getVisibleStatsModels(entries, hideZeroSuccess) {
+    return hideZeroSuccess ? entries.filter(entry => entry.success > 0) : [...entries];
+  }
+
+  /**
+   * @brief 只展示有可见模型的渠道，渠道汇总仍计入该渠道的全部请求。
+   * @param entries 请求筛选返回的模型统计
+   * @param hideZeroSuccess 是否隐藏无成功请求的模型和渠道
+   * @return 首次出现顺序的渠道汇总，每组携带可见的模型明细
+   * @details 峰值 RPM 取后端合并后的渠道值，平均与最近 RPM 按模型相加。
+   */
+  function groupStatsByChannel(entries, hideZeroSuccess = false) {
     const groups = new Map();
     for (const entry of entries) {
       const key = entry.channel_id ?? null;
@@ -147,9 +148,13 @@
       groups.get(key).push(entry);
     }
 
-    return [...groups.values()].map(models => {
+    const visibleGroups = [];
+    for (const models of groups.values()) {
+      const visibleModels = getVisibleStatsModels(models, hideZeroSuccess);
+      if (visibleModels.length === 0) continue;
+
       const first = models[0];
-      return {
+      visibleGroups.push({
         ...aggregateStatsEntries(models),
         channel_id: first.channel_id,
         channel_name: first.channel_name,
@@ -161,13 +166,15 @@
         avg_rpm: models.reduce((sum, entry) => sum + (entry.avg_rpm || 0), 0),
         recent_rpm: models.reduce((sum, entry) => sum + (entry.recent_rpm || 0), 0),
         health_timeline: mergeHealthTimelines(models.map(entry => entry.health_timeline)),
-        models
-      };
-    });
+        models: visibleModels
+      });
+    }
+    return visibleGroups;
   }
 
   return {
     aggregateStatsEntries,
+    getVisibleStatsModels,
     groupStatsByChannel,
     mergeHealthTimelines
   };

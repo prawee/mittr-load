@@ -76,7 +76,7 @@ FROM debian:bookworm-slim
 
 # 安装运行时依赖
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates tzdata wget && \
+    apt-get install -y --no-install-recommends ca-certificates tzdata wget libstdc++6 libgcc-s1 && \
     rm -rf /var/lib/apt/lists/*
 
 # 创建非root用户
@@ -88,7 +88,7 @@ WORKDIR /app
 # 从构建阶段复制（web资源已嵌入二进制）
 COPY --from=builder /app/ccload .
 COPY --from=cursor-bridge /app/cursor-sdk-bridge .
-COPY third_party/cursor-sdk-bridge/v1.0.37/LICENSE /usr/share/licenses/cursor-sdk-bridge/LICENSE
+COPY third_party/cursor-sdk-bridge/v1.2.0/LICENSE /usr/share/licenses/cursor-sdk-bridge/LICENSE
 
 # 创建数据目录并设置权限
 RUN mkdir -p /app/data && \

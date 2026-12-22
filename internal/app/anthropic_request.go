@@ -1,15 +1,92 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
+	"ccLoad/internal/model"
+	"ccLoad/internal/protocol"
+	clauderesponses "ccLoad/internal/protocol/cliproxy/claude/openai/responses"
+	"ccLoad/internal/protocol/cliproxy/common"
 	cliproxysignature "ccLoad/internal/protocol/cliproxy/signature"
+	cliproxyutil "ccLoad/internal/protocol/cliproxy/util"
 
 	"github.com/tidwall/gjson"
 )
+
+/**
+ * @brief Claude 会话中途添加工具所需的两个第一方 beta 标记。
+ */
+const (
+	anthropicToolChangesBeta = "mid-conversation-tool-changes-2026-07-01" ///< 允许会话期间修改工具集。
+	anthropicInlineToolsBeta = "inline-tools-2026-09-15"                  ///< 允许原位声明新工具。
+)
+
+/**
+ * @brief 按实际出站目标选择 Claude 的会话中途指令与工具声明格式。
+ */
+type anthropicTranslationPolicy struct {
+	topLevelSystem bool ///< 网关只接受顶层系统指令。
+	inlineTools    bool ///< 第一方支持会话中途新增工具。
+}
+
+/**
+ * @brief 让请求和响应转换使用同一套工具名称与声明位置。
+ * @param ctx 当前路由尝试的上下文。
+ * @return 携带目标兼容策略的上下文，默认策略沿用原上下文。
+ */
+func (p anthropicTranslationPolicy) apply(ctx context.Context) context.Context {
+	if p.topLevelSystem {
+		return common.WithClaudeTopLevelSystemItems(ctx, true)
+	}
+	if p.inlineTools {
+		return clauderesponses.WithInlineAdditionalTools(ctx, true)
+	}
+	return ctx
+}
+
+/**
+ * @brief 根据渠道和实际模型判断能否保留会话中途的系统项和工具。
+ * @param cfg 本次请求的渠道。
+ * @param target 本次选中的上游 URL。
+ * @param plan 协议和模型映射。
+ * @return 当前目标的转换策略，其他协议返回零值。
+ */
+func anthropicTranslationFor(cfg *model.Config, target string, plan protocol.TransformPlan) anthropicTranslationPolicy {
+	if plan.UpstreamProtocol != protocol.Anthropic || (plan.ClientProtocol != protocol.Codex && plan.ClientProtocol != protocol.OpenAI) {
+		return anthropicTranslationPolicy{}
+	}
+	if isOpenCodeAPIKeyEndpoint(cfg, target) || cfg.UsesZAIOAuth() {
+		return anthropicTranslationPolicy{topLevelSystem: true}
+	}
+	if plan.ClientProtocol != protocol.Codex {
+		return anthropicTranslationPolicy{}
+	}
+	endpoint, err := url.Parse(target)
+	if err != nil || !isOfficialAnthropicURL(endpoint) {
+		return anthropicTranslationPolicy{}
+	}
+	name := anthropicCanonicalModelName(plan.RequestModel())
+	sonnet5 := anthropicModelMatchesFamily(name, "claude-sonnet-5") && !anthropicModelMatchesFamily(name, "claude-sonnet-5-5", "claude-sonnet-5-6")
+	if sonnet5 || cliproxyutil.IsClaudeLegacySystemReminderModel(name) {
+		return anthropicTranslationPolicy{}
+	}
+	if rules := cfg.HeaderRules(); len(rules) != 0 {
+		headers := http.Header{"Anthropic-Beta": {anthropicToolChangesBeta + "," + anthropicInlineToolsBeta}}
+		applyHeaderRules(headers, rules)
+		betas := strings.Split(normalizedAnthropicBetaHeader(headers), ",")
+		if !slices.Contains(betas, anthropicToolChangesBeta) || !slices.Contains(betas, anthropicInlineToolsBeta) {
+			return anthropicTranslationPolicy{}
+		}
+	}
+	return anthropicTranslationPolicy{inlineTools: true}
+}
 
 // Anthropic 线协议改写全程以 []byte 为唯一表示：gjson 读、sjson 就地写。
 //
@@ -32,6 +109,217 @@ func normalizeAnthropicMessagesBody(body []byte) ([]byte, error) {
 // sjson 对截断输入静默返回损坏结果且 err == nil，所以入口这一次校验是唯一防线。
 func isAnthropicJSONObject(body []byte) bool {
 	return gjson.ValidBytes(body) && gjson.ParseBytes(body).IsObject()
+}
+
+/**
+ * @brief 去掉 advisor 服务端工具自身模型的已知思考后缀，保留未知后缀和其他工具。
+ * @param body Anthropic 请求正文。
+ * @return 仅改写 advisor 工具模型后的正文；没有已知后缀时返回原正文。
+ * @note 在渠道 BodyRules 之前调用，用户显式覆盖的模型不再归一。
+ */
+func normalizeAnthropicAdvisorToolModels(body []byte) []byte {
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return body
+	}
+	for i, tool := range tools.Array() {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(tool.Get("type").String())), "advisor_") {
+			continue
+		}
+		toolModel := tool.Get("model")
+		if toolModel.Type != gjson.String {
+			continue
+		}
+		if base, _, ok := model.ParseThinkingSuffix(strings.TrimSpace(toolModel.String())); ok {
+			body = setJSONValue(body, fmt.Sprintf("tools.%d.model", i), base)
+		}
+	}
+	return body
+}
+
+/**
+ * @brief Claude 工具 input_schema 属性名回退参数（参考 CLIProxyAPI f0c9c2d01）
+ */
+const (
+	anthropicToolPropertyKeyMaxLength  = 64                  ///< Claude 接受的属性名最大长度
+	anthropicToolSchemaMaxInspectDepth = 256                 ///< schema 递归检查深度上限，超过按需要回退处理
+	anthropicToolSchemaFallbackSchema  = `{"type":"object"}` ///< 回退后的开放对象 schema
+)
+
+/**
+ * @brief 回退时追加到工具描述的固定前缀，与上游逐字一致；模型据此按原属性名调用工具
+ */
+const anthropicToolSchemaFallbackPrefix = "The input object must conform to the following JSON Schema. Use its property names exactly as written, including any characters such as brackets:\n"
+
+/**
+ * @brief 判断 Claude 是否接受该 input_schema 属性名。
+ * @param name 属性名字面量。
+ * @return 名称匹配 ^[a-zA-Z0-9_.-]{1,64}$ 时返回 true。
+ */
+func anthropicPropertyKeyAccepted(name string) bool {
+	if len(name) == 0 || len(name) > anthropicToolPropertyKeyMaxLength {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+/**
+ * @brief 按 JSON Schema 关键字的模式位置递归检查属性名。
+ * @param schema 待检查的 schema 节点。
+ * @param depth 当前递归深度。
+ * @return schema 或其可达子 schema 声明了 Claude 拒收的属性名时返回 true；深度超过
+ * 上限时同样返回 true（按回退处理，正文仍完整保留在 description 中）。
+ * @details 关键字名只在 schema 位置解释：以关键字命名的 definition/property 按其角色
+ * 处理；const/default/enum/examples 等数据值与未知注解不检查。
+ */
+func anthropicSchemaHasRejectedPropertyKey(schema gjson.Result, depth int) bool {
+	if !schema.IsObject() {
+		return false
+	}
+	if depth > anthropicToolSchemaMaxInspectDepth {
+		return true
+	}
+	found := false
+	subschema := func(value gjson.Result) bool {
+		found = anthropicSchemaHasRejectedPropertyKey(value, depth+1)
+		return !found
+	}
+	subschemas := func(value gjson.Result) {
+		value.ForEach(func(_, item gjson.Result) bool { return subschema(item) })
+	}
+	schema.ForEach(func(key, value gjson.Result) bool {
+		switch key.String() {
+		case "properties":
+			if !value.IsObject() {
+				return true
+			}
+			value.ForEach(func(name, item gjson.Result) bool {
+				if !anthropicPropertyKeyAccepted(name.String()) {
+					found = true
+					return false
+				}
+				return subschema(item)
+			})
+		case "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+			// 命名子 schema 的映射；dependencies 也可能是名称数组，非对象由 subschema 跳过。
+			if value.IsObject() {
+				subschemas(value)
+			}
+		case "allOf", "anyOf", "oneOf", "prefixItems":
+			if value.IsArray() {
+				subschemas(value)
+			}
+		case "items":
+			if value.IsArray() {
+				subschemas(value)
+			} else {
+				subschema(value)
+			}
+		case "additionalProperties", "unevaluatedProperties", "additionalItems", "unevaluatedItems",
+			"contains", "propertyNames", "not", "if", "then", "else", "contentSchema":
+			subschema(value)
+		}
+		return !found
+	})
+	return found
+}
+
+/**
+ * @brief 判断一个客户端工具声明的 input_schema 是否会被 Claude 拒收。
+ * @param tool 工具声明节点。
+ * @return 客户端工具的 schema 含拒收属性名时返回 true；服务端工具返回 false。
+ */
+func anthropicToolNeedsSchemaFallback(tool gjson.Result) bool {
+	if !isAnthropicClientToolDeclaration(tool) {
+		return false
+	}
+	schema := tool.Get("input_schema")
+	return schema.IsObject() && anthropicSchemaHasRejectedPropertyKey(schema, 0)
+}
+
+/**
+ * @brief 工具定义在原始请求中的位置，供 schema 和别名改写共用。
+ */
+type anthropicToolDeclaration struct {
+	path string       ///< 指向工具定义对象的路径。
+	tool gjson.Result ///< 原始工具定义，保留字节偏移。
+}
+
+/**
+ * @brief 按顶层工具、会话中途工具的顺序收集声明。
+ * @param body Anthropic 请求正文。
+ * @return 供本次请求改写的声明，无工具时为空。
+ */
+func anthropicToolDeclarations(body []byte) []anthropicToolDeclaration {
+	var declarations []anthropicToolDeclaration
+	if tools := gjson.GetBytes(body, "tools"); tools.IsArray() {
+		for i, tool := range tools.Array() {
+			declarations = append(declarations, anthropicToolDeclaration{"tools." + strconv.Itoa(i), tool})
+		}
+	}
+	if messages := gjson.GetBytes(body, "messages"); messages.IsArray() {
+		for i, message := range messages.Array() {
+			content := message.Get("content")
+			if !content.IsArray() {
+				continue
+			}
+			for j, part := range content.Array() {
+				if part.Get("type").Str == "tool_addition" && part.Get("tool.type").Str == "tool_definition" {
+					path := fmt.Sprintf("messages.%d.content.%d.tool.definition", i, j)
+					declarations = append(declarations, anthropicToolDeclaration{path, part.Get("tool.definition")})
+				}
+			}
+		}
+	}
+	return declarations
+}
+
+/**
+ * @brief 检查会话中途的工具定义，供工具选择和第一方 beta 头共用。
+ * @param body Anthropic 请求正文。
+ * @return system 消息中有具名工具定义时返回 true。
+ */
+func hasAnthropicInlineTools(body []byte) bool {
+	return gjson.GetBytes(body, `messages.#(role=="system")#.content.#(type=="tool_addition").tool.definition.name`).Get("#").Int() > 0
+}
+
+/**
+ * @brief 把 input_schema 含 Claude 拒收属性名的工具改写为开放对象描述形态。
+ * @param body 转换后的 Anthropic 请求正文。
+ * @return 需要回退的工具被保留并改写后的正文；无可回退工具时返回原正文。
+ * @details 遍历 tools[] 与 messages[].content[] 中 type=tool_addition、
+ * tool.type=tool_definition 的 tool.definition，跳过服务端工具。命中时 description
+ * 追加固定前缀与原 schema 原文，input_schema 置为 {"type":"object"}，并删除 strict：
+ * 模型仍能看到全部原始属性名与约束，按原名调用工具，历史 tool_use 与响应均无需改写。
+ * @note 在渠道 BodyRules 之前调用，用户规则可以覆盖 description。
+ */
+func normalizeAnthropicToolPropertyNames(body []byte) []byte {
+	for _, declaration := range anthropicToolDeclarations(body) {
+		path, tool := declaration.path, declaration.tool
+		if !anthropicToolNeedsSchemaFallback(tool) {
+			continue
+		}
+		var description strings.Builder
+		if existing := jsonStringValue(tool.Get("description")); strings.TrimSpace(existing) != "" {
+			description.WriteString(existing)
+			description.WriteString("\n\n")
+		}
+		description.WriteString(anthropicToolSchemaFallbackPrefix)
+		description.WriteString(tool.Get("input_schema").Raw)
+		body = setJSONValue(body, path+".description", description.String())
+		body = setJSONRaw(body, path+".input_schema", anthropicToolSchemaFallbackSchema)
+		if tool.Get("strict").Exists() {
+			body = deleteJSONPath(body, path+".strict")
+		}
+	}
+	return body
 }
 
 // encodeNormalizedAnthropicRequest 只收尾 Anthropic Messages 的通用 wire 形状。
@@ -62,7 +350,7 @@ func normalizeAnthropicMessagesRequest(body []byte) []byte {
 
 func validateAnthropicLegacySystemMessages(body []byte) error {
 	modelName := jsonStringValue(gjson.GetBytes(body, "model"))
-	if !anthropicUsesLegacySystemReminder(modelName) {
+	if !cliproxyutil.IsClaudeLegacySystemReminderModel(modelName) {
 		return nil
 	}
 	messages := gjson.GetBytes(body, "messages")
@@ -99,18 +387,35 @@ func countAnthropicCacheControls(body []byte) int {
 	return count
 }
 
+/**
+ * @brief 归一工具选择；Haiku 5.5 的强制工具选择允许保留思考模式和输出等级。
+ * @param body 待最终化的 Anthropic 正文。
+ * @return 移除无工具选择及旧模型强制工具思考冲突后的正文。
+ */
 func normalizeAnthropicToolChoice(body []byte) []byte {
-	if tools := gjson.GetBytes(body, "tools"); !tools.IsArray() || jsonMemberCount(tools) == 0 {
-		body = deleteJSONPath(body, "tool_choice")
+	choice := gjson.GetBytes(body, "tool_choice")
+	if !choice.Exists() {
+		return body
 	}
-	choiceType := strings.ToLower(strings.TrimSpace(jsonStringValue(gjson.GetBytes(body, "tool_choice.type"))))
+	if !gjson.GetBytes(body, "tools.0").Exists() && !hasAnthropicInlineTools(body) {
+		return deleteJSONPath(body, "tool_choice")
+	}
+	choiceType := strings.ToLower(strings.TrimSpace(jsonStringValue(choice.Get("type"))))
 	if choiceType != "any" && choiceType != "tool" {
+		return body
+	}
+	if anthropicClaude55Family(anthropicRequestModelName(body, "")) == "claude-haiku-5-5" {
 		return body
 	}
 	body = deleteJSONPath(body, "thinking")
 	return deleteAnthropicOutputEffort(body)
 }
 
+/**
+ * @brief 将旧思考别名和自适应预算归一，保留默认开启模型的显式关闭语义。
+ * @param body 待最终化的 Anthropic 正文。
+ * @return 归一后的正文；Haiku 5.5 关闭思考时仍保留输出等级。
+ */
 func normalizeAnthropicThinking(body []byte) []byte {
 	thinking := gjson.GetBytes(body, "thinking")
 	if !thinking.IsObject() {
@@ -122,6 +427,9 @@ func normalizeAnthropicThinking(body []byte) []byte {
 		body = setJSONRaw(body, "thinking.type", `"adaptive"`)
 		typ = "adaptive"
 	case "disabled", "off", "none":
+		if anthropicClaude55Family(anthropicRequestModelName(body, "")) == "claude-haiku-5-5" {
+			return setJSONValue(body, "thinking.type", "disabled")
+		}
 		body = deleteJSONPath(body, "thinking")
 		return deleteAnthropicOutputEffort(body)
 	}
@@ -157,11 +465,15 @@ func normalizeAnthropicSampling(body []byte) []byte {
 	return body
 }
 
-// sanitizeAnthropicBodyForBetaTokens keeps beta-gated request fields in sync
-// with the final upstream header, including channel Header rules.
+/**
+ * @brief 按最终上游 beta（含渠道规则）移除未获授权的请求字段。
+ * @param body 已最终化的 Anthropic 请求正文。
+ * @param betaHeader 实际发送的 Anthropic-Beta。
+ * @return 保留已授权能力后的正文，不改变当前轮思考模式。
+ */
 func sanitizeAnthropicBodyForBetaTokens(body []byte, betaHeader string) []byte {
 	activeBetas := make(map[string]bool)
-	for _, part := range strings.Split(betaHeader, ",") {
+	for part := range strings.SplitSeq(betaHeader, ",") {
 		if token := strings.TrimSpace(part); token != "" {
 			activeBetas[token] = true
 		}
@@ -180,6 +492,8 @@ func sanitizeAnthropicBodyForBetaTokens(body []byte, betaHeader string) []byte {
 	}{
 		{"context_management", []string{"context-management-2025-06-27"}},
 		{"thinking.block_binding", []string{"thinking-binding-controls-2026-08-01"}},
+		{"output_config.timing", []string{"timing-2026-09-09"}},
+		{"thread", []string{"message-threads-2026-08-12"}},
 		{"fallbacks", []string{"server-side-fallback-2026-07-01"}},
 		{"fallback_credit_token", []string{"server-side-fallback-2026-07-01", "fallback-credit-2026-07-01", "fallback-credit-2026-06-01"}},
 	} {
@@ -188,11 +502,15 @@ func sanitizeAnthropicBodyForBetaTokens(body []byte, betaHeader string) []byte {
 		}
 	}
 	// 2.1.283 起消息级 output_config 由 per-turn-control 承载；旧 beta 名保留给旧客户端。
-	if !hasBeta("per-turn-control-2026-07-01", "mid-conversation-output-config-2026-07-01") {
-		for index, message := range gjson.GetBytes(body, "messages").Array() {
-			if message.Get("output_config").Exists() {
-				body = deleteJSONPath(body, "messages."+strconv.Itoa(index)+".output_config")
-			}
+	for index, message := range gjson.GetBytes(body, "messages").Array() {
+		if !message.Get("output_config").Exists() {
+			continue
+		}
+		path := "messages." + strconv.Itoa(index) + ".output_config"
+		if !hasBeta("per-turn-control-2026-07-01", "mid-conversation-output-config-2026-07-01") {
+			body = deleteJSONPath(body, path)
+		} else if !hasBeta("timing-2026-09-09") {
+			body = deleteJSONPath(body, path+".timing")
 		}
 	}
 	// display:"updates" needs thinking-display-updates-2026-08-18. Drop the
@@ -298,8 +616,8 @@ func ensureAnthropicMessageCacheControl(body []byte) []byte {
 		return setJSONRaw(body, target+".content", "["+block+"]")
 	case content.IsArray():
 		blocks := content.Array()
-		for index := len(blocks) - 1; index >= 0; index-- {
-			if blocks[index].IsObject() {
+		for index, block := range slices.Backward(blocks) {
+			if block.IsObject() {
 				return setJSONRaw(body, target+".content."+strconv.Itoa(index)+".cache_control",
 					anthropicEphemeralCacheControl())
 			}
@@ -326,6 +644,11 @@ func anthropicTextMessageRaw(role, content string) string {
 	return `{"role":` + jsonStringifyString(role) + `,"content":` + jsonStringifyString(content) + "}"
 }
 
+/**
+ * @brief 按 Anthropic 断点评估顺序归一缓存窗口，包含末尾自动缓存标记。
+ * @param body Anthropic 请求正文。
+ * @return 删除排在 5m 断点之后的 1h TTL 后的正文。
+ */
 func normalizeAnthropicCacheControlTTL(body []byte) []byte {
 	seenFiveMinutes := false
 	var demoted []string
@@ -342,7 +665,7 @@ func normalizeAnthropicCacheControlTTL(body []byte) []byte {
 			return true
 		}
 		if seenFiveMinutes {
-			demoted = append(demoted, path+".cache_control.ttl")
+			demoted = append(demoted, anthropicCacheControlPath(path)+".ttl")
 		}
 		return true
 	})
@@ -352,13 +675,12 @@ func normalizeAnthropicCacheControlTTL(body []byte) []byte {
 	return body
 }
 
-// forEachAnthropicCacheBlock 按 Anthropic 的评估顺序（tools → system → messages）
-// 遍历所有可以挂 cache_control 的块，并把每个块的 sjson 路径交给 visit；visit 返回
-// false 即停止遍历。
-//
-// path 参数就是这个遍历器存在的理由：调用方拿到路径才能用 sjson 就地改写，不必把块
-// 解成 map 再整体回写——键序正是在那一步丢掉的。遍历读的是入参快照，所以 visit 只
-// 收集路径、由调用方在遍历结束后统一改写；只增删对象成员时路径始终有效。
+/**
+ * @brief 按 tools、system、messages、顶层自动缓存的顺序访问缓存载体。
+ * @param body Anthropic 请求正文快照。
+ * @param visit 接收载体路径及对象；顶层路径为空，返回 false 停止遍历。
+ * @note 回调只收集路径；修改正文须在遍历后执行，以保留其余 JSON 字节。
+ */
 func forEachAnthropicCacheBlock(body []byte, visit func(path string, block gjson.Result) bool) {
 	root := gjson.ParseBytes(body)
 	visitBlocks := func(container gjson.Result, prefix string) bool {
@@ -379,15 +701,29 @@ func forEachAnthropicCacheBlock(body []byte, visit func(path string, block gjson
 		return
 	}
 	messages := root.Get("messages")
-	if !messages.IsArray() {
-		return
-	}
-	for index, message := range messages.Array() {
-		if !message.IsObject() {
-			continue
+	if messages.IsArray() {
+		for index, message := range messages.Array() {
+			if !message.IsObject() {
+				continue
+			}
+			if !visitBlocks(message.Get("content"), "messages."+strconv.Itoa(index)+".content") {
+				return
+			}
 		}
-		if !visitBlocks(message.Get("content"), "messages."+strconv.Itoa(index)+".content") {
-			return
-		}
 	}
+	if root.Get("cache_control").Exists() {
+		visit("", root)
+	}
+}
+
+/**
+ * @brief 返回块级或顶层缓存标记的 JSON 路径。
+ * @param blockPath 缓存载体路径；空字符串表示请求根对象。
+ * @return cache_control 字段路径。
+ */
+func anthropicCacheControlPath(blockPath string) string {
+	if blockPath == "" {
+		return "cache_control"
+	}
+	return blockPath + ".cache_control"
 }

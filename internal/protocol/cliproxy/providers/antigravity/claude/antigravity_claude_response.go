@@ -16,11 +16,11 @@ import (
 	"time"
 
 	translatorcommon "ccLoad/internal/protocol/cliproxy/common"
+	geminicommon "ccLoad/internal/protocol/cliproxy/gemini/common"
 	sigcompat "ccLoad/internal/protocol/cliproxy/signature"
 	"ccLoad/internal/protocol/cliproxy/util"
 
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 // decodeSignature decodes R... (2-layer Base64) to E... (1-layer Base64, Anthropic format).
@@ -69,17 +69,13 @@ type Params struct {
 	HasFirstResponse        bool   // Indicates if the initial message_start event has been sent
 	ResponseType            int    // Current response type: 0=none, 1=content, 2=thinking, 3=function
 	ResponseIndex           int    // Index counter for content blocks in the streaming response
-	HasFinishReason         bool   // Tracks whether a finish reason has been observed
 	FinishReason            string // The finish reason string returned by the provider
-	HasUsageMetadata        bool   // Tracks whether usage metadata has been observed
-	PromptTokenCount        int64  // Cached prompt token count from usage metadata
-	CandidatesTokenCount    int64  // Cached candidate token count from usage metadata
-	ThoughtsTokenCount      int64  // Cached thinking token count from usage metadata
-	TotalTokenCount         int64  // Cached total token count from usage metadata
-	CachedTokenCount        int64  // Cached content token count (indicates prompt caching)
-	HasSentFinalEvents      bool   // Indicates if final content/message events have been sent
-	HasToolUse              bool   // Indicates if tool use was observed in the stream
-	HasContent              bool   // Tracks whether any content (text, thinking, or tool use) has been output
+	Usage                   translatorcommon.GeminiUsageSnapshot
+	HasUsageMetadata        bool // Standard usage has been reported, independently of CPA usage.
+	HasSentFinalEvents      bool // Indicates if final content/message events have been sent
+	HasToolUse              bool // Indicates if tool use was observed in the stream
+	HasVisibleOutput        bool // Tracks non-whitespace text and tool use separately from thinking and signatures
+	HasContent              bool // Tracks whether any content (text, thinking, or tool use) has been output
 	HasSemanticContent      bool
 	LastSemanticKind        string
 	HasWebSearchTool        bool
@@ -94,22 +90,60 @@ type Params struct {
 	// Populated lazily on the first response chunk from the original request JSON.
 	ToolNameMap map[string]string
 
-	CurrentToolName            string // Client-facing name of the currently open tool_use block
-	CurrentToolIsParameterless bool   // Whether the open tool_use block was declared parameterless
-	CurrentToolInputEmitted    bool   // Whether cleaned input JSON was already emitted for the open tool_use block
-	CurrentToolPendingEmpty    bool   // Whether an empty "{}" input_json_delta is deferred awaiting tool_use completion
+	CurrentToolName              string // Client-facing name of the currently open tool_use block
+	CurrentToolIsParameterless   bool   // Whether the open tool_use block was declared parameterless
+	CurrentToolInput             translatorcommon.ClaudeToolInput
+	PendingToolThoughtSignatures []string
 }
 
 // toolUseIDCounter provides a process-wide unique counter for tool use identifiers.
 var toolUseIDCounter uint64
 
-func antigravityClaudeToolUseID(modelName string, functionCall gjson.Result, fallback string) string {
+const antigravityMalformedFunctionCallErrorPayload = `{"type":"error","error":{"type":"api_error","message":"Gemini response finished with MALFORMED_FUNCTION_CALL"}}`
+
+func isAntigravityMalformedFunctionCall(finishReason string, hasVisibleOutput bool) bool {
+	return strings.EqualFold(strings.TrimSpace(finishReason), "MALFORMED_FUNCTION_CALL") && !hasVisibleOutput
+}
+
+func isAntigravityNonEmptyFunctionCall(fc ojson.Result) bool {
+	if !fc.IsObject() {
+		return false
+	}
+	if strings.TrimSpace(fc.Get("name").String()) != "" || strings.TrimSpace(fc.Get("id").String()) != "" {
+		return true
+	}
+	if args := fc.Get("args"); args.IsObject() && len(args.Map()) > 0 {
+		return true
+	}
+	return false
+}
+
+func antigravityClaudeToolUseID(modelName string, functionCall ojson.Result, fallback string) string {
 	if sigcompat.SignatureProviderFromModelName(modelName) == sigcompat.SignatureProviderGemini {
 		if stableID := util.GeminiClaudeToolUseID(functionCall.Get("id").String(), functionCall.Get("name").String(), functionCall.Get("args").Raw); stableID != "" {
 			return stableID
 		}
+		return util.SanitizeClaudeToolID(fallback)
+	}
+	rawID := functionCall.Get("id").String()
+	if trimmed := strings.TrimSpace(rawID); trimmed != "" {
+		sanitized := util.SanitizeClaudeToolID(trimmed)
+		if !util.IsGeminiClaudeToolUseID(sanitized) {
+			if sanitized == rawID {
+				return sanitized
+			}
+			return nextAntigravityClaudeFallbackToolUseID(sanitized)
+		}
 	}
 	return util.SanitizeClaudeToolID(fallback)
+}
+
+func nextAntigravityClaudeFallbackToolUseID(toolName string) string {
+	prefix := strings.TrimSpace(toolName)
+	if prefix == "" {
+		prefix = "tool"
+	}
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), atomic.AddUint64(&toolUseIDCounter, 1))
 }
 
 // ConvertAntigravityResponseToClaude performs sophisticated streaming response format conversion.
@@ -141,21 +175,29 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 	// Request metadata is resolved once per stream; callers pass the same
 	// request bytes for the stream's lifetime.
 	if !params.RequestMetadataResolved {
-		params.ModelName = gjson.GetBytes(requestRawJSON, "model").String()
+		params.ModelName = ojson.GetBytes(requestRawJSON, "model").String()
 		params.WebSearchStreamMode = shouldTranslateWebSearchGrounding(originalRequestRawJSON, requestRawJSON)
 		params.RequestMetadataResolved = true
 	}
 	modelName := params.ModelName
+	if params.HasSentFinalEvents {
+		return [][]byte{}
+	}
 
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
 		output := make([]byte, 0, 256)
+		if params.WebSearchStreamMode && !params.HasWebSearchTool && params.WebSearchTextBuffer.Len() > 0 {
+			appendBufferedWebSearchTextBlock(params, func(event, payload string) {
+				output = translatorcommon.AppendSSEEventString(output, event, payload, 3)
+			})
+		}
 		if params.HasFirstResponse && !params.HasContent {
 			output = translatorcommon.AppendSSEEventString(output, "content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"text","text":""}}`, params.ResponseIndex), 3)
 			params.ResponseType = 1
 			params.HasContent = true
 		}
 		if params.HasContent {
-			appendFinalEvents(params, &output, true)
+			appendFinalEvents(params, &output)
 			if len(output) == 0 {
 				return [][]byte{}
 			}
@@ -175,28 +217,13 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 		}
 		params.CurrentThinkingText.Reset()
 		sigValue := formatGeminiClaudeCarrierValue(modelName, signature, direction, targetKind)
-		data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`, params.ResponseIndex)), "delta.signature", sigValue)
+		data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`, params.ResponseIndex)), "delta.signature", sigValue)
 		appendEvent("content_block_delta", string(data))
 		params.CurrentThinkingSigned = true
 		params.HasContent = true
 	}
-	flushPendingToolInput := func() {
-		if params.ResponseType == 3 && params.CurrentToolPendingEmpty && !params.CurrentToolInputEmitted {
-			data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, params.ResponseIndex)), "delta.partial_json", "{}")
-			appendEvent("content_block_delta", string(data))
-			params.CurrentToolInputEmitted = true
-			params.CurrentToolPendingEmpty = false
-		}
-	}
 	closeCurrentBlock := func() {
-		if params.ResponseType == 0 {
-			return
-		}
-		flushPendingToolInput()
-		appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex))
-		params.ResponseIndex++
-		params.ResponseType = 0
-		params.CurrentThinkingSigned = false
+		params.closeCurrentBlock(appendEvent)
 	}
 	startEmptyThinkingBlock := func() {
 		appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`, params.ResponseIndex))
@@ -209,7 +236,7 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 			return
 		}
 		sigValue := formatGeminiClaudeCarrierValue(modelName, signature, direction, targetKind)
-		data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`, params.ResponseIndex)), "delta.signature", sigValue)
+		data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`, params.ResponseIndex)), "delta.signature", sigValue)
 		appendEvent("content_block_delta", string(data))
 		params.CurrentThinkingSigned = true
 		params.HasContent = true
@@ -233,23 +260,26 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 	if !params.HasFirstResponse {
 		// Create the initial message structure with default values according to Claude Code API specification
 		// This follows the Claude Code API specification for streaming message initialization
-		messageStartTemplate := []byte(`{"type": "message_start", "message": {"id": "msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY", "type": "message", "role": "assistant", "content": [], "model": "claude-3-5-sonnet-20241022", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 0, "output_tokens": 0}}}`)
+		messageStartTemplate := []byte(`{"type": "message_start", "message": {"id": "", "type": "message", "role": "assistant", "content": [], "model": "claude-3-5-sonnet-20241022", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 0, "output_tokens": 0}}}`)
 
-		// Use cpaUsageMetadata within the message_start event for Claude.
-		if promptTokenCount := gjson.GetBytes(rawJSON, "response.cpaUsageMetadata.promptTokenCount"); promptTokenCount.Exists() {
-			messageStartTemplate, _ = sjson.SetBytes(messageStartTemplate, "message.usage.input_tokens", promptTokenCount.Int())
-		}
-		if candidatesTokenCount := gjson.GetBytes(rawJSON, "response.cpaUsageMetadata.candidatesTokenCount"); candidatesTokenCount.Exists() && !webSearchStreamMode {
-			messageStartTemplate, _ = sjson.SetBytes(messageStartTemplate, "message.usage.output_tokens", candidatesTokenCount.Int())
+		// Populate initial usage from usageMetadata (single-chunk terminal) or cpaUsageMetadata (non-terminal).
+		var startUsage translatorcommon.GeminiUsageSnapshot
+		if startUsage.Merge(ojson.GetBytes(rawJSON, "response.usageMetadata")) || startUsage.Merge(ojson.GetBytes(rawJSON, "response.cpaUsageMetadata")) {
+			messageStartTemplate, _ = ojson.SetBytes(messageStartTemplate, "message.usage.input_tokens", startUsage.ClaudeInputTokens())
+			if !webSearchStreamMode {
+				messageStartTemplate, _ = ojson.SetBytes(messageStartTemplate, "message.usage.output_tokens", startUsage.ClaudeOutputTokens())
+			}
+			if startUsage.Cached > 0 {
+				messageStartTemplate, _ = ojson.SetBytes(messageStartTemplate, "message.usage.cache_read_input_tokens", startUsage.Cached)
+			}
 		}
 
 		// Override default values with actual response metadata if available from the Antigravity response
-		if modelVersionResult := gjson.GetBytes(rawJSON, "response.modelVersion"); modelVersionResult.Exists() {
-			messageStartTemplate, _ = sjson.SetBytes(messageStartTemplate, "message.model", modelVersionResult.String())
+		if modelVersionResult := ojson.GetBytes(rawJSON, "response.modelVersion"); modelVersionResult.Exists() {
+			messageStartTemplate, _ = ojson.SetBytes(messageStartTemplate, "message.model", modelVersionResult.String())
 		}
-		if responseIDResult := gjson.GetBytes(rawJSON, "response.responseId"); responseIDResult.Exists() {
-			messageStartTemplate, _ = sjson.SetBytes(messageStartTemplate, "message.id", responseIDResult.String())
-		}
+		messageStartTemplate, _ = ojson.SetBytes(messageStartTemplate, "message.id",
+			translatorcommon.GeminiClaudeMessageID(ojson.GetBytes(rawJSON, "response.responseId")))
 		appendEvent("message_start", string(messageStartTemplate))
 
 		params.HasFirstResponse = true
@@ -257,8 +287,8 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 
 	handledWebSearchGrounding := false
 	if webSearchStreamMode && !params.HasWebSearchTool {
-		root := gjson.ParseBytes(rawJSON)
-		if groundingMetadata := antigravityGroundingMetadata(root); groundingMetadata.Exists() {
+		root := ojson.ParseBytes(rawJSON)
+		if groundingMetadata := antigravityGroundingMetadata(root); hasValidAntigravityWebGrounding(groundingMetadata) {
 			toolUseID := newClaudeWebSearchToolUseID()
 			textContent := params.WebSearchTextBuffer.String() + antigravityTextContent(root)
 			params.WebSearchTextBuffer.Reset()
@@ -266,6 +296,7 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 			params.HasWebSearchTool = true
 			params.WebSearchRequests = 1
 			params.HasContent = true
+			params.HasVisibleOutput = true
 			params.ResponseType = 0
 			handledWebSearchGrounding = true
 		}
@@ -273,7 +304,7 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 
 	// Process the response parts array from the backend client
 	// Each part can contain text content, thinking content, or function calls
-	partsResult := gjson.GetBytes(rawJSON, "response.candidates.0.content.parts")
+	partsResult := ojson.GetBytes(rawJSON, "response.candidates.0.content.parts")
 	if partsResult.IsArray() && webSearchStreamMode && !params.HasWebSearchTool && !handledWebSearchGrounding {
 		appendWebSearchBufferedText(partsResult, &params.WebSearchTextBuffer)
 	} else if partsResult.IsArray() && !handledWebSearchGrounding {
@@ -284,20 +315,21 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 			// Extract the different types of content from each part
 			partTextResult := partResult.Get("text")
 			functionCallResult := partResult.Get("functionCall")
-			thoughtSignatureResult := partResult.Get("thoughtSignature")
-			if !thoughtSignatureResult.Exists() {
-				thoughtSignatureResult = partResult.Get("thought_signature")
-			}
-			hasThoughtSignature := thoughtSignatureResult.Exists() && thoughtSignatureResult.String() != "" && !functionCallResult.Exists()
+			signature := geminicommon.ThoughtSignature(partResult)
+			hasThoughtSignature := signature != "" && !functionCallResult.Exists()
 
 			if hasThoughtSignature && (!partTextResult.Exists() || partTextResult.String() == "") {
+				if params.ResponseType == 3 {
+					params.PendingToolThoughtSignatures = append(params.PendingToolThoughtSignatures, signature)
+					continue
+				}
 				direction := geminiClaudeCarrierNext
 				targetKind := geminiClaudeCarrierAny
 				if params.HasSemanticContent {
 					direction = geminiClaudeCarrierPrevious
 					targetKind = params.LastSemanticKind
 				}
-				appendPartSignature(thoughtSignatureResult.String(), direction, targetKind)
+				appendPartSignature(signature, direction, targetKind)
 				continue
 			}
 
@@ -313,18 +345,14 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 						}
 						if params.ResponseType == 2 {
 							params.CurrentThinkingText.WriteString(partText)
-							data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"thinking_delta","thinking":""}}`, params.ResponseIndex)), "delta.thinking", partText)
+							data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"thinking_delta","thinking":""}}`, params.ResponseIndex)), "delta.thinking", partText)
 							appendEvent("content_block_delta", string(data))
 							params.HasContent = true
 						} else {
-							if params.ResponseType != 0 {
-								flushPendingToolInput()
-								appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex))
-								params.ResponseIndex++
-							}
+							closeCurrentBlock()
 							appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`, params.ResponseIndex))
 							params.CurrentThinkingSigned = false
-							data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"thinking_delta","thinking":""}}`, params.ResponseIndex)), "delta.thinking", partText)
+							data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"thinking_delta","thinking":""}}`, params.ResponseIndex)), "delta.thinking", partText)
 							appendEvent("content_block_delta", string(data))
 							params.ResponseType = 2
 							params.HasContent = true
@@ -333,25 +361,21 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 						}
 					}
 					if hasThoughtSignature {
-						appendThinkingSignature(thoughtSignatureResult.String(), geminiClaudeCarrierStandalone, geminiClaudeCarrierText)
+						appendThinkingSignature(signature, geminiClaudeCarrierStandalone, geminiClaudeCarrierText)
 					}
 				} else {
 					signatureTargetsVisibleText := false
 					if hasThoughtSignature {
-						signatureTargetsVisibleText = appendPartSignature(thoughtSignatureResult.String(), geminiClaudeCarrierNext, geminiClaudeCarrierText)
+						signatureTargetsVisibleText = appendPartSignature(signature, geminiClaudeCarrierNext, geminiClaudeCarrierText)
 					}
 					if params.ResponseType == 1 {
-						data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":""}}`, params.ResponseIndex)), "delta.text", partText)
+						data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":""}}`, params.ResponseIndex)), "delta.text", partText)
 						appendEvent("content_block_delta", string(data))
 						params.HasContent = true
 					} else if partText != "" {
-						if params.ResponseType != 0 {
-							flushPendingToolInput()
-							appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex))
-							params.ResponseIndex++
-						}
+						closeCurrentBlock()
 						appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"text","text":""}}`, params.ResponseIndex))
-						data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":""}}`, params.ResponseIndex)), "delta.text", partText)
+						data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":""}}`, params.ResponseIndex)), "delta.text", partText)
 						appendEvent("content_block_delta", string(data))
 						params.ResponseType = 1
 						params.HasContent = true
@@ -359,101 +383,62 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 					if partText != "" {
 						params.HasSemanticContent = true
 						params.LastSemanticKind = geminiClaudeCarrierText
+						if strings.TrimSpace(partText) != "" {
+							params.HasVisibleOutput = true
+						}
 						if signatureTargetsVisibleText {
 							closeCurrentBlock()
 						}
 					}
 				}
 			} else if functionCallResult.Exists() {
-				toolSignature := thoughtSignatureResult.String()
-				if antigravityModelGroup(modelName) != "claude" {
+				toolSignature := signature
+				fcName := util.RestoreSanitizedToolName(params.ToolNameMap, functionCallResult.Get("name").String())
+				isContinuation := params.ResponseType == 3 && fcName == "" && params.CurrentToolName != ""
+				if !isContinuation && !isAntigravityNonEmptyFunctionCall(functionCallResult) {
+					if toolSignature != "" {
+						appendPartSignature(toolSignature, geminiClaudeCarrierNext, geminiClaudeCarrierAny)
+					}
+					continue
+				}
+				if !isContinuation && antigravityModelGroup(modelName) != "claude" {
 					appendPartSignature(toolSignature, geminiClaudeCarrierNext, geminiClaudeCarrierFunction)
 				}
 				// Handle function/tool calls from the AI model
 				// This processes tool usage requests and formats them for Claude Code API compatibility
 				params.HasToolUse = true
-				fcName := util.RestoreSanitizedToolName(params.ToolNameMap, functionCallResult.Get("name").String())
+				params.HasVisibleOutput = true
 
-				if params.ResponseType == 3 && fcName == "" && params.CurrentToolName != "" {
-					if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-						partialJSON := util.CleanClaudeToolArgumentsWithTranslated(fcArgsResult.Raw, params.CurrentToolName, originalRequestRawJSON, requestRawJSON)
-						if params.CurrentToolIsParameterless {
-							if params.CurrentToolInputEmitted {
-								partialJSON = ""
-							} else {
-								params.CurrentToolInputEmitted = true
-								params.CurrentToolPendingEmpty = false
-							}
-						} else if partialJSON == "{}" {
-							if !params.CurrentToolInputEmitted {
-								params.CurrentToolPendingEmpty = true
-							}
-							partialJSON = ""
-						} else if partialJSON != "" {
-							params.CurrentToolInputEmitted = true
-							params.CurrentToolPendingEmpty = false
-						}
-						if partialJSON != "" || !params.CurrentToolPendingEmpty {
-							data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, params.ResponseIndex)), "delta.partial_json", partialJSON)
-							appendEvent("content_block_delta", string(data))
-						}
+				if isContinuation {
+					if toolSignature != "" {
+						params.PendingToolThoughtSignatures = append(params.PendingToolThoughtSignatures, toolSignature)
 					}
-					params.HasContent = true
-					params.HasSemanticContent = true
-					params.LastSemanticKind = geminiClaudeCarrierFunction
+					if args := functionCallResult.Get("args"); args.Exists() {
+						cleaned := util.CleanClaudeToolArgumentsWithTranslated(args.Raw, params.CurrentToolName, originalRequestRawJSON, requestRawJSON)
+						params.emitToolInput(appendEvent, params.CurrentToolInput.Append(cleaned, params.CurrentToolIsParameterless))
+					}
 					continue
 				}
 
-				// Handle state transitions when switching to function calls
-				// Close any existing function call block first
-				if params.ResponseType == 3 {
-					flushPendingToolInput()
-					appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex))
-					params.ResponseIndex++
-					params.ResponseType = 0
-				}
-
-				// Close any other existing content block
-				if params.ResponseType != 0 {
-					flushPendingToolInput()
-					appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex))
-					params.ResponseIndex++
-				}
+				closeCurrentBlock()
 
 				params.CurrentToolName = fcName
 				params.CurrentToolIsParameterless = util.ClaudeToolIsParameterless(fcName, originalRequestRawJSON)
-				params.CurrentToolInputEmitted = false
-				params.CurrentToolPendingEmpty = false
 				// Start a new tool use content block
 				// This creates the structure for a function call in Claude Code format
 				// Create the tool use block with unique ID and function details
 				data := []byte(fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`, params.ResponseIndex))
-				fallbackID := fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&toolUseIDCounter, 1))
-				data, _ = sjson.SetBytes(data, "content_block.id", antigravityClaudeToolUseID(modelName, functionCallResult, fallbackID))
-				data, _ = sjson.SetBytes(data, "content_block.name", fcName)
+				fallbackID := nextAntigravityClaudeFallbackToolUseID(fcName)
+				data, _ = ojson.SetBytes(data, "content_block.id", antigravityClaudeToolUseID(modelName, functionCallResult, fallbackID))
+				data, _ = ojson.SetBytes(data, "content_block.name", fcName)
 				if antigravityModelGroup(modelName) == "claude" && toolSignature != "" {
-					data, _ = sjson.SetBytes(data, "content_block.signature", formatClaudeSignatureValue(modelName, toolSignature))
+					data, _ = ojson.SetBytes(data, "content_block.signature", formatClaudeSignatureValue(modelName, toolSignature))
 				}
 				appendEvent("content_block_start", string(data))
 
-				if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-					cleanArgs := util.CleanClaudeToolArgumentsWithTranslated(fcArgsResult.Raw, fcName, originalRequestRawJSON, requestRawJSON)
-					if params.CurrentToolIsParameterless {
-						if params.CurrentToolInputEmitted {
-							cleanArgs = ""
-						} else {
-							params.CurrentToolInputEmitted = true
-						}
-					} else if cleanArgs == "{}" {
-						params.CurrentToolPendingEmpty = true
-						cleanArgs = ""
-					} else if cleanArgs != "" {
-						params.CurrentToolInputEmitted = true
-					}
-					if cleanArgs != "" || !params.CurrentToolPendingEmpty {
-						data, _ = sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, params.ResponseIndex)), "delta.partial_json", cleanArgs)
-						appendEvent("content_block_delta", string(data))
-					}
+				if args := functionCallResult.Get("args"); args.Exists() {
+					cleaned := util.CleanClaudeToolArgumentsWithTranslated(args.Raw, fcName, originalRequestRawJSON, requestRawJSON)
+					params.emitToolInput(appendEvent, params.CurrentToolInput.Append(cleaned, params.CurrentToolIsParameterless))
 				}
 				params.ResponseType = 3
 				params.HasContent = true
@@ -463,47 +448,71 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 		}
 	}
 
-	if finishReasonResult := gjson.GetBytes(rawJSON, "response.candidates.0.finishReason"); finishReasonResult.Exists() {
-		params.HasFinishReason = true
-		params.FinishReason = finishReasonResult.String()
-		if params.FinishReason != "" {
-			flushPendingToolInput()
-		}
+	finishReason, hasFinishReason := translatorcommon.AntigravityCandidateTerminalFinishReason(ojson.GetBytes(rawJSON, "response.candidates.0"))
+	if hasFinishReason {
+		params.FinishReason = finishReason
 	}
 
-	if usageResult := gjson.GetBytes(rawJSON, "response.usageMetadata"); usageResult.Exists() {
+	hasUsage := params.Usage.Merge(ojson.GetBytes(rawJSON, "response.usageMetadata"))
+	if hasUsage {
 		params.HasUsageMetadata = true
-		rawPromptTokenCount := usageResult.Get("promptTokenCount").Int()
-		params.CachedTokenCount = usageResult.Get("cachedContentTokenCount").Int()
-		params.PromptTokenCount = rawPromptTokenCount - params.CachedTokenCount
-		if params.PromptTokenCount < 0 {
-			params.PromptTokenCount = 0
-		}
-		params.CandidatesTokenCount = usageResult.Get("candidatesTokenCount").Int()
-		params.ThoughtsTokenCount = usageResult.Get("thoughtsTokenCount").Int()
-		params.TotalTokenCount = usageResult.Get("totalTokenCount").Int()
-		if params.CandidatesTokenCount == 0 && params.TotalTokenCount > 0 {
-			// totalTokenCount includes the cached part of promptTokenCount, so the
-			// fallback must use the raw prompt count, not the cache-reduced one.
-			params.CandidatesTokenCount = params.TotalTokenCount - rawPromptTokenCount - params.ThoughtsTokenCount
-			if params.CandidatesTokenCount < 0 {
-				params.CandidatesTokenCount = 0
-			}
-		}
+	} else {
+		params.Usage.Merge(ojson.GetBytes(rawJSON, "response.cpaUsageMetadata"))
 	}
 
-	if webSearchStreamMode && !params.HasWebSearchTool && params.HasFinishReason && params.WebSearchTextBuffer.Len() > 0 {
+	if webSearchStreamMode && !params.HasWebSearchTool && params.FinishReason != "" && params.WebSearchTextBuffer.Len() > 0 {
 		appendBufferedWebSearchTextBlock(params, appendEvent)
 	}
 
-	if params.HasUsageMetadata && params.HasFinishReason {
-		appendFinalEvents(params, &output, false)
+	if isAntigravityMalformedFunctionCall(params.FinishReason, params.HasVisibleOutput) && !params.HasSentFinalEvents {
+		closeCurrentBlock()
+		appendEvent("error", antigravityMalformedFunctionCallErrorPayload)
+		params.HasSentFinalEvents = true
+		return [][]byte{output}
+	}
+
+	// Split terminal metadata is enough for plain text. Tool and search streams
+	// can still receive parameters, signatures or grounding after those frames.
+	textFinished := params.ResponseType == 1 && !params.HasToolUse && !webSearchStreamMode &&
+		params.HasUsageMetadata && params.FinishReason != ""
+	if (hasUsage && hasFinishReason) || textFinished {
+		appendFinalEvents(params, &output)
 	}
 
 	return [][]byte{output}
 }
 
-func appendWebSearchBufferedText(partsResult gjson.Result, buffer *strings.Builder) {
+func (params *Params) emitToolInput(appendEvent func(string, string), partialJSON string) {
+	if partialJSON == "" {
+		return
+	}
+	data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, params.ResponseIndex)), "delta.partial_json", partialJSON)
+	appendEvent("content_block_delta", string(data))
+}
+
+func (params *Params) closeCurrentBlock(appendEvent func(string, string)) {
+	if params.ResponseType == 0 {
+		return
+	}
+	if params.ResponseType == 3 {
+		params.emitToolInput(appendEvent, params.CurrentToolInput.Finish())
+	}
+	appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex))
+	params.ResponseIndex++
+	params.ResponseType = 0
+	params.CurrentThinkingSigned = false
+	for _, signature := range params.PendingToolThoughtSignatures {
+		appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`, params.ResponseIndex))
+		sigValue := formatGeminiClaudeCarrierValue(params.ModelName, signature, geminiClaudeCarrierPrevious, geminiClaudeCarrierFunction)
+		data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`, params.ResponseIndex)), "delta.signature", sigValue)
+		appendEvent("content_block_delta", string(data))
+		appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex))
+		params.ResponseIndex++
+	}
+	params.PendingToolThoughtSignatures = nil
+}
+
+func appendWebSearchBufferedText(partsResult ojson.Result, buffer *strings.Builder) {
 	for _, partResult := range partsResult.Array() {
 		if partResult.Get("thought").Bool() || partResult.Get("functionCall").Exists() {
 			continue
@@ -521,18 +530,17 @@ func appendBufferedWebSearchTextBlock(params *Params, appendEvent func(string, s
 		return
 	}
 	appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"text","text":""}}`, params.ResponseIndex))
-	data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":""}}`, params.ResponseIndex)), "delta.text", text)
+	data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":""}}`, params.ResponseIndex)), "delta.text", text)
 	appendEvent("content_block_delta", string(data))
 	params.ResponseType = 1
 	params.HasContent = true
+	if strings.TrimSpace(text) != "" {
+		params.HasVisibleOutput = true
+	}
 }
 
-func appendFinalEvents(params *Params, output *[]byte, force bool) {
+func appendFinalEvents(params *Params, output *[]byte) {
 	if params.HasSentFinalEvents {
-		return
-	}
-
-	if !params.HasUsageMetadata && !force {
 		return
 	}
 
@@ -541,35 +549,23 @@ func appendFinalEvents(params *Params, output *[]byte, force bool) {
 		return
 	}
 
-	if params.ResponseType == 3 && params.CurrentToolPendingEmpty && !params.CurrentToolInputEmitted {
-		data, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, params.ResponseIndex)), "delta.partial_json", "{}")
-		*output = translatorcommon.AppendSSEEventString(*output, "content_block_delta", string(data), 3)
-		params.CurrentToolInputEmitted = true
-		params.CurrentToolPendingEmpty = false
-	}
-	if params.ResponseType != 0 {
-		*output = translatorcommon.AppendSSEEventString(*output, "content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, params.ResponseIndex), 3)
-		params.ResponseType = 0
+	params.closeCurrentBlock(func(event, payload string) {
+		*output = translatorcommon.AppendSSEEventString(*output, event, payload, 3)
+	})
+
+	stopReason := resolveStopReason(params.FinishReason, params.HasToolUse)
+	usageOutputTokens := params.Usage.ClaudeOutputTokens()
+	if params.Usage.Candidates == 0 {
+		usageOutputTokens = max(usageOutputTokens, params.Usage.Total-params.Usage.Prompt)
 	}
 
-	stopReason := resolveStopReason(params)
-	usageOutputTokens := params.CandidatesTokenCount + params.ThoughtsTokenCount
-	if usageOutputTokens == 0 && params.TotalTokenCount > 0 {
-		// PromptTokenCount excludes cached tokens for input_tokens, while
-		// TotalTokenCount includes them; add the cache back for the fallback.
-		usageOutputTokens = params.TotalTokenCount - (params.PromptTokenCount + params.CachedTokenCount)
-		if usageOutputTokens < 0 {
-			usageOutputTokens = 0
-		}
-	}
-
-	delta := []byte(fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":"%s","stop_sequence":null},"usage":{"input_tokens":%d,"output_tokens":%d}}`, stopReason, params.PromptTokenCount, usageOutputTokens))
+	delta := []byte(fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":"%s","stop_sequence":null},"usage":{"input_tokens":%d,"output_tokens":%d}}`, stopReason, params.Usage.ClaudeInputTokens(), usageOutputTokens))
 	if params.WebSearchRequests > 0 {
-		delta, _ = sjson.SetBytes(delta, "usage.server_tool_use.web_search_requests", params.WebSearchRequests)
+		delta, _ = ojson.SetBytes(delta, "usage.server_tool_use.web_search_requests", params.WebSearchRequests)
 	}
 	// Add cache_read_input_tokens if cached tokens are present (indicates prompt caching is working)
-	if params.CachedTokenCount > 0 {
-		delta, _ = sjson.SetBytes(delta, "usage.cache_read_input_tokens", params.CachedTokenCount)
+	if params.Usage.Cached > 0 {
+		delta, _ = ojson.SetBytes(delta, "usage.cache_read_input_tokens", params.Usage.Cached)
 	}
 	*output = translatorcommon.AppendSSEEventString(*output, "message_delta", string(delta), 3)
 	*output = translatorcommon.AppendSSEEventString(*output, "message_stop", `{"type":"message_stop"}`, 3)
@@ -577,16 +573,16 @@ func appendFinalEvents(params *Params, output *[]byte, force bool) {
 	params.HasSentFinalEvents = true
 }
 
-func resolveStopReason(params *Params) string {
-	if params.HasToolUse {
+func resolveStopReason(finishReason string, hasToolUse bool) string {
+	if hasToolUse {
 		return "tool_use"
 	}
 
-	switch params.FinishReason {
+	switch strings.ToUpper(strings.TrimSpace(finishReason)) {
 	case "MAX_TOKENS":
 		return "max_tokens"
-	case "STOP", "FINISH_REASON_UNSPECIFIED", "UNKNOWN":
-		return "end_turn"
+	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY", "MALFORMED_RESPONSE":
+		return "refusal"
 	}
 
 	return "end_turn"
@@ -604,48 +600,33 @@ func resolveStopReason(params *Params) string {
 //   - []byte: A Claude-compatible JSON response.
 func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
 	toolNameMap := util.DisambiguatedToolNameMap(originalRequestRawJSON)
-	modelName := gjson.GetBytes(requestRawJSON, "model").String()
+	modelName := ojson.GetBytes(requestRawJSON, "model").String()
 
-	root := gjson.ParseBytes(rawJSON)
-	promptTokens := root.Get("response.usageMetadata.promptTokenCount").Int()
-	candidateTokens := root.Get("response.usageMetadata.candidatesTokenCount").Int()
-	thoughtTokens := root.Get("response.usageMetadata.thoughtsTokenCount").Int()
-	totalTokens := root.Get("response.usageMetadata.totalTokenCount").Int()
-	cachedTokens := root.Get("response.usageMetadata.cachedContentTokenCount").Int()
-	outputTokens := candidateTokens + thoughtTokens
-	if outputTokens == 0 && totalTokens > 0 {
-		// promptTokens 此处必须是**未减 cached** 的原值：Gemini 的 totalTokenCount
-		// 同样把 cached 计入 prompt，两边口径要一致才减得出 output。
-		outputTokens = totalTokens - promptTokens
-		if outputTokens < 0 {
-			outputTokens = 0
-		}
+	root := ojson.ParseBytes(rawJSON)
+	var usage translatorcommon.GeminiUsageSnapshot
+	usageMetadata := root.Get("response.usageMetadata")
+	if !usageMetadata.IsObject() {
+		usageMetadata = root.Get("usageMetadata")
 	}
-	// Anthropic 的 input_tokens 语义是**未命中缓存**的输入，cache_read 与它相加才是
-	// 总输入；Gemini 的 promptTokenCount 则是含 cached 的总量。不减就会把缓存部分
-	// 按全价重复计费，缓存命中率也会被腰斩。流式路径与 gemini/claude 两条兄弟路径
-	// 都已这样处理，这里补齐。
-	inputTokens := promptTokens - cachedTokens
-	if inputTokens < 0 {
-		inputTokens = 0
-	}
+	hasUsage := usage.Merge(usageMetadata) || usage.Merge(root.Get("response.cpaUsageMetadata"))
 
 	responseJSON := []byte(`{"id":"","type":"message","role":"assistant","model":"","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`)
-	responseJSON, _ = sjson.SetBytes(responseJSON, "id", root.Get("response.responseId").String())
-	responseJSON, _ = sjson.SetBytes(responseJSON, "model", root.Get("response.modelVersion").String())
-	responseJSON, _ = sjson.SetBytes(responseJSON, "usage.input_tokens", inputTokens)
-	responseJSON, _ = sjson.SetBytes(responseJSON, "usage.output_tokens", outputTokens)
-	// Add cache_read_input_tokens if cached tokens are present (indicates prompt caching is working)
-	if cachedTokens > 0 {
-		responseJSON, _ = sjson.SetBytes(responseJSON, "usage.cache_read_input_tokens", cachedTokens)
+	responseJSON, _ = ojson.SetBytes(responseJSON, "id", translatorcommon.GeminiClaudeMessageID(root.Get("response.responseId")))
+	responseJSON, _ = ojson.SetBytes(responseJSON, "model", root.Get("response.modelVersion").String())
+	if hasUsage {
+		responseJSON, _ = ojson.SetBytes(responseJSON, "usage.input_tokens", usage.ClaudeInputTokens())
+		responseJSON, _ = ojson.SetBytes(responseJSON, "usage.output_tokens", usage.ClaudeOutputTokens())
+		if usage.Cached > 0 {
+			responseJSON, _ = ojson.SetBytes(responseJSON, "usage.cache_read_input_tokens", usage.Cached)
+		}
 	}
 
 	if shouldTranslateWebSearchGrounding(originalRequestRawJSON, requestRawJSON) {
-		if groundingMetadata := antigravityGroundingMetadata(root); groundingMetadata.Exists() {
+		if groundingMetadata := antigravityGroundingMetadata(root); hasValidAntigravityWebGrounding(groundingMetadata) {
 			toolUseID := newClaudeWebSearchToolUseID()
-			responseJSON, _ = sjson.SetRawBytes(responseJSON, "content", buildClaudeWebSearchContent(toolUseID, antigravityTextContent(root), groundingMetadata))
-			responseJSON, _ = sjson.SetBytes(responseJSON, "stop_reason", "end_turn")
-			responseJSON, _ = sjson.SetBytes(responseJSON, "usage.server_tool_use.web_search_requests", 1)
+			responseJSON, _ = ojson.SetRawBytes(responseJSON, "content", buildClaudeWebSearchContent(toolUseID, antigravityTextContent(root), groundingMetadata))
+			responseJSON, _ = ojson.SetBytes(responseJSON, "stop_reason", resolveStopReason(root.Get("response.candidates.0.finishReason").String(), false))
+			responseJSON, _ = ojson.SetBytes(responseJSON, "usage.server_tool_use.web_search_requests", 1)
 			return responseJSON
 		}
 	}
@@ -658,8 +639,8 @@ func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, or
 	thinkingSignature := ""
 	thinkingSignatureDirection := geminiClaudeCarrierStandalone
 	thinkingSignatureTargetKind := geminiClaudeCarrierText
-	toolIDCounter := 0
 	hasToolCall := false
+	hasVisibleOutput := false
 	hasSemanticContent := false
 	lastSemanticKind := geminiClaudeCarrierAny
 
@@ -668,7 +649,7 @@ func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, or
 			return
 		}
 		block := []byte(`{"type":"text","text":""}`)
-		block, _ = sjson.SetBytes(block, "text", textBuilder.String())
+		block, _ = ojson.SetBytes(block, "text", textBuilder.String())
 		blocks = append(blocks, block)
 		textBuilder.Reset()
 	}
@@ -678,10 +659,10 @@ func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, or
 			return
 		}
 		block := []byte(`{"type":"thinking","thinking":""}`)
-		block, _ = sjson.SetBytes(block, "thinking", thinkingBuilder.String())
+		block, _ = ojson.SetBytes(block, "thinking", thinkingBuilder.String())
 		if thinkingSignature != "" {
 			sigValue := formatGeminiClaudeCarrierValue(modelName, thinkingSignature, thinkingSignatureDirection, thinkingSignatureTargetKind)
-			block, _ = sjson.SetBytes(block, "signature", sigValue)
+			block, _ = ojson.SetBytes(block, "signature", sigValue)
 		}
 		blocks = append(blocks, block)
 		thinkingBuilder.Reset()
@@ -695,22 +676,21 @@ func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, or
 			return
 		}
 		carrier := []byte(`{"type":"thinking","thinking":"","signature":""}`)
-		carrier, _ = sjson.SetBytes(carrier, "signature", formatGeminiClaudeCarrierValue(modelName, signature, direction, targetKind))
+		carrier, _ = ojson.SetBytes(carrier, "signature", formatGeminiClaudeCarrierValue(modelName, signature, direction, targetKind))
 		blocks = append(blocks, carrier)
 	}
 
 	if parts.IsArray() {
 		for _, part := range parts.Array() {
-			sig := part.Get("thoughtSignature")
-			if !sig.Exists() {
-				sig = part.Get("thought_signature")
-			}
-			signature := ""
-			if sig.Exists() {
-				signature = sig.String()
-			}
+			signature := geminicommon.ThoughtSignature(part)
 
 			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+				if !isAntigravityNonEmptyFunctionCall(functionCall) {
+					if signature != "" {
+						appendSignatureCarrier(signature, geminiClaudeCarrierNext, geminiClaudeCarrierAny)
+					}
+					continue
+				}
 				signatureAttachedToThought := false
 				isClaudeTarget := antigravityModelGroup(modelName) == "claude"
 				if !isClaudeTarget && signature != "" && thinkingBuilder.Len() > 0 && thinkingSignature == "" {
@@ -722,22 +702,22 @@ func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, or
 				flushThinking()
 				flushText()
 				hasToolCall = true
+				hasVisibleOutput = true
 
 				name := util.RestoreSanitizedToolName(toolNameMap, functionCall.Get("name").String())
-				toolIDCounter++
 				if !isClaudeTarget && signature != "" && !signatureAttachedToThought {
 					appendSignatureCarrier(signature, geminiClaudeCarrierNext, geminiClaudeCarrierFunction)
 				}
 				toolBlock := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-				toolBlock, _ = sjson.SetBytes(toolBlock, "id", antigravityClaudeToolUseID(modelName, functionCall, fmt.Sprintf("tool_%d", toolIDCounter)))
-				toolBlock, _ = sjson.SetBytes(toolBlock, "name", name)
+				toolBlock, _ = ojson.SetBytes(toolBlock, "id", antigravityClaudeToolUseID(modelName, functionCall, nextAntigravityClaudeFallbackToolUseID(name)))
+				toolBlock, _ = ojson.SetBytes(toolBlock, "name", name)
 				if isClaudeTarget && signature != "" {
-					toolBlock, _ = sjson.SetBytes(toolBlock, "signature", formatClaudeSignatureValue(modelName, signature))
+					toolBlock, _ = ojson.SetBytes(toolBlock, "signature", formatClaudeSignatureValue(modelName, signature))
 				}
 
-				if args := functionCall.Get("args"); args.Exists() && args.Raw != "" && gjson.Valid(args.Raw) && args.IsObject() {
+				if args := functionCall.Get("args"); args.Exists() && args.Raw != "" && ojson.Valid(args.Raw) && args.IsObject() {
 					cleanArgs := util.CleanClaudeToolArgumentsWithTranslated(args.Raw, name, originalRequestRawJSON, requestRawJSON)
-					toolBlock, _ = sjson.SetRawBytes(toolBlock, "input", []byte(cleanArgs))
+					toolBlock, _ = ojson.SetRawBytes(toolBlock, "input", []byte(cleanArgs))
 				}
 
 				blocks = append(blocks, toolBlock)
@@ -796,6 +776,9 @@ func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, or
 			if text.Exists() && text.String() != "" {
 				flushThinking()
 				textBuilder.WriteString(text.String())
+				if strings.TrimSpace(text.String()) != "" {
+					hasVisibleOutput = true
+				}
 				hasSemanticContent = true
 				lastSemanticKind = geminiClaudeCarrierText
 				if visibleSignatureCarrier {
@@ -809,30 +792,18 @@ func ConvertAntigravityResponseToClaudeNonStream(_ context.Context, _ string, or
 	flushText()
 
 	if len(blocks) > 0 {
-		responseJSON, _ = sjson.SetRawBytes(responseJSON, "content", translatorcommon.JoinRawArray(blocks))
+		responseJSON, _ = ojson.SetRawBytes(responseJSON, "content", translatorcommon.JoinRawArray(blocks))
 	}
 
-	stopReason := "end_turn"
-	if hasToolCall {
-		stopReason = "tool_use"
-	} else {
-		if finish := root.Get("response.candidates.0.finishReason"); finish.Exists() {
-			switch finish.String() {
-			case "MAX_TOKENS":
-				stopReason = "max_tokens"
-			case "STOP", "FINISH_REASON_UNSPECIFIED", "UNKNOWN":
-				stopReason = "end_turn"
-			default:
-				stopReason = "end_turn"
-			}
-		}
+	finishReason := root.Get("response.candidates.0.finishReason").Str
+	if isAntigravityMalformedFunctionCall(finishReason, hasVisibleOutput) {
+		return []byte(antigravityMalformedFunctionCallErrorPayload)
 	}
-	responseJSON, _ = sjson.SetBytes(responseJSON, "stop_reason", stopReason)
+	stopReason := resolveStopReason(finishReason, hasToolCall)
+	responseJSON, _ = ojson.SetBytes(responseJSON, "stop_reason", stopReason)
 
-	if promptTokens == 0 && outputTokens == 0 {
-		if usageMeta := root.Get("response.usageMetadata"); !usageMeta.Exists() {
-			responseJSON, _ = sjson.DeleteBytes(responseJSON, "usage")
-		}
+	if !hasUsage {
+		responseJSON, _ = ojson.DeleteBytes(responseJSON, "usage")
 	}
 
 	return responseJSON

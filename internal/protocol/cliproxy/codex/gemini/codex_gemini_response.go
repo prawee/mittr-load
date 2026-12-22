@@ -9,13 +9,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"strconv"
 	"strings"
 	"time"
 
 	translatorcommon "ccLoad/internal/protocol/cliproxy/common"
 
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 var (
@@ -24,11 +24,11 @@ var (
 
 // ConvertCodexResponseToGeminiParams holds parameters for response conversion.
 type ConvertCodexResponseToGeminiParams struct {
-	Model              string
-	CreatedAt          int64
-	ResponseID         string
-	HasOutputTextDelta bool
-	LastImageHashByID  map[string][32]byte
+	Model             string
+	createTime        string
+	ResponseID        string
+	messages          translatorcommon.ResponsesMessageStream
+	LastImageHashByID map[string][32]byte
 	// PendingThoughtSignature holds a completed reasoning item's
 	// encrypted_content until the next visible part can carry it as a
 	// Gemini thoughtSignature, mirroring native Gemini part placement.
@@ -56,14 +56,12 @@ type ConvertCodexResponseToGeminiParams struct {
 //
 // Returns:
 //   - [][]byte: A slice of Gemini-compatible JSON responses
-func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
+func ConvertCodexResponseToGemini(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	if *param == nil {
 		*param = &ConvertCodexResponseToGeminiParams{
-			Model:              modelName,
-			CreatedAt:          0,
-			ResponseID:         "",
-			HasOutputTextDelta: false,
-			LastImageHashByID:  make(map[string][32]byte),
+			Model:             modelName,
+			ResponseID:        "",
+			LastImageHashByID: make(map[string][32]byte),
 		}
 	}
 
@@ -72,11 +70,23 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 	}
 	rawJSON = bytes.TrimSpace(rawJSON[5:])
 
-	rootResult := gjson.ParseBytes(rawJSON)
+	rootResult := ojson.ParseBytes(rawJSON)
 	typeResult := rootResult.Get("type")
 	typeStr := typeResult.String()
 
 	params := (*param).(*ConvertCodexResponseToGeminiParams)
+	if typeStr == "response.created" {
+		params.createTime = ""
+		params.Model = modelName
+		params.ResponseID = rootResult.Get("response.id").Str
+	}
+	if params.Model == "" {
+		params.Model = rootResult.Get("response.model").Str
+	}
+	if params.createTime == "" {
+		params.createTime = codexGeminiCreationTime(rootResult.Get("response.created_at"))
+	}
+	params.messages.ObserveEvent(typeStr, rootResult)
 
 	attachPendingThoughtSignature := func(part []byte) []byte {
 		if params.PendingThoughtSignature == "" {
@@ -88,16 +98,12 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 	}
 
 	// Base Gemini response template
-	template := []byte(`{"candidates":[{"content":{"role":"model","parts":[]}}],"usageMetadata":{"trafficType":"PROVISIONED_THROUGHPUT"},"modelVersion":"gemini-2.5-pro","createTime":"2025-08-15T02:52:03.884209Z","responseId":"06CeaPH7NaCU48APvNXDyA4"}`)
-	{
-		template, _ = sjson.SetBytes(template, "modelVersion", params.Model)
-		createdAtResult := rootResult.Get("response.created_at")
-		if createdAtResult.Exists() {
-			params.CreatedAt = createdAtResult.Int()
-			template, _ = sjson.SetBytes(template, "createTime", time.Unix(params.CreatedAt, 0).Format(time.RFC3339Nano))
-		}
-		template, _ = sjson.SetBytes(template, "responseId", params.ResponseID)
+	template := []byte(`{"candidates":[{"content":{"role":"model","parts":[]}}],"usageMetadata":{"trafficType":"PROVISIONED_THROUGHPUT"}}`)
+	template, _ = ojson.SetBytes(template, "modelVersion", params.Model)
+	if params.createTime != "" {
+		template, _ = ojson.SetBytes(template, "createTime", params.createTime)
 	}
+	template, _ = ojson.SetBytes(template, "responseId", params.ResponseID)
 
 	if typeStr == "response.image_generation_call.partial_image" {
 		itemID := rootResult.Get("item_id").String()
@@ -120,8 +126,8 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 		mimeType := mimeTypeFromCodexOutputFormat(outputFormat)
 
 		part := []byte(`{"inlineData":{"data":"","mimeType":""}}`)
-		part, _ = sjson.SetBytes(part, "inlineData.data", b64)
-		part, _ = sjson.SetBytes(part, "inlineData.mimeType", mimeType)
+		part, _ = ojson.SetBytes(part, "inlineData.data", b64)
+		part, _ = ojson.SetBytes(part, "inlineData.mimeType", mimeType)
 		part = attachPendingThoughtSignature(part)
 		template = translatorcommon.SetRawArrayItems(template, "candidates.0.content.parts", [][]byte{part})
 		return [][]byte{template}
@@ -166,7 +172,7 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 			}
 			for _, thoughtText := range thoughtTexts {
 				part := []byte(`{"thought":true,"text":""}`)
-				part, _ = sjson.SetBytes(part, "text", thoughtText)
+				part, _ = ojson.SetBytes(part, "text", thoughtText)
 				emittedParts = append(emittedParts, part)
 			}
 			if signature != "" {
@@ -199,8 +205,8 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 			mimeType := mimeTypeFromCodexOutputFormat(outputFormat)
 
 			part := []byte(`{"inlineData":{"data":"","mimeType":""}}`)
-			part, _ = sjson.SetBytes(part, "inlineData.data", b64)
-			part, _ = sjson.SetBytes(part, "inlineData.mimeType", mimeType)
+			part, _ = ojson.SetBytes(part, "inlineData.data", b64)
+			part, _ = ojson.SetBytes(part, "inlineData.mimeType", mimeType)
 			part = attachPendingThoughtSignature(part)
 			template = translatorcommon.SetRawArrayItems(template, "candidates.0.content.parts", [][]byte{part})
 			return [][]byte{template}
@@ -215,22 +221,14 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 				if orig, ok := rev[n]; ok {
 					n = orig
 				}
-				functionCall, _ = sjson.SetBytes(functionCall, "functionCall.name", n)
+				functionCall, _ = ojson.SetBytes(functionCall, "functionCall.name", n)
 			}
 
-			// Parse and set arguments
-			argsStr := itemResult.Get("arguments").String()
-			if argsStr != "" {
-				argsResult := gjson.Parse(argsStr)
-				if argsResult.IsObject() {
-					functionCall, _ = sjson.SetRawBytes(functionCall, "functionCall.args", []byte(argsStr))
-				}
-			}
+			functionCall = setGeminiFunctionCallArgs(functionCall, itemResult.Get("arguments").String())
 			functionCall = setGeminiFunctionCallID(functionCall, itemResult)
 			functionCall = attachPendingThoughtSignature(functionCall)
 
 			template = translatorcommon.SetRawArrayItems(template, "candidates.0.content.parts", [][]byte{functionCall})
-			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", "STOP")
 
 			// ccLoad emits each completed call immediately instead of storing it
 			// until the next event, so consecutive calls are never held back.
@@ -239,17 +237,14 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 	}
 
 	switch typeStr {
-	case "response.created": // Handle response creation - set model and response ID
+	case "response.created":
 		// A new response must not inherit per-response streaming state if the
 		// caller reuses params across responses.
 		params.PendingThoughtSignature = ""
 		params.SeenReasoningSignatures = nil
 		params.HasReasoningDelta = false
 		params.StreamedReasoningItems = nil
-		params.HasOutputTextDelta = false
-		template, _ = sjson.SetBytes(template, "modelVersion", rootResult.Get("response.model").String())
-		template, _ = sjson.SetBytes(template, "responseId", rootResult.Get("response.id").String())
-		params.ResponseID = rootResult.Get("response.id").String()
+		params.messages = translatorcommon.ResponsesMessageStream{}
 	case "response.output_item.added":
 		if rootResult.Get("item.type").String() != "reasoning" {
 			return [][]byte{}
@@ -277,79 +272,80 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 			emittedParts = append(emittedParts, carrier)
 		}
 		part := []byte(`{"thought":true,"text":""}`)
-		part, _ = sjson.SetBytes(part, "text", rootResult.Get("delta").String())
+		part, _ = ojson.SetBytes(part, "text", rootResult.Get("delta").String())
 		emittedParts = append(emittedParts, part)
 		template = translatorcommon.SetRawArrayItems(template, "candidates.0.content.parts", emittedParts)
-	case "response.output_text.delta": // Handle regular text content delta
-		params.HasOutputTextDelta = true
+	case "response.output_text.delta", "response.refusal.delta":
+		delta := rootResult.Get("delta").String()
+		if !params.messages.ObserveDelta(rootResult, delta) {
+			return nil
+		}
 		part := []byte(`{"text":""}`)
-		part, _ = sjson.SetBytes(part, "text", rootResult.Get("delta").String())
-		if rootResult.Get("delta").String() != "" {
+		part, _ = ojson.SetBytes(part, "text", delta)
+		if delta != "" {
 			// An empty text part may be discarded by clients; never spend the
 			// only signature copy on one.
 			part = attachPendingThoughtSignature(part)
 		}
 		template = translatorcommon.SetRawArrayItems(template, "candidates.0.content.parts", [][]byte{part})
-	case "response.output_item.done": // Fallback: emit final message text when no delta chunks were received
-		itemResult := rootResult.Get("item")
-		if itemResult.Get("type").String() != "message" || params.HasOutputTextDelta {
-			return [][]byte{}
+	case "response.output_item.done": // Fallback: emit message parts not delivered as deltas.
+		if rootResult.Get("item.type").String() != "message" {
+			return nil
 		}
-		contentResult := itemResult.Get("content")
-		if !contentResult.Exists() || !contentResult.IsArray() {
-			return [][]byte{}
+		missingParts := params.messages.FinishMessage(rootResult)
+		if len(missingParts) == 0 {
+			return nil
 		}
-		wroteText := false
-		contentResult.ForEach(func(_, partResult gjson.Result) bool {
-			if partResult.Get("type").String() != "output_text" {
-				return true
-			}
-			text := partResult.Get("text").String()
-			if text == "" {
-				return true
-			}
+		for _, missing := range missingParts {
 			part := []byte(`{"text":""}`)
-			part, _ = sjson.SetBytes(part, "text", text)
+			part, _ = ojson.SetBytes(part, "text", missing.Text)
 			part = attachPendingThoughtSignature(part)
-			template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
-			wroteText = true
-			return true
-		})
-		if wroteText {
-			params.HasOutputTextDelta = true
-			return [][]byte{template}
+			template, _ = ojson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
 		}
-		return [][]byte{}
 	case "response.completed", "response.incomplete": // Handle response completion with usage metadata
+		response := rootResult.Get("response")
+		if responseID := response.Get("id").String(); responseID != "" {
+			params.ResponseID = responseID
+			template, _ = ojson.SetBytes(template, "responseId", responseID)
+		}
+		var messages [][]byte
+		for _, event := range params.messages.MissingMessageDoneEvents(response.Get("output"), nil) {
+			messages = append(messages, ConvertCodexResponseToGemini(ctx, modelName, originalRequestRawJSON, requestRawJSON, event, param)...)
+		}
 		if params.PendingThoughtSignature != "" {
 			part := setGeminiThoughtSignature([]byte(`{"thought":true,"text":""}`), params.PendingThoughtSignature)
 			params.PendingThoughtSignature = ""
 			template = translatorcommon.SetRawArrayItems(template, "candidates.0.content.parts", [][]byte{part})
 		}
-		response := rootResult.Get("response")
-		if responseID := response.Get("id").String(); responseID != "" {
-			params.ResponseID = responseID
-			template, _ = sjson.SetBytes(template, "responseId", responseID)
-		}
-		if usage := response.Get("usage"); usage.Exists() {
-			inputTokens := usage.Get("input_tokens").Int()
-			outputTokens := usage.Get("output_tokens").Int()
-			template, _ = sjson.SetBytes(template, "usageMetadata.promptTokenCount", inputTokens)
-			template, _ = sjson.SetBytes(template, "usageMetadata.candidatesTokenCount", outputTokens)
-			template, _ = sjson.SetBytes(template, "usageMetadata.totalTokenCount", inputTokens+outputTokens)
+		if usage := response.Get("usage"); usage.IsObject() {
+			template = applyCodexGeminiUsage(template, usage)
 		} else {
-			template, _ = sjson.DeleteBytes(template, "usageMetadata")
+			template, _ = ojson.DeleteBytes(template, "usageMetadata")
 		}
 		if typeStr == "response.incomplete" {
-			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", codexGeminiIncompleteFinishReason(rootResult.Get("response.incomplete_details.reason").String()))
+			template, _ = ojson.SetBytes(template, "candidates.0.finishReason", codexGeminiIncompleteFinishReason(rootResult.Get("response.incomplete_details.reason").String()))
 		} else {
-			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", "STOP")
+			template, _ = ojson.SetBytes(template, "candidates.0.finishReason", "STOP")
 		}
+		return append(messages, template)
 	default:
 		return [][]byte{}
 	}
 
 	return [][]byte{template}
+}
+
+// Gemini createTime is a protobuf timestamp with a four-digit year starting at 0001.
+func codexGeminiCreationTime(createdAt ojson.Result) string {
+	seconds, err := strconv.ParseInt(createdAt.Raw, 10, 64)
+	if err != nil {
+		return ""
+	}
+	stamp := time.Unix(seconds, 0).UTC()
+	if year := stamp.Year(); year < 1 || year > 9999 {
+		return ""
+	}
+	return stamp.Format(time.RFC3339)
 }
 
 // ConvertCodexResponseToGeminiNonStream converts a non-streaming Codex response to a non-streaming Gemini response.
@@ -366,7 +362,7 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 // Returns:
 //   - []byte: A Gemini-compatible JSON response containing all message content and metadata
 func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
-	rootResult := gjson.ParseBytes(rawJSON)
+	rootResult := ojson.ParseBytes(rawJSON)
 
 	// Verify this is a terminal response event.
 	responseType := rootResult.Get("type").String()
@@ -375,36 +371,33 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 	}
 
 	// Base Gemini response template for non-streaming
-	template := []byte(`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"trafficType":"PROVISIONED_THROUGHPUT"},"modelVersion":"","createTime":"","responseId":""}`)
+	template := []byte(`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"trafficType":"PROVISIONED_THROUGHPUT"},"responseId":""}`)
 
 	// Set model version
-	template, _ = sjson.SetBytes(template, "modelVersion", modelName)
+	responseData := rootResult.Get("response")
+	if modelName == "" {
+		modelName = responseData.Get("model").Str
+	}
+	template, _ = ojson.SetBytes(template, "modelVersion", modelName)
 
 	// Set response metadata from the completed response
-	responseData := rootResult.Get("response")
 	if responseData.Exists() {
 		if responseType == "response.incomplete" {
-			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", codexGeminiIncompleteFinishReason(responseData.Get("incomplete_details.reason").String()))
+			template, _ = ojson.SetBytes(template, "candidates.0.finishReason", codexGeminiIncompleteFinishReason(responseData.Get("incomplete_details.reason").String()))
 		}
 		// Set response ID
 		if responseId := responseData.Get("id"); responseId.Exists() {
-			template, _ = sjson.SetBytes(template, "responseId", responseId.String())
+			template, _ = ojson.SetBytes(template, "responseId", responseId.String())
 		}
 
 		// Set creation time
-		if createdAt := responseData.Get("created_at"); createdAt.Exists() {
-			template, _ = sjson.SetBytes(template, "createTime", time.Unix(createdAt.Int(), 0).Format(time.RFC3339Nano))
+		if createdAt := codexGeminiCreationTime(responseData.Get("created_at")); createdAt != "" {
+			template, _ = ojson.SetBytes(template, "createTime", createdAt)
 		}
 
 		// Set usage metadata
-		if usage := responseData.Get("usage"); usage.Exists() {
-			inputTokens := usage.Get("input_tokens").Int()
-			outputTokens := usage.Get("output_tokens").Int()
-			totalTokens := inputTokens + outputTokens
-
-			template, _ = sjson.SetBytes(template, "usageMetadata.promptTokenCount", inputTokens)
-			template, _ = sjson.SetBytes(template, "usageMetadata.candidatesTokenCount", outputTokens)
-			template, _ = sjson.SetBytes(template, "usageMetadata.totalTokenCount", totalTokens)
+		if usage := responseData.Get("usage"); usage.IsObject() {
+			template = applyCodexGeminiUsage(template, usage)
 		}
 
 		// Process output content to build parts array
@@ -422,7 +415,7 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 		}
 
 		if output := responseData.Get("output"); output.Exists() && output.IsArray() {
-			output.ForEach(func(key, value gjson.Result) bool {
+			output.ForEach(func(key, value ojson.Result) bool {
 				itemType := value.Get("type").String()
 
 				switch itemType {
@@ -439,7 +432,7 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 					thoughtTexts := extractCodexGeminiReasoningTexts(value)
 					for i, thoughtText := range thoughtTexts {
 						part := []byte(`{"text":"","thought":true}`)
-						part, _ = sjson.SetBytes(part, "text", thoughtText)
+						part, _ = ojson.SetBytes(part, "text", thoughtText)
 						if i == len(thoughtTexts)-1 && signature != "" {
 							part = setGeminiThoughtSignature(part, signature)
 						}
@@ -456,13 +449,11 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 
 					// Add regular text content
 					if content := value.Get("content"); content.Exists() && content.IsArray() {
-						content.ForEach(func(_, contentItem gjson.Result) bool {
-							if contentItem.Get("type").String() == "output_text" {
-								if text := contentItem.Get("text"); text.Exists() {
-									part := []byte(`{"text":""}`)
-									part, _ = sjson.SetBytes(part, "text", text.String())
-									parts = append(parts, part)
-								}
+						content.ForEach(func(_, contentItem ojson.Result) bool {
+							if text := translatorcommon.ResponsesMessagePartText(contentItem); text.Exists() {
+								part := []byte(`{"text":""}`)
+								part, _ = ojson.SetBytes(part, "text", text.String())
+								parts = append(parts, part)
 							}
 							return true
 						})
@@ -478,8 +469,8 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 					mimeType := mimeTypeFromCodexOutputFormat(outputFormat)
 
 					part := []byte(`{"inlineData":{"data":"","mimeType":""}}`)
-					part, _ = sjson.SetBytes(part, "inlineData.data", b64)
-					part, _ = sjson.SetBytes(part, "inlineData.mimeType", mimeType)
+					part, _ = ojson.SetBytes(part, "inlineData.data", b64)
+					part, _ = ojson.SetBytes(part, "inlineData.mimeType", mimeType)
 					parts = append(parts, part)
 
 				case "function_call":
@@ -491,16 +482,10 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 						if orig, ok := rev[n]; ok {
 							n = orig
 						}
-						functionCall, _ = sjson.SetBytes(functionCall, "functionCall.name", n)
+						functionCall, _ = ojson.SetBytes(functionCall, "functionCall.name", n)
 					}
 
-					// Parse and set arguments
-					if argsStr := value.Get("arguments").String(); argsStr != "" {
-						argsResult := gjson.Parse(argsStr)
-						if argsResult.IsObject() {
-							functionCall, _ = sjson.SetRawBytes(functionCall, "functionCall.args", []byte(argsStr))
-						}
-					}
+					functionCall = setGeminiFunctionCallArgs(functionCall, value.Get("arguments").String())
 					functionCall = setGeminiFunctionCallID(functionCall, value)
 
 					pendingFunctionCalls = append(pendingFunctionCalls, functionCall)
@@ -512,7 +497,7 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 			flushPendingFunctionCalls()
 
 			if len(parts) > 0 {
-				template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts", translatorcommon.JoinRawArray(parts))
+				template, _ = ojson.SetRawBytes(template, "candidates.0.content.parts", translatorcommon.JoinRawArray(parts))
 			}
 		}
 	}
@@ -521,29 +506,10 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 
 // buildReverseMapFromGeminiOriginal builds a map[short]original from original Gemini request tools.
 func buildReverseMapFromGeminiOriginal(original []byte) map[string]string {
-	tools := gjson.GetBytes(original, "tools")
 	rev := map[string]string{}
-	if !tools.IsArray() {
-		return rev
-	}
-	var names []string
-	tarr := tools.Array()
-	for i := 0; i < len(tarr); i++ {
-		fns := tarr[i].Get("functionDeclarations")
-		if !fns.IsArray() {
-			continue
-		}
-		for _, fn := range fns.Array() {
-			if v := fn.Get("name"); v.Exists() {
-				names = append(names, v.String())
-			}
-		}
-	}
-	if len(names) > 0 {
-		m := buildShortNameMap(names)
-		for orig, short := range m {
-			rev[short] = orig
-		}
+	declarations := translatorcommon.GeminiFunctionDeclarations(ojson.ParseBytes(original))
+	for fullName, shortName := range geminiToolShortNames(declarations) {
+		rev[shortName] = fullName
 	}
 	return rev
 }
@@ -555,7 +521,7 @@ func buildReverseMapFromGeminiOriginal(original []byte) map[string]string {
 // string verbatim makes official SDK []byte decoding fail. The carrier therefore
 // stores magic+rawSignature as the byte payload and relies on standard base64
 // JSON encoding, which every Gemini client decodes and echoes losslessly.
-func extractCodexGeminiReasoningTexts(value gjson.Result) []string {
+func extractCodexGeminiReasoningTexts(value ojson.Result) []string {
 	var thoughtTexts []string
 	if summary := value.Get("summary"); summary.IsArray() {
 		for _, entry := range summary.Array() {
@@ -572,7 +538,7 @@ func extractCodexGeminiReasoningTexts(value gjson.Result) []string {
 				}
 			}
 		}
-	} else if content.Type == gjson.String && content.String() != "" {
+	} else if content.Type == ojson.String && content.String() != "" {
 		thoughtTexts = append(thoughtTexts, content.String())
 	}
 	return thoughtTexts
@@ -593,17 +559,25 @@ func setGeminiThoughtSignature(part []byte, rawSignature string) []byte {
 	if encoded == "" {
 		return part
 	}
-	part, _ = sjson.SetBytes(part, "thoughtSignature", encoded)
+	part, _ = ojson.SetBytes(part, "thoughtSignature", encoded)
 	return part
 }
 
-func setGeminiFunctionCallID(functionCall []byte, item gjson.Result) []byte {
+func setGeminiFunctionCallArgs(functionCall []byte, rawArgs string) []byte {
+	args := strings.TrimSpace(rawArgs)
+	if ojson.Valid(args) && ojson.Parse(args).IsObject() {
+		functionCall, _ = ojson.SetRawBytes(functionCall, "functionCall.args", []byte(args))
+	}
+	return functionCall
+}
+
+func setGeminiFunctionCallID(functionCall []byte, item ojson.Result) []byte {
 	if callID := strings.TrimSpace(item.Get("call_id").String()); callID != "" {
-		functionCall, _ = sjson.SetBytes(functionCall, "functionCall.id", callID)
+		functionCall, _ = ojson.SetBytes(functionCall, "functionCall.id", callID)
 		return functionCall
 	}
 	if id := strings.TrimSpace(item.Get("id").String()); id != "" {
-		functionCall, _ = sjson.SetBytes(functionCall, "functionCall.id", id)
+		functionCall, _ = ojson.SetBytes(functionCall, "functionCall.id", id)
 	}
 	return functionCall
 }
@@ -617,6 +591,14 @@ func codexGeminiIncompleteFinishReason(reason string) string {
 	default:
 		return "OTHER"
 	}
+}
+
+// applyCodexGeminiUsage preserves the template's traffic type with the usage counts.
+func applyCodexGeminiUsage(template []byte, usage ojson.Result) []byte {
+	base := []byte(ojson.GetBytes(template, "usageMetadata").Raw)
+	metadata := translatorcommon.GeminiUsageMetadataFromOpenAI(usage, base)
+	out, _ := ojson.SetRawBytes(template, "usageMetadata", metadata)
+	return out
 }
 
 // GeminiTokenCount builds a Gemini token count response.

@@ -37,13 +37,6 @@ test('image generation payload preserves the wire contract and omits automatic o
   });
 });
 
-test('image generation size options expose native contracts for each API', () => {
-  assert.ok(imageSizeOptions('images').some(([value]) => value === '512x512'));
-  assert.ok(!imageSizeOptions('chat_completions').some(([value]) => value === '512x512'));
-  assert.ok(imageSizeOptions('chat_completions').some(([value]) => value === '3:2@2k'));
-  assert.ok(imageSizeOptions('images', true).some(([value]) => value === '3:2@2k'));
-});
-
 test('image generation response accepts URL and base64 images but rejects empty entries', () => {
   const images = normalizeImages({
     images: [
@@ -58,6 +51,8 @@ test('image generation response accepts URL and base64 images but rejects empty 
   assert.equal(dataURLFromImage(images[0], 'png'), 'https://example.com/image.png');
   assert.equal(dataURLFromImage(images[1], 'jpeg'), 'data:image/jpeg;base64,aW1hZ2U=');
   assert.equal(dataURLFromImage({ b64_json: 'aW1hZ2U=', mime_type: 'image/webp' }, 'png'), 'data:image/webp;base64,aW1hZ2U=');
+  assert.equal(dataURLFromImage({ b64_json: 'aW1hZ2U=', output_format: 'jpeg' }, 'png'), 'data:image/jpeg;base64,aW1hZ2U=');
+  assert.equal(dataURLFromImage({ b64_json: 'aW1hZ2U=', mime_type: 'image/png', output_format: 'jpeg' }, 'webp'), 'data:image/png;base64,aW1hZ2U=');
 });
 
 test('image option controls restore preferences and keep API capability linkage', () => {
@@ -126,9 +121,14 @@ test('image option controls restore preferences and keep API capability linkage'
   global.window = fakeWindow;
   try {
     const freshModule = require(modulePath);
+    const channels = [
+      { id: 7, name: 'Images', auth_type: 'api_key' },
+      { id: 8, name: 'xAI', auth_type: 'xai_oauth' }
+    ];
+    freshModule.setChannels(channels);
     freshModule.init({
       getModelOptions: () => ['gpt-image-2'],
-      getChannelsForModel: () => [{ id: 7, name: 'Images', auth_type: 'api_key' }]
+      getChannelsForModel: () => channels
     });
 
     assert.equal(comboboxes.get('imageSizeSelect').getValue(), '1536x1024');
@@ -151,6 +151,11 @@ test('image option controls restore preferences and keep API capability linkage'
     const imageSizes = comboboxes.get('imageSizeSelect').config.getOptions().map(option => option.value);
     assert.ok(imageSizes.includes('512x512'));
     assert.equal(elements.get('imageQualitySelect').disabled, false);
+
+    comboboxes.get('imageChannelSelect').select('8');
+    const nativeSizes = comboboxes.get('imageSizeSelect').config.getOptions().map(option => option.value);
+    assert.ok(nativeSizes.includes('3:2@2k'));
+    assert.equal(elements.get('imageQualitySelect').disabled, true);
   } finally {
     delete require.cache[modulePath];
     if (previousWindow === undefined) delete global.window;
@@ -231,4 +236,12 @@ test('image generation result persists across page loads and drops invalid image
     if (previousWindow === undefined) delete global.window;
     else global.window = previousWindow;
   }
+});
+
+test('MiniMax image tests use automatic options', () => {
+  assert.deepEqual(imageSizeOptions('minimax_image').map(([size]) => size), ['auto']);
+  assert.deepEqual(buildRequestPayload({
+    generationAPI: 'minimax_image', model: 'image-01', prompt: 'A cat',
+    size: 'auto', quality: 'high', outputFormat: 'png'
+  }), { generation_api: 'minimax_image', model: 'image-01', prompt: 'A cat' });
 });

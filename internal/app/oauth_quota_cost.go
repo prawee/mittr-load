@@ -8,16 +8,18 @@ import (
 	"strings"
 	"time"
 
+	"ccLoad/internal/accioauth"
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/cursorauth"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/oauthcost"
+	"ccLoad/internal/qoderauth"
 	"ccLoad/internal/xaiauth"
 	"ccLoad/internal/zaiauth"
-	"ccLoad/internal/zedauth"
 )
 
 type oauthUsageCredentialState struct {
@@ -36,11 +38,59 @@ func (s *oauthUsageCredentialState) tracksQuotaCost() bool {
 	return s != nil && model.TracksQuotaCost(s.authType)
 }
 
+/**
+ * @brief 把提供商私有凭证适配为公共额度合并状态。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @return 返回账号身份、额度快照及编码回调；凭证缺失、无效或不支持时返回错误。
+ * @note 编码回调仅更新额度相关字段，保留认证材料与账号级业务状态。
+ */
 func parseOAuthUsageCredentialState(cfg *model.Config) (*oauthUsageCredentialState, error) {
 	if cfg == nil || strings.TrimSpace(cfg.OAuthCredential) == "" {
 		return nil, errors.New("OAuth credential is unavailable")
 	}
 	switch {
+	case cfg.UsesLoomySession():
+		credential, err := loomyauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return nil, err
+		}
+		return &oauthUsageCredentialState{
+			provider: loomyauth.ChannelType, authType: model.AuthTypeLoomySession, accountID: credential.UserID, oauthUsage: credential.OAuthUsage,
+			encode: func(usage json.RawMessage, _ *oauthcost.Usage) (string, error) {
+				// Preserve onboarding and daily state while replacing only the balance.
+				credential.OAuthUsage = usage
+				return credential.JSON()
+			},
+		}, nil
+	case cfg.UsesAccioOAuth():
+		credential, err := accioauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return nil, err
+		}
+		// Accio percentages are provider quota snapshots, not USD cost windows.
+		return &oauthUsageCredentialState{
+			provider: accioauth.ChannelType, authType: model.AuthTypeAccioOAuth,
+			oauthUsage: json.RawMessage(credential.OAuthUsage),
+			encode: func(usage json.RawMessage, _ *oauthcost.Usage) (string, error) {
+				credential.OAuthUsage = string(usage)
+				return credential.JSON()
+			},
+		}, nil
+	case cfg.UsesQoderOAuth():
+		credential, err := qoderauth.ParseCredential([]byte(cfg.OAuthCredential))
+		if err != nil {
+			return nil, err
+		}
+		// Qoder exposes an absolute credit balance, not token windows, so
+		// persist the safe snapshot without standard-cost reconciliation.
+		return &oauthUsageCredentialState{
+			provider: qoderauth.ChannelType, authType: model.AuthTypeQoderOAuth,
+			oauthUsage: json.RawMessage(credential.OAuthUsage),
+			encode: func(usage json.RawMessage, _ *oauthcost.Usage) (string, error) {
+				credential.OAuthUsage = string(usage)
+				return credential.JSON()
+			},
+		}, nil
 	case cfg.UsesCodeBuddyOAuth():
 		credential, err := codebuddyauth.ParseCredential([]byte(cfg.OAuthCredential))
 		if err != nil {
@@ -141,19 +191,6 @@ func parseOAuthUsageCredentialState(cfg *model.Config) (*oauthUsageCredentialSta
 		// tracks no standard-cost windows for it.
 		return &oauthUsageCredentialState{
 			provider: cursorauth.ChannelType, authType: model.AuthTypeCursorOAuth,
-			oauthUsage: credential.OAuthUsage,
-			encode: func(usage json.RawMessage, _ *oauthcost.Usage) (string, error) {
-				credential.OAuthUsage = append(json.RawMessage(nil), usage...)
-				return credential.JSON()
-			},
-		}, nil
-	case cfg.UsesZedOAuth():
-		credential, err := zedauth.ParseCredential([]byte(cfg.OAuthCredential))
-		if err != nil {
-			return nil, err
-		}
-		return &oauthUsageCredentialState{
-			provider: zedauth.ChannelType, authType: model.AuthTypeZedOAuth,
 			oauthUsage: credential.OAuthUsage,
 			encode: func(usage json.RawMessage, _ *oauthcost.Usage) (string, error) {
 				credential.OAuthUsage = append(json.RawMessage(nil), usage...)
@@ -383,9 +420,6 @@ func (s *Server) attachChannelQuotaCosts(ctx context.Context, cfgs []*model.Conf
 }
 
 func (s *Server) resetOAuthQuotaCostUsage(ctx context.Context, channelID int64, resetAt time.Time) error {
-	if s == nil || s.store == nil {
-		return errors.New("OAuth quota cost persistence is unavailable")
-	}
 	if err := s.store.ResetOAuthQuotaCostUsage(ctx, channelID, resetAt); err != nil {
 		return err
 	}

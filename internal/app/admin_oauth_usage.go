@@ -9,22 +9,24 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"ccLoad/internal/accioauth"
 	"ccLoad/internal/anthropicauth"
 	"ccLoad/internal/antigravityauth"
 	"ccLoad/internal/codebuddyauth"
 	"ccLoad/internal/codexauth"
 	"ccLoad/internal/cursorauth"
+	"ccLoad/internal/loomyauth"
 	"ccLoad/internal/model"
 	"ccLoad/internal/oauthcost"
+	"ccLoad/internal/qoderauth"
 	"ccLoad/internal/xaiauth"
 	"ccLoad/internal/zaiauth"
-	"ccLoad/internal/zedauth"
 
 	"github.com/gin-gonic/gin"
 )
@@ -46,18 +48,10 @@ const (
 )
 
 var (
-	errOAuthUsageUnsupported            = errors.New("usage: channel does not use a supported OAuth provider")
-	errCodeBuddyUsageManagerUnavailable = errors.New("usage: CodeBuddy credential manager is unavailable")
-	errZAIUsageManagerUnavailable       = errors.New("usage: Z.ai credential manager is unavailable")
-	errCursorUsageManagerUnavailable    = errors.New("usage: Cursor credential manager is unavailable")
-	errZedUsageManagerUnavailable       = errors.New("usage: Zed credential manager is unavailable")
-	errCodexUsageManagerUnavailable     = errors.New("usage: Codex credential manager is unavailable")
-	errAnthropicManagerUnavailable      = errors.New("usage: Anthropic credential manager is unavailable")
-	errAntigravityManagerUnavailable    = errors.New("usage: Antigravity credential manager is unavailable")
-	errXAIUsageManagerUnavailable       = errors.New("usage: xAI credential manager is unavailable")
-	errXAIBillingBadCredential          = errors.New("usage: xAI credential was rejected")
-	errOAuthUsageChannelNotFound        = errors.New("channel not found")
-	errOAuthUsagePersistFailed          = errors.New("usage: persist OAuth quota failed")
+	errOAuthUsageUnsupported     = errors.New("usage: channel does not use a supported OAuth provider")
+	errXAIBillingBadCredential   = errors.New("usage: xAI credential was rejected")
+	errOAuthUsageChannelNotFound = errors.New("channel not found")
+	errOAuthUsagePersistFailed   = errors.New("usage: persist OAuth quota failed")
 )
 
 type oauthUsageBatchRequest struct {
@@ -96,8 +90,7 @@ type oauthUsageUpstreamResponseError interface {
 }
 
 func oauthUsageCredentialRefreshError(err error, fallback string) error {
-	var upstreamErr oauthUsageUpstreamResponseError
-	if errors.As(err, &upstreamErr) {
+	if upstreamErr, ok := errors.AsType[oauthUsageUpstreamResponseError](err); ok {
 		if body := upstreamErr.UpstreamResponseBody(); body != "" {
 			return errors.New(body)
 		}
@@ -136,11 +129,29 @@ type anthropicUsageRawWindow struct {
 	ResetsAt    string   `json:"resets_at"`
 }
 
+/**
+ * @brief Anthropic 新额度响应中的单个使用窗口；模型作用域为空时表示共享额度。
+ */
+type anthropicUsageLimit struct {
+	Kind     string   `json:"kind"`      ///< session、weekly_all 或 weekly_scoped
+	Percent  *float64 `json:"percent"`   ///< 已使用百分比；nil 表示未提供用量
+	ResetsAt string   `json:"resets_at"` ///< 上游报告的重置时间
+	Scope    *struct {
+		Model *struct {
+			DisplayName string `json:"display_name"` ///< 上游模型族名称
+		} `json:"model"` ///< 模型族范围；nil 表示没有模型范围
+	} `json:"scope"` ///< 额度作用域；nil 表示共享窗口
+}
+
+/**
+ * @brief Anthropic OAuth 额度响应；同时接收旧窗口字段和新的 limits 列表。
+ */
 type anthropicUsagePayload struct {
 	FiveHour                *anthropicUsageRawWindow `json:"five_hour"`
 	SevenDay                *anthropicUsageRawWindow `json:"seven_day"`
 	SevenDaySonnet          *anthropicUsageRawWindow `json:"seven_day_sonnet"`
 	SevenDayOverageIncluded *anthropicUsageRawWindow `json:"seven_day_overage_included"`
+	Limits                  []anthropicUsageLimit    `json:"limits"` ///< 新接口的额度窗口
 }
 
 type anthropicProfileSubject struct {
@@ -195,7 +206,12 @@ type oauthUsageWindow struct {
 	StandardCostMicroUSD *int64 `json:"standard_cost_microusd,omitempty"`
 }
 
+/**
+ * @brief 统一承载提供商额度窗口、原生积分及采样告警。
+ * @details 保留原生积分与未知值，不将积分解释为 token。
+ */
 type oauthUsageSummary struct {
+	zaiIdentity [32]byte ///< 实际 ZAI 采样身份，仅供回写校验，不持久化。
 	// 请求元数据来自实际使用的凭证，不持久化，也不暴露给客户端。
 	codexAccountID   string
 	codexRequestedAt time.Time
@@ -205,7 +221,11 @@ type oauthUsageSummary struct {
 	// CodeBuddyCredits is the absolute remaining balance returned by the
 	// billing meter. CodeBuddy does not expose a percentage window like the
 	// other OAuth providers, so retain the provider-native value.
-	CodeBuddyCredits *codeBuddyCredits `json:"codebuddy_credits,omitempty"`
+	AccioUsage       *accioauth.Usage   `json:"accio_usage,omitempty"`
+	QoderCredits     *qoderauth.Usage   `json:"qoder_credits,omitempty"`
+	CodeBuddyCredits *codeBuddyCredits  `json:"codebuddy_credits,omitempty"`
+	LoomyCredits     *loomyauth.Balance `json:"loomy_credits,omitempty"` ///< Loomy 原生积分及每日总额，nil 表示尚无快照。
+	ZAIPlans         *zaiauth.Plans     `json:"zai_plans,omitempty"`     ///< ZCode 原生套餐与余额，复用现有 JSON 快照。
 	// Partial means omitted windows were not observed, rather than retired.
 	Partial               bool                    `json:"-"`
 	Provider              string                  `json:"provider"`
@@ -516,18 +536,48 @@ func appendAnthropicUsageWindow(
 	})
 }
 
+/**
+ * @brief 将 Anthropic 新旧额度响应归一为稳定的窗口身份，新 limits 中的有效用量优先。
+ * @param payload 上游解码后的额度响应
+ * @return 可供展示和成本账本对账的额度窗口
+ * @return 响应为空或没有有效额度窗口时返回错误
+ */
 func normalizeAnthropicUsage(payload *anthropicUsagePayload) (*oauthUsageSummary, error) {
 	if payload == nil {
 		return nil, errors.New("usage: Anthropic response is invalid")
+	}
+	fiveHour, sevenDay := payload.FiveHour, payload.SevenDay
+	sonnet, fable := payload.SevenDaySonnet, payload.SevenDayOverageIncluded
+	for _, limit := range payload.Limits {
+		if limit.Percent == nil || !validOAuthUsedPercent(*limit.Percent) {
+			continue
+		}
+		window := &anthropicUsageRawWindow{Utilization: limit.Percent, ResetsAt: limit.ResetsAt}
+		switch limit.Kind {
+		case "session":
+			fiveHour = window
+		case "weekly_all":
+			sevenDay = window
+		case "weekly_scoped":
+			if limit.Scope == nil || limit.Scope.Model == nil {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(limit.Scope.Model.DisplayName)) {
+			case "sonnet":
+				sonnet = window
+			case "fable":
+				fable = window
+			}
+		}
 	}
 	summary := &oauthUsageSummary{
 		Provider: anthropicauth.ChannelType,
 		Windows:  make([]oauthUsageWindow, 0, 4),
 	}
-	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "", "five_hour", 5*60*60, payload.FiveHour)
-	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "", "seven_day", weeklyUsageWindowSeconds, payload.SevenDay)
-	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "Claude Sonnet", "seven_day_sonnet", weeklyUsageWindowSeconds, payload.SevenDaySonnet)
-	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "Claude Fable", "seven_day_fable", weeklyUsageWindowSeconds, payload.SevenDayOverageIncluded)
+	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "", "five_hour", 5*60*60, fiveHour)
+	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "", "seven_day", weeklyUsageWindowSeconds, sevenDay)
+	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "Claude Sonnet", "seven_day_sonnet", weeklyUsageWindowSeconds, sonnet)
+	summary.Windows = appendAnthropicUsageWindow(summary.Windows, "Claude Fable", "seven_day_fable", weeklyUsageWindowSeconds, fable)
 	if len(summary.Windows) == 0 {
 		return nil, errors.New("usage: Anthropic response has no rate limit windows")
 	}
@@ -657,6 +707,38 @@ func normalizeAntigravityUsage(payload *antigravityUsagePayload) (*oauthUsageSum
 		return nil, errors.New("usage: Antigravity response has no quota buckets")
 	}
 	return summary, nil
+}
+
+/**
+ * @brief 保留 Antigravity 同一额度桶中已确认、仍在生效的新周期。
+ * @param incoming 本次配额读取的窗口。
+ * @param persisted 上次采用的额度快照中的窗口。
+ * @param sampledAt 本次配额采样时刻。
+ * @return 用已确认窗口替换旧副本读数后的窗口；保留其余窗口和上游顺序。
+ * @details Google 重置后可能交替返回新旧周期。相同时长下用重置时间判断先后；五分钟容差沿用 Magpie 对这些窗口的边界判断。
+ * https://github.com/yetone/magpie/blob/c834a6e0f3/internal/provider/quota_history.go#L48-L50
+ */
+func keepAntigravityQuotaWindows(incoming, persisted []oauthUsageWindow, sampledAt time.Time) []oauthUsageWindow {
+	const resetDriftSeconds = int64(5 * time.Minute / time.Second)
+	currentByKey := make(map[string]oauthUsageWindow, len(persisted))
+	for _, window := range persisted {
+		key := oauthcost.Key(window.LimitName, window.Kind)
+		if _, exists := currentByKey[key]; !exists {
+			currentByKey[key] = window
+		}
+	}
+	at := sampledAt.Unix()
+	windows := slices.Clone(incoming)
+	for i, window := range incoming {
+		current := currentByKey[oauthcost.Key(window.LimitName, window.Kind)]
+		if window.LimitWindowSeconds > 0 && window.LimitWindowSeconds == current.LimitWindowSeconds &&
+			window.ResetAt > 0 && current.ResetAt-current.LimitWindowSeconds <= at && at < current.ResetAt &&
+			current.ResetAt-window.ResetAt > resetDriftSeconds {
+			// 已持久化的窗口没有 SampledAt，成本对账只沿用边界，不把旧用量当成本次采样。
+			windows[i] = current
+		}
+	}
+	return windows
 }
 
 func antigravityUsageBucketKind(bucket antigravityUsageBucket) string {
@@ -854,15 +936,29 @@ func newAnthropicOAuthMetadataRequest(ctx context.Context, targetURL, accessToke
 	return req, nil
 }
 
+/**
+ * @brief Reads the Cloud Code quota summary using the broad account token.
+ * @param ctx Quota lookup context.
+ * @param client Channel-scoped transport.
+ * @param baseURL Selected channel endpoint.
+ * @param credential Broad Cloud Code credential including the project.
+ * @return Legacy quota summary; nil on failure.
+ * @return Invalid endpoint, missing credential, or upstream usage error.
+ */
 func requestAntigravityUsage(
 	ctx context.Context,
 	client *http.Client,
 	baseURL string,
 	credential *antigravityauth.Credential,
-	userAgent string,
 ) (*oauthUsageSummary, error) {
 	if client == nil || credential == nil || strings.TrimSpace(credential.AccessToken) == "" || strings.TrimSpace(credential.ProjectID) == "" {
 		return nil, errors.New("usage: Antigravity request is unavailable")
+	}
+	if err := antigravityauth.ValidateAICodeURL(baseURL); err != nil {
+		return nil, err
+	}
+	if antigravityauth.IsAICodeURL(baseURL) {
+		baseURL = antigravityDailyBaseURL
 	}
 	requestBody, err := json.Marshal(struct {
 		Project string `json:"project"`
@@ -878,7 +974,7 @@ func requestAntigravityUsage(
 	req.Header.Set("Authorization", "Bearer "+credential.AccessToken)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", strings.TrimSpace(userAgent))
+	req.Header.Set("User-Agent", antigravityauth.UserAgent)
 
 	body, err := executeOAuthUsageRequest(client, req, "Antigravity")
 	if err != nil {
@@ -1441,6 +1537,12 @@ func (s *Server) streamChannelUsageBatch(c *gin.Context, channelIDs []int64) {
 	}
 }
 
+/**
+ * @brief 筛选请求范围内今日存在代理流量且支持额度查询的渠道。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param requestedIDs 允许参与本次筛选的渠道 ID 集合。
+ * @return 返回升序渠道 ID；统计或配置读取失败时返回错误。
+ */
 func (s *Server) activeChannelUsageIDs(ctx context.Context, requestedIDs []int64) ([]int64, error) {
 	requested := make(map[int64]struct{}, len(requestedIDs))
 	for _, channelID := range requestedIDs {
@@ -1489,12 +1591,12 @@ func (s *Server) activeChannelUsageIDs(ctx context.Context, requestedIDs []int64
 			continue
 		}
 		if cfg.UsesAntigravityOAuth() || cfg.UsesZAIOAuth() ||
-			cfg.UsesCodeBuddyOAuth() ||
-			cfg.UsesCursorOAuth() || cfg.UsesZedOAuth() {
+			cfg.UsesCodeBuddyOAuth() || cfg.UsesLoomySession() || cfg.UsesQoderOAuth() || cfg.UsesAccioOAuth() ||
+			cfg.UsesCursorOAuth() {
 			channelIDs = append(channelIDs, cfg.ID)
 		}
 	}
-	sort.Slice(channelIDs, func(i, j int) bool { return channelIDs[i] < channelIDs[j] })
+	slices.Sort(channelIDs)
 	return channelIDs, nil
 }
 
@@ -1529,15 +1631,6 @@ func oauthUsageHTTPStatus(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, errOAuthUsageUnsupported):
 		return http.StatusConflict
-	case errors.Is(err, errCodexUsageManagerUnavailable),
-		errors.Is(err, errAnthropicManagerUnavailable),
-		errors.Is(err, errAntigravityManagerUnavailable),
-		errors.Is(err, errCodeBuddyUsageManagerUnavailable),
-		errors.Is(err, errXAIUsageManagerUnavailable),
-		errors.Is(err, errZAIUsageManagerUnavailable),
-		errors.Is(err, errCursorUsageManagerUnavailable),
-		errors.Is(err, errZedUsageManagerUnavailable):
-		return http.StatusServiceUnavailable
 	case errors.Is(err, errOAuthUsagePersistFailed):
 		return http.StatusInternalServerError
 	default:
@@ -1612,9 +1705,6 @@ func (s *Server) refreshChannelUsage(ctx context.Context, channelID int64) (stri
 			usage, err := s.refreshOAuthUsage(ctx, channelID)
 			return "oauth", usage, nil, err
 		}
-		if s.channelManagement == nil {
-			return "management", nil, nil, errChannelManagementProviderUnavailable
-		}
 		view, err := s.channelManagement.RefreshBalance(ctx, channelID)
 		return "management", nil, view, err
 	}
@@ -1622,6 +1712,17 @@ func (s *Server) refreshChannelUsage(ctx context.Context, channelID int64) (stri
 	return "oauth", usage, nil, err
 }
 
+/**
+ * @brief 将额度采样合并到当前凭证，防止旧请求覆盖新账号或较新采样。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @param summary 本次上游采样归一后的额度快照。
+ * @param requestedAt 额度请求开始的绝对时间，用于判断并发更新顺序。
+ * @param sampledAt 额度采样完成的绝对时间。
+ * @return 返回最终采用的额度快照；旧采样可返回已有快照，读取、编码、身份变更或写入失败返回错误。
+ * @details 请求时间相等时，只有起始额度快照已被并发更新才保留现有采样；顺序刷新仍可更新同一时钟刻度内的余额。
+ * @note 使用条件更新保留并发登录、签到和任务状态；写入冲突统一执行公共 OAuth 有界退避，不重复远程请求。
+ */
 func (s *Server) persistOAuthUsage(
 	ctx context.Context,
 	cfg *model.Config,
@@ -1629,11 +1730,12 @@ func (s *Server) persistOAuthUsage(
 	requestedAt time.Time,
 	sampledAt time.Time,
 ) (*oauthUsageSummary, error) {
-	if s == nil || s.store == nil || cfg == nil || summary == nil {
-		return nil, errors.New("OAuth usage persistence is unavailable")
-	}
 	if !cfg.UsesOAuth() {
 		return summary, nil
+	}
+	sourceState, err := parseOAuthUsageCredentialState(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	// 凭证刷新可能先开纪元；采用刷新完成后真正发出的额度请求时间。
@@ -1657,6 +1759,19 @@ func (s *Server) persistOAuthUsage(
 		if state.provider != summary.Provider {
 			return nil, errors.New("OAuth credential changed provider while persisting usage")
 		}
+		if cfg.UsesZAIOAuth() {
+			// 每次 CAS 重试都核对实际采样身份；重读新凭证不会让旧采样变新。
+			current, parseErr := zaiauth.ParseCredential([]byte(currentCfg.OAuthCredential))
+			if parseErr != nil || summary.zaiIdentity != zaiPlanIdentity(currentCfg, current) {
+				return nil, errors.New("ZCode credential changed while persisting usage")
+			}
+		}
+		if cfg.UsesLoomySession() {
+			original, parseErr := loomyauth.ParseCredential([]byte(cfg.OAuthCredential))
+			if parseErr != nil || original.UserID != state.accountID {
+				return nil, errors.New("loomy account changed while persisting usage")
+			}
+		}
 		persisted, _, persistedRequestAt := persistedOAuthUsage(state.oauthUsage, summary.Provider)
 		if state.restartQuotaEpoch != nil {
 			epoch := state.quotaCostUsage.EpochTime()
@@ -1675,7 +1790,9 @@ func (s *Server) persistOAuthUsage(
 				return nil, errors.New("usage: Codex quota epoch changed during request")
 			}
 		}
-		if persisted != nil && !persistedRequestAt.Before(requestedAt) {
+		// 相同时间不能证明响应过时；起始快照变化才说明已有并发请求完成，CAS 重试也沿用原快照。
+		if persisted != nil && (persistedRequestAt.After(requestedAt) ||
+			(persistedRequestAt.Equal(requestedAt) && !bytes.Equal(state.oauthUsage, sourceState.oauthUsage))) {
 			s.invalidateOAuthCredential(currentCfg.ID, summary.Provider)
 			s.InvalidateChannelListCache()
 			return attachOAuthQuotaCostUsage(persisted, s.oauthQuotaCostView(ctx, currentCfg.ID, state, time.Now())), nil
@@ -1694,12 +1811,15 @@ func (s *Server) persistOAuthUsage(
 			}
 			baseCostUsage = state.restartQuotaEpoch(changedAt)
 		}
-		var nextQuotaCostUsage *oauthcost.Usage
-		if state.tracksQuotaCost() {
-			nextQuotaCostUsage = reconcileOAuthQuotaCostUsage(baseCostUsage, summary, sampledAt)
-		}
 		storedSummary := *summary
 		storedSummary.QuotaCostUsage = nil
+		if state.provider == antigravityauth.ChannelType && persisted != nil {
+			storedSummary.Windows = keepAntigravityQuotaWindows(summary.Windows, persisted.Windows, sampledAt)
+		}
+		var nextQuotaCostUsage *oauthcost.Usage
+		if state.tracksQuotaCost() {
+			nextQuotaCostUsage = reconcileOAuthQuotaCostUsage(baseCostUsage, &storedSummary, sampledAt)
+		}
 		snapshot, err := json.Marshal(persistedOAuthUsageSnapshot{
 			RequestedAt: requestedAt.UTC().Format(time.RFC3339Nano),
 			SampledAt:   sampledAt.UTC().Format(time.RFC3339Nano),
@@ -1735,7 +1855,7 @@ func (s *Server) persistOAuthUsage(
 		if nextQuotaCostUsage != nil {
 			costs = s.loadOAuthQuotaCostViews(ctx, map[int64]*oauthcost.Usage{currentCfg.ID: nextQuotaCostUsage}, sampledAt)[currentCfg.ID]
 		}
-		return attachOAuthQuotaCostUsage(summary, costs), nil
+		return attachOAuthQuotaCostUsage(&storedSummary, costs), nil
 	}
 }
 
@@ -1750,17 +1870,9 @@ func (s *Server) invalidateOAuthCredential(channelID int64, provider string) {
 	case xaiauth.ChannelType:
 		s.xaiCredentials.invalidate(channelID)
 	case zaiauth.ChannelType:
-		if s.zaiCredentials != nil {
-			s.zaiCredentials.invalidate(channelID)
-		}
+		s.zaiCredentials.invalidate(channelID)
 	case cursorauth.ChannelType:
-		if s.cursorCredentials != nil {
-			s.cursorCredentials.invalidate(channelID)
-		}
-	case zedauth.ChannelType:
-		if s.zedCredentials != nil {
-			s.zedCredentials.invalidate(channelID)
-		}
+		s.cursorCredentials.invalidate(channelID)
 	}
 }
 
@@ -1783,6 +1895,16 @@ func persistedOAuthUsage(raw json.RawMessage, provider string) (*oauthUsageSumma
 	return &snapshot.Summary, sampledAt, requestedAt
 }
 
+/**
+ * @brief 选择最新额度采样；Anthropic 被动响应头未包含的主动窗口继续保留。
+ * @details Anthropic 被动独有窗口只有自身采样晚于主动快照时才追加，避免官方已移除的窗口被旧响应头复活。
+ * @param active 最近一次主动查询结果
+ * @param activeSampledAt 主动采样时间
+ * @param passive 最近一次被动额度采样
+ * @param passiveSampledAt RFC3339Nano 格式的被动采样时间
+ * @param quotaUsage 已持久化的成本窗口，用于 Codex 周期合并
+ * @return 可展示的额度摘要；没有任何采样时返回 nil
+ */
 func latestOAuthUsage(
 	active *oauthUsageSummary,
 	activeSampledAt time.Time,
@@ -1802,6 +1924,29 @@ func latestOAuthUsage(
 			return mergeLatestCodexOAuthUsage(active, activeSampledAt, passive, passiveTime, quotaUsage)
 		}
 		merged := *passive
+		if active.Provider == anthropicauth.ChannelType {
+			merged.Windows = slices.Clone(active.Windows)
+			for _, window := range passive.Windows {
+				key := oauthcost.Key(window.LimitName, window.Kind)
+				index := slices.IndexFunc(merged.Windows, func(candidate oauthUsageWindow) bool {
+					return oauthcost.Key(candidate.LimitName, candidate.Kind) == key
+				})
+				if index < 0 {
+					// 主动快照是完整窗口清单；早于它的被动独有窗口已被官方移除，不能复活。
+					if window.SampledAt.After(activeSampledAt) {
+						merged.Windows = append(merged.Windows, window)
+					}
+					continue
+				}
+				sampledAt := merged.Windows[index].SampledAt
+				if sampledAt.IsZero() {
+					sampledAt = activeSampledAt
+				}
+				if window.SampledAt.After(sampledAt) {
+					merged.Windows[index] = window
+				}
+			}
+		}
 		merged.RateLimitResetCredits = cloneCodexQuotaResetCredits(active.RateLimitResetCredits)
 		merged.AnthropicResetCredits = active.AnthropicResetCredits
 		return &merged
@@ -1918,13 +2063,23 @@ func oauthQuotaLedgerFollowsSample(quotaUsage *oauthcost.Usage, key string, samp
 		oauthQuotaCostMatchesSampledWindow(sample, window.WindowSeconds, window.ResetAt)
 }
 
+/**
+ * @brief 按提供商能力获取并归一渠道额度。
+ * @param ctx 本次操作的取消与截止时间上下文。
+ * @param cfg 本次操作使用的渠道配置及私有凭证快照。
+ * @return 返回当前额度；凭证、网络、协议失败或不支持额度查询时返回错误。
+ * @note 可能访问上游及刷新可续期凭证；Loomy 额度查询不触发签到或新手任务。
+ */
 func (s *Server) oauthUsageSummary(ctx context.Context, cfg *model.Config) (*oauthUsageSummary, error) {
-	cfg = s.withOAuthBaseURLOverride(withAntigravityDefaultFallbackURLs(cfg))
+	cfg = s.withOAuthBaseURLOverride(cfg)
 	switch {
+	case cfg.UsesLoomySession():
+		return s.requestLoomyUsage(ctx, cfg)
+	case cfg.UsesAccioOAuth():
+		return s.requestAccioUsage(ctx, cfg)
+	case cfg.UsesQoderOAuth():
+		return s.requestQoderUsage(ctx, cfg)
 	case cfg.UsesCodeBuddyOAuth():
-		if s.codeBuddyCredentials == nil || s.codeBuddyService == nil {
-			return nil, errCodeBuddyUsageManagerUnavailable
-		}
 		credential, err := s.codeBuddyCredentials.credential(ctx, cfg, false, "")
 		if err != nil {
 			return nil, oauthUsageCredentialRefreshError(err, "usage: CodeBuddy credential refresh failed")
@@ -1933,18 +2088,12 @@ func (s *Server) oauthUsageSummary(ctx context.Context, cfg *model.Config) (*oau
 		service.Client = s.getClientForChannel(cfg)
 		return requestCodeBuddyUsage(ctx, &service, credential)
 	case cfg.UsesCodexOAuth():
-		if s.codexCredentials == nil {
-			return nil, errCodexUsageManagerUnavailable
-		}
 		credential, err := s.codexCredentials.credential(ctx, cfg, false)
 		if err != nil {
 			return nil, oauthUsageCredentialRefreshError(err, "usage: Codex credential refresh failed")
 		}
 		return requestCodexUsage(ctx, s.getClientForChannel(cfg), credential)
 	case cfg.UsesAnthropicOAuth():
-		if s.anthropicCredentials == nil {
-			return nil, errAnthropicManagerUnavailable
-		}
 		credential, err := s.anthropicCredentials.credential(ctx, cfg, false)
 		if err != nil {
 			return nil, oauthUsageCredentialRefreshError(err, "usage: Anthropic credential refresh failed")
@@ -1966,27 +2115,25 @@ func (s *Server) oauthUsageSummary(ctx context.Context, cfg *model.Config) (*oau
 		}
 		return summary, nil
 	case cfg.UsesAntigravityOAuth():
-		if s.antigravityCredentials == nil {
-			return nil, errAntigravityManagerUnavailable
-		}
 		credential, err := s.antigravityCredentials.credentialWithMetadata(ctx, cfg)
+		if isAntigravityMetadataTOSViolation(err) {
+			return nil, errors.New("usage: Antigravity credential rejected: TOS_VIOLATION")
+		}
 		var refreshErr *codexCredentialRefreshError
-		if err != nil && (credential == nil || credential.ProjectID == "" || credential.AccessToken == "" || errors.As(err, &refreshErr)) {
-			return nil, oauthUsageCredentialRefreshError(err, "usage: Antigravity credential refresh failed")
+		if err != nil && (credential == nil || credential.ProjectID == "" || credential.AccessToken == "" ||
+			errors.As(err, &refreshErr)) {
+			return nil, fmt.Errorf("usage: Antigravity credential refresh failed: %w", err)
 		}
 		baseURL := antigravityDailyBaseURL
 		if len(cfg.URLs) > 0 {
 			baseURL = cfg.URLs[0].URL
 		}
-		summary, usageErr := requestAntigravityUsage(ctx, s.getClientForChannel(cfg), baseURL, credential, s.antigravityUserAgent())
+		summary, usageErr := requestAntigravityUsage(ctx, s.getClientForChannel(cfg), baseURL, credential)
 		if summary != nil && err != nil {
 			summary.Warnings = append(summary.Warnings, "Antigravity subscription refresh failed")
 		}
 		return summary, usageErr
 	case cfg.UsesXAIOAuth():
-		if s.xaiCredentials == nil {
-			return nil, errXAIUsageManagerUnavailable
-		}
 		credential, err := s.xaiCredentials.credential(ctx, cfg, false)
 		if err != nil {
 			return nil, oauthUsageCredentialRefreshError(err, "usage: xAI credential refresh failed")
@@ -1996,7 +2143,7 @@ func (s *Server) oauthUsageSummary(ctx context.Context, cfg *model.Config) (*oau
 			baseURL = cfg.URLs[0].URL
 		}
 		client := s.getClientForChannel(cfg)
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := range 2 {
 			summary, usageErr := requestXAIUsage(ctx, client, credential, baseURL)
 			if !errors.Is(usageErr, errXAIBillingBadCredential) {
 				return summary, usageErr
@@ -2011,24 +2158,14 @@ func (s *Server) oauthUsageSummary(ctx context.Context, cfg *model.Config) (*oau
 		}
 		return nil, errors.New("usage: xAI credential was rejected")
 	case cfg.UsesZAIOAuth():
-		if s.zaiCredentials == nil {
-			return nil, errZAIUsageManagerUnavailable
-		}
-		credential, err := s.zaiCredentials.credential(ctx, cfg, false)
-		if err != nil {
-			return nil, oauthUsageCredentialRefreshError(err, "usage: Z.ai credential refresh failed")
-		}
-		return requestZAIUsage(ctx, s.zaiUsageService(cfg), credential.APIKey)
+		return s.fetchZAIUsage(ctx, cfg)
 	case cfg.UsesCursorOAuth():
-		if s.cursorCredentials == nil {
-			return nil, errCursorUsageManagerUnavailable
-		}
 		credential, err := s.cursorCredentials.credential(ctx, cfg, false)
 		if err != nil {
 			return nil, oauthUsageCredentialRefreshError(err, "usage: Cursor credential refresh failed")
 		}
 		service := s.cursorUsageService(cfg)
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := range 2 {
 			summary, usageErr := requestCursorUsage(ctx, service, credential.AccessToken)
 			if !errors.Is(usageErr, cursorauth.ErrSessionRejected) {
 				return summary, usageErr
@@ -2044,25 +2181,6 @@ func (s *Server) oauthUsageSummary(ctx context.Context, cfg *model.Config) (*oau
 		return nil, errors.New("usage: Cursor session token was rejected")
 	case isOpenCodeChannel(cfg):
 		return s.requestOpenCodeGoUsage(ctx, cfg)
-	case cfg.UsesZedOAuth():
-		if s.zedCredentials == nil {
-			return nil, errZedUsageManagerUnavailable
-		}
-		credential, err := s.zedCredentials.credential(ctx, cfg, false)
-		if err != nil {
-			return nil, oauthUsageCredentialRefreshError(err, "usage: Zed credential refresh failed")
-		}
-		service := zedauth.NewService(s.getClientForChannel(cfg))
-		if s.zedService != nil {
-			service.CurrentUserURL = s.zedService.CurrentUserURL
-			service.LLMTokensURL = s.zedService.LLMTokensURL
-			service.ModelsURL = s.zedService.ModelsURL
-		}
-		usage, err := service.FetchUsage(ctx, credential)
-		if err != nil {
-			return nil, fmt.Errorf("usage: Zed quota request failed: %w", err)
-		}
-		return normalizeZedUsage(usage), nil
 	default:
 		return nil, errOAuthUsageUnsupported
 	}
@@ -2085,16 +2203,6 @@ func requestCodeBuddyUsage(
 		Windows:          []oauthUsageWindow{},
 		CodeBuddyCredits: usage,
 	}, nil
-}
-
-// zaiUsageService reuses the channel's transport so a channel proxy applies to
-// quota reads too.
-func (s *Server) zaiUsageService(cfg *model.Config) *zaiauth.Service {
-	service := zaiauth.NewService(s.getClientForChannel(cfg))
-	if s.zaiService != nil {
-		service.QuotaLimitURL = s.zaiService.QuotaLimitURL
-	}
-	return service
 }
 
 // requestZAIUsage reads the Coding Plan allowance windows.
@@ -2138,9 +2246,7 @@ func normalizeZAIUsage(limits []zaiauth.QuotaLimit) (*oauthUsageSummary, error) 
 
 func (s *Server) cursorUsageService(cfg *model.Config) *cursorauth.Service {
 	service := cursorauth.NewService(s.getClientForChannel(cfg))
-	if s.cursorService != nil {
-		service.APIBaseURL = s.cursorService.APIBaseURL
-	}
+	service.APIBaseURL = s.cursorService.APIBaseURL
 	return service
 }
 
@@ -2173,46 +2279,4 @@ func normalizeCursorUsage(usage *cursorauth.PeriodUsage) (*oauthUsageSummary, er
 		})
 	}
 	return summary, nil
-}
-
-func normalizeZedUsage(usage *zedauth.Usage) *oauthUsageSummary {
-	summary := &oauthUsageSummary{
-		Provider: zedauth.ChannelType, PlanType: "unknown",
-		Windows: make([]oauthUsageWindow, 0, 1),
-	}
-	if usage == nil {
-		return summary
-	}
-	if planType := strings.TrimSpace(usage.PlanType); planType != "" {
-		summary.PlanType = planType
-	}
-	if usage.AccountTooYoung {
-		summary.EntitlementStatus = "restricted"
-	} else if usage.Limit != nil && *usage.Limit > 0 {
-		used := int64(0)
-		if usage.Used != nil && *usage.Used > 0 {
-			used = *usage.Used
-		}
-		usedPercent := min(float64(used)*100/float64(*usage.Limit), 100)
-		resetAt := int64(0)
-		if reset, err := time.Parse(time.RFC3339, usage.SubscriptionEnd); err == nil {
-			resetAt = reset.Unix()
-		}
-		summary.Windows = append(summary.Windows, oauthUsageWindow{
-			LimitName: "model_requests", Kind: "requests", UsedPercent: usedPercent,
-			RemainingPercent: 100 - usedPercent, ResetAt: resetAt,
-		})
-		if used >= *usage.Limit {
-			summary.EntitlementStatus = "exhausted"
-		}
-	} else {
-		summary.EntitlementStatus = "unmetered"
-	}
-	if usage.Overdue {
-		summary.Warnings = append(summary.Warnings, "Zed account has overdue invoices")
-	}
-	if usage.UsageBasedBilling {
-		summary.Warnings = append(summary.Warnings, "Zed usage-based billing is enabled")
-	}
-	return summary
 }

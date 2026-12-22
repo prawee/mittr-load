@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,7 +54,7 @@ type xaiImagesStreamState struct {
 }
 
 func (s *xaiImagesStreamState) collectOutputItem(index *int64, item xaiImageGenerationOutput) {
-	if s == nil || item.Type != "image_generation_call" || strings.TrimSpace(item.Result) == "" {
+	if item.Type != "image_generation_call" || strings.TrimSpace(item.Result) == "" {
 		return
 	}
 	if index == nil {
@@ -68,14 +68,11 @@ func (s *xaiImagesStreamState) collectOutputItem(index *int64, item xaiImageGene
 }
 
 func (s *xaiImagesStreamState) outputs() []xaiImageGenerationOutput {
-	if s == nil {
-		return nil
-	}
 	indexes := make([]int64, 0, len(s.outputByIndex))
 	for index := range s.outputByIndex {
 		indexes = append(indexes, index)
 	}
-	sort.Slice(indexes, func(i, j int) bool { return indexes[i] < indexes[j] })
+	slices.Sort(indexes)
 	outputs := make([]xaiImageGenerationOutput, 0, len(indexes)+len(s.fallback))
 	for _, index := range indexes {
 		outputs = append(outputs, s.outputByIndex[index])
@@ -403,7 +400,7 @@ func translateXAIImagesResponsesStreamEventWithState(
 	if payloadType == "" {
 		payloadType = strings.TrimSpace(eventType)
 	}
-	if eventType == "error" || payloadType == "error" || payloadType == "response.failed" || isErrorPayload(string(data)) {
+	if eventType == "error" || payloadType == "error" || payloadType == "response.failed" || isErrorPayload(string(data), false) {
 		rawError := event.Error
 		if len(rawError) == 0 || string(rawError) == "null" {
 			rawError = event.Response.Error
