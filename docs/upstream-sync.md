@@ -59,6 +59,17 @@ git diff develop HEAD -- docker-compose.mittr*.yml .env.mittr*.example README.mi
 git push origin develop
 ```
 
+### 7. Release branch pushes
+
+The `release` branch is wired to `.github/workflows/release-branch-image.yml`, which creates a new stable release (patch bump from the latest stable tag) on **every push**. When pushing a commit to `release` that should NOT trigger a release — for example a `docker-compose.mittr*.yml` image bump like `chore: update mittr release image to vX.Y.Z` — the commit message **must** end with `[skip release]`:
+
+```bash
+git commit -m "chore: update mittr release image to v0.0.10 [skip release]"
+git push origin release
+```
+
+The workflow skips tag/release creation when the head commit message contains `[skip release]`. To cut an actual release, push to `release` without the marker (the workflow auto-bumps the patch version), or use `workflow_dispatch` with an explicit `release_version` input.
+
 ## Protected Customization Files
 
 The following file areas are Mittr-owned and must never be overwritten by upstream changes:
