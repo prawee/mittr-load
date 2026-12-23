@@ -219,15 +219,13 @@ func parseIncomingRequest(c *gin.Context, bodyLimits requestBodyLimits, memory *
 		}
 	}
 
-	var reqModel struct {
-		Model string `json:"model"`
-	}
-	_ = sonic.Unmarshal(all, &reqModel)
+	// 独立拷贝：成员值引用整份正文，短模型名会使其无法回收。
+	bodyModel := strings.Clone(jsonStringValue(topLevelJSONMember(all, "model")))
 
 	// multipart/form-data 支持：当 JSON 解析无 model 时，尝试从 multipart 表单字段提取
-	if reqModel.Model == "" && mediaType == "multipart/form-data" {
+	if bodyModel == "" && mediaType == "multipart/form-data" {
 		if boundary := mediaParams["boundary"]; boundary != "" {
-			reqModel.Model = extractModelFromMultipart(all, boundary)
+			bodyModel = extractModelFromMultipart(all, boundary)
 		}
 	}
 
@@ -238,13 +236,13 @@ func parseIncomingRequest(c *gin.Context, bodyLimits requestBodyLimits, memory *
 	}
 
 	// 多源模型名称获取：优先请求体，其次URL路径
-	originalModel := reqModel.Model
+	originalModel := bodyModel
 	if originalModel == "" {
 		originalModel = extractModelFromPath(requestPath)
 	}
 	hasModel := originalModel != ""
 	requestFamily := protocol.DetectRequestFamily(requestPath)
-	if reqModel.Model != "" &&
+	if bodyModel != "" &&
 		(requestFamily == protocol.RequestFamilyMessages || requestFamily == protocol.RequestFamilyCountTokens) {
 		if normalized := trimClaudeCodeLongContextSuffix(originalModel); normalized != originalModel {
 			if all, err = sjson.SetBytes(all, "model", normalized); err != nil {
@@ -492,6 +490,7 @@ func (s *Server) HandleProxyRequest(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errBodyTooLarge):
+			log.Printf("[WARN] rejected request: path=%q token_id=%d: %v", c.Request.URL.Path, c.GetInt64("token_id"), err)
 			writeLocalProxyError(c, http.StatusRequestEntityTooLarge, err.Error())
 		case errors.Is(err, errBodyReadTimeout):
 			// 408 而不是 400：请求本身没问题，是客户端没在读取超时内传完。
