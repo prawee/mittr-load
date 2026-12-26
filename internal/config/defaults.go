@@ -4,9 +4,9 @@ package config
 import "time"
 
 /**
- * @brief 启动时检测管理员密码变更的内部 bcrypt 校验值。
+ * @brief 仅供管理员验证使用的内部设置，空值表示未绑定。
  */
-const AdminPasswordHashSettingKey = "admin_password_hash"
+const AdminTOTPSettingKey = "admin_totp"
 
 // OAuth 上游地址设置键。键名是用户可见配置契约，保持既有大小写。
 const (
