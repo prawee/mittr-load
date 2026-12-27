@@ -26,6 +26,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -119,11 +120,19 @@ func isRequestReadTimeout(err error) bool {
  * @param bodyLimits 普通和 Images 路径的解码后大小上限。
  * @param memory 当前 handler 持有并负责释放的正文内存预留。
  * @return 已解析的请求；错误时返回零值。
- * @return 大小超限、预算耗尽、读取超时、未知编码或正文格式错误。
+ * @return 路径含 . 或 .. 段、大小超限、预算耗尽、读取超时、未知编码或正文格式错误。
  */
 func parseIncomingRequest(c *gin.Context, bodyLimits requestBodyLimits, memory *requestBodyMemoryReservation) (incomingRequest, error) {
 	requestPath := c.Request.URL.Path
 	requestMethod := c.Request.Method
+	// 路径原样转发，上游规范化后会读到与鉴权不同的模型或端点。
+	for segment := range strings.SplitSeq(requestPath, "/") {
+		if segment == "." || segment == ".." {
+			stopRejectedRequestUpload(c)
+			_ = c.Request.Body.Close()
+			return incomingRequest{}, errors.New("invalid request path: dot segments are not allowed")
+		}
+	}
 
 	// 读取请求体（带上限，防止大包打爆内存）。压缩请求体先按 Content-Encoding 解码，
 	// 上限约束解码后的字节，解压炸弹与明文超限同样返回 errBodyTooLarge。
@@ -195,38 +204,22 @@ func parseIncomingRequest(c *gin.Context, bodyLimits requestBodyLimits, memory *
 	if separator := strings.IndexByte(declaredMediaType, ';'); separator >= 0 {
 		declaredMediaType = strings.TrimSpace(declaredMediaType[:separator])
 	}
+	// 鉴权用的模型必须就是上游读到的模型，重复的 model 在此收敛成一个。
+	var bodyModel string
 	if mediaType == "multipart/form-data" || declaredMediaType == "multipart/form-data" {
 		boundary := strings.TrimSpace(mediaParams["boundary"])
 		if boundary == "" {
 			return incomingRequest{}, errors.New("invalid multipart body: boundary is missing")
 		}
-		reader := multipart.NewReader(bytes.NewReader(all), boundary)
-		for {
-			part, partErr := reader.NextPart()
-			if errors.Is(partErr, io.EOF) {
-				break
-			}
-			if partErr != nil {
-				return incomingRequest{}, fmt.Errorf("invalid multipart body: %w", partErr)
-			}
-			if _, partErr = io.Copy(io.Discard, part); partErr != nil {
-				_ = part.Close()
-				return incomingRequest{}, fmt.Errorf("invalid multipart body: %w", partErr)
-			}
-			if partErr = part.Close(); partErr != nil {
-				return incomingRequest{}, fmt.Errorf("invalid multipart body: %w", partErr)
-			}
+		// 不按 JSON 读取：首个分隔符前的前导内容可以是任意文本，不属于表单字段。
+		if all, bodyModel, err = convergeMultipartModel(all, boundary); err != nil {
+			return incomingRequest{}, fmt.Errorf("invalid multipart body: %w", err)
 		}
-	}
-
-	// 独立拷贝：成员值引用整份正文，短模型名会使其无法回收。
-	bodyModel := strings.Clone(jsonStringValue(topLevelJSONMember(all, "model")))
-
-	// multipart/form-data 支持：当 JSON 解析无 model 时，尝试从 multipart 表单字段提取
-	if bodyModel == "" && mediaType == "multipart/form-data" {
-		if boundary := mediaParams["boundary"]; boundary != "" {
-			bodyModel = extractModelFromMultipart(all, boundary)
-		}
+	} else {
+		var member gjson.Result
+		all, member = convergeJSONModel(all)
+		// 独立拷贝：成员值引用整份正文，短模型名会使其无法回收。
+		bodyModel = strings.Clone(jsonStringValue(member))
 	}
 
 	// 智能检测流式请求
@@ -312,9 +305,81 @@ func requestBodyLimitSetting(requestPath string) string {
 	return "max_body_bytes"
 }
 
-// extractModelFromMultipart 从 multipart/form-data 原始字节中提取 model 字段
-func extractModelFromMultipart(body []byte, boundary string) string {
-	return extractMultipartField(body, boundary, "model")
+/**
+ * @brief 校验 multipart 正文，并把重复的 model 字段收敛为最后一个
+ * @param body multipart/form-data 正文
+ * @param boundary 非空的分隔符
+ * @return 只含一个 model 字段的正文；没有重复时原样返回 body
+ * @return 去除首尾空白的模型名，只取字段前 256 字节；没有 model 字段时为空串
+ * @return 分帧错误、分段没有唯一可解析的字段名、model 为文件字段，或重建时分隔符不合规
+ */
+func convergeMultipartModel(body []byte, boundary string) ([]byte, string, error) {
+	var modelName string
+	modelCount := 0
+	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		// 各解析器对重名参数、扩展参数和重复头的取舍不同，字段名有歧义时上游可能读成 model。
+		name := part.FormName()
+		if name == "" || len(part.Header["Content-Disposition"]) != 1 {
+			return nil, "", errors.New("part must have exactly one valid form field name")
+		}
+		if name == "model" {
+			if part.FileName() != "" {
+				return nil, "", errors.New("model must be a text field")
+			}
+			value, err := io.ReadAll(io.LimitReader(part, 256))
+			if err != nil {
+				return nil, "", err
+			}
+			modelName = strings.TrimSpace(string(value))
+			modelCount++
+		}
+		if _, err = io.Copy(io.Discard, part); err != nil {
+			return nil, "", err
+		}
+	}
+	if modelCount <= 1 {
+		return body, modelName, nil
+	}
+
+	var output bytes.Buffer
+	writer := multipart.NewWriter(&output)
+	if err := writer.SetBoundary(boundary); err != nil {
+		return nil, "", err
+	}
+	reader = multipart.NewReader(bytes.NewReader(body), boundary)
+	for {
+		part, err := reader.NextRawPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if part.FormName() == "model" {
+			if modelCount--; modelCount > 0 {
+				continue
+			}
+		}
+		dest, err := writer.CreatePart(part.Header)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err = io.Copy(dest, part); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return output.Bytes(), modelName, nil
 }
 
 func extractMultipartField(body []byte, boundary, field string) string {
@@ -1047,7 +1112,7 @@ func (s *Server) runProxyAttemptLoop(
  * @param cands 本轮候选渠道，排序不修改传入切片。
  * @param reqCtx 本轮共享请求状态，会随尝试更新。
  * @param w 客户端响应写入器。
- * @param stopAfterFailure 当前失败后是否停止遍历的回调；nil 时沿用正常规则。
+ * @param stopAfterFailure 根据保留的失败结果判断是否停止遍历；nil 时沿用正常规则。
  * @return 本轮成功结果或最近应保留的失败结果；尚无结果时为 nil。
  * @return 是否已完成成功响应。
  * @note 可能发送响应、记录尝试日志并应用冷却。
@@ -1167,7 +1232,7 @@ func (s *Server) runProxyAttemptPass(
 			}
 
 			if stopAfterFailure != nil && len(ordered) > 0 &&
-				stopAfterFailure(cfg, ordered[0], result) {
+				stopAfterFailure(cfg, ordered[0], lastResult) {
 				break
 			}
 		}
@@ -1248,8 +1313,8 @@ func (s *Server) tryChannelWithSameChannelRetries(
 	reqCtx *proxyRequestContext,
 	w http.ResponseWriter,
 ) (*proxyResult, error) {
-	return s.runWithSameChannelRetries(ctx, cfg, func(attemptCtx context.Context) (*proxyResult, error) {
-		return s.tryChannelWithKeys(attemptCtx, cfg, reqCtx, w)
+	return s.runWithSameChannelRetries(ctx, cfg, func(attemptCtx context.Context, skippedKeys map[int]bool) (*proxyResult, error) {
+		return s.tryChannelWithKeys(attemptCtx, cfg, reqCtx, w, skippedKeys)
 	}, func(ctx context.Context, cfg *model.Config, in cooldown.ErrorInput) cooldown.Action {
 		writeCtx, cancel := cooldownWriteContext(ctx)
 		defer cancel()
@@ -1261,7 +1326,7 @@ func (s *Server) tryChannelWithSameChannelRetries(
  * @brief 在同一渠道重试可恢复故障，成功时丢弃暂存的冷却。
  * @param ctx 当前请求或判断的总时限及取消上下文。
  * @param cfg 当前渠道，决定同渠道重试次数。
- * @param runAttempt 执行一次渠道尝试，并通过传入的上下文登记暂缓写入的冷却。
+ * @param runAttempt 执行一次渠道尝试，通过上下文登记暂缓写入的冷却，并记录本次请求拒绝再用的 Key。
  * @param persist 写入最后一次尝试已补全的冷却输入，由调用方决定取消和时限。
  * @return 最后一次尝试的结果；未获得结果时可为 nil。
  * @return 最后一次尝试返回的错误；成功或失败已归入结果时可为 nil。
@@ -1270,16 +1335,17 @@ func (s *Server) tryChannelWithSameChannelRetries(
 func (s *Server) runWithSameChannelRetries(
 	ctx context.Context,
 	cfg *model.Config,
-	runAttempt func(context.Context) (*proxyResult, error),
+	runAttempt func(context.Context, map[int]bool) (*proxyResult, error),
 	persist func(context.Context, *model.Config, cooldown.ErrorInput) cooldown.Action,
 ) (*proxyResult, error) {
+	skippedKeys := make(map[int]bool)
 	if cfg.SameChannelRetries <= 0 {
-		return runAttempt(ctx)
+		return runAttempt(ctx, skippedKeys)
 	}
 	var zaiFailure zaiRetryFailure
 	for attempt := 0; ; attempt++ {
 		pending := &pendingSameChannelCooldowns{}
-		result, err := runAttempt(context.WithValue(ctx, pendingSameChannelCooldownsKey{}, pending))
+		result, err := runAttempt(context.WithValue(ctx, pendingSameChannelCooldownsKey{}, pending), skippedKeys)
 		localAfterFailure := zaiFailure.reconcile(cfg, &result, pending, &attempt)
 		if !localAfterFailure && attempt < cfg.SameChannelRetries && err == nil && len(pending.inputs) > 0 && ctx.Err() == nil &&
 			result != nil && !result.succeeded && !result.isClientCanceled && !result.operatorAborted {

@@ -28,7 +28,7 @@
 | `CCLOAD_HOST_OVERRIDES` | 无 | DNS 覆盖：将上游域名钉到固定 IP，绕过 DNS 解析。格式：`host1=ip1,host2=ip2`，例如 `anyrouter.top=47.246.23.200`。不影响 TLS SNI/证书/Host 头 |
 | `CCLOAD_MODEL_CATALOG_CACHE` | 无 | models.dev 模型目录缓存文件路径（默认 `data/model-catalog.json`，默认目录不可写时回退临时目录） |
 
-`CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` 和 `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` 已废止，设置后不再生效。Anthropic OAuth 使用随 ccLoad 发布的完整软件基线（Claude Code `2.1.356`、SDK `0.128.0`、Node `v26.12.1`），或在本次原生请求的 CLI 版本不低于随版本发布的官方 stable 版本（`2.1.352`）且软件信息完整合法时整组保留。旧 `anthropic-cli-version.json` 缓存不再读取，可自行删除。
+`CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` 和 `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` 已废止，设置后不再生效。Anthropic OAuth 使用随 ccLoad 发布的完整软件基线（Claude Code `2.1.358`、SDK `0.128.0`、Node `v26.12.1`），或在本次原生请求的 CLI 版本不低于随版本发布的官方 stable 版本（`2.1.352`）且软件信息完整合法时整组保留。旧 `anthropic-cli-version.json` 缓存不再读取，可自行删除。
 
 > 如果你的服务挂在反向代理或负载均衡后面，建议显式设置 `TRUSTED_PROXIES`，避免伪造 `X-Forwarded-For` 干扰客户端 IP 识别和登录限速。
 > 可通过 `GET /admin/runtime-metrics` 查看 Responses WebSocket、日志队列/落库失败，以及混合存储主库待同步、失败、丢弃与最后成功时间。
@@ -227,7 +227,9 @@ AICode 渠道可以选择 Gemini 家族名，让 ccLoad 按请求的 `thinkingLe
 Token 认证系统：
 
 **认证方式**：
-- **Web界面**：可用管理员密码或 API Token 登录，获取 24 小时有效的 Web 会话令牌
+- **Web界面**：管理员访问令牌有效期为 1 小时，从登录起最长可自动续期 30 天。从不支持续期的版本升级后，管理员需重新登录一次。设置页可查看各管理员会话的浏览器、IP 和登录时间，并单个吊销；修改 `CCLOAD_PASS` 后重启或在设置页吊销全部会话即可让所有管理员退出。API Token 网页会话有效期为 24 小时。
+- **两步验证**：默认关闭，在设置页扫码并验码启用，保存仅显示一次的恢复码；收到 `totpRequired` 后，向 `/login` 重新提交密码和 `code`（6 位动态码或一次性恢复码）。
+- **Admin API Key**：供脚本调用管理接口，在设置页生成、轮换或吊销，完整密钥仅显示一次。请求头为 `X-Admin-API-Key: <key>`，可访问 `/admin/*`（密钥自身、两步验证和会话管理除外）以及 `/dashboard/logs`、`/dashboard/stats`。密钥没有只读范围，可导出渠道凭据、创建 API Token 和修改设置，请按管理员密码保管。修改 `CCLOAD_PASS` 或吊销全部会话不会使密钥失效；怀疑管理员密码泄露时，须另行吊销密钥。
 - **API端点**：支持 `Authorization: Bearer <token>` 头认证
 
 **核心特性**：
@@ -246,16 +248,15 @@ curl -X POST http://localhost:8080/login \
 
 # 响应示例：
 # {
-#   "status": "success",
-#   "token": "abc123...",  # 64字符十六进制Token
-#   "expiresIn": 86400     # 24小时（秒）
+#   "success": true,
+#   "data": {"token": "abc123...", "expiresIn": 3600, "refreshable": true, "role": "admin"}
 # }
 
 # 2. 使用Token访问管理API
 curl http://localhost:8080/admin/channels \
   -H "Authorization: Bearer <your_token>"
 
-# 3. 登出（可选，Token会在24小时后自动过期）
+# 3. 登出并吊销会话族
 curl -X POST http://localhost:8080/logout \
   -H "Authorization: Bearer <your_token>"
 ```

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -52,7 +53,7 @@ func applyThinkingSuffix(body []byte, clientProtocol protocol.Protocol, requeste
  * @param upstreamProtocol 选中的上游协议，决定是否使用原生档位。
  * @param requestedModel 客户端原始模型名，保留显式后缀。
  * @param resolvedModel 重定向或模糊匹配后的模型名。
- * @return 应用后缀后的正文。
+ * @return 应用后缀后的正文；Codex 会话更新中的等级一并清除，否则会覆盖后缀。
  */
 func applyThinkingSuffixForModel(
 	body []byte,
@@ -67,7 +68,7 @@ func applyThinkingSuffixForModel(
 	case protocol.OpenAI:
 		return applyOpenAIStyleThinking(body, cfg, "reasoning_effort", resolvedModel)
 	case protocol.Codex:
-		return applyOpenAIStyleThinking(body, cfg, "reasoning.effort", resolvedModel)
+		return applyOpenAIStyleThinking(clearCodexEffortUpdates(body), cfg, "reasoning.effort", resolvedModel)
 	case protocol.Anthropic:
 		return applyAnthropicThinking(body, cfg, resolvedModel, upstreamProtocol)
 	case protocol.Gemini:
@@ -116,6 +117,10 @@ func thinkingEffortFromRequest(requestedModel string, body []byte) string {
  * @return 显式等级或按预算换算的标签，缺少有效配置时为空字符串。
  */
 func openAIGoogleThinkingEffort(body []byte) string {
+	// 解析会复制整份正文，没有 Google 思考配置时直接跳过。
+	if !bytes.Contains(body, []byte("thinkingConfig")) && !bytes.Contains(body, []byte("thinking_config")) {
+		return ""
+	}
 	level, budget, found := thinking.ParseOpenAIGoogleThinking(body)
 	if !found {
 		return ""
@@ -331,7 +336,7 @@ func setAnthropicThinkingBudget(body []byte, budget int) []byte {
  */
 func clearAnthropicEffortDirectives(body []byte) []byte {
 	// Delete from the end so earlier indexes stay valid after whole-message removal.
-	for index, message := range slices.Backward(gjson.GetBytes(body, "messages").Array()) {
+	for index, message := range slices.Backward(parseJSONBytesNoCopy(body).Get("messages").Array()) {
 		if !strings.EqualFold(strings.TrimSpace(message.Get("role").String()), "system") || !message.Get("output_config.effort").Exists() {
 			continue
 		}

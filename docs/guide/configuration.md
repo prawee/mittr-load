@@ -26,7 +26,7 @@ Environment variables cover bootstrap configuration only — the values ccLoad n
 | `CCLOAD_HOST_OVERRIDES` | None | DNS override: pin upstream domains to fixed IPs, bypassing DNS resolution. Format: `host1=ip1,host2=ip2`, e.g. `anyrouter.top=47.246.23.200`. TLS SNI/cert/Host header unaffected |
 | `CCLOAD_MODEL_CATALOG_CACHE` | None | Explicit path for the models.dev catalog cache file (default `data/model-catalog.json`, falls back to a temp path when the default dir is not writable) |
 
-`CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` and `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` have been removed and are ignored. Anthropic OAuth uses a complete software baseline shipped with ccLoad (Claude Code `2.1.356`, SDK `0.128.0`, Node `v26.12.1`), or preserves the current native request's complete valid software profile when its CLI version is at least the official stable release recorded with ccLoad (`2.1.352`). The old `anthropic-cli-version.json` cache is no longer read and can be deleted.
+`CCLOAD_ANTHROPIC_CLI_VERSION_SYNC` and `CCLOAD_ANTHROPIC_CLI_VERSION_CACHE` have been removed and are ignored. Anthropic OAuth uses a complete software baseline shipped with ccLoad (Claude Code `2.1.358`, SDK `0.128.0`, Node `v26.12.1`), or preserves the current native request's complete valid software profile when its CLI version is at least the official stable release recorded with ccLoad (`2.1.352`). The old `anthropic-cli-version.json` cache is no longer read and can be deleted.
 
 > If the service sits behind a reverse proxy or load balancer, set `TRUSTED_PROXIES` explicitly so spoofed `X-Forwarded-For` values cannot affect client IP detection or login rate limiting.
 > Responses WebSocket runtime usage and limits are available from `GET /admin/runtime-metrics`.
@@ -213,7 +213,9 @@ Base priority order: A > B > C > D
 ccLoad uses token-based authentication for simple and efficient secure access control.
 
 **Auth Methods**:
-- **Web Interface**: Login with an admin password or API token and receive a 24-hour Web-session token
+- **Web Interface**: Admin access tokens last 1 hour and renew automatically for up to 30 days from sign-in. Admins must sign in again after upgrading from a version without session renewal. Settings lists each admin session with its browser, IP and sign-in time, and can revoke them individually. Changing `CCLOAD_PASS` and restarting, or revoking all sessions in Settings, signs out all admins. API token web sessions last 24 hours.
+- **Two-step verification**: Off by default. Scan and confirm in Settings, save the recovery codes shown once, and when `totpRequired` is returned, resubmit the password to `/login` with `code` (a 6-digit authenticator code or a single-use recovery code).
+- **Admin API Key**: Lets scripts call the admin APIs. Generate, rotate or revoke it in Settings; the full key is shown only once. Send it as `X-Admin-API-Key: <key>` to access `/admin/*` (except management of the key itself, two-step verification and sessions), plus `/dashboard/logs` and `/dashboard/stats`. The key has no read-only scope: it can export channel credentials, create API tokens and change settings, so protect it like the admin password. Changing `CCLOAD_PASS` or revoking all sessions does not invalidate the key; if the admin password may have leaked, revoke the key separately.
 - **API Endpoints**: Support `Authorization: Bearer <token>` header auth
 
 **Core Features**:
@@ -231,16 +233,15 @@ curl -X POST http://localhost:8080/login \
 
 # Response example:
 # {
-#   "status": "success",
-#   "token": "abc123...",  # 64-char hex token
-#   "expiresIn": 86400     # 24 hours (seconds)
+#   "success": true,
+#   "data": {"token": "abc123...", "expiresIn": 3600, "refreshable": true, "role": "admin"}
 # }
 
 # 2. Use token to access admin API
 curl http://localhost:8080/admin/channels \
   -H "Authorization: Bearer <your_token>"
 
-# 3. Logout (optional, token auto-expires after 24 hours)
+# 3. Logout and revoke the session family
 curl -X POST http://localhost:8080/logout \
   -H "Authorization: Bearer <your_token>"
 ```

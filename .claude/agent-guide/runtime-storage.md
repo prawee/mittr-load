@@ -11,7 +11,7 @@
 - **系统设置与热更新**(`config_service.go`+`admin_settings.go`):`LoadDefaults` 启动读取配置；唯一写入口 `POST /admin/settings/batch` 由 `settingsUpdateMu` 串行化保存。`model_multimodal_fallback`、`model_custom_pricing`、`reasoning_auto` 和 `privacy_redaction` 由 `commitSettingUpdates` 在持久化成功后发布运行态快照，避免数据库终值与运行态错序；一次提交只含这些键时免重启，同时包含其他键则调用 `go s.triggerRestart()`，2 秒后重启生效。后端 `hotReloadedSettingKeys` 与前端 `hotReloadSettingKeys` 必须同步。其余设置继续使用启动缓存，不能在保存时顺手刷新。重启回调属于 `Server` 实例并由锁保护，禁止恢复为包级可变全局。
 - **引导期配置只能是环境变量**:`ConfigService` 依赖已建好的 `storage.Store`,建库阶段消费的配置不可能迁进系统设置(要读设置得先开库,要开库得先知道设置)。`SQLITE_PATH`/`SQLITE_JOURNAL_MODE`(拼 DSN,`factory.go:buildSQLiteDSN`)、`CCLOAD_MYSQL`/`CCLOAD_POSTGRES`/`CCLOAD_ENABLE_SQLITE_REPLICA`/`CCLOAD_SQLITE_LOG_DAYS`(`factory.go:NewStore`)全属这一类,保持环境变量;运行期策略才进系统设置
 - **全局限额与冷却时长**(`server.go:loadServerRuntimeConfig`):均为系统设置,启动读一次,改后重启生效。`max_concurrency`(全局并发信号量;三层同名警告见渠道级限流条)、`max_body_bytes`/`max_image_body_bytes`(Images 路径独立上限,同时约束 Responses WS 帧与 transcript,注入见 `newRequestBodyLimits`)、`cooldown_{auth,server,timeout,rate_limit,min,max}_seconds`(`loadCooldownSettings` 读出 `util.CooldownSettings`,经 `Store.ConfigureCooldown` 注入;下限>上限时整对回退默认)。旧 `CCLOAD_MAX_CONCURRENCY`/`CCLOAD_MAX_BODY_BYTES`/`CCLOAD_COOLDOWN_*` 已废弃,仍设置时启动打 WARN
-- **下游请求读取超时**(`config/defaults.go`+`server.go:loadHTTPReadTimeout`+`main.go`):系统设置 `http_read_timeout_seconds`(秒,0=内建默认 120 秒,负数回退默认),启动读一次注入 `http.Server.ReadTimeout`,改后重启生效。它覆盖**请求头+请求体的整段读取**,和 `max_body_bytes` 是两件事:体积超限立即 413(`errBodyTooLarge`),读取超时是 408(`errBodyReadTimeout`),两条错误文案分别点名对应设置,别再互相误判——注意调大体积上限反而会让原本快速 413 的请求改为等到读取超时才失败
+- **下游请求读取超时**(`config/defaults.go`+`server.go:loadHTTPReadTimeout`+`main.go`):系统设置 `http_read_timeout_seconds`(秒,0=内建默认 120 秒,负数回退默认),启动读一次注入 `http.Server.ReadTimeout`,改后重启生效。它覆盖**请求头+请求体的整段读取**,和 `max_body_bytes` 是两件事:体积超限立即 413(`errBodyTooLarge`),读取超时是 408(`errBodyReadTimeout`),两条错误文案分别点名对应设置,别再互相误判——注意调大体积上限反而会让原本快速 413 的请求改为等到读取超时才失败。体积超限不进请求日志，只写含路径、令牌 ID 与上限的 `[WARN]` 服务日志；Responses WS 单帧超限以 close 1009 关闭，原因点名 `max_body_bytes` 及其值（`proxy_responses_websocket.go:readResponsesWebsocketMessages`），不要改用 `conn.SetReadLimit`：它自行发出的 1009 不带原因
 - **HTTP 正文共享内存预算**(`request_body_memory.go`+`proxy_handler.go`):`request_body_memory_budget_bytes` 为实例内所有进行中 HTTP 代理请求共享的正整数字节预算，默认 512MiB，设置页以 MiB 编辑，保存后重启生效。读取前按实际缓冲容量预留，扩容时同时计入新旧缓冲；gzip/deflate 每层预留 256KiB、br 每层 32MiB、zstd 每层 32MiB 解码工作区，解码器关闭后归还工作区。原始正文预留持有到 handler 返回，解析失败、取消与所有响应路径统一释放。预算耗尽不排队，HTTP/1 先终止剩余上传并关闭连接，返回 503 与 `Retry-After: 1`，不请求上游或触发渠道冷却；单请求体积超限仍 413，读取超时仍 408。此预算不限制进程总堆，不含协议改写、响应或 Responses WS transcript；WS 继续使用独立预算。配置按部署内存与并发正文大小调整，并为预算以外的内存留量。
 - **入站压缩请求体**(`proxy_handler.go:parseIncomingRequest`+`content_encoding.go`):所有 HTTP 代理入口按 `Content-Encoding` 解码 gzip（含 x-gzip 别名）、deflate、br、zstd（可叠加）,`max_body_bytes` 约束**解码后**字节(解压炸弹同样 413);未知编码 415,压缩数据损坏 400,解码中读取超时仍 408。zstd 窗口限 8MB(RFC 9659)且单并发。解码后删除 `Content-Encoding`/`Content-Length`,上游只收明文,出站压缩(Codex OAuth zstd、Anthropic 第一方 gzip)照常按自身条件判断。WebSocket 不经此路径
 - **上游超时**(`server.go:loadProtocolTimeouts`):`upstream_first_byte_timeout`(0=禁用,仅流式)、`stream_timeout`(0=禁用,流式总时长)、`stream_idle_timeout`(0=禁用,流式上游连续无数据)、`non_stream_timeout`(600s),首字节与非流式超时可按实际上游协议 `{protocol}_*` 覆盖;流空闲超时目前只有 `anthropic_stream_idle_timeout`(默认 180s,0=用全局值)一项协议覆盖。写回前调 `disableResponseWriteTimeout` 防 `WriteTimeout` 截断响应体
@@ -51,6 +51,14 @@
 
 - TypeSafe（Jev）错误分析已移除。`TypeSafe_enabled`/`TypeSafe_api_key` 旧行保留在 `system_settings` 中不删，迁移不再播种；`admin_settings.go:internalSettingKeys` 让列表/单项查询不展示、批量写入按未知设置拒绝。历史 `log_source=jev` 日志行同样不删，但前后端不再识别该来源：读出按 proxy 归一，仅在“全部日志”中可见，不再有 Jev 专属标记、消息解析和 Debug 入口。
 - 设置页将 API Token 登录和程序更新并入高级，按全局冷却规则、Token 登录/渠道显示、更新间隔/渠道/检查按钮排序；容器说明紧邻只读更新控件。
+
+## 管理员会话与两步验证
+
+- 管理员访问令牌有效期 1 小时，首次登录后最多续期 30 天。首次升级和修改 `CCLOAD_PASS` 后重启会吊销已有管理员会话。跨标签页串行续期，服务端轮换访问令牌和刷新 Cookie，重复使用已消费的刷新凭据会吊销整个会话族。
+- 管理员会话以存储为准。轮换和吊销在数据库内串行，续期沿用会话族标识，保留进行中的 OAuth 和 TOTP 绑定。绑定状态保存在进程内，多实例部署时须将绑定和确认请求路由到同一实例。
+- 会话列表按会话族展示：每族唯一的 `refresh` 记录保存最近一次登录或续期的 IP 与 User-Agent，登录时刻由整族期限减 30 天反推。修改续期期限时须改为单独存储登录时刻。
+- `admin_totp` 为空即关闭。待确认密钥仅保留 5 分钟，验码后才写内部设置。不得从通用设置接口读写。恢复码仅保存摘要，条件更新成功后才允许登录。仅发起绑定的管理员网页会话可确认。密码正确后提示输入验证码不消耗或清空失败次数，完整登录成功后才重置。
+- `admin_api_key_hash` 为空即未启用，与 `admin_api_key_mask` 同事务更新，均不得从通用设置接口读写；掩码行的更新时间即生成时间。每次鉴权读存储，不走设置缓存。密钥独立于网页会话，修改 `CCLOAD_PASS` 和吊销全部会话均不影响它。新增凭据或会话管理接口须挂在 `server.go` 的 `webAdmin` 组，不得接受密钥；`/dashboard` 仅 `logs`、`stats` 接受密钥。
 
 ## API Token 网页登录
 

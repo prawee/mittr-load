@@ -48,12 +48,7 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 **Codex CLI (recommended configuration)**:
 
-Define a custom provider for ccLoad and select it with `model_provider`:
-
-```bash
-# Log in with an API key; use your ccLoad API token as the key
-printenv CCLOAD_API_TOKEN | codex login --with-api-key
-```
+Define a custom provider for ccLoad and select it with `model_provider`.
 
 ```toml
 # ~/.codex/config.toml
@@ -63,11 +58,11 @@ model_provider = "ccload"   # top-level key: keep it before any [...] section
 name = "OpenAI"
 base_url = "http://localhost:8080/v1"
 wire_api = "responses"
-requires_openai_auth = true
+experimental_bearer_token = "your-api-token"
 supports_websockets = true
 ```
 
-`requires_openai_auth = true` makes the provider use the API key stored by `codex login --with-api-key`. Custom providers do not use WebSocket unless `supports_websockets = true` is set. They also omit the `version` header, so the Codex backend does not apply per-model `minimal_client_version` gating to these requests.
+Replace `your-api-token` with your ccLoad token. Codex uses the token directly without a login. The token is stored in plaintext in `config.toml`. Set `supports_websockets = true` to enable Responses WebSocket for the custom provider. Custom providers omit the `version` header, so the Codex backend does not apply per-model `minimal_client_version` gating to these requests.
 
 Select a mode in Codex with `/model`. Ultra requires Codex 0.144.0 or later. Persistent on GPT-6.3 Astra requires 0.177.0 or later. A mode appears only when every available route for the model name supports it. Use an eligible Codex OAuth account or set the upstream protocol of a compatible relay to `codex`. Direct API key routes to `api.openai.com` use a different Persistent request format, so the catalog omits that mode.
 
@@ -115,7 +110,7 @@ Failover applies only to upstream errors classified as retryable key-, model-, o
 | Native WS handshake rejection or EOF | Fall back to HTTP/SSE on the same channel, key, and URL | Falls back internally and replays the complete transcript | None |
 | HTTP/SSE | The next candidate is native WS | Sends `502/server_error/upstream_unavailable`, then closes downstream with code `1011` | Reconnect with the same session hint and send the complete conversation input without `previous_response_id` |
 
-For the same-upstream native WebSocket reconnect, `response.created`, `response.queued`, and `response.in_progress` are non-semantic, so ccLoad may still reconnect once after those events; every other event crosses that reconnect boundary. Those three lifecycle events are still visible events committed downstream, so they do not imply that cross-candidate failover remains available. Once text, reasoning, a tool call, or another actual output has been forwarded, ccLoad does not switch or replay, avoiding duplicate output, tool calls, and charges. Oversized messages close with code `1009` and do not fail over.
+For the same-upstream native WebSocket reconnect, `response.created`, `response.queued`, and `response.in_progress` are non-semantic, so ccLoad may still reconnect once after those events; every other event crosses that reconnect boundary. Those three lifecycle events are still visible events committed downstream, so they do not imply that cross-candidate failover remains available. Once text, reasoning, a tool call, or another actual output has been forwarded, ccLoad does not switch or replay, avoiding duplicate output, tool calls, and charges. Oversized messages close with code `1009` and do not fail over; the close reason names `max_body_bytes` and its current value. Neither oversized WebSocket messages nor HTTP requests rejected with 413 appear in the request log. Look for the `[WARN]` line in the server log, which includes the path, token ID, and limit.
 
 `upstream_connection_reuse_limit_seconds` limits how long upstream HTTP/1.1, HTTP/2, and WebSocket connections remain reusable, including connections in channel proxy pools. The default `0` leaves reuse unlimited. When a connection reaches a positive limit, it stops accepting new requests; an idle connection closes immediately, while an active request or turn finishes before closure. The next request opens a new physical connection. A native WebSocket reconnect replays the complete session transcript because an upstream Response ID is scoped to the physical WebSocket connection; this planned rotation is not reported as a request failure and does not cool down the channel.
 
@@ -215,6 +210,8 @@ Custom words and rules work independently of the two built-in switches. The word
 Each **API Token** follows the global switch by default. Force masking on to use the configured rules even when global masking is off. **Forcing it off skips both masking and blocking for new content.** Existing mappings can still restore replies. Changes apply to subsequent requests and WebSocket turns.
 
 Matched text becomes a stable placeholder before being sent upstream and is restored in HTTP, SSE, and Responses WebSocket replies. Reversible mappings are isolated by caller API token and held only in this process. Existing mappings continue restoring replies after masking is disabled; they expire after 24 idle hours or a process restart. When mapping capacity is full, values unused for over an hour are evicted, least recently used first; if capacity is still insufficient, the request is rejected rather than sent in clear. A client must replay full history if hidden upstream history still references placeholders that are no longer mapped.
+
+Secret detection recognizes credentials in common command-line options, code assignments, environment variable lists, HAR records, and Markdown labels and tables. Unquoted values are masked only when they look like a password or a random string. For syntax specific to less common commands, add a custom rule.
 
 Secret detection also covers credential query parameters such as `token` and `sig`, and long path segments that look like tokens in links in message text. If a model percent-encodes a placeholder in a link, ccLoad restores it and URL-encodes the original value.
 

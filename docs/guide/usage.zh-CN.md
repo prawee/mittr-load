@@ -52,12 +52,7 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 **Codex CLI 接入（推荐配置）**：
 
-为 ccLoad 定义自定义 provider，并用 `model_provider` 选中它：
-
-```bash
-# 以 API Key 方式登录，Key 填 ccLoad 的 API 令牌
-printenv CCLOAD_API_TOKEN | codex login --with-api-key
-```
+为 ccLoad 定义自定义 provider，并用 `model_provider` 选中它。
 
 ```toml
 # ~/.codex/config.toml
@@ -67,11 +62,11 @@ model_provider = "ccload"   # 顶层配置，必须写在任何 [...] 段落之�
 name = "OpenAI"
 base_url = "http://localhost:8080/v1"
 wire_api = "responses"
-requires_openai_auth = true
+experimental_bearer_token = "your-api-token"
 supports_websockets = true
 ```
 
-`requires_openai_auth = true` 让该 provider 使用 `codex login --with-api-key` 保存的 Key。自定义 provider 默认不启用 WebSocket，必须显式设置 `supports_websockets = true`；它也不发送 `version` 头，Codex 后端因此不会按模型的 `minimal_client_version` 拦截这些请求。
+把 `your-api-token` 换成 ccLoad 令牌，Codex 会直接使用该令牌，无需登录。令牌以明文保存在 `config.toml` 中。设置 `supports_websockets = true` 为自定义 provider 启用 Responses WebSocket。自定义 provider 不发送 `version` 头，Codex 后端因此不会按模型的 `minimal_client_version` 拦截这些请求。
 
 在 Codex 的 `/model` 中选择工作模式。Ultra 需要客户端 0.144.0 及以上，GPT-6.3 Astra 的 Persistent 需要 0.177.0 及以上。只有同一模型名下的所有可用路由都支持该模式时，目录才会显示它。可使用支持该模式的 Codex OAuth 账号，或把兼容中转的上游协议明确设为 `codex`。直连 `api.openai.com` 的 API Key 使用另一种 Persistent 请求格式，目录不显示该模式。
 
@@ -119,7 +114,7 @@ websocat \
 | 原生 WS 握手被拒绝或握手 EOF | 回退同渠道、同 Key、同 URL 的 HTTP/SSE | 内部回退并重放完整 transcript | 无需处理 |
 | HTTP/SSE | 下一候选是原生 WS | 发送 `502/server_error/upstream_unavailable`，随后以 close code `1011` 关闭下游 | 使用相同会话标识重连，并发送不带 `previous_response_id` 的完整会话输入 |
 
-原生 WS 的同一上游内部重连把 `response.created`、`response.queued` 和 `response.in_progress` 视为非语义事件，因此在这些事件之后仍可重连一次；其他事件都越过该重连边界。注意，这三个生命周期事件仍是已经提交给下游的可见事件，不能据此承诺继续跨候选切换。一旦文本、推理、工具调用或其他实际输出已经转发，ccLoad 不再切换或重放，避免重复输出、工具调用和费用。消息过大使用 close code `1009`，也不会故障切换。
+原生 WS 的同一上游内部重连把 `response.created`、`response.queued` 和 `response.in_progress` 视为非语义事件，因此在这些事件之后仍可重连一次；其他事件都越过该重连边界。注意，这三个生命周期事件仍是已经提交给下游的可见事件，不能据此承诺继续跨候选切换。一旦文本、推理、工具调用或其他实际输出已经转发，ccLoad 不再切换或重放，避免重复输出、工具调用和费用。消息过大使用 close code `1009`，也不会故障切换；关闭原因会写明 `max_body_bytes` 及当前上限。过大的 WebSocket 消息和返回 413 的 HTTP 请求都不进入请求日志，请在服务日志中查看对应的 `[WARN]` 记录，其中包含路径、令牌 ID 和上限。
 
 所有渠道上游 HTTP Transport（包括 Antigravity 按凭证隔离的 HTTP/1.1 连接池）统一开启连接复用：每主机最多保留 20 条空闲连接，空闲 90 秒后关闭。启动时按持久化渠道总数为每个 Transport 设置总空闲连接容量，即渠道数的 2 倍，最少 2、最多 1024。渠道代理和 Antigravity 凭证仍拥有隔离的 Transport，因此 1024 是单个 Transport 的上限，不是整个进程的套接字硬上限。
 
@@ -217,6 +212,8 @@ Responses 请求中，函数和自定义工具返回的图片、文件也会触�
 在 **API Token** 页可以为每个令牌单独选择「跟随全局」「强制开启」或「关闭」。新旧令牌默认跟随全局。强制开启沿用全局配置的规则，即使全局开关关闭也生效。**选择「关闭」会同时跳过新内容的脱敏和拦截**，已有映射仍能还原。修改对后续请求和 WebSocket 下一轮生效。
 
 ccLoad 在发送前把命中值换成稳定占位符，回复返回后还原，支持 HTTP、SSE 和 Responses WebSocket。映射按调用方 API Token 隔离，只保存在当前进程内；关闭功能后已有映射仍可还原，空闲 24 小时过期，服务重启也会清空。映射容量满时按最久未用优先淘汰 1 小时以上未使用的值，淘汰后容量仍不足则拒绝请求，不会透传明文。若上游隐藏历史仍引用已失效的占位符，需要客户端重放完整历史。
+
+密钥规则能识别常见的命令行参数、代码赋值、环境变量列表、HAR 记录及 Markdown 标签和表格中的凭据。无引号的值只有像密码或随机串时才会脱敏，低频命令的专用写法可用自定义规则补充。
 
 密钥规则也识别正文链接中 `token`、`sig` 等查询参数的值及符合令牌特征的长路径片段。模型如果把链接目标中的占位符编码成 `%7B%7B…%7D%7D`，ccLoad 还原后会对原值重新做 URL 编码，保留链接中的空格、斜杠等字符。
 

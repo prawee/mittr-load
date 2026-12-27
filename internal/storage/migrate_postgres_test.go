@@ -1002,7 +1002,7 @@ func TestPostgres(t *testing.T) {
 			if _, err := store.GetAllChannelCooldowns(ctx); err != nil {
 				t.Fatalf("GetAllChannelCooldowns: %v", err)
 			}
-			if err := store.ResetChannelCooldown(ctx, ch.ID); err != nil {
+			if _, err := store.ResetChannelCooldown(ctx, ch.ID); err != nil {
 				t.Fatalf("ResetChannelCooldown: %v", err)
 			}
 
@@ -1025,7 +1025,7 @@ func TestPostgres(t *testing.T) {
 			if err := sqlStore.ClearAllKeyCooldowns(ctx, ch.ID); err != nil {
 				t.Fatalf("ClearAllKeyCooldowns: %v", err)
 			}
-			if err := store.ResetKeyCooldown(ctx, ch.ID, 0); err != nil {
+			if _, err := store.ResetKeyCooldown(ctx, ch.ID, 0); err != nil {
 				t.Fatalf("ResetKeyCooldown: %v", err)
 			}
 
@@ -1035,7 +1035,7 @@ func TestPostgres(t *testing.T) {
 			if _, err := store.GetAllModelCooldowns(ctx); err != nil {
 				t.Fatalf("GetAllModelCooldowns: %v", err)
 			}
-			if err := store.ResetModelCooldown(ctx, ch.ID, "gpt-4o"); err != nil {
+			if _, err := store.ResetModelCooldown(ctx, ch.ID, "gpt-4o"); err != nil {
 				t.Fatalf("ResetModelCooldown: %v", err)
 			}
 			if err := store.ResetAllCooldowns(ctx, ch.ID); err != nil {
@@ -1304,6 +1304,82 @@ func TestPostgres(t *testing.T) {
 		}
 		if got.Role != model.WebRoleAPIToken || got.AuthTokenID != 42 {
 			t.Fatalf("WebSession identity=(%q,%d), want=(%q,42)", got.Role, got.AuthTokenID, model.WebRoleAPIToken)
+		}
+	})
+
+	t.Run("AdminSessionConcurrentRotationAndRevocation", func(t *testing.T) {
+		store := newPostgresQueryStore(t, env)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		const oldAccess, oldRefresh = "pg-old-access", "pg-old-refresh"
+		const newAccess, newRefresh = "pg-new-access", "pg-new-refresh"
+		deadline := time.Now().Add(time.Hour)
+		if _, err := store.RotateAdminSession(ctx, "", model.HashToken(oldAccess), model.HashToken(oldRefresh), deadline, deadline, model.SessionClient{}); err != nil {
+			t.Fatalf("issue admin session: %v", err)
+		}
+
+		gate, err := env.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = gate.Rollback() }()
+		var locked int
+		if err := gate.QueryRowContext(ctx, `SELECT 1 FROM web_sessions WHERE token_hash=$1 FOR UPDATE`, model.HashToken(oldAccess)).Scan(&locked); err != nil {
+			t.Fatalf("lock original access session: %v", err)
+		}
+		waitForBlocked := func(want int) {
+			t.Helper()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var waiting int
+				err := env.db.QueryRowContext(ctx, `
+					SELECT count(*) FROM pg_stat_activity
+					WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid)) > 0
+				`).Scan(&waiting)
+				if err != nil {
+					t.Fatalf("observe %d blocked PostgreSQL sessions: %v", want, err)
+				}
+				if waiting >= want {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("got %d blocked PostgreSQL sessions, want %d: %v", waiting, want, ctx.Err())
+				case <-ticker.C:
+				}
+			}
+		}
+
+		// 续期更新刷新行后等访问行释放，让随后的吊销与续期事务重叠。
+		rotated := make(chan error, 1)
+		go func() {
+			session, err := store.RotateAdminSession(ctx, model.HashToken(oldRefresh), model.HashToken(newAccess), model.HashToken(newRefresh), deadline, deadline, model.SessionClient{})
+			if err == nil && session.TokenHash != model.HashToken(newAccess) {
+				err = fmt.Errorf("rotation returned access hash %q", session.TokenHash)
+			}
+			rotated <- err
+		}()
+		waitForBlocked(1)
+		revoked := make(chan error, 1)
+		go func() {
+			_, err := store.RevokeAdminSessions(ctx, "")
+			revoked <- err
+		}()
+		waitForBlocked(2)
+		if err := gate.Rollback(); err != nil {
+			t.Fatalf("release original access session: %v", err)
+		}
+		if err := <-rotated; err != nil {
+			t.Fatalf("rotate admin session: %v", err)
+		}
+		if err := <-revoked; err != nil {
+			t.Fatalf("revoke admin sessions: %v", err)
+		}
+		for _, token := range []string{oldAccess, oldRefresh, newAccess, newRefresh} {
+			if _, exists, err := store.GetWebSession(ctx, token); exists || err != nil {
+				t.Errorf("session %q after revocation: exists=%v err=%v", token, exists, err)
+			}
 		}
 	})
 

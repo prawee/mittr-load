@@ -200,18 +200,23 @@ type checkedJSON struct {
 	hash        [32]byte ///< 扫描视图的 256 位摘要。
 	known       int      ///< 开始检查时已知值索引的大小。
 	birthdayDay int64    ///< 本次检查适用的生日日期上界。
-	input       bool     ///< 顶层 input 数组成员与独立正文使用不同的协议语义。
+	container   string   ///< 所在的顶层消息数组名，不同数组的协议语义不同；独立正文为空。
 }
 
 /**
+ * @brief 各协议保存会话历史的顶层数组，成员的检查结果与其他字段无关，可在同轮复用。
+ */
+var messageArrays = map[string]bool{"input": true, "messages": true, "contents": true}
+
+/**
  * @brief 查询当前请求中已经完整检查且无需改写的内容。
- * @param body 已省略大图和长密文载荷的 JSON 或其中的一个输入项。
- * @param input 是否是顶层 input 数组中的对象。
+ * @param body 已省略大图和长密文载荷的 JSON 或其中的一个消息项。
+ * @param container 消息项所在的顶层数组名，独立正文为空。
  * @return 后续检查成功时可登记的摘要，包含检查前的字典版本。
  * @return 命中时可原样保留本次输入。
  */
-func (s *Session) checkedBefore(body []byte, input bool) (checkedJSON, bool) {
-	key := checkedJSON{hash: cacheDigest(body), birthdayDay: s.policy.birthdayDay(), input: input}
+func (s *Session) checkedBefore(body []byte, container string) (checkedJSON, bool) {
+	key := checkedJSON{hash: cacheDigest(body), birthdayDay: s.policy.birthdayDay(), container: container}
 	s.mu.RLock()
 	key.known = s.known.size
 	_, ok := s.checked[key]
@@ -221,7 +226,7 @@ func (s *Session) checkedBefore(body []byte, input bool) (checkedJSON, bool) {
 
 /**
  * @brief 限制单轮去重占用的内存，超出预算的内容继续正常检查。
- * @param key 本次未产生改写的正文或输入项的摘要。
+ * @param key 本次未产生改写的正文或消息项的摘要。
  */
 func (s *Session) markChecked(key checkedJSON) {
 	s.mu.Lock()
@@ -264,7 +269,7 @@ func (s *Session) transformJSONWithFields(body []byte, restore bool, replacement
 		if s != nil {
 			p.requestView = view
 			var checked bool
-			key, checked = s.checkedBefore(view, false)
+			key, checked = s.checkedBefore(view, "")
 			if checked {
 				return body, nil
 			}
@@ -306,7 +311,7 @@ var compactJSONBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
  */
 type jsonPatcher struct {
 	src             string
-	requestView     []byte           ///< 与 src 偏移一致的请求字节，用于直接计算输入项摘要。
+	requestView     []byte           ///< 与 src 偏移一致的请求字节，用于直接计算消息项摘要。
 	payloads        []omittedPayload ///< 尚未写出的载荷，按正文位置排列。
 	toolCiphertexts int              ///< 工具中与省略密文同形的字段数，用于排除不安全的摘要复用。
 	out             []byte           ///< 第一次改写时分配，nil 表示原文未变。
@@ -612,21 +617,29 @@ func (s *Session) walk(value gjson.Result, restore bool, ctx jsonContext, p *jso
 			// Responses stores its output array; Gemini HTTP can return an array of envelopes.
 			ctx.root, ctx.reasoning = false, reasoningJSONRootItem
 		}
-		// 完整回放与增量请求共享输入项。工具负载中同名字段仍按普通数据处理。
-		reuseInput := p.requestView != nil && depth == 1 && ctx.key == "input" && !ctx.data && !ctx.definition
+		// 入口、出站和重试共享会话历史，未变的消息只检查一次。工具负载中同名字段仍按普通数据处理。
+		reuseItems := p.requestView != nil && depth == 1 && messageArrays[ctx.key] && !ctx.data && !ctx.definition
 		var err error
+		var flag string
 		value.ForEach(func(_, child gjson.Result) bool {
-			reuse := reuseInput && child.IsObject()
+			reuse := reuseItems && child.IsObject()
 			var key checkedJSON
 			if reuse {
 				var checked bool
-				key, checked = s.checkedBefore(p.requestView[child.Index:child.Index+len(child.Raw)], true)
+				key, checked = s.checkedBefore(p.requestView[child.Index:child.Index+len(child.Raw)], ctx.key)
 				if checked {
 					return true
 				}
 			}
 			last, reasoningBytes, toolCiphertexts := p.last, p.reasoningBytes, p.toolCiphertexts
-			err = s.walk(child, restore, ctx, p, depth+1)
+			item := ctx
+			if ctx.data && !restore {
+				if strings.HasPrefix(flag, "-") && pairedSecret(flag, child.Str) {
+					item.key = flag
+				}
+				flag = child.Str
+			}
+			err = s.walk(child, restore, item, p, depth+1)
 			if reuse && err == nil && p.last == last && p.reasoningBytes == reasoningBytes && p.toolCiphertexts == toolCiphertexts {
 				s.markChecked(key)
 			}
@@ -675,7 +688,7 @@ func (s *Session) walkObject(members []jsonMember, restore bool, parent jsonCont
 			continue
 		}
 		if p.decoded != nil {
-			s.normalizeRawMatches(member.keyValue, p)
+			s.normalizeRawMatches(member.keyValue, "", p)
 		}
 		if restore && parent.textKeys {
 			if out := s.restore(key, false); out != key {
@@ -707,6 +720,18 @@ func (s *Session) walkObject(members []jsonMember, restore bool, parent jsonCont
 		// System One 的题名可与协议字段同名。Decisions 的选项值还会成为概率表的键。
 		if restore && parent.root && key == "answers" && child.IsObject() {
 			ctx.data, ctx.textKeys = true, true
+		}
+		if ctx.data && !restore && key == "value" && child.Type == gjson.String {
+			// {"name":"DB_PASSWORD","value":"…"} 的字段名在相邻成员中，HAR 的 cookies 条目由数组名说明用途。
+			name := lastString(members, "name")
+			if name == "" {
+				name = lastString(members, "key")
+			}
+			if pairedSecret(name, child.Str) {
+				ctx.key = name
+			} else if parent.key == "cookies" && actualHeaderCredential(child.Str) {
+				ctx.key = parent.key
+			}
 		}
 		questionName := depth == 1 && parent.key == "questions" && child.IsObject()
 		if !ctx.data && !questionName && (protocolKeys[key] || identifierKey(key)) {
@@ -836,7 +861,7 @@ func (s *Session) walkString(value gjson.Result, restore bool, ctx jsonContext, 
 	switch {
 	case arguments && json.Valid([]byte(item)):
 		out, err = s.transformDocument(item, restore, jsonContext{data: true})
-	case ctx.toolResult && json.Valid([]byte(item)):
+	case ctx.toolResult && json.Valid([]byte(item)) && strings.ContainsAny(strings.TrimLeft(item, " \t\r\n")[:1], "{[\""): // 数字等标量没有内部结构，按字段名检查。
 		if restore {
 			out, err = s.transformDocument(item, true, jsonContext{data: true, textKeys: true})
 		} else {
@@ -845,7 +870,11 @@ func (s *Session) walkString(value gjson.Result, restore bool, ctx jsonContext, 
 	case restore:
 		out = s.restore(item, arguments)
 	default:
-		out, err = s.maskText(item, ctx.data && s.policy.namedSecret(ctx.key, item))
+		field := ""
+		if ctx.data {
+			field = ctx.key
+		}
+		out, err = s.maskText(item, field)
 	}
 	if err != nil || out == value.Str {
 		return err
@@ -1115,7 +1144,7 @@ func clipJSONMatch(text string, m jsonTextMatch, start int) jsonTextMatch {
 }
 
 func (s *Session) collectDecodedMatches(value gjson.Result, key string, p *jsonPatcher) error {
-	s.normalizeRawMatches(value, p)
+	s.normalizeRawMatches(value, key, p)
 	text := value.Str
 	if p.known && !strings.ContainsRune(value.Raw, '\\') && utf8.ValidString(value.Raw) {
 		return nil // already covered by the raw scope-value scan
@@ -1130,9 +1159,9 @@ func (s *Session) collectDecodedMatches(value gjson.Result, key string, p *jsonP
 	if err != nil {
 		return err
 	}
-	found = append([]match(nil), found...)
-	if !p.known && s.policy.namedSecret(key, text) {
-		found = append(found, match{0, len(text), "SECRET", "", false})
+	found = s.policy.withoutExcluded(slices.Clone(found), key, text)
+	if !p.known {
+		found = append(found, s.policy.fieldSecrets(key, text)...)
 	}
 	if len(found) > maxMatches {
 		return errTooManyMatches
@@ -1160,10 +1189,15 @@ func (s *Session) collectDecodedMatches(value gjson.Result, key string, p *jsonP
 	return nil
 }
 
-// Raw rules still see JSON syntax, keys and numeric values. When their hit is
-// inside a string, store the decoded value and cover complete escape sequences
-// so replacing part of a \\uXXXX or \\n cannot leave a broken JSON escape.
-func (s *Session) normalizeRawMatches(value gjson.Result, p *jsonPatcher) {
+/**
+ * @brief 把字符串内的原文命中换算为解码后的值，并去掉只有解码后才能排除的命中。
+ * @param value 命中所在的 JSON 字符串。
+ * @param key 解码后的字段名。
+ * @param p 当前文档的替换记录，已处理的原文命中就地改写，排除的命中 value 置空。
+ * @details 原文规则还会看到 JSON 语法、键名和数字。命中在字符串内时须覆盖完整的转义序列，
+ *          否则只替换 \uXXXX 或 \n 的一部分会破坏 JSON。
+ */
+func (s *Session) normalizeRawMatches(value gjson.Result, key string, p *jsonPatcher) {
 	end := value.Index + len(value.Raw) - 1
 	type boundary struct {
 		offset, index int
@@ -1210,7 +1244,7 @@ func (s *Session) normalizeRawMatches(value gjson.Result, p *jsonPatcher) {
 		m := &p.rawMatches[index]
 		m.value = text[spans[i][0]:spans[i][1]]
 		m.syntax = false
-		if s.policy.allowed(m.value) {
+		if s.policy.allowed(m.value) || s.policy.excluded(m.match, m.value == text, key, text) {
 			m.value = ""
 		}
 	}

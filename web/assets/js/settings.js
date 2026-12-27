@@ -1740,6 +1740,8 @@ function bindSettingsPageActions() {
   // 弹窗内下拉框处理 Esc 时会 preventDefault，此时只收起下拉、不关弹窗。
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.defaultPrevented) return;
+    // 弹窗上叠加的原生确认框自行处理 Esc，不连带关闭下层弹窗。
+    if (document.querySelector('dialog[open]')) return;
     const close = settingsModalClosers.find(([id]) => document.getElementById(id)?.classList.contains('show'))?.[1];
     if (!close) return;
     event.preventDefault();
@@ -1759,7 +1761,8 @@ const settingsModalClosers = [
   ['privacyRedactionModal', closePrivacyRedactionModal],
   ['customRulesModal', closeGlobalCooldownRulesModal],
   ['multimodalFallbackModal', closeMultimodalFallbackModal],
-  ['customPricingModal', closeCustomPricingModal]
+  ['customPricingModal', closeCustomPricingModal],
+  ['adminSessionsModal', closeAdminSessionsModal]
 ];
 
 function bindGlobalCooldownRulesModal() {
@@ -3139,7 +3142,283 @@ function refreshSettingsTranslations() {
   updateMultimodalFallbackSummary(document.getElementById(modelMultimodalFallbackSettingKey)?.value || '');
   updateCustomPricingSummary(document.getElementById(modelCustomPricingSettingKey)?.value || '');
   for (const key of enabledSummaryIDs.keys()) updateEnabledSummary(key, document.getElementById(key)?.value || '');
+  renderAdminSessions();
   updateDirtyStatus();
+}
+
+/**
+ * @brief 两步验证独立于设置草稿，关闭对话框即清除二维码和恢复码。
+ */
+function bindAdminTOTP() {
+  const toggle = document.getElementById('totp-toggle');
+  if (!toggle) return;
+  const summary = document.getElementById('totp-summary');
+  const dialog = document.getElementById('totp-dialog');
+  const qr = document.getElementById('totp-qr');
+  const code = document.getElementById('totp-code');
+  const help = document.getElementById('totp-help');
+  const recovery = document.getElementById('totp-recovery');
+  const confirm = document.getElementById('totp-confirm');
+  const close = document.getElementById('totp-close');
+  const error = document.getElementById('totp-error');
+  let enabled = null;
+  const clear = () => {
+    qr.removeAttribute('src');
+    qr.hidden = recovery.hidden = true;
+    recovery.textContent = error.textContent = code.value = '';
+    code.hidden = confirm.hidden = false;
+  };
+  const render = () => {
+    summary.dataset.i18n = enabled === null ? 'common.retry' : enabled ? 'settings.features.enabled' : 'settings.features.disabled';
+    summary.textContent = t(summary.dataset.i18n);
+    toggle.disabled = false;
+  };
+  const load = async () => {
+    toggle.disabled = true;
+    try {
+      enabled = (await fetchDataWithAuth('/admin/totp')).enabled;
+    } catch (err) {
+      enabled = null;
+      window.showNotification(err.message, 'error');
+    } finally {
+      render();
+    }
+  };
+  toggle.onclick = async () => {
+    if (enabled === null) return load();
+    toggle.disabled = true;
+    try {
+      clear();
+      if (!enabled) {
+        const setup = await fetchDataWithAuth('/admin/totp/setup', { method: 'POST' });
+        qr.src = setup.qr;
+        qr.hidden = false;
+      }
+      help.textContent = t(enabled ? 'totp.prompt' : 'totp.scan');
+      // 卡片只显示状态，由确认按钮说明本次是启用还是停用。
+      confirm.dataset.i18n = enabled ? 'common.disable' : 'common.enable';
+      confirm.textContent = t(confirm.dataset.i18n);
+      confirm.className = `btn ${enabled ? 'btn-danger' : 'btn-primary'}`;
+      dialog.showModal();
+      code.focus();
+    } catch (err) {
+      window.showNotification(err.message, 'error');
+      await load();
+    } finally {
+      toggle.disabled = false;
+    }
+  };
+  document.getElementById('totp-form').onsubmit = async (event) => {
+    event.preventDefault();
+    if (confirm.disabled || confirm.hidden) return;
+    confirm.disabled = close.disabled = true;
+    error.textContent = '';
+    try {
+      const data = await fetchDataWithAuth('/admin/totp', {
+        method: enabled ? 'DELETE' : 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code.value.trim() })
+      });
+      enabled = data.enabled;
+      render();
+      clear();
+      if (!enabled) return dialog.close();
+      help.textContent = t('totp.save');
+      code.hidden = confirm.hidden = true;
+      recovery.textContent = data.recoveryCodes.join('\n');
+      recovery.hidden = false;
+    } catch (err) {
+      error.textContent = err.message === 'invalid verification code' ? t('totp.invalid') : err.message;
+      code.select();
+    } finally {
+      confirm.disabled = close.disabled = false;
+    }
+  };
+  close.onclick = () => dialog.close();
+  dialog.oncancel = (event) => { if (close.disabled) event.preventDefault(); };
+  dialog.onclose = clear;
+  window.addEventListener('pagehide', () => { dialog.close(); clear(); });
+  load();
+}
+
+let adminSessions = null; ///< 最近一次成功加载的会话，null 表示尚未加载
+let adminSessionsPreviousFocus = null;
+
+/**
+ * @brief 把 User-Agent 概括为“浏览器 · 系统”
+ * @param {string} userAgent 会话最近一次登录或续期的 User-Agent
+ * @returns {string} 无法识别浏览器时返回产品标识（如 curl/8.7.1），为空时返回“未知”
+ */
+function describeUserAgent(userAgent) {
+  if (!userAgent) return t('settings.sessions.unknown');
+  // Edge、Opera 的 UA 含 Chrome，Chrome 的 UA 含 Safari，须按此顺序匹配。
+  const match = (rules) => rules.find(([, pattern]) => pattern.test(userAgent))?.[0];
+  const browser = match([
+    ['Edge', /Edg(e|A|iOS)?\//], ['Opera', /OPR\//], ['Firefox', /(Firefox|FxiOS)\//],
+    ['Chrome', /(Chrome|CriOS)\//], ['Safari', /Safari\//]
+  ]) || userAgent.split(' ')[0];
+  const system = match([
+    ['iOS', /iPhone|iPad/], ['Android', /Android/], ['Windows', /Windows/],
+    ['macOS', /Mac OS X/], ['ChromeOS', /CrOS/], ['Linux', /Linux/]
+  ]);
+  return system ? `${browser} · ${system}` : browser;
+}
+
+/**
+ * @brief 按已加载的会话刷新功能卡片计数和弹窗列表，当前会话置顶
+ */
+function renderAdminSessions() {
+  const rows = document.getElementById('adminSessionsRows');
+  if (!rows || !adminSessions) return;
+  document.getElementById('admin-sessions-summary').textContent = t('settings.sessions.count', { count: adminSessions.length });
+  const cell = (key, html) => `<td data-mobile-label="${escapeHtml(t(key))}">${html}</td>`;
+  const time = (key, seconds) => cell(key, escapeHtml(formatRuntimeTimestamp(seconds * 1000)));
+  rows.innerHTML = [...adminSessions].sort((a, b) => b.current - a.current).map((session) => {
+    const browser = `<span title="${escapeHtml(session.user_agent)}">${escapeHtml(describeUserAgent(session.user_agent))}</span>`;
+    const action = session.current
+      ? `<span class="settings-dialog-count">${escapeHtml(t('settings.sessions.current'))}</span>`
+      : `<button type="button" class="btn btn-danger-soft btn-sm" data-action="revoke-admin-session" data-session-id="${escapeHtml(session.id)}">${escapeHtml(t('settings.sessions.revokeOne'))}</button>`;
+    return `<tr class="mobile-card-row">${cell('settings.sessions.browser', browser)}${
+      cell('settings.sessions.ip', escapeHtml(session.client_ip || t('settings.sessions.unknown')))}${
+      time('settings.sessions.loginAt', session.login_at)}${
+      time('settings.sessions.renewedAt', session.renewed_at)}${
+      time('settings.sessions.expiresAt', session.expires_at)}${
+      cell('common.actions', action)}</tr>`;
+  }).join('');
+}
+
+/**
+ * @brief 重新加载会话；失败时保留已有列表，并在弹窗和未加载过的卡片上显示错误
+ */
+async function loadAdminSessions() {
+  const error = document.getElementById('adminSessionsError');
+  try {
+    adminSessions = await fetchDataWithAuth('/admin/sessions');
+    error.hidden = true;
+    renderAdminSessions();
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+    if (!adminSessions) document.getElementById('admin-sessions-summary').textContent = err.message;
+  }
+}
+
+function closeAdminSessionsModal() {
+  const modal = document.getElementById('adminSessionsModal');
+  modal.classList.remove('show');
+  modal.setAttribute('aria-hidden', 'true');
+  document.querySelector('.app-container')?.removeAttribute('inert');
+  adminSessionsPreviousFocus?.focus();
+  adminSessionsPreviousFocus = null;
+}
+
+/**
+ * @brief 绑定管理员会话卡片与弹窗；吊销操作独立于设置草稿，确认后立即生效
+ */
+function bindAdminSessions() {
+  const trigger = document.getElementById('admin-sessions-btn');
+  if (!trigger) return;
+  const modal = document.getElementById('adminSessionsModal');
+  trigger.addEventListener('click', () => {
+    adminSessionsPreviousFocus = trigger;
+    document.querySelector('.app-container')?.setAttribute('inert', '');
+    modal.classList.add('show');
+    modal.setAttribute('aria-hidden', 'false');
+    modal.querySelector('.close-btn').focus();
+    loadAdminSessions();
+  });
+  modal.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab') trapModalFocus(modal, event);
+  });
+  modal.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-action]');
+    if (event.target === modal || button?.dataset.action === 'close-admin-sessions') return closeAdminSessionsModal();
+    if (button?.dataset.action !== 'revoke-admin-session') return;
+    if (!await window.showConfirm({ message: t('settings.sessions.confirmOne'), danger: true })) return;
+    button.disabled = true;
+    try {
+      await fetchDataWithAuth(`/admin/sessions/${encodeURIComponent(button.dataset.sessionId)}`, { method: 'DELETE' });
+      await loadAdminSessions();
+      modal.querySelector('.close-btn').focus();
+    } catch (err) {
+      window.showNotification(err.message, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  });
+  document.getElementById('revoke-sessions').addEventListener('click', async () => {
+    if (!await window.showConfirm({ message: t('settings.sessions.confirm'), danger: true })) return;
+    try {
+      await fetchDataWithAuth('/admin/sessions', { method: 'DELETE' });
+      window.WebAuth.clearWebSession(localStorage);
+      window.location.replace('/web/login.html');
+    } catch (err) {
+      window.showNotification(err.message, 'error');
+    }
+  });
+  loadAdminSessions();
+}
+
+/**
+ * @brief 独立管理自动化密钥；不进入设置草稿，离开页面或关闭后清除明文。
+ */
+function bindAdminAPIKey() {
+  const rotate = document.getElementById('admin-key-rotate');
+  if (!rotate) return;
+  const revoke = document.getElementById('admin-key-revoke');
+  const status = document.getElementById('admin-key-status');
+  const result = document.getElementById('admin-key-result');
+  const value = document.getElementById('admin-key-value');
+  let enabled = null;
+  const clear = () => {
+    value.value = '';
+    result.hidden = true;
+  };
+  const update = async (method) => {
+    rotate.disabled = revoke.disabled = true;
+    try {
+      if (method !== 'GET' && enabled && !await window.showConfirm({
+        title: 'Admin API Key', message: t('settings.adminKey.confirm'),
+        confirmText: method === 'POST' ? rotate.textContent : revoke.textContent
+      })) return;
+      clear();
+      const data = await fetchDataWithAuth('/admin/api-key', { method });
+      enabled = data.enabled;
+      const details = [t(enabled ? 'common.enabled' : 'common.disabled')];
+      if (enabled && data.mask) details.push(data.mask);
+      if (enabled && data.generated_at > 0) {
+        details.push(t('settings.adminKey.generatedAt', { time: formatRuntimeTimestamp(data.generated_at * 1000) }));
+      }
+      status.textContent = details.join(' · ');
+      rotate.textContent = t(enabled ? 'settings.adminKey.rotate' : 'settings.adminKey.generate');
+      revoke.hidden = !enabled;
+      if (data.key) {
+        value.value = data.key;
+        result.hidden = false;
+        value.select();
+      }
+    } catch (err) {
+      enabled = null;
+      status.textContent = err.message;
+      rotate.textContent = t('common.retry');
+      revoke.hidden = true;
+    } finally {
+      rotate.disabled = revoke.disabled = false;
+    }
+  };
+  rotate.onclick = () => update(enabled === null ? 'GET' : 'POST');
+  revoke.onclick = () => update('DELETE');
+  document.getElementById('admin-key-dismiss').onclick = clear;
+  document.getElementById('admin-key-copy').onclick = async () => {
+    try {
+      await window.copyToClipboard(value.value);
+      window.showNotification(t('tokens.msg.copySuccess'), 'success');
+    } catch {
+      value.select();
+      window.showNotification(t('settings.adminKey.manual'), 'error');
+    }
+  };
+  window.addEventListener('pagehide', clear);
+  update('GET');
 }
 
 async function loadSettings() {
@@ -3622,6 +3901,9 @@ window.initPageBootstrap({
   topbarKey: 'settings',
   run: () => {
     bindSettingsPageActions();
+    bindAdminAPIKey();
+    bindAdminTOTP();
+    bindAdminSessions();
     window.guardUnsavedChanges?.(hasUnsavedSettings);
     loadSettings();
   }

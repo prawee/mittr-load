@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -3123,6 +3124,7 @@ func (s *Server) handleResponse(
 // ============================================================================
 
 type nativeCodexWebsocketAttempt struct {
+	effortPinned                bool ///< 等级由自动判断或模型后缀指定，须覆盖上游历史中的会话更新。
 	session                     *codexUpstreamWebsocketSession
 	incrementalBody             []byte
 	incrementalBodyRulesApplied bool
@@ -3399,7 +3401,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 			cfg, incrementalSourceBody, reqCtx.transformPlan.TranslatedBody,
 		)
 		incrementalReq = cloneRequestWithBody(incrementalReq, incrementalBody)
-		nativeUsageEffort = new(codexWebsocketUsageEffort)
+		nativeUsageEffort = &codexWebsocketUsageEffort{pinned: native.effortPinned}
 		resp, req, sentBody, err = s.doCodexWebsocketRequest(
 			reqCtx.ctx, cfg, native.session,
 			replayReq, wsReplayBody, incrementalReq, incrementalBody,
@@ -3521,6 +3523,18 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	privacyMasked := privacySessionFromContext(ctx).CountSent(sentBody)
 	// 此后只经 reqCtx.translatedBody 引用发送体，响应提交时才能释放。
 	sentModel := gjson.GetBytes(sentBody, "model").String()
+	var httpSentEffort codexSentEffort
+	if nativeUsageEffort == nil && reqCtx.upstreamProtocol == protocol.Codex {
+		httpSentEffort.update = strings.Clone(lastCodexConfigurationUpdateEffort(parseJSONBytesNoCopy(sentBody)))
+	}
+	loggedEffort := func(echo string) string {
+		if nativeUsageEffort != nil {
+			if sent := nativeUsageEffort.sent.Load(); sent != nil {
+				return sent.logged(echo)
+			}
+		}
+		return httpSentEffort.logged(echo)
+	}
 
 	// [INFO] 修复（2025-12）：客户端取消时主动关闭 response body，立即中断上游传输
 	// 问题：streamCopy 中的 Read 阻塞时，无法立即响应 context 取消，上游继续生成完整响应
@@ -3561,9 +3575,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 		errRes, errDur, errErr := s.handleRequestError(reqCtx, cfg, err)
 		dc.captureUpstreamError(errErr)
 		if errRes != nil {
-			if errRes.ThinkingEffort == "" {
-				errRes.ThinkingEffort = nativeUsageEffort.get()
-			}
+			errRes.ThinkingEffort = loggedEffort(errRes.ThinkingEffort)
 			annotateZAIForwardResult(cfg, errRes, resp, sentModel, err)
 			errRes.DebugData, errRes.PrivacyMasked = dc.buildEntry(resp), privacyMasked
 			if usedNativeWebsocket {
@@ -3586,9 +3598,7 @@ func (s *Server) forwardOnceAsyncWithNativeCodexWebsocket(
 	}
 	res, duration, err = s.handleResponse(reqCtx, resp, responseWriter, string(reqCtx.upstreamProtocol), cfg, apiKey, observer)
 	if res != nil {
-		if usedNativeWebsocket && res.ThinkingEffort == "" {
-			res.ThinkingEffort = nativeUsageEffort.get()
-		}
+		res.ThinkingEffort = loggedEffort(res.ThinkingEffort)
 		res.RetryStrategy = reqCtx.anthropicThinkingOmitStrategy
 		annotateZAIForwardResult(cfg, res, resp, sentModel, nil)
 	}
@@ -4158,6 +4168,7 @@ func (s *Server) forwardAttempt(
 		incrementalBody = applyAutomaticReasoning(incrementalBody, reqCtx, upstreamProtocol, actualModel)
 		incrementalBody = prepareCodexResponsesBodyForUpstream(cfg, upstreamProtocol, requestPath, incrementalBody)
 		nativeAttempt = &nativeCodexWebsocketAttempt{
+			effortPinned:                reqCtx.reasoningExpected != "" || hasExplicitThinkingSuffix(requestedModel),
 			session:                     reqCtx.nativeCodexWS,
 			incrementalBody:             incrementalBody,
 			incrementalBodyRulesApplied: false,
@@ -4238,18 +4249,25 @@ func (s *Server) forwardAttempt(
 		// wire body, since an input[N] error refers to its indexes.
 		if res != nil && res.UpstreamWebsocket && len(res.upstreamReplayBody) > 0 &&
 			(shouldRetryCodexInvalidEncryptedContent(upstreamProtocol, cfg, retrySourcePlan, res) ||
+				canStripCodexRejectedReasoning(upstreamProtocol, retrySourcePlan.TranslatedBody, res) ||
 				shouldRetryResponsesForeignResource(upstreamProtocol, res)) {
 			retrySourcePlan.TranslatedBody = res.upstreamReplayBody
 			retryBodyRulesApplied = true
 		}
 		retryBody, retryStrategy, ok := retryBodyForRejectedRequest(upstreamProtocol, cfg, retryTarget, retrySourcePlan, res)
+		// 剥离密文后仍因密文被拒时，删除 reasoning 配置也修不好，保留用原请求换渠的机会。
+		if retryStrategy == stripCodexThinkingStrategy &&
+			hasRetryStrategy(retryStrategies, stripCodexRejectedReasoningStrategy) &&
+			isCodexRejectedReasoning(upstreamProtocol, res) {
+			break
+		}
 		if !ok || hasRetryStrategy(retryStrategies, retryStrategy) {
 			// 各级修复都保留 compaction 条目，其解码失败与当前任务无关。
 			errorBody, _ := forwardResultErrorPayload(res)
 			unreadableAgentTask = err == nil &&
 				shouldRetryCodexInvalidEncryptedContent(upstreamProtocol, cfg, retrySourcePlan, res) &&
 				!isCodexCompactionBlobMessage(codexErrorMessage(gjson.ParseBytes(errorBody))) &&
-				codexCurrentEncryptedAgentTaskIndex(gjson.GetBytes(retrySourcePlan.TranslatedBody, "input")) >= 0
+				codexCurrentEncryptedAgentTaskIndex(parseJSONBytesNoCopy(retrySourcePlan.TranslatedBody).Get("input")) >= 0
 			break
 		}
 		if res.UpstreamWebsocket && len(res.upstreamReplayBody) > 0 && retryStrategy == stripUnknownInputParameterStrategy {
@@ -4307,7 +4325,8 @@ func (s *Server) forwardAttempt(
 			result := s.privacyRejectedResult(reqCtx, err)
 			return result, result.nextAction, nil
 		}
-		bodyRepaired = true
+		// 剥离密文只是推测性修复：仍被拒时原请求换渠仍可能成功，不能按修复终态直接返回。
+		bodyRepaired = retryStrategy != stripCodexRejectedReasoningStrategy
 		plan = retryPlan
 		if res != nil {
 			reqCtx.privacyMasked = res.PrivacyMasked
@@ -4417,6 +4436,7 @@ func (s *Server) forwardAttempt(
 				channelID:              &cfg.ID,
 				succeeded:              false,
 				nextAction:             cooldown.ActionRetryChannel,
+				candidateSkipped:       true,
 				websocketTargetCooling: true,
 			}, cooldown.ActionRetryChannel, nil
 		}
@@ -4659,6 +4679,82 @@ func codexErrorMessage(root gjson.Result) string {
 	return strings.ToLower(message)
 }
 
+/**
+ * @brief Codex reasoning 修复的策略名，写入日志与渠道测试结果
+ */
+const (
+	stripCodexRejectedReasoningStrategy = "strip_codex_rejected_reasoning" ///< 只删携带密文的 reasoning 条目
+	stripCodexThinkingStrategy          = "strip_codex_thinking"           ///< 删除 reasoning 配置及全部 reasoning 条目
+)
+
+/**
+ * @brief 上游拒收加密 reasoning 的已知文案，均匹配小写消息
+ * @details 点名密文的文案可能内嵌在转义 JSON 中，按子串匹配；“not supported” 须在句末，
+ * 避免截走针对其他位置的说明。未说明原因的文案必须整句相等。
+ */
+var (
+	codexSealedReasoningRejection = regexp.MustCompile(`invalid encrypted reasoning|encrypted reasoning was created for a different account or provider|encrypted content is not supported(?:[.\\"]|$)`)
+	codexUnnamedRejection         = regexp.MustCompile(`^(?:command code(?: plan)?: )?the provider rejected this request\.?(?: \((?:type: invalid_request_error|code: invalid_value)(?:, param: input)?\)\.?)?(?: \(http 400\))?$`)
+)
+
+/**
+ * @brief 判断上游 400 是否可能由历史中的加密 reasoning 引起
+ * @param upstreamProtocol 上游协议，仅 Codex 适用
+ * @param res 本次上游结果；nil 或响应已提交时不适用
+ * @return 命中已知拒收文案，且错误未指向 input 以外的参数或 include 配置时为 true
+ * @note 与 isInvalidEncryptedContentError 分开：后者参与 SSE 状态归类，扩大会把 429/503 改判为 400
+ */
+func isCodexRejectedReasoning(upstreamProtocol protocol.Protocol, res *fwResult) bool {
+	if upstreamProtocol != protocol.Codex || res == nil || res.ResponseCommitted {
+		return false
+	}
+	body, status := forwardResultErrorPayload(res)
+	if status != http.StatusBadRequest || !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	// message 与 param/type/code 必须取自同一对象，否则会漏看指向其他参数的 param。
+	detail, message := root, ""
+	for _, source := range []gjson.Result{root.Get("error"), root.Get("response.error"), root} {
+		if message = source.Get("message").String(); message != "" {
+			detail = source
+			break
+		}
+	}
+	for _, path := range []string{"error", "detail"} {
+		if text := root.Get(path); message == "" && text.Type == gjson.String {
+			message = text.String()
+		}
+	}
+	message = strings.ToLower(strings.TrimSpace(message))
+	param := detail.Get("param").String()
+	if param != "" && param != "input" && !strings.HasPrefix(param, "input[") ||
+		strings.Contains(message, "include") || strings.Contains(message, "reasoning.encrypted_content") {
+		return false
+	}
+	if codexSealedReasoningRejection.MatchString(message) {
+		return true
+	}
+	return codexUnnamedRejection.MatchString(message) &&
+		slices.Contains([]string{"", "invalid_request_error", "error", "response.failed"}, detail.Get("type").String()) &&
+		slices.Contains([]string{"", "invalid_request_error", "invalid_value"}, detail.Get("code").String())
+}
+
+/**
+ * @brief 判断实际发送体能否通过剥离加密 reasoning 修复本次拒绝
+ * @param upstreamProtocol 上游协议
+ * @param sentBody 实际发送体；原生 WebSocket 续轮时是增量体，不是完整回放体
+ * @param res 本次上游结果
+ * @return 拒绝命中、发送体含加密 reasoning 且删除后仍有其他输入时为 true
+ */
+func canStripCodexRejectedReasoning(upstreamProtocol protocol.Protocol, sentBody []byte, res *fwResult) bool {
+	if !isCodexRejectedReasoning(upstreamProtocol, res) {
+		return false
+	}
+	_, ok := codexBodyWithoutSealedReasoning(sentBody)
+	return ok
+}
+
 func isCodexCompactionBlobMessage(message string) bool {
 	return strings.Contains(message, "compaction blob") &&
 		(strings.Contains(message, "could not decode") || strings.Contains(message, "unmodified from the compact response"))
@@ -4769,9 +4865,14 @@ func codexRetryBodyFor400(
 			return retryBody, "strip_codex_encrypted_content", true
 		}
 	}
+	if isCodexRejectedReasoning(upstreamProtocol, res) {
+		if retryBody, ok := codexBodyWithoutSealedReasoning(plan.TranslatedBody); ok {
+			return retryBody, stripCodexRejectedReasoningStrategy, true
+		}
+	}
 	if shouldRetryCodexUnsupportedThinking(upstreamProtocol, res) {
 		if retryBody, ok := codexBodyWithoutThinking(plan.TranslatedBody); ok {
-			return retryBody, "strip_codex_thinking", true
+			return retryBody, stripCodexThinkingStrategy, true
 		}
 	}
 	return nil, "", false
@@ -4845,7 +4946,7 @@ func isUnsupportedThinkingError(body []byte) bool {
 }
 
 func codexBodyWithoutEncryptedInputItems(body []byte) ([]byte, bool) {
-	input := gjson.GetBytes(body, "input")
+	input := parseJSONBytesNoCopy(body).Get("input")
 	if !input.IsArray() {
 		return nil, false
 	}
@@ -4894,7 +4995,7 @@ func codexCurrentEncryptedAgentTaskIndex(input gjson.Result) int {
 // codexBodyWithEncryptedContentPartsReplaced replaces historical encrypted
 // parts with placeholders, retaining the current agent task and call_id pairs.
 func codexBodyWithEncryptedContentPartsReplaced(body []byte) ([]byte, bool) {
-	input := gjson.GetBytes(body, "input")
+	input := parseJSONBytesNoCopy(body).Get("input")
 	if !input.IsArray() {
 		return nil, false
 	}
@@ -4936,8 +5037,32 @@ func isCodexEncryptedReasoningItem(item gjson.Result) bool {
 		item.Get("encrypted_content").Exists()
 }
 
+/**
+ * @brief 判断条目是否为携带非空密文的 reasoning
+ * @param item input 数组中的条目
+ * @return 密文缺失、不是字符串或为空白时为 false
+ */
+func isCodexSealedReasoningItem(item gjson.Result) bool {
+	ciphertext := item.Get("encrypted_content")
+	return isCodexEncryptedReasoningItem(item) && ciphertext.Type == gjson.String && strings.TrimSpace(ciphertext.String()) != ""
+}
+
+/**
+ * @brief 删除携带密文的 reasoning 条目，保留 reasoning 配置、compaction 与其他输入
+ * @param body Codex Responses 请求体
+ * @return 删除后的请求体；未删除时为 nil
+ * @return 没有可删条目，或删除后不剩其他输入时为 false
+ */
+func codexBodyWithoutSealedReasoning(body []byte) ([]byte, bool) {
+	input := parseJSONBytesNoCopy(body).Get("input").Array()
+	if !slices.ContainsFunc(input, func(item gjson.Result) bool { return !isCodexSealedReasoningItem(item) }) {
+		return nil, false
+	}
+	return deleteCodexInputItems(body, isCodexSealedReasoningItem)
+}
+
 func codexBodyHasEncryptedInputItems(body []byte) bool {
-	input := gjson.GetBytes(body, "input")
+	input := parseJSONBytesNoCopy(body).Get("input")
 	if !input.IsArray() {
 		return false
 	}
@@ -5012,7 +5137,7 @@ func prepareCodexResponsesBodyForUpstream(cfg *model.Config, upstreamProtocol pr
 	body = normalizeCodexToolSchemas(body, cfg.UsesCodexOAuth())
 	// Anyrouter rejects Codex's per-content classification metadata.
 	if cfg != nil && strings.Contains(strings.ToLower(cfg.Name), "anyrouter") {
-		for index, item := range gjson.GetBytes(body, "input").Array() {
+		for index, item := range parseJSONBytesNoCopy(body).Get("input").Array() {
 			if !item.Get("internal_chat_message_metadata_passthrough.content_item_kinds").Exists() {
 				continue
 			}
@@ -5153,7 +5278,7 @@ func codexBodyWithoutEncryptedContent(body []byte) ([]byte, bool) {
 	// 因此不会产出互相嵌套的路径；删除对象成员也不会移动兄弟数组下标。
 	updated := body
 	removed := false
-	currentTask := codexCurrentEncryptedAgentTaskIndex(gjson.GetBytes(body, "input"))
+	currentTask := codexCurrentEncryptedAgentTaskIndex(parseJSONBytesNoCopy(body).Get("input"))
 	taskPath := sjsonPathJoin(sjsonObjectPathJoin("", "input"), fmt.Sprint(currentTask)) + "."
 	for _, path := range paths {
 		if currentTask >= 0 && strings.HasPrefix(path, taskPath) {
@@ -5586,7 +5711,7 @@ func (s *Server) attemptKeyAcrossURLs(
 		}
 
 		// Key 冷却耗尽整个渠道时，也不能用已冷却的 Key 再换 URL。
-		if nextAction == cooldown.ActionRetryKey || (result != nil && result.keyCooldownPromoted) {
+		if nextAction == cooldown.ActionRetryKey || nextAction == cooldown.ActionSkipKey || (result != nil && result.keyCooldownPromoted) {
 			break
 		}
 		// 模型级错误与 URL 无关，不要在同渠道继续浪费请求。
@@ -5664,10 +5789,11 @@ func prioritizePinnedCodexWebsocketURL(
  * @param cfg 本次操作使用的渠道配置及私有凭证快照。
  * @param reqCtx 已解析的下游请求及协议转换上下文。
  * @param w 下游响应写入器。
+ * @param skippedKeys 本次请求在当前渠道已被明确拒绝的 Key，将补充本轮命中的 Key。
  * @return 返回代理结果及错误；全部候选耗尽返回 ErrAllKeysExhausted，操作员中断转换为专用结果。
  * @note 可能提交下游响应及更新渠道状态；凭证渠道进入对应 OAuth 公共流程。
  */
-func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqCtx *proxyRequestContext, w http.ResponseWriter) (result *proxyResult, err error) {
+func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqCtx *proxyRequestContext, w http.ResponseWriter, skippedKeys map[int]bool) (result *proxyResult, err error) {
 	defer func() { filterOAuthQuotaResult(cfg, result) }()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -5710,7 +5836,13 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 	if reqCtx.cursorToolRoute.channelID == cfg.ID {
 		selectedModel = reqCtx.cursorToolRoute.model
 	} else if !pinned {
-		selectedModel, selectErr = s.selectChannelModelRow(ctx, cfg, reqCtx.originalModel, string(reqCtx.clientProtocol), reqCtx.routingSession, apiKeys, "")
+		modelKeys := apiKeys
+		if len(skippedKeys) > 0 {
+			modelKeys = slices.DeleteFunc(slices.Clone(apiKeys), func(key *model.APIKey) bool {
+				return skippedKeys[key.KeyIndex]
+			})
+		}
+		selectedModel, selectErr = s.selectChannelModelRow(ctx, cfg, reqCtx.originalModel, string(reqCtx.clientProtocol), reqCtx.routingSession, modelKeys, "")
 	}
 	if selectErr != nil {
 		return nil, selectErr
@@ -5766,7 +5898,14 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 	actualKeyCount := len(apiKeys)
 	maxKeyRetries := s.channelKeyAttemptLimit(cfg, actualKeyCount)
 
-	triedKeys := make(map[int]bool) // 本次请求内已尝试过的Key
+	triedKeys := make(map[int]bool)
+	if len(skippedKeys) > 0 {
+		for _, key := range apiKeys {
+			if skippedKeys[key.KeyIndex] {
+				triedKeys[key.KeyIndex] = true
+			}
+		}
+	}
 
 	var lastFailure *proxyResult
 	var skippedTargetErr error
@@ -5827,6 +5966,9 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 				skippedTargetErr = attemptErr
 				continue
 			}
+			if lastFailure != nil && (errors.Is(attemptErr, ErrChannelRPMExceeded) || errors.Is(attemptErr, ErrChannelConcurrencyExceeded)) {
+				return lastFailure, nil
+			}
 			return nil, attemptErr
 		}
 		attemptedKeys++
@@ -5836,8 +5978,11 @@ func (s *Server) tryChannelWithKeys(ctx context.Context, cfg *model.Config, reqC
 
 		// URL循环结束后的Key级决策
 		if urlLastFailure != nil {
-			lastFailure = urlLastFailure
-			if urlLastFailure.nextAction == cooldown.ActionRetryKey {
+			lastFailure = selectProxyFailure(lastFailure, urlLastFailure)
+			if urlLastFailure.nextAction == cooldown.ActionSkipKey {
+				skippedKeys[keyIndex] = true
+			}
+			if urlLastFailure.nextAction == cooldown.ActionRetryKey || urlLastFailure.nextAction == cooldown.ActionSkipKey {
 				continue // 下一个Key
 			}
 			break // ActionRetryChannel 或 ActionReturnClient

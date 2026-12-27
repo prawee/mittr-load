@@ -214,6 +214,59 @@ func TestResponsesWebsocketDeniesListedModel(t *testing.T) {
 	}
 }
 
+/**
+ * @brief 验证 WebSocket 首轮和续轮中重复的 model 按最后一个鉴权，且只向上游发送一个。
+ * @param t Go 测试上下文。
+ */
+func TestResponsesWebsocketConvergesDuplicateModel(t *testing.T) {
+	t.Parallel()
+	bodies := make(chan []byte, 4)
+	upstream := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies <- body
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n")
+	}))
+	env := setupProxyTestEnv(t, []testChannel{{name: "restricted", upstreamProtocol: "codex", models: "good,bad"}}, map[int]string{0: upstream.URL})
+	plainToken := "duplicate-model-websocket-token"
+	restrictTokenToModel(t, env, plainToken, "good")
+	conn := dialResponsesWebsocketWithToken(t, env.engine, plainToken)
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		models  string
+		allowed bool
+	}{
+		{`"model":"good","model":"bad"`, false},
+		{`"model":"bad","MODEL":"good"`, true},
+		{`"model":"good","model":"bad"`, false},
+		{`"model":"good","model":"bad","MODEL":"good"`, true},
+	} {
+		frame := `{"type":"response.create",` + tc.models + `,"input":[{"type":"message","role":"user","content":"hi"}]}`
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		event := gjson.ParseBytes(raw)
+		if !tc.allowed {
+			if event.Get("type").String() != "error" || !strings.HasSuffix(event.Get("error.message").String(), "is not allowed for this token") || len(bodies) != 0 {
+				t.Fatalf("%s: event=%s upstream calls=%d", tc.models, raw, len(bodies))
+			}
+			continue
+		}
+		if event.Get("type").String() != "response.completed" {
+			t.Fatalf("%s: unexpected event %s", tc.models, raw)
+		}
+		if got := topLevelModelValues(<-bodies); !slices.Equal(got, []string{"good"}) {
+			t.Fatalf("%s: upstream models=%v, want [good]", tc.models, got)
+		}
+	}
+}
+
 func readResponsesWebsocketRetryAndClose(t testing.TB, conn *websocket.Conn) {
 	t.Helper()
 	seenRetry := false
@@ -3368,7 +3421,7 @@ func TestResponsesWebsocketRejectsOrphanToolCallOutputOnIncrementalTurn(t *testi
 func TestNativeCodexWebsocketReusesUpstreamConnection(t *testing.T) {
 	t.Parallel()
 	var handshakes atomic.Int32
-	requests := make(chan map[string]any, 2)
+	requests := make(chan map[string]any, 3)
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/responses" || !websocket.IsWebSocketUpgrade(r) {
@@ -3417,10 +3470,18 @@ func TestNativeCodexWebsocketReusesUpstreamConnection(t *testing.T) {
 		}
 		defer func() { _ = conn.Close() }()
 		handshakes.Add(1)
-		for turn := 1; turn <= 2; turn++ {
-			var request map[string]any
-			if err := conn.ReadJSON(&request); err != nil {
+		for turn := 1; turn <= 3; turn++ {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
 				t.Errorf("read native upstream request: %v", err)
+				return
+			}
+			if got := topLevelModelValues(raw); !slices.Equal(got, []string{"gpt-test"}) {
+				t.Errorf("native turn %d models=%v, want [gpt-test]", turn, got)
+			}
+			var request map[string]any
+			if err := json.Unmarshal(raw, &request); err != nil {
+				t.Errorf("decode native upstream request: %v", err)
 				return
 			}
 			requests <- request
@@ -3498,12 +3559,20 @@ func TestNativeCodexWebsocketReusesUpstreamConnection(t *testing.T) {
 		t.Fatalf("write second downstream turn: %v", err)
 	}
 	readWebsocketUntilType(t, downstream, "response.completed")
+	if err := downstream.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-test","model":"other","MODEL":"gpt-test","previous_response_id":"resp-native-2","input":[{"role":"user","content":"three"}]}`)); err != nil {
+		t.Fatalf("write third downstream turn: %v", err)
+	}
+	readWebsocketUntilType(t, downstream, "response.completed")
 
 	if handshakes.Load() != 1 {
 		t.Fatalf("native upstream handshakes=%d, want 1", handshakes.Load())
 	}
 	first := <-requests
 	second := <-requests
+	third := <-requests
+	if input, _ := third["input"].([]any); third["previous_response_id"] != "resp-native-2" || len(input) != 1 {
+		t.Fatalf("third native request=%#v, want an incremental turn", third)
+	}
 	if first["max_output_tokens"] != float64(128) {
 		t.Fatalf("API key output token limit changed: %#v", first)
 	}
@@ -7218,7 +7287,7 @@ func TestNativeCodexWebsocketPriorityKeyFailbackReplaysBetweenTurns(t *testing.T
 			keyAHandshakes.Load(), keyBHandshakes.Load())
 	}
 
-	if err := env.store.ResetKeyCooldown(context.Background(), 1, 0); err != nil {
+	if _, err := env.store.ResetKeyCooldown(context.Background(), 1, 0); err != nil {
 		t.Fatalf("recover websocket key A: %v", err)
 	}
 	env.server.invalidateChannelRelatedCache(1)
@@ -7685,6 +7754,7 @@ func TestNativeCodexWebsocketInvalidEncryptedContentContinuationReplaysTranscrip
 		wantTextPath string
 		wantText     string
 		rejectStatus bool
+		unnamed      bool
 	}{
 		{
 			name: "relay_agent_message",
@@ -7705,6 +7775,22 @@ func TestNativeCodexWebsocketInvalidEncryptedContentContinuationReplaysTranscrip
 		},
 		{
 			name: "status_then_encrypted_reasoning", rejectStatus: true,
+			input: []any{
+				map[string]any{"type": "reasoning", "id": "rs_encrypted_continuation", "status": "completed", "encrypted_content": "opaque", "summary": []any{}},
+				map[string]any{"type": "message", "role": "user", "status": "completed", "content": "continue task"},
+			},
+			wantType: "message", wantTextPath: "content", wantText: "continue task",
+		},
+		{
+			name: "unnamed_rejection", unnamed: true,
+			input: []any{
+				map[string]any{"type": "reasoning", "id": "rs_encrypted_continuation", "encrypted_content": "opaque", "summary": []any{}},
+				map[string]any{"type": "message", "role": "user", "content": "continue task"},
+			},
+			wantType: "message", wantTextPath: "content", wantText: "continue task",
+		},
+		{
+			name: "status_then_unnamed_rejection", rejectStatus: true, unnamed: true,
 			input: []any{
 				map[string]any{"type": "reasoning", "id": "rs_encrypted_continuation", "status": "completed", "encrypted_content": "opaque", "summary": []any{}},
 				map[string]any{"type": "message", "role": "user", "status": "completed", "content": "continue task"},
@@ -7823,12 +7909,18 @@ func TestNativeCodexWebsocketInvalidEncryptedContentContinuationReplaysTranscrip
 					return true
 				}
 				rejectEncryptedContent := func() {
+					rejection := map[string]any{
+						"type": "invalid_request_error", "code": "invalid_encrypted_content",
+						"message": "The encrypted content could not be verified.",
+					}
+					if tc.unnamed {
+						rejection = map[string]any{
+							"type": "invalid_request_error", "param": "input",
+							"message": "The provider rejected this request.",
+						}
+					}
 					_ = conn.WriteJSON(map[string]any{
-						"type": "error", "status": http.StatusBadRequest,
-						"error": map[string]any{
-							"type": "invalid_request_error", "code": "invalid_encrypted_content",
-							"message": "The encrypted content could not be verified.",
-						},
+						"type": "error", "status": http.StatusBadRequest, "error": rejection,
 					})
 				}
 				if connection == 1 {
@@ -8181,6 +8273,133 @@ func TestResponsesWebsocketFailsOverBeforeSemanticOutput(t *testing.T) {
 	readWebsocketUntilType(t, conn, "response.completed")
 	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
 		t.Fatalf("upstream calls primary=%d fallback=%d, want 1/1", primaryCalls.Load(), fallbackCalls.Load())
+	}
+}
+
+/**
+ * @brief HTTP 渠道的 Key 仅本轮受限时，在原下游连接上向原生 WebSocket 回放完整历史。
+ * @param t 测试上下文。
+ */
+func TestResponsesWebsocketPromoRestrictionReplaysToNativeFallbackInPlace(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp-first","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}}`+"\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":"codex_byok_restricted_by_api_credit_promo"}}`)
+	}))
+	upgrader := websocket.Upgrader{}
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade fallback: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, request, err := conn.ReadMessage()
+		if err != nil {
+			t.Errorf("read replay: %v", err)
+			return
+		}
+		body := gjson.ParseBytes(request)
+		if body.Get("previous_response_id").Exists() || body.Get("input.#").Int() != 3 ||
+			body.Get("input.0.content").String() != "one" || body.Get("input.1.content.0.text").String() != "answer" ||
+			body.Get("input.2.content").String() != "two" {
+			t.Errorf("unexpected replay: %s", request)
+		}
+		_ = conn.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp-fallback", "output": []any{}}})
+	}))
+	defer fallback.Close()
+
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "http", upstreamProtocol: "codex", models: "gpt-test", priority: 100},
+		{name: "native", upstreamProtocol: "codex", models: "gpt-test", priority: 1, websockets: true},
+	}, map[int]string{0: primary.URL, 1: fallback.URL})
+	conn := dialResponsesWebsocket(t, env.engine)
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, turn := range []struct{ request, id string }{
+		{`{"type":"response.create","model":"gpt-test","input":[{"type":"message","role":"user","content":"one"}]}`, "resp-first"},
+		{`{"type":"response.create","previous_response_id":"resp-first","input":[{"type":"message","role":"user","content":"two"}]}`, "resp-fallback"},
+	} {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(turn.request)); err != nil {
+			t.Fatal(err)
+		}
+		event := readWebsocketUntilType(t, conn, "response.completed")
+		response, _ := event["response"].(map[string]any)
+		if response["id"] != turn.id {
+			t.Fatalf("completion=%v, want %s", event, turn.id)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("HTTP calls=%d, want 2", calls.Load())
+	}
+}
+
+/**
+ * @brief 本地跳过不支持附件的渠道或冷却中的 WS 目标时，保留最近的真实上游错误。
+ * @param t 测试上下文。
+ */
+func TestResponsesWebsocketPromoRestrictionWithSkippedFallbacks(t *testing.T) {
+	t.Parallel()
+	primary := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":"codex_byok_restricted_by_api_credit_promo","message":"restricted"}}`)
+	}))
+	var handshakes atomic.Int32
+	upgrader := websocket.Upgrader{}
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		handshakes.Add(1)
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Errorf("read request: %v", err)
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{"type": "response.output_text.delta", "delta": "partial"})
+	}))
+	defer fallback.Close()
+	env := setupProxyTestEnv(t, []testChannel{
+		{name: "http", upstreamProtocol: "codex", models: "gpt-test"},
+		{name: "cursor", authType: model.AuthTypeCursorOAuth, oauthCredential: `{"access_token":"session","api_key":"key"}`, models: "gpt-test"},
+		{name: "native", upstreamProtocol: "codex", models: "gpt-test", websockets: true},
+	}, map[int]string{0: primary.URL, 1: "https://unused.invalid", 2: fallback.URL})
+	const request = `{"type":"response.create","model":"gpt-test","input":[{"role":"user","content":[{"type":"input_text","text":"read"},{"type":"input_file","file_id":"file-example"}]}]}`
+	for attempt := 1; attempt <= 3; attempt++ {
+		conn := dialResponsesWebsocket(t, env.engine)
+		if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+			t.Fatal(err)
+		}
+		status, code := int64(http.StatusBadRequest), "codex_byok_restricted_by_api_credit_promo"
+		if attempt <= 2 {
+			readWebsocketUntilType(t, conn, "response.output_text.delta")
+			status, code = http.StatusBadGateway, responsesWebsocketInterruptedCode
+		}
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		event := gjson.ParseBytes(raw)
+		if event.Get("type").String() != "error" || event.Get("status").Int() != status || event.Get("error.code").String() != code {
+			t.Fatalf("attempt %d: unexpected error %s", attempt, raw)
+		}
+	}
+	if handshakes.Load() != 2 {
+		t.Fatalf("handshakes=%d, want 2", handshakes.Load())
 	}
 }
 
@@ -9364,7 +9583,70 @@ func TestResponsesWebsocketPersistsUsageCostAndRedactedDebugContent(t *testing.T
 }
 
 /**
- * @brief 验证原生 Codex WebSocket 日志按显式更新继承，且上游报告的实际等级优先。
+ * @brief 验证模型后缀指定的等级覆盖上游历史中的会话更新，且日志记录后缀等级。
+ * @param t 测试上下文。
+ */
+func TestResponsesWebsocketSuffixOverridesInheritedConfigurationUpdate(t *testing.T) {
+	t.Parallel()
+
+	requests := make(chan []byte, 2)
+	upgrader := websocket.Upgrader{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for turn := 1; turn <= 2; turn++ {
+			_, body, err := conn.ReadMessage()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			requests <- body
+			if err := conn.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{
+				"id": fmt.Sprintf("resp-%d", turn), "status": "completed", "output": []any{},
+				"usage": map[string]any{"input_tokens": turn, "output_tokens": 1},
+			}}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	env := setupProxyTestEnv(t, []testChannel{{
+		name: "suffix-native-ws", upstreamProtocol: "codex", websockets: true, models: "gpt-6.3-astra", priority: 100,
+	}}, map[int]string{0: upstream.URL})
+	conn := dialResponsesWebsocketWithSessionID(t, env.engine, "suffix-inherited")
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []string{
+		`{"type":"response.create","model":"gpt-6.3-astra","input":[{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"xhigh"}}]}`,
+		`{"type":"response.create","model":"gpt-6.3-astra(low)","previous_response_id":"resp-1","input":[{"role":"user","content":"second"}]}`,
+	} {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+			t.Fatal(err)
+		}
+		readWebsocketUntilType(t, conn, "response.completed")
+	}
+	<-requests
+	second := gjson.ParseBytes(<-requests)
+	if second.Get("previous_response_id").Str != "resp-1" || second.Get("reasoning.effort").Str != "low" ||
+		second.Get(`input.#(type=="configuration_update")#.reasoning.effort`).Raw != `["low"]` {
+		t.Fatalf("suffix did not override the inherited update: %s", second.Raw)
+	}
+	for tokens, want := range map[int]string{1: "xhigh", 2: "low"} {
+		entry := waitForProxyLogMatching(t, env, func(entry *model.LogEntry) bool { return entry.InputTokens == tokens })
+		if entry == nil || entry.ThinkingEffort != want {
+			t.Fatalf("turn %d log=%+v, want effort %q", tokens, entry, want)
+		}
+	}
+}
+
+/**
+ * @brief 验证原生 Codex WebSocket 日志按显式更新继承，且会话更新优先于只回显顶层值的上游响应。
  * @param t 测试上下文。
  */
 func TestResponsesWebsocketInheritsConfigurationUpdateInUsageLogs(t *testing.T) {
@@ -9381,8 +9663,8 @@ func TestResponsesWebsocketInheritsConfigurationUpdateInUsageLogs(t *testing.T) 
 		{"", "xhigh", userInput, "", "xhigh"},
 		{"resp-1", "medium", userInput, "", "medium"},
 		{"resp-2", "medium", `[{"type":"configuration_update","reasoning":{"effort":"low"}},{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","text":{"format":{"type":"text"}}},{"role":"user","content":"update reasoning"}]`, "", "high"},
-		{"resp-3", "medium", userInput, "xhigh", "xhigh"},
-		{"", "medium", userInput, "", "medium"},
+		{"resp-3", "medium", userInput, "medium", "high"},
+		{"", "medium", userInput, "xhigh", "xhigh"},
 		{"resp-4", "medium", `[{"type":"configuration_update","text":{"format":{"type":"text"}}},{"role":"user","content":"update format"}]`, "", "high"},
 		{"resp-6", "low", userInput, "", "low"},
 		{"resp-7", "xhigh", userInput, "", "xhigh"},
