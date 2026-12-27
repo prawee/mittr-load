@@ -1906,6 +1906,7 @@ window.I18N_LOCALES['en'] = {
   // Confirmation Dialogs
   // ============================================================
   'confirm.logout': 'Are you sure you want to logout?',
+  'error.logoutFailed': 'Could not confirm sign-out. Please try again.',
 
   // ============================================================
   // Error Messages
