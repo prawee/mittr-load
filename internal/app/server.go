@@ -1955,6 +1955,8 @@ func (s *Server) setupWebRoutes(r *gin.Engine) {
 
 	// 登录相关（公开访问）
 	r.POST("/login", s.authService.HandleLogin)
+	r.POST("/refresh", s.authService.handleRefresh)
+	r.POST("/refresh/logout", s.authService.HandleLogout)
 	r.POST("/logout", s.authService.HandleLogout)
 
 	// 需要身份验证的admin APIs（使用Token认证）
@@ -1964,6 +1966,9 @@ func (s *Server) setupWebRoutes(r *gin.Engine) {
 	admin.POST("/totp/setup", s.authService.startAdminTOTP)
 	admin.POST("/totp", s.authService.handleAdminTOTP)
 	admin.DELETE("/totp", s.authService.handleAdminTOTP)
+	admin.GET("/sessions", s.authService.listAdminSessions)
+	admin.DELETE("/sessions", s.authService.revokeAllAdminSessions)
+	admin.DELETE("/sessions/:id", s.authService.revokeAdminSession)
 	{
 		// 渠道管理
 		admin.GET("/channels", s.HandleChannels)
